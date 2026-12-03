@@ -92,9 +92,10 @@ body {
 .app {
   --mc-rail-width: 196px;
   --mc-shell-inset: 22px;
+  --mc-footer-row-height: 36px;
   display: grid;
   grid-template-columns: var(--mc-rail-width) minmax(0, 1fr);
-  grid-template-rows: 64px minmax(0, 1fr) 32px;
+  grid-template-rows: 64px minmax(0, 1fr) var(--mc-footer-row-height);
   grid-template-areas: "sidebar header" "sidebar workspace" "sidebar footer";
   position: relative;
   width: 100%;
@@ -1355,4 +1356,7 @@ button.mc-empty-bento-item:hover {
   .sidebar-brand { padding-inline: 6px; }
   .chrome-fallback-toolbar { gap: 6px; }
   .chrome-search { display: none; }
+}
+@media (max-height: 650px) {
+  .app { --mc-footer-row-height: 30px; }
 }
