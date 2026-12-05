@@ -2,6 +2,7 @@ import { getSharedRuntime, getUiTheme, mountReactView, navigateUi, openExternalU
 import type { Disposable, UiNavigationIcon, UiSelection } from '@mintcat/sdk-ui';
 import type { ReactElement } from 'react';
 import type { AgentIndicatorStatus } from '../../../modules/feature-agent/ui';
+import { version as desktopVersion } from '../src-tauri/tauri.conf.json';
 import { NotificationsButton } from './chrome-notifications';
 import { AvatarButton } from './chrome-avatar';
 import { THEME_OPTIONS } from './settings-overview';
@@ -37,7 +38,7 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
         h(BrandEmblem, { size: 29 }),
         h('div', { className: 'brand-meta' },
           h('h1', null, 'MintCat'),
-          h('span', { className: 'app-version' }, 'v0.6.0'))),
+          h('span', { className: 'app-version' }, `v${desktopVersion}`))),
       h('button', {
         type: 'button', className: 'sidebar-toggle',
         'aria-label': label, title: label,

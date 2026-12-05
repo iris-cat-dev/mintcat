@@ -892,6 +892,47 @@ async fn pick_save_path(
     }
 }
 
+#[cfg(windows)]
+fn disable_webview_find_shortcut(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use webview2_com::{
+        AcceleratorKeyPressedEventHandler,
+        Microsoft::Web::WebView2::Win32::COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+
+    // WebView2 handles Ctrl+F before the page can cancel it.
+    window.with_webview(|webview| {
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+                let mut key = 0;
+                let mut kind = Default::default();
+                unsafe {
+                    args.VirtualKey(&mut key)?;
+                    args.KeyEventKind(&mut kind)?;
+                    if key == u32::from(b'F')
+                        && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && GetKeyState(i32::from(VK_CONTROL.0)) < 0
+                        && GetKeyState(i32::from(VK_MENU.0)) >= 0
+                        && GetKeyState(i32::from(VK_SHIFT.0)) >= 0
+                    {
+                        args.SetHandled(true)?;
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        let result = unsafe {
+            webview
+                .controller()
+                .add_AcceleratorKeyPressed(&handler, &mut token)
+        };
+        if let Err(error) = result {
+            eprintln!("Could not disable the WebView2 find shortcut: {error}");
+        }
+    })
+}
+
 pub fn run() {
     let context = tauri::generate_context!();
     if std::env::args_os().any(|argument| argument == "--verify-embedded-ui") {
@@ -924,7 +965,7 @@ pub fn run() {
             }
             for config in app.config().app.windows.iter() {
                 // Keep task observations responsive while the workbench is in the background.
-                tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
+                let _window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
                     .transparent(cfg!(any(target_os = "macos", windows)))
                     .background_throttling(
                         tauri::utils::config::BackgroundThrottlingPolicy::Disabled,
@@ -936,6 +977,8 @@ pub fn run() {
                         tauri::webview::NewWindowResponse::Deny
                     })
                     .build()?;
+                #[cfg(windows)]
+                disable_webview_find_shortcut(&_window)?;
             }
             Ok(())
         })

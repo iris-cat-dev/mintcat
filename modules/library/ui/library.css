@@ -719,6 +719,7 @@
   table-layout: fixed;
   border-spacing: 0;
   border-collapse: separate;
+  user-select: none;
 }
 [data-module="mintcat.library"] .library-col-order { width: 54px; }
 [data-module="mintcat.library"] .library-col-compat { width: 116px; }
