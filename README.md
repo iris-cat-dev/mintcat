@@ -299,20 +299,34 @@ For mechanism-only verification, `node tools/module-dev/smoke-games.mjs --help` 
 
 # Packaging and runtime data
 
-### Local macOS app build
+### Local Windows and macOS builds
 
 ```shell
-pnpm package:app
-# Optionally include explicitly verified games; never rebuild them here:
-pnpm package:app --game-config /path/to/runtime.json --output target/my-app-build
-pnpm package:app --help
+pnpm package
+# Optionally select an explicit verified game repository:
+pnpm package --game-config /path/to/runtime.json --output target/my-app-build
+pnpm package --help
 ```
 
-Requires macOS and installed JavaScript/Rust toolchains. The default is a fresh builtin-only application with no games, no baseline and no publisher signing key. `--game-config` accepts schemaVersion=2 game-only scopes and reuses their verified packages, trust, policy and source configuration.
+On Windows x64, `pnpm package` builds an unsigned NSIS installer with both DRG and Rogue Core. It reuses the locally signed repository at `dev-games.local/online`, or on first use downloads the version-pinned official patch archives, checks their size and SHA-256, and builds and locally signs both plugins. Missing or invalid default plugins fail the build rather than producing a builtin-only installer.
 
-The builder compiles static UI plus desktop, CLI, daemon and verifier for the explicit host target using the shared Cargo cache. It pins binaries with streamed SHA-256, verifies an immutable stage, assembles and checks an ad-hoc-signed `.app`. Output is `target/app-builds/<timestamp>-<pid>/assembled/bundles/macos/MintCat.app`; existing outputs are not replaced.
+On macOS, the same command builds a builtin-only ad-hoc signed `.app` by default. On either host, `--game-config` selects an explicit schemaVersion=2 repository and reuses its verified packages, trust, policy and source configuration.
 
-Business updates arrive with the application; game updates remain independently signed. Assembly does not change product versions, reset data, read publisher keys, publish pointers or launch the GUI. Native startup and interaction are separate from signing and embedded-asset checks.
+Requires installed workspace dependencies and a native Rust toolchain. The builder compiles the static UI and four native components, pins their SHA-256 digests and assembles a verified immutable stage. Outputs are under `target/app-builds/<timestamp>-<pid>/assembled/bundles/` (`nsis/` on Windows, `macos/MintCat.app` on macOS); existing outputs are not replaced.
+
+Local assembly does not change versions, reset data, ship private keys, publish releases or launch the app. Production signing is separate.
+
+### Local headless ZIP (Windows x64)
+
+```shell
+npm run package:headless
+# Optional: choose a fresh output directory.
+npm run package:headless -- --output target/my-cli-build
+```
+
+The ZIP is `target/app-builds/<timestamp>-<pid>/assembled.zip` by default. It includes `mintcat.exe`, `mintcatd.exe`, `mintcat-module.exe` and both verified, locally signed DRG and Rogue Core plugins, without building or shipping the desktop UI. It uses the same local plugin repository as the Windows installer. Use `--game-config <runtime.json>` to select a different verified repository.
+
+This is a local build, not a production-signed release or an upload. Use the manifest-driven CLI assembler below for a formal release.
 
 ### Verified release assembly
 
@@ -320,7 +334,7 @@ Business updates arrive with the application; game updates remain independently 
 pnpm build
 target/debug/mintcat-module stage --manifest ./release-input.json
 MINTCAT_MODULE_BIN=./target/debug/mintcat-module node scripts/package-cli.mjs --manifest ./assembly.json
-# GUI flavors: scripts/build-release.sh, build-portable.mjs, build-fixed-webview2.mjs.
+# For a staged standard installer, use pnpm package:standard --manifest ./assembly.json.
 ```
 
 Release inputs and runtime manifests use schemaVersion=2. Assembly inputs require an explicit signing mode and stage-manifest SHA-256 pin. Exact target, builtin binaries and selected game package/scope identities are verified. Builtin-only inputs omit game trust/repository resources. Portable and fixed WebView2 flavors are Windows MSVC-only; fixed WebView2 is a pinned native resource and forbids system-runtime fallback. Production signing/notarization requires explicit credentials.

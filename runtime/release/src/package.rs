@@ -212,12 +212,11 @@ pub fn verify_package(path: &Path, root: &TrustedRoot, policy: &VerificationPoli
     let digest = module_signing_digest(&path.join("payload"), &manifest)?;
     validate_component_payloads(&path.join("payload"), &manifest)?;
     root.verify_package_signature(&manifest, &signature, &digest)?;
+    #[cfg(unix)]
     for file in &manifest.files {
-        #[cfg(unix)] {
-            use std::os::unix::fs::PermissionsExt;
-            let executable = fs::metadata(path.join("payload").join(&file.path))?.permissions().mode() & 0o111 != 0;
-            require(executable == file.executable, "payload executable permission differs from signed manifest")?;
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let executable = fs::metadata(path.join("payload").join(&file.path))?.permissions().mode() & 0o111 != 0;
+        require(executable == file.executable, "payload executable permission differs from signed manifest")?;
     }
     record(manifest, signature, digest)
 }

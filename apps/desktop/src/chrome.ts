@@ -2,10 +2,13 @@ import { getSharedRuntime, getUiTheme, mountReactView, navigateUi, openExternalU
 import type { Disposable, UiNavigationIcon, UiSelection } from '@mintcat/sdk-ui';
 import type { ReactElement } from 'react';
 import type { AgentIndicatorStatus } from '../../../modules/feature-agent/ui';
-import { version as desktopVersion } from '../src-tauri/tauri.conf.json';
+import release from '../../../package.json';
 import { NotificationsButton } from './chrome-notifications';
 import { AvatarButton } from './chrome-avatar';
 import { THEME_OPTIONS } from './settings-overview';
+
+const { version, channel, 'sub-version': subVersion } = release;
+const desktopVersion = channel === 'stable' ? version : `${version}-${channel}.${subVersion}`;
 
 export interface ChromeContributions { icons: UiNavigationIcon[]; games: Array<{ gameId: string; displayName: string }> }
 interface ActivePageDetail {

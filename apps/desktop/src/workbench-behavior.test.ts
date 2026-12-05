@@ -14,6 +14,7 @@ import type { GameSummary, ModSummary, ProfileSummary } from '@mintcat/sdk-ts';
 
 vi.mock('./daemon', () => ({ requestApplication: vi.fn() }));
 const { React } = getSharedRuntime();
+const jobTimes = { createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
 let workbench: Workbench | undefined;
 beforeAll(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -560,6 +561,7 @@ describe('bundled workbench pages', () => {
           const seq = (planning ? approved : finished) ? 2 : 1;
           const jobId = planning ? 'plan-job' : 'apply-job';
           return { snapshot: { jobId, command: planning ? 'install.plan' : 'install.apply', state, generationId: 'g', lastSeq: seq,
+            ...jobTimes,
             result: planning ? { planId: 'plan', planHash, ...(requiresTakeover ? { requiredApprovals: ['legacy-install-takeover'] } : {}) } : finished ? { disposition: 'committed', planHash } : undefined },
             events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state,
               ...(planning ? { details: { actionId: 'human' } } : { completedUnits: 2, totalUnits: 5 }) }],
@@ -607,6 +609,75 @@ describe('bundled workbench pages', () => {
       expect(button().classList.contains('library-deploy-sweep')).toBe(false);
     }
   });
+  it('keeps Rogue Core deployable while a DRG deployment is still running', async () => {
+    const drg = { gameId: 'game:drg', displayName: 'DRG', installationId: 'drg-install', profileId: 'drg-profile', variantId: 'steam', storeAppId: '548430' };
+    const rc = { gameId: 'game:rogue-core', displayName: 'Rogue Core', installationId: 'rc-install', profileId: 'rc-profile', variantId: 'steam-release', storeAppId: '2605790' };
+    const session = new SessionStore(localStorage, `mintcat.workbench.session.v1/${encodeURIComponent('/isolated-test')}`);
+    session.set('mintcat.library/library', 1, { gameId: drg.gameId, profileId: drg.profileId, query: '',
+      jobs: [{ jobId: 'drg-apply', profileId: drg.profileId, deployTarget: drg }] });
+    let drgFinished = false, rcFinished = false;
+    const planHash = 'sha256:rc-plan';
+    vi.mocked(requestApplication).mockImplementation(async (_dir, method, params) => {
+      const profileId = 'profileId' in params ? params.profileId : '';
+      switch (method) {
+        case 'modules.list': return { generationId: 'games', modules: [drg, rc].map(game => ({
+          moduleId: game.gameId, enabled: true, game: { ...game, descriptor: { variants: [game], sourceBindings: [] } },
+        })) };
+        case 'games.list': return { items: [drg, rc].map(game => ({ ...game, active: true, installations: [{
+          installationId: game.installationId, incarnationId: game.installationId, state: 'configured', rootPath: `/${game.installationId}`,
+        }] })) };
+        case 'profiles.list': {
+          const game = 'gameId' in params && params.gameId === rc.gameId ? rc : drg;
+          return { items: [{ ...game, name: game.profileId, displayName: game.profileId, active: true, revision: 1, contentRevision: 1, incarnationId: game.profileId }] };
+        }
+        case 'mods.list': case 'groups.list': return { profileId, contentRevision: 1, items: [], total: 0 };
+        case 'profiles.contentState': return { profileId, contentRevision: 1, writable: true, operations: [], recoveryRequired: false };
+        case 'install.receipts': return 'installationId' in params && params.installationId === rc.installationId && rcFinished
+          ? { installationId: rc.installationId, items: [{ installationId: rc.installationId, planHash, receiptId: 'rc-receipt' }],
+            deployedProfile: { profileId: rc.profileId, profileIncarnationId: rc.profileId, contentRevision: 1,
+              installationIncarnationId: rc.installationId, variantId: rc.variantId } }
+          : { ...params, items: [] };
+        case 'install.detectInputs': return { profileId, items: [] };
+        case 'settings.get': return { values: {}, revision: 1 };
+        case 'install.plan': return { jobId: 'rc-plan-job' };
+        case 'actions.get': return { actionId: 'rc-approval', revision: 1, kind: 'install-approval', state: 'pending', operationId: 'rc-plan', planHash };
+        case 'actions.approve': return {};
+        case 'install.apply': return { jobId: 'rc-apply' };
+        case 'jobs.watch': {
+          const jobId = 'jobId' in params ? params.jobId : '';
+          const planning = jobId === 'rc-plan-job';
+          const state = planning ? 'awaiting-approval' : jobId === 'drg-apply' ? (drgFinished ? 'failed' : 'running') : (rcFinished ? 'succeeded' : 'running');
+          const seq = state === 'running' || planning ? 1 : 2;
+          return { snapshot: { jobId, command: planning ? 'install.plan' : 'install.apply', state, generationId: 'g', lastSeq: seq,
+            ...jobTimes,
+            result: planning ? { planId: 'rc-plan', planHash } : rcFinished && jobId === 'rc-apply' ? { disposition: 'committed', planHash } : undefined },
+            events: [{ jobId, seq, generationId: 'g', state, ...(planning ? { details: { actionId: 'rc-approval' } } : {}) }], nextAfterSeq: seq };
+        }
+        default: throw new Error(`Unexpected deployment request ${method}`);
+      }
+    });
+    const { toolbar } = await open();
+    const button = () => toolbar.querySelector<HTMLButtonElement>('.library-install-button')!;
+    const selectGame = async (name: string): Promise<void> => {
+      await React.act(async () => { toolbar.querySelector('.library-game-select input')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+      await React.act(async () => { [...document.querySelectorAll<HTMLElement>('.ant-select-item-option-content')].find(option => option.textContent === name)!.click(); });
+    };
+    expect(button().disabled).toBe(true);
+    await selectGame(rc.displayName);
+    expect(button().textContent).toContain('一键安装');
+    expect(button().disabled).toBe(false);
+    await React.act(async () => { button().click(); });
+    expect(button().textContent).toContain('安装中');
+    drgFinished = true;
+    await React.act(async () => { await vi.advanceTimersByTimeAsync(750); });
+    expect(button().disabled).toBe(true);
+    expect(button().textContent).toContain('安装中');
+    rcFinished = true;
+    await React.act(async () => { await vi.advanceTimersByTimeAsync(750); });
+    expect(button().disabled).toBe(false);
+    expect(button().textContent).toContain('启动游戏');
+  });
+
   it.each([
     'downloaded', 'legacy-reuse', 'legacy-partial', 'failed', 'cancelled', 'manual-action',
     'concurrent-edit', 'local-and-unsupported', 'still-missing', 'switched',
@@ -699,7 +770,7 @@ describe('bundled workbench pages', () => {
           const result = downloading ? (state === 'succeeded' ? { applied: true, contentRevision: downloadRevision } : undefined) :
             planning ? { planId: 'plan', planHash } : { disposition: 'committed', planHash };
           const details = state === 'awaiting-approval' ? { actionId: downloading ? 'provider' : 'human' } : undefined;
-          return { snapshot: { jobId, command, state, generationId: 'g', lastSeq: seq, result },
+          return { snapshot: { jobId, command, state, generationId: 'g', lastSeq: seq, result, ...jobTimes },
             events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state, details, completedUnits: 1, totalUnits: 4 }],
             nextAfterSeq: seq };
         }
@@ -1045,7 +1116,7 @@ describe('bundled workbench pages', () => {
           ? scheduled ? { downloadJobId: 'job-download-1' } : { downloadErrorCode: 'DOWNLOAD_QUEUE_FAILED' }
           : {};
         return {
-          snapshot: { jobId, command, state: 'succeeded', result, lastSeq: 1 },
+          snapshot: { jobId, command, state: 'succeeded', result, lastSeq: 1, ...jobTimes },
           events: [], nextAfterSeq: 1, retentionStartSeq: 1, resetRequired: false,
         };
       }
@@ -1112,6 +1183,7 @@ describe('bundled workbench pages', () => {
         case 'mods.importLocal': return { jobId: 'local-job' };
         case 'jobs.watch': return { events: [{ details: { actionId: 'pick' } }], nextAfterSeq: revision, snapshot: {
           command: 'mods.importLocal', jobId: 'local-job', lastSeq: revision, state: approved ? 'succeeded' : 'awaiting-approval',
+          ...jobTimes,
           result: approved ? { profileId, profileModId: inserted ? 'inserted' : 'existing', changed: true, profileModCreated: inserted } : undefined,
         } };
         case 'actions.get': return { kind: 'select-file', actionId: 'pick', revision: 1, state: 'pending' };
@@ -1317,7 +1389,8 @@ describe('bundled workbench pages', () => {
           return {
             events: [{ details: { actionId: `act-${jobId}` } }],
             nextAfterSeq: done ? 2 : 1,
-            snapshot: { command: 'mods.importLocal', jobId, lastSeq: done ? 2 : 1, state: done ? 'succeeded' : 'awaiting-approval', result: done ? { profileId, profileModId: jobId, changed: true, profileModCreated: true } : undefined },
+            snapshot: { command: 'mods.importLocal', jobId, lastSeq: done ? 2 : 1, state: done ? 'succeeded' : 'awaiting-approval', ...jobTimes,
+              result: done ? { profileId, profileModId: jobId, changed: true, profileModCreated: true } : undefined },
           };
         }
         case 'actions.get': return { kind: 'select-file', actionId: 'actionId' in params ? String(params.actionId) : 'act', revision: 1, state: 'pending' };

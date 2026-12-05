@@ -1,7 +1,7 @@
 {
   "name": "mintcat",
   "private": true,
-  "version": "1.0.0-beta.1",
+  "version": "1.0.0",
   "channel": "beta",
   "sub-version": "1",
   "type": "module",
@@ -20,10 +20,10 @@
     "daemon": "cargo run -p mintcat-daemon --",
     "game": "cargo run -p mintcat-module --",
     "build:cli": "cargo build -p mintcat-cli -p mintcat-daemon --release",
-    "package": "./scripts/build-release.sh",
-    "package:app": "node scripts/build-app.mjs",
-    "package:standard": "./scripts/build-release.sh",
+    "package": "node scripts/build-app.mjs",
+    "package:standard": "node scripts/package-release.mjs",
     "package:cli": "node scripts/package-cli.mjs",
+    "package:headless": "node scripts/build-app.mjs --cli",
     "package:portable": "node scripts/build-portable.mjs",
     "package:fixed-webview2": "node scripts/build-fixed-webview2.mjs"
   },

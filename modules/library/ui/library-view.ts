@@ -214,7 +214,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const filterLabel = hasFacetFilter ? tr(`筛选（已启用 ${activeFacetCount} 项条件）`, `Filters (${activeFacetCount} active)`) : tr('筛选', 'Filters');
   const visibleItems = items.filter(mod => matchesModFacets(mod, facets, pendingIds, updatableIds));
   const deployment = deploymentStatus(state);
-  const progress = state.deploying && sameDeployTarget(state, state.deploying.target) ? state.deploying : undefined;
+  const activeDeployment = state.deployments.get(state.gameId);
+  const progress = activeDeployment && sameDeployTarget(state, activeDeployment.target) ? activeDeployment : undefined;
   const deployHud = progress ? describeDeployProgress(progress) : undefined;
   const deployFeedback = !progress && state.deployFeedback && sameDeployTarget(state, state.deployFeedback.target)
     ? state.deployFeedback : undefined;
@@ -1174,13 +1175,13 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         type: 'primary',
         className: `library-install-button glass-primary-action${progress ? ' is-busy' : ''}${isLaunching ? ' is-launching' : ''}${isApplied && state.deploySweep ? ' library-deploy-sweep' : ''}`,
         'aria-live': 'polite', 'aria-atomic': true,
-        title: state.deploying && !progress ? tr('另一配置正在安装', 'Another profile is being installed') : undefined,
+        title: activeDeployment && !progress ? tr('此游戏的另一配置正在处理模组', 'Another profile for this game is deploying mods') : undefined,
         icon: progress
           ? h(Icons.LoadingOutlined, { spin: true })
           : isLaunching
             ? icon('RocketOutlined')
             : icon(isApplied ? 'CaretRightOutlined' : 'DeploymentUnitOutlined'),
-        disabled: !!state.deploying || (isApplied ? !canLaunchSteam || state.pending : !needsApply || !writable || !state.variantId),
+        disabled: !!activeDeployment || (isApplied ? !canLaunchSteam || state.pending : !needsApply || !writable || !state.variantId),
         onClick: () => actions.run(isApplied ? actions.launchGame : actions.quickInstall),
       }, progress
         ? `${progress.label}${progress.percent === undefined ? '' : ` ${progress.percent}%`}`
@@ -1313,7 +1314,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               { key: 'cleanup', label: tr('清理缺失的本地模组', 'Remove missing local mods'), icon: icon('ClearOutlined'), disabled: !writable },
               ...((state.receipts?.items.length ?? 0) > 0 ? [
                 { type: 'divider' as const },
-                { key: 'uninstall', label: tr('卸载已安装模组', 'Uninstall deployed mods'), icon: icon('DeleteOutlined'), danger: true, disabled: !!state.deploying || !state.installationId },
+                { key: 'uninstall', label: tr('卸载已安装模组', 'Uninstall deployed mods'), icon: icon('DeleteOutlined'), danger: true, disabled: !!activeDeployment || !state.installationId },
               ] : []),
             ],
             onClick: ({ key }: { key: string }) => {

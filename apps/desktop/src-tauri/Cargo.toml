@@ -20,7 +20,8 @@ custom-protocol = ["tauri/custom-protocol"]
 [build-dependencies]
 tauri-build = { version = "=2.5.1", features = [] }
 tauri-codegen = "=2.5.0"
-tauri-utils = "=2.8.0"
+# 2.8.2 is the first release with the bundle-type marker expected by Tauri CLI 2.10+.
+tauri-utils = "=2.8.2"
 
 [dependencies]
 mintcat-runtime-ipc.workspace = true
@@ -30,7 +31,7 @@ mintcat-sdk.workspace = true
 serde_json.workspace = true
 tauri = { version = "=2.9.1", features = ["macos-private-api"] }
 tauri-macros = "=2.5.0"
-tauri-utils = "=2.8.0"
+tauri-utils = "=2.8.2"
 tauri-runtime = "=2.9.1"
 tauri-runtime-wry = "=2.9.1"
 uuid.workspace = true

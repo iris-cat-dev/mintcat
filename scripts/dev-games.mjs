@@ -3,8 +3,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-// origin/dev:src/apis/mintcat/release.ts. Legacy manifests carry MD5, not a
-// publisher signature; only admit these reviewed SHA-256 pins to local signing.
+// Sign only the reviewed sizes and SHA-256 pins below. Do not resolve them
+// through update.json: that index drops older versions as stable advances.
 const origins = [
   'https://yuri-oss-hz.oss-cn-hangzhou.aliyuncs.com',
   'https://yuri-oss-sg.oss-ap-southeast-1.aliyuncs.com',
@@ -78,17 +78,10 @@ async function downloadPatches() {
   const failures = [];
   for (const origin of origins) {
     try {
-      const manifest = JSON.parse(await readOnline(`${origin}/update.json`, 256 * 1024));
       return await Promise.all(games.map(async game => {
-        const entry = manifest.find(item => item.name === game.name && item.type === 'blueprint'
-          && item.platform === 'windows' && item.channel === 'stable' && item.latestVersion === game.version);
         const path = `/releases/${game.name}/windows/stable/${game.version}/${game.file}`;
-        if (!entry || entry.fileSize !== game.size || new URL(entry.downloadUrl, origin).href !== `${origin}${path}`) {
-          throw new Error(`${game.name}: expected pinned ${game.version} in the stable Windows manifest`);
-        }
         const bytes = await readOnline(`${origin}${path}`, game.size);
-        const checksum = algorithm => createHash(algorithm).update(bytes).digest('hex');
-        if (bytes.length !== game.size || checksum('md5') !== entry.md5 || checksum('sha256') !== game.sha256) {
+        if (bytes.length !== game.size || createHash('sha256').update(bytes).digest('hex') !== game.sha256) {
           throw new Error(`${game.file}: checksum or size mismatch`);
         }
         console.log(`Verified ${game.file} ${game.version} from ${origin}`);

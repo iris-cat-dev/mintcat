@@ -4,7 +4,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
     },
     thread,
@@ -91,14 +91,14 @@ impl FixtureGame {
 #[derive(Default)]
 struct AdapterControl {
     fail_build: AtomicBool,
-    block_next_guard: AtomicBool,
+    block_guard_countdown: AtomicUsize,
     entered: (Mutex<bool>, Condvar),
     released: (Mutex<bool>, Condvar),
 }
 
 impl AdapterControl {
     fn guard(&self) -> Result<(), String> {
-        if !self.block_next_guard.swap(false, Ordering::SeqCst) {
+        if self.block_guard_countdown.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)) != Ok(1) {
             return Ok(());
         }
         let (entered, entered_cv) = &self.entered;
@@ -114,10 +114,10 @@ impl AdapterControl {
         Ok(())
     }
 
-    fn block_next(&self) {
+    fn block_guard_after(&self, allowed_calls: usize) {
         *self.entered.0.lock().unwrap() = false;
         *self.released.0.lock().unwrap() = false;
-        self.block_next_guard.store(true, Ordering::SeqCst);
+        self.block_guard_countdown.store(allowed_calls + 1, Ordering::SeqCst);
     }
 
     fn wait_until_entered(&self) {
@@ -1204,7 +1204,8 @@ fn same_physical_game_directory_is_mutually_exclusive_across_installations() {
     let fixture = GameFixture::new(FixtureGame::RogueCore, 2);
     let first = fixture.plan(0);
     let second = fixture.plan(1);
-    fixture.control.block_next();
+    // The first check precedes validation; the second holds the physical root lock.
+    fixture.control.block_guard_after(1);
     let service = fixture.service.clone();
     let first_for_job = first.clone();
     let first_job = thread::spawn(move || {
@@ -1222,13 +1223,13 @@ fn same_physical_game_directory_is_mutually_exclusive_across_installations() {
         &GameFixture::approval(&second),
         &FileCancellation::default(),
     );
+    fixture.control.release();
     assert!(matches!(
         second_result,
         Err(InstallError::FileTransaction(
             FileTransactionError::RootBusy(_)
         ))
     ));
-    fixture.control.release();
     assert_eq!(
         first_job.join().unwrap().unwrap().disposition,
         ApplyDisposition::Committed

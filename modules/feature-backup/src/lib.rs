@@ -11,7 +11,7 @@ impl BackupCodec {
 pub use maintenance::{MaintenanceAdmission, MaintenanceGate, MaintenanceMarker, MaintenancePhase};
 pub use cloud::{CloudBackupRecord, CloudBackupTransport, CloudMetadata, CloudCredentialProvider};
 
-use std::{collections::BTreeMap, fs::{self, File, OpenOptions}, io::Write, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, fs::{self, OpenOptions}, io::Write, path::{Path, PathBuf}};
 use mintcat_library_service::{LibraryCounts, LibraryError, LibrarySnapshot, LibraryStore};
 use mintcat_runtime_kernel::RuntimeLayout;
 use serde::{Deserialize, Serialize};
@@ -276,8 +276,8 @@ fn validate_portable_snapshot(snapshot: &LibrarySnapshot) -> Result<(), BackupEr
     check_json(&serde_json::to_value(snapshot)?)
 }
 pub(crate) fn digest(bytes: &[u8]) -> String { format!("sha256:{:x}", Sha256::digest(bytes)) }
-pub(crate) fn sync_directory(path: &Path) -> Result<(), BackupError> {
-    #[cfg(unix)] File::open(path)?.sync_all()?;
+pub(crate) fn sync_directory(_path: &Path) -> Result<(), BackupError> {
+    #[cfg(unix)] fs::File::open(_path)?.sync_all()?;
     Ok(())
 }
 pub(crate) fn atomic_write(target: &Path, bytes: &[u8], replace: bool) -> Result<(), BackupError> {

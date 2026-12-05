@@ -118,6 +118,9 @@ function formatSnapshotFailure(snapshot: JobSnapshot): string {
 }
 
 export function formatInstallJobProgress(job: JobSnapshot, event?: JobEvent): InstallFlowProgress {
+  if (job.state === 'failed' && job.error?.code === 'GAME_RUNNING') {
+    return { label: formatSnapshotFailure(job) };
+  }
   const labels: Record<JobSnapshot['state'], string> = job.command === 'library.download.apply' ? {
     queued: tr('下载排队中', 'Download queued'),
     preparing: tr('准备下载缺失模组', 'Preparing to download missing mods'),

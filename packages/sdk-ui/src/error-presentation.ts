@@ -13,6 +13,7 @@ export type UiErrorKind =
   | 'source-unavailable'
   | 'cloud-prerequisite'
   | 'game-not-enrolled'
+  | 'game-running'
   | 'profile-not-found'
   | 'resource-busy'
   | 'permission-denied'
@@ -143,6 +144,11 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
     title = tr('目标配置不可用', 'Target profile unavailable');
     description = tr('请刷新配置并选择有效的目标配置；没有配置时，请先在模组管理中创建。', 'Refresh profiles and choose a valid target. If there are no profiles, create one in Mod Library.');
     retryable = false;
+  } else if (code === 'GAME_RUNNING') {
+    kind = 'game-running';
+    title = tr('目标游戏正在运行', 'The target game is running');
+    description = tr('请退出当前操作所针对的游戏后重试，无需关闭其他游戏。', 'Close the game targeted by this operation and try again. Other games can stay open.');
+    retryable = true;
   } else if (code === 'RESOURCE_BUSY' || code === 'CONFLICT' || code === 'REVISION_CONFLICT' || reason === 'resource_busy') {
     kind = 'resource-busy';
     title = tr('配置正在处理或已发生变更', 'Profile is busy or has changed');

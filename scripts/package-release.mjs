@@ -2,6 +2,7 @@
 import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync, statSync, lstatSync, readdirSync, readlinkSync, realpathSync, chmodSync, cpSync } from 'node:fs';
 import { dirname, resolve, join, relative, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
@@ -85,7 +86,7 @@ function copyReleaseTree(source, destination, verbatimSymlinks = false) {
 }
 export function packageRelease(variant, args = process.argv.slice(2), bundleTargets = []) {
   if (args.length === 1 && ['--help', '-h'].includes(args[0])) {
-    console.log(`Usage: pnpm package${variant === 'standard' ? '' : `:${variant}`} --manifest <assembly.json>\nCreate an immutable app stage first: pnpm game stage --manifest <release-input.json>.\nRelease input uses schemaVersion=2; builtin-only apps need no game signing inputs.\nAssembly plan uses schemaVersion=1 with target, variant, explicit production/development mode, stage, stageManifestSha256 and fresh output.\nProduction mode requires native signing (and Apple notarization where applicable).\nSet MINTCAT_MODULE_BIN to an already-built native package verifier.`);
+    console.log(`Usage: pnpm package:${variant} --manifest <assembly.json>\nCreate an immutable app stage first: pnpm game stage --manifest <release-input.json>.\nRelease input uses schemaVersion=2; builtin-only apps need no game signing inputs.\nAssembly plan uses schemaVersion=1 with target, variant, explicit production/development mode, stage, stageManifestSha256 and fresh output.\nProduction mode requires native signing (and Apple notarization where applicable).\nSet MINTCAT_MODULE_BIN to an already-built native package verifier.`);
     return;
   }
   if (args.length !== 2 || args[0] !== '--manifest' || !args[1]) throw new Error('Usage: --manifest <assembly.json>; first create a verified immutable app stage with mintcat-module stage --manifest <release-input.json>');
@@ -160,9 +161,11 @@ export function packageRelease(variant, args = process.argv.slice(2), bundleTarg
     else config.bundle.windows.webviewInstallMode = { type: 'embedBootstrapper', silent: true };
   }
   const configPath = join(output, 'native-bundle.json'); writeFileSync(configPath, JSON.stringify(config, null, 2));
-  const bundleArgs = ['exec', 'tauri', 'bundle', '--target', manifest.target, '--config', configPath];
+  const desktop = join(root, 'apps/desktop');
+  const cli = createRequire(join(desktop, 'package.json')).resolve('@tauri-apps/cli/tauri.js');
+  const bundleArgs = [cli, 'bundle', '--target', manifest.target, '--config', configPath];
   if (bundleTargets.length) bundleArgs.push('--bundles', ...bundleTargets);
-  run('pnpm', bundleArgs, join(root, 'apps/desktop'), { ...process.env, CARGO_TARGET_DIR: cargoTargetDir });
+  run(process.execPath, bundleArgs, desktop, { ...process.env, CARGO_TARGET_DIR: cargoTargetDir });
   // Tauri reports the genuine platform names; preserve them rather than pretending every target is a ZIP/EXE.
   const bundleDir = join(releaseDir, 'bundle');
   if (!existsSync(bundleDir) || !statSync(bundleDir).isDirectory()) throw new Error('Tauri produced no native bundle directory');

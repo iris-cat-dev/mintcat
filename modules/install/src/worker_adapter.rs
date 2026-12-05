@@ -134,6 +134,7 @@ impl WorkerGameAdapter {
         root: &Path,
         variant_id: &str,
     ) -> Result<ValidatedGameInstallation, String> {
+        self.ensure_stopped(root)?;
         <Self as GameInstallAdapter>::validate_installation(self, root, variant_id)
     }
     pub fn settings_snapshot(
@@ -204,7 +205,6 @@ impl GameInstallAdapter for WorkerGameAdapter {
     fn game_id(&self) -> &str { &self.descriptor.game_id }
 
     fn validate_installation(&self, root: &Path, variant_id: &str) -> Result<ValidatedGameInstallation, String> {
-        self.ensure_stopped(root)?;
         let variant = self.descriptor.variants.iter().find(|variant| variant.variant_id == variant_id)
             .ok_or_else(|| "selected variant is absent from the signed descriptor".to_owned())?;
         let installation: ValidatedGameInstallation = self.invoke("installation.validate", json!({"rootPath":root,"variantId":variant_id}), &[])?;

@@ -5,6 +5,16 @@ description: 将 MintCat 前端与 Tauri 的版本号对齐，维护 Changelog.m
 
 # MintCat 版本更新与打包
 
+## 模块化分支的本地打包与发布
+
+若桌面配置在 `apps/desktop/src-tauri`，且 `package.json` 的 `package` 指向 `scripts/build-app.mjs`：
+
+- 本地打包：先 `pnpm install`，再运行 `pnpm package`。Windows x64 产物在 `target/app-builds/<构建编号>/assembled/bundles/nsis/`，默认包含本地签名的 DRG 和 Rogue Core；macOS 默认生成无游戏插件的本地 `.app`。
+- 本地打包不改版本，不发布，不生成更新器签名。不得将本地安装包当作正式发布包。
+- 正式标准安装包从已验证的 stage 组装：`pnpm package:standard --manifest <assembly.json>`，按 README 的 production 约束提供签名材料。终端提示密码时由操作者在本地输入。
+
+以下版本与 `latest.json` 说明仅适用于仍使用根目录 `src-tauri/` 和 `latest.json` 的旧版分支。
+
 ## 目标版本
 
 由用户或对话明确 **目标版本号**（如 `0.5.3` 或 `0.5.3-beta.1`）。以下四处 **字符串必须一致**：
@@ -38,15 +48,9 @@ description: 将 MintCat 前端与 Tauri 的版本号对齐，维护 Changelog.m
 
 仓库内 `latest.json` 的 Release 链接与 compare 链接格式可参考当前文件；若需 **Full Changelog** 的 GitHub compare，将 `v旧版本...v新版本` 与仓库实际 owner/repo 对齐。
 
-## 打包
+## 旧版分支打包
 
-在项目根目录执行：
-
-```bash
-npm run package
-```
-
-等价于 `./scripts/build-release.sh`：使用 `cargo-xwin` 交叉编译 Windows 目标 `x86_64-pc-windows-gnu`。需已安装 Rust、Tauri CLI、pnpm，且按需配置 **`TAURI_SIGNING_PRIVATE_KEY`**（或通过 `TAURI_KEY_FILE` / 默认 `~/.tauri/mintcat.key` 读取私钥），详见 `scripts/build-release.sh`。
+按所选旧分支的实际打包入口执行，不在模块化分支运行旧版交叉编译流程。
 
 **打包过程中的密码**：构建/签名阶段若终端提示输入密码，须由操作者在本地输入（例如私钥或密钥相关口令）。自动化或 Agent 无法代替输入；应在 skill / 对话中说明「需在终端手动输入密码」，不要假定无需交互即可完成打包。
 
@@ -58,7 +62,7 @@ npm run package
 2. 更新 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 中的版本。
 3. 编写或更新 `Changelog.md`。
 4. 将 `Changelog.md` 正文同步到 `latest.json` 的 `notes`，并更新 `version`、`pub_date`；按需更新 `platforms` 中的 **`url`**。**不要**在尚未生成 `.sig` 时把旧版签名当作本版写入；最终 `signature` 仅在步骤 6 用构建产物填入（若需分步提交，可先改 `notes`/`version`/`url`，待打包后再补 `signature`）。
-5. 运行 `npm run package`（过程中若提示输入密码，在本地终端手动输入）。
+5. 运行所选旧分支的 Release 构建命令（过程中若提示输入密码，在本地终端手动输入）。
 6. **构建成功后**，从 `src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/mintcat_<版本>_x64-setup.exe.sig` 读取内容，将 **`signature`** 写入 `latest.json`（与本次生成的 `.exe` 严格对应）。若上一步已暂存 `signature` 为旧版或占位，本步必须替换为新生成内容后再发布。
 
 ## 注意事项
