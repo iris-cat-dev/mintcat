@@ -1,4 +1,4 @@
-import type { DetectedInstallInput, InstallReceiptSummary, JobRef, JobSnapshot, ModSummary, ProfileSummary } from '@mintcat/sdk-ts';
+import type { DetectedInstallInput, InstallationSummary, InstallReceiptSummary, JobRef, JobSnapshot, ModSummary, ProfileSummary } from '@mintcat/sdk-ts';
 import {
   formatInstallJobProgress,
   getSharedRuntime,
@@ -83,7 +83,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   const active = (): boolean => alive && !context.signal.aborted;
   let gameId = saved.gameId, profileId = saved.profileId, installationId = saved.installationId, variantId = saved.variantId;
   let descriptors: GameUiDescriptor[] = [], profiles: ProfileSummary[] = [], mods: ModSummary[] = [];
-  let installations: Array<{ installationId: string; rootPath?: string }> = [];
+  let installations: InstallationSummary[] = [];
   let receipts: InstallReceiptSummary[] = [];
   let detectedInputs: Record<string, DetectedInstallInput> = {};
   let metadataProfileId = '', error = '', status = '', existingJob = '';
@@ -211,7 +211,6 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       if (!active() || generation !== selectionGeneration || current !== gameId) return;
       const enrolled = games.items.find(item => item.gameId === current);
       if (!enrolled || !enrolled.installations.length) {
-        status = tr('请先在设置中关联游戏安装目录，即可一键安装模组。', 'Link your game installation folder in Settings to install mods in one click.');
         persist();
         selection();
         return;
@@ -522,7 +521,9 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     redraw = () => setTick(value => value + 1);
     const descriptor = descriptors.find(item => item.gameId === gameId);
     const enabledMods = mods.filter(item => item.enabled);
-    const canInstall = Boolean(descriptor && profileId && installationId && variantId && metadataProfileId === profileId && !loading);
+    const selectedInstallation = installations.find(item => item.installationId === installationId);
+    const hasInstallation = selectedInstallation?.state === 'configured' && Boolean(selectedInstallation.rootPath?.trim());
+    const canInstall = Boolean(descriptor && profileId && hasInstallation && variantId && metadataProfileId === profileId && !loading);
     const pendingTasks = tracked.filter(task => {
       const state = snapshots[task.jobId]?.state;
       return !state || !['succeeded', 'failed', 'cancelled'].includes(state);
@@ -584,7 +585,12 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
             'aria-label': tr('游戏版本', 'Game variant'),
             onChange: (value: string) => { variantId = value; persist(); update(); },
           })))),
-      !canInstall && !loading && !status ? h(Antd.Alert, {
+      descriptor && !loading && !hasInstallation ? h(Antd.Alert, {
+        type: 'warning',
+        showIcon: true,
+        title: tr('尚未设置游戏安装目录', 'No game installation folder linked'),
+        description: tr('请在设置中打开当前游戏的页面，选择游戏所在的文件夹并点击「验证并关联」，再回来安装模组。', 'Open this game’s page in Settings, select the folder where the game is installed, and click “Verify and link.” Then return to install mods.'),
+      }) : !canInstall && !loading && !status ? h(Antd.Alert, {
         type: 'info',
         showIcon: true,
         style: { marginBottom: 12 },
@@ -594,7 +600,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
         h('div', { key: mod.profileModId, className: 'mintcat-install-mod-row' },
           h('span', { className: 'mintcat-install-mod-name' }, mod.displayName),
           renderModStatusTag(mod))))
-        : !loading ? h('div', { className: 'mintcat-install-empty-hint' }, tr('当前配置没有已启用的模组；点击一键安装将应用纯净配置。', 'No enabled mods in this profile. Installing now will apply a clean setup.')) : null,
+        : canInstall ? h('div', { className: 'mintcat-install-empty-hint' }, tr('当前配置没有已启用的模组；点击一键安装将应用纯净配置。', 'No enabled mods in this profile. Installing now will apply a clean setup.')) : null,
       h(Antd.Space, { wrap: true, style: { marginTop: 14 } },
         h(Antd.Button, {
           type: 'primary',

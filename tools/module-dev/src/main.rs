@@ -18,6 +18,8 @@ enum Command {
         #[arg(long)] output: PathBuf,
         /// Supply the project's declared patch ZIP without modifying its payload directory.
         #[arg(long)] patch_archive: Option<PathBuf>,
+        /// Embed the pinned Windows DRG UE4SSL ZIP as signed deployment resources.
+        #[arg(long)] ue4ss_archive: Option<PathBuf>,
     },
     #[command(subcommand)]
     Release(mintcat_release::Command),
@@ -34,7 +36,9 @@ enum Command {
 fn main() {
     let result: Result<(), Box<dyn std::error::Error>> = match Cli::parse().command {
         Command::Check { directory, target } => project::check(&directory, target.as_deref()),
-        Command::Pack { directory, target, key, output, patch_archive } => project::pack(&directory, target.as_deref(), &key, &output, patch_archive.as_deref()),
+        Command::Pack { directory, target, key, output, patch_archive, ue4ss_archive } => project::pack(
+            &directory, target.as_deref(), &key, &output, patch_archive.as_deref(), ue4ss_archive.as_deref(),
+        ),
         Command::Release(command) => mintcat_release::execute(command).map_err(Into::into),
         Command::Stage { manifest } => stage::stage(&manifest),
         Command::VerifyStage { directory, target, variant, manifest_sha256 } => stage::verify_stage(&directory, &target, &variant, &manifest_sha256),

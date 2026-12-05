@@ -2,6 +2,7 @@ mod window_surface;
 
 use std::path::{Path, PathBuf};
 
+use mintcat_runtime_artifacts::ArtifactStore;
 use mintcat_runtime_ipc::{connect_or_start_desktop, IpcClient};
 use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
 use mintcat_sdk::{JsonRpcId, JsonRpcRequest, JsonRpcResponse};
@@ -479,13 +480,13 @@ fn launch_external_url(url: &tauri::Url) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn launch_external_url(url: &tauri::Url) -> Result<(), String> {
+fn shell_open(target: &std::ffi::OsStr) -> Result<(), isize> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let verb = HSTRING::from("open");
-    let target = HSTRING::from(url.as_str());
+    let target = HSTRING::from(target);
     let instance = unsafe {
         ShellExecuteW(
             None,
@@ -496,14 +497,19 @@ fn launch_external_url(url: &tauri::Url) -> Result<(), String> {
             SW_SHOWNORMAL,
         )
     };
-    if (instance.0 as isize) > 32 {
+    let status = instance.0 as isize;
+    if status > 32 {
         Ok(())
     } else {
-        Err(format!(
-            "Unable to open external URL in the default browser (status {})",
-            instance.0 as isize
-        ))
+        Err(status)
     }
+}
+
+#[cfg(windows)]
+fn launch_external_url(url: &tauri::Url) -> Result<(), String> {
+    shell_open(std::ffi::OsStr::new(url.as_str())).map_err(|status| {
+        format!("Unable to open external URL in the default browser (status {status})")
+    })
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -779,6 +785,13 @@ async fn open_directory_native(window: &tauri::WebviewWindow, path: &Path) -> Re
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err("Target path must be a real directory".to_owned());
     }
+    #[cfg(windows)]
+    {
+        let _ = window;
+        shell_open(path.as_os_str())
+            .map_err(|status| format!("Unable to open directory in File Explorer (status {status})"))
+    }
+    #[cfg(not(windows))]
     let file_url = tauri::Url::from_directory_path(path)
         .map_err(|_| "Unable to format directory path".to_owned())?;
     #[cfg(target_os = "macos")]
@@ -794,11 +807,22 @@ async fn open_directory_native(window: &tauri::WebviewWindow, path: &Path) -> Re
             .await
             .ok_or_else(|| "Directory opener callback was released".to_owned())?
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = window;
         launch_external_url(&file_url)
     }
+}
+
+#[tauri::command]
+fn data_directories(data_dir: String) -> Result<Value, String> {
+    let layout = RuntimePaths::new(data_dir)
+        .map_err(|error| error.to_string())?
+        .layout();
+    Ok(json!({
+        "cacheDir": ArtifactStore::blob_directory_for_layout(&layout),
+        "configDir": layout.state_dir.join("mintcat.library"),
+    }))
 }
 
 #[tauri::command]
@@ -808,6 +832,86 @@ async fn open_data_dir(window: tauri::WebviewWindow, data_dir: String) -> Result
         .layout()
         .data_dir;
     open_directory_native(&window, &path).await
+}
+
+fn local_mod_location(
+    data_dir: &Path,
+    original_path: Option<PathBuf>,
+    artifact_digest: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = original_path.filter(|path| {
+        path.is_absolute() && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() || m.is_dir())
+    }) {
+        return Ok(path);
+    }
+    if let Some(digest) = artifact_digest {
+        let layout = RuntimePaths::new(data_dir).map_err(|error| error.to_string())?.layout();
+        let path = ArtifactStore::blob_path_for_layout(&layout, digest)
+            .map_err(|error| error.to_string())?;
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return Ok(path);
+        }
+    }
+    Err("Local mod file is not available".to_owned())
+}
+
+#[cfg(windows)]
+fn reveal_local_item(path: &Path) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
+
+    let path = HSTRING::from(path.as_os_str());
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.to_string())?;
+        let mut item = std::ptr::null_mut();
+        let result = SHParseDisplayName(&path, None, &mut item, 0, None)
+            .and_then(|()| SHOpenFolderAndSelectItems(item, None, 0));
+        CoTaskMemFree(Some(item.cast()));
+        CoUninitialize();
+        result.map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_local_item(path: &Path) -> Result<(), String> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Finder could not reveal the local mod: {status}"))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn reveal_local_item(path: &Path) -> Result<(), String> {
+    let folder = tauri::Url::from_directory_path(path.parent().unwrap_or(path))
+        .map_err(|_| "Unable to format the local mod folder".to_owned())?;
+    launch_external_url(&folder)
+}
+
+#[tauri::command]
+async fn reveal_local_mod(
+    window: tauri::WebviewWindow,
+    data_dir: PathBuf,
+    original_path: Option<PathBuf>,
+    artifact_digest: Option<String>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can reveal local mods".to_owned());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = local_mod_location(&data_dir, original_path, artifact_digest.as_deref())?;
+        reveal_local_item(&path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -998,7 +1102,9 @@ pub fn run() {
             open_legacy_data_dir,
             rescue_log,
             open_external_url,
+            data_directories,
             open_data_dir,
+            reveal_local_mod,
             launch_steam_game,
             pick_local_path,
             pick_save_path,

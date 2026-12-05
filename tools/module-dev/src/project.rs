@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs, io::Read, path::{Path, PathBuf}, process::Command};
+use std::{collections::BTreeSet, fs, io::{self, Cursor, Read}, path::{Path, PathBuf}, process::Command};
 use mintcat_runtime_artifacts::module_signing_digest;
 use mintcat_runtime_release::{key_id, read_json, read_signing_key, validate_game_manifest, VerificationPolicy};
 use mintcat_sdk::{ModuleFile, ModuleManifest};
@@ -91,7 +91,57 @@ fn files(root: &Path, directory: &Path, out: &mut Vec<ModuleFile>, executables: 
     Ok(())
 }
 
-fn build(directory: &Path, target: Option<&str>, patch_archive: Option<&Path>) -> Result<(Project, tempfile::TempDir)> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ue4ssPackage {
+    archive: Ue4ssArchive,
+    resource_version: String,
+    files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Ue4ssArchive {
+    size: u64,
+    sha256: String,
+}
+
+fn add_drg_ue4ss(path: &Path, payload: &Path, manifest: &mut ModuleManifest) -> Result<()> {
+    if manifest.contributes["scopeId"] != "game:drg" || manifest.target != "x86_64-pc-windows-msvc" {
+        return Err("the pinned UE4SS archive is for Windows x64 Deep Rock Galactic".into());
+    }
+    let resources = manifest.contributes["bundledResources"].as_array_mut()
+        .ok_or("DRG project has no bundled resource list")?;
+    if resources.iter().any(|resource| resource["resourceId"] == "resource.ue4ss") {
+        return Err("DRG project already declares a bundled UE4SS resource".into());
+    }
+    let spec: Ue4ssPackage = serde_json::from_str(include_str!("../../../modules/game-drg/ue4ss-package.json"))?;
+    // Hash and extract the same bounded snapshot before it can enter the signed payload.
+    let mut bytes = Vec::with_capacity(spec.archive.size as usize);
+    fs::File::open(path)?.take(spec.archive.size + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != spec.archive.size || format!("{:x}", Sha256::digest(&bytes)) != spec.archive.sha256 {
+        return Err("UE4SSL ZIP does not match the pinned size and SHA-256".into());
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let mut bindings = Vec::with_capacity(spec.files.len());
+    for target in spec.files {
+        let mut entry = archive.by_name(&target)?;
+        if !entry.is_file() {
+            return Err(format!("UE4SSL ZIP entry must be a file: {target}").into());
+        }
+        let package_path = format!("resources/ue4ss/{target}");
+        let destination = payload.join(&package_path);
+        fs::create_dir_all(destination.parent().ok_or("UE4SS resource parent is absent")?)?;
+        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(destination)?;
+        io::copy(&mut entry, &mut output)?;
+        bindings.push(json!({"packagePath": package_path, "targetRelativePath": target}));
+    }
+    resources.push(json!({
+        "resourceId": "resource.ue4ss", "version": spec.resource_version, "deploymentBindings": bindings,
+    }));
+    Ok(())
+}
+
+fn build(directory: &Path, target: Option<&str>, patch_archive: Option<&Path>, ue4ss_archive: Option<&Path>) -> Result<(Project, tempfile::TempDir)> {
     let directory = directory.canonicalize()?;
     let manifest_path = directory.join("Cargo.toml");
     let mut project: Project = read_json(&directory.join("module-project.json"))?;
@@ -117,7 +167,7 @@ fn build(directory: &Path, target: Option<&str>, patch_archive: Option<&Path>) -
     let worker = format!("{stem}{}", if windows { ".exe" } else { "" });
     component.entry = worker.clone();
     for file in &mut project.manifest.files { if file.path == previous_entry { file.path = worker.clone(); } }
-    let executables = executable_paths(&mut project.manifest, &worker)?;
+    let mut executables = executable_paths(&mut project.manifest, &worker)?;
     validate_game_manifest(&project.manifest)?;
     project.policy.validate(&project.manifest)?;
     let metadata = Command::new("cargo").args(["metadata", "--locked", "--no-deps", "--format-version", "1", "--manifest-path"]).arg(&manifest_path).output()?;
@@ -146,6 +196,10 @@ fn build(directory: &Path, target: Option<&str>, patch_archive: Option<&Path>) -
         fs::create_dir_all(destination.parent().ok_or("patch archive parent is absent")?)?;
         fs::copy(archive, destination)?;
     }
+    if let Some(archive) = ue4ss_archive {
+        add_drg_ue4ss(archive, payload.path(), &mut project.manifest)?;
+        executables = executable_paths(&mut project.manifest, &worker)?;
+    }
     let executable = format!("{}{}", project.worker_binary, if windows { ".exe" } else { "" });
     fs::copy(target_directory.join(&project.manifest.target).join("release").join(executable), payload.path().join(&worker))?;
     project.manifest.files.clear();
@@ -159,13 +213,16 @@ fn build(directory: &Path, target: Option<&str>, patch_archive: Option<&Path>) -
 }
 
 pub fn check(directory: &Path, target: Option<&str>) -> Result<()> {
-    let (project, _payload) = build(directory, target, None)?;
+    let (project, _payload) = build(directory, target, None, None)?;
     println!("{}", serde_json::to_string_pretty(&json!({"game": project.manifest, "policy": project.policy, "status": "validated-build-and-payload"}))?);
     Ok(())
 }
 
-pub fn pack(directory: &Path, target: Option<&str>, key: &Path, output: &Path, patch_archive: Option<&Path>) -> Result<()> {
-    let (project, payload) = build(directory, target, patch_archive)?;
+pub fn pack(
+    directory: &Path, target: Option<&str>, key: &Path, output: &Path,
+    patch_archive: Option<&Path>, ue4ss_archive: Option<&Path>,
+) -> Result<()> {
+    let (project, payload) = build(directory, target, patch_archive, ue4ss_archive)?;
     mintcat_runtime_artifacts::validate_production_origin(&project.manifest)?;
     let key = read_signing_key(key)?;
     let record = mintcat_runtime_release::pack(payload.path(), project.manifest, &key_id(&key.verifying_key()), &key, &project.policy, output)?;

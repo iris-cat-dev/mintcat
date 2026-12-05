@@ -704,6 +704,7 @@ body {
 }
 .settings-flat-row-title { font-size: 13px; font-weight: 600; color: var(--mc-text); }
 .settings-flat-row-desc { font-size: 12px; line-height: 1.5; color: var(--mc-muted); }
+.settings-directory-path { overflow-wrap: anywhere; }
 .settings-item-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .settings-status-chip {
   display: inline-flex;

@@ -9,7 +9,7 @@ use mintcat_sdk::{
     GroupsDeleteParams, GroupsListParams, GroupsListResult, GroupsMoveParams, GroupsUpdateParams,
     InstallationSummary, LibraryMutationResult, ModDetails, ModEntityResult, ModRef, ModSummary,
     ModVersionSummary, ModsCleanupMissingParams, ModsGetParams, ModsListParams, ModsListResult,
-    ModsMoveParams, ModsRemoveParams, ModsRenameParams, ModsSetEnabledBatchParams,
+    ModsMoveBatchParams, ModsMoveParams, ModsRemoveParams, ModsRenameParams, ModsSetEnabledBatchParams,
     ModsSetEnabledParams, ProfileSummary, ProfilesActivateParams, ProfilesCloneParams,
     ProfilesCreateParams, ProfilesDeleteParams, ProfilesListParams, ProfilesListResult,
     ProfilesUpdateParams, VersionSelection, VersionSelectionKind,
@@ -2017,6 +2017,95 @@ pub fn move_mod(
     Ok(result)
 }
 
+pub fn move_mods_batch(
+    &self,
+    authorization: &LibraryAuthorization,
+    idempotency_key: &str,
+    request: &ModsMoveBatchParams,
+) -> Result<LibraryMutationResult, LibraryError> {
+    authorization.require(CONTENT_WRITE_PERMISSION)?;
+    let unique = request.profile_mod_ids.iter().collect::<HashSet<_>>();
+    if unique.is_empty() || unique.len() != request.profile_mod_ids.len() {
+        return Err(LibraryError::InvalidRecord(
+            "profile mod ids must be non-empty and unique".to_owned(),
+        ));
+    }
+    let scope = "mods.move-batch";
+    let inputs_hash = hash_json(&serde_json::to_value(request)?)?;
+    let now = now_ms()?;
+    let mut connection = self.connection()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(result) = replay_mutation::<LibraryMutationResult>(
+        &transaction, authorization, scope, idempotency_key, &inputs_hash,
+    )? {
+        transaction.commit()?;
+        return Ok(result);
+    }
+    let profile = load_profile(&transaction, &request.profile_id)?;
+    authorize_profile(authorization, &profile)?;
+    ensure_revision(request.expected_content_revision, profile.content_revision)?;
+    ensure_content_available(&transaction, &profile.profile_id)?;
+    let destination = request.group_id.as_deref();
+    validate_parent_group(&transaction, &profile.profile_id, destination)?;
+
+    let mut sources = HashSet::new();
+    let mut moving = Vec::new();
+    {
+        let mut membership = transaction.prepare(
+            "SELECT group_id FROM library_profile_mods
+             WHERE profile_mod_id = ?1 AND profile_id = ?2",
+        )?;
+        for id in &request.profile_mod_ids {
+            let source = membership
+                .query_row(params![id, profile.profile_id], |row| row.get::<_, Option<String>>(0))
+                .optional()?
+                .ok_or_else(|| LibraryError::NotFound(id.clone()))?;
+            if source.as_deref() != destination {
+                sources.insert(source);
+                moving.push(id);
+            }
+        }
+    }
+
+    let changed = !moving.is_empty();
+    let content_revision = if changed {
+        let existing = ordered_profile_mod_ids(&transaction, &profile.profile_id, destination)?;
+        {
+            let mut place = transaction.prepare(
+                "UPDATE library_profile_mods SET group_id = ?2, sort_order = ?3, updated_at_ms = ?4
+                 WHERE profile_mod_id = ?1 AND (group_id IS NOT ?2 OR sort_order <> ?3)",
+            )?;
+            for (index, id) in moving.into_iter().chain(&existing).enumerate() {
+                place.execute(params![id, destination, index as u64, now])?;
+            }
+        }
+        for source in sources {
+            normalize_profile_mods(&transaction, &profile.profile_id, source.as_deref(), now)?;
+        }
+        bump_content_revision(&transaction, &profile.profile_id, now)?
+    } else {
+        profile.content_revision
+    };
+    let operation_id = Uuid::new_v4().to_string();
+    let result = LibraryMutationResult {
+        operation_id: operation_id.clone(),
+        profile_id: profile.profile_id,
+        revision: profile.revision,
+        content_revision,
+        changed,
+    };
+    record_mutation(
+        &transaction, authorization, scope, idempotency_key, &inputs_hash, &operation_id, &result, now,
+    )?;
+    if changed {
+        insert_application_event(
+            &transaction, "profile.content.changed", &serde_json::to_value(&result)?, now,
+        )?;
+    }
+    transaction.commit()?;
+    Ok(result)
+}
+
 pub fn remove_mod(
     &self,
     authorization: &LibraryAuthorization,
@@ -2661,15 +2750,22 @@ fn normalize_profile_mods(
     group_id: Option<&str>,
     now: i64,
 ) -> Result<(), LibraryError> {
+    let ids = ordered_profile_mod_ids(transaction, profile_id, group_id)?;
+    update_profile_mod_order(transaction, &ids, now)
+}
+
+fn ordered_profile_mod_ids(
+    transaction: &Transaction<'_>,
+    profile_id: &str,
+    group_id: Option<&str>,
+) -> Result<Vec<String>, LibraryError> {
     let mut statement = transaction.prepare(
         "SELECT profile_mod_id FROM library_profile_mods
          WHERE profile_id = ?1 AND group_id IS ?2
          ORDER BY sort_order, profile_mod_id",
     )?;
     let rows = statement.query_map(params![profile_id, group_id], |row| row.get::<_, String>(0))?;
-    let ids = rows.collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-    update_profile_mod_order(transaction, &ids, now)
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 fn update_profile_mod_order(
@@ -2677,12 +2773,12 @@ fn update_profile_mod_order(
     ids: &[String],
     now: i64,
 ) -> Result<(), LibraryError> {
+    let mut update = transaction.prepare(
+        "UPDATE library_profile_mods SET sort_order = ?2, updated_at_ms = ?3
+         WHERE profile_mod_id = ?1 AND sort_order <> ?2",
+    )?;
     for (index, id) in ids.iter().enumerate() {
-        transaction.execute(
-            "UPDATE library_profile_mods SET sort_order = ?2, updated_at_ms = ?3
-             WHERE profile_mod_id = ?1",
-            params![id, index as u64, now],
-        )?;
+        update.execute(params![id, index as u64, now])?;
     }
     Ok(())
 }

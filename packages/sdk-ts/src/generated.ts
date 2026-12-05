@@ -617,6 +617,13 @@ export interface ModsMoveParams {
   "expectedContentRevision": number;
 }
 
+export interface ModsMoveBatchParams {
+  "profileId": Identifier;
+  "profileModIds": Array<Identifier>;
+  "groupId"?: Identifier;
+  "expectedContentRevision": number;
+}
+
 export interface ModsRemoveParams {
   "profileId": Identifier;
   "profileModId": Identifier;
@@ -1288,7 +1295,7 @@ export interface InstallRestoreLegacyCacheResult {
   "restoredCount": number;
 }
 
-export type CommandName = "system.status" | "system.doctor" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setEnabledBatch" | "mods.move" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
+export type CommandName = "system.status" | "system.doctor" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
 
 export interface CommandParams {
   "system.status": SystemStatusParams;
@@ -1312,6 +1319,7 @@ export interface CommandParams {
   "mods.setEnabled": ModsSetEnabledParams;
   "mods.setEnabledBatch": ModsSetEnabledBatchParams;
   "mods.move": ModsMoveParams;
+  "mods.moveBatch": ModsMoveBatchParams;
   "mods.remove": ModsRemoveParams;
   "mods.cleanupMissing": ModsCleanupMissingParams;
   "mods.setVersion": ModsSetVersionParams;
@@ -1399,6 +1407,7 @@ export interface CommandResult {
   "mods.setEnabled": LibraryMutationResult;
   "mods.setEnabledBatch": LibraryMutationResult;
   "mods.move": LibraryMutationResult;
+  "mods.moveBatch": LibraryMutationResult;
   "mods.remove": LibraryMutationResult;
   "mods.cleanupMissing": LibraryMutationResult;
   "mods.setVersion": JobRef;
@@ -3832,6 +3841,34 @@ export const CORE_SCHEMA: Record<string, unknown> = {
         "position": {
           "type": "integer",
           "minimum": 0
+        },
+        "expectedContentRevision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ModsMoveBatchParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profileId",
+        "profileModIds",
+        "expectedContentRevision"
+      ],
+      "properties": {
+        "profileId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "profileModIds": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/Identifier"
+          }
+        },
+        "groupId": {
+          "$ref": "#/$defs/Identifier"
         },
         "expectedContentRevision": {
           "type": "integer",
@@ -6897,6 +6934,32 @@ export const COMMAND_SPECS = [
       "move"
     ],
     "agentExposed": true
+  },
+  {
+    "method": "mods.moveBatch",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/ModsMoveBatchParams",
+    "resultSchema": "#/$defs/LibraryMutationResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "library.content.write",
+    "idempotency": "required",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "CONFLICT",
+      "RESOURCE_BUSY",
+      "REVISION_CONFLICT",
+      "PERMISSION_DENIED",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Atomically move associations from other groups to the start of the destination in request order.",
+    "cli": [
+      "mods",
+      "move-batch"
+    ],
+    "agentExposed": false
   },
   {
     "method": "mods.remove",

@@ -9,6 +9,7 @@ MintCat manages Deep Rock Galactic and Rogue Core Mods with a standalone Rust da
 ## 1. Mod Management:
 - Add mods from mod.io
 - Add mods from local files
+- Right-click a local mod and choose **Show in File Manager** to reveal its original file or folder if recorded and available, or its MintCat cache file otherwise.
 - Update mods
 - Mod rename
 
@@ -41,7 +42,7 @@ pnpm dev                 # Native Tauri host + locally signed DRG and Rogue Core
 pnpm --filter @mintcat/desktop-vnext dev  # Browser-only preview; no native RPC.
 ```
 
-On the first native development launch, `pnpm dev` obtains the pinned Windows patches `DRG.zip` 0.9.0 and `RC.zip` 0.11.0, checking size and SHA-256 from an existing cache or the legacy `origin/dev` OSS mirrors (Hangzhou first, Singapore as fallback). It builds and signs both game workers into `dev-games.local/online-v2`; old signed binaries in `dev-games.local/online` are not reused. Later starts reuse the new local repository without downloading. The daemon still verifies both signed releases before activating them.
+On the first native development launch, `pnpm dev` checks the size and SHA-256 of the pinned patches `DRG.zip` 0.9.0 and `RC.zip` 0.11.0 and, on Windows, `UE4SSL.zip` 0.31.0. It uses valid cached archives or the legacy `origin/dev` OSS mirrors (Hangzhou first, Singapore as fallback), then builds and signs both game workers into `dev-games.local/online-v4`. Later starts reuse the signed repository without downloading, and the daemon verifies both releases before activating them.
 
 The automatic development config enables mod.io, ModCat and Nexus Mods for games that bind them. An existing generated config without `sources` gains those defaults without changing its signed release pins. The Online Mods page guides users to the provider's own credential page when authorization is required. Credentials are stored separately in the OS vault; explicit runtime overrides are never modified.
 
@@ -312,13 +313,13 @@ pnpm package --game-config /path/to/runtime.json --output target/my-app-build
 pnpm package --help
 ```
 
-On Windows x64, `pnpm package` builds an unsigned NSIS installer with both DRG and Rogue Core. It reuses the locally signed `dev-games.local/online-v2` repository, or builds and signs both plugins from version-pinned official patch archives. Matching archives from the previous cache are verified and reused; only missing or invalid patches need to be fetched at build time. The installer already contains Oodle decoding in the signed workers. Missing or invalid default plugins fail the build rather than producing a builtin-only installer.
+On Windows x64, `pnpm package` builds an unsigned NSIS installer with both DRG and Rogue Core. The default `dev-games.local/online-v4` repository includes the four signed DRG UE4SS deployment files from the pinned `UE4SSL.zip`, and both workers include Oodle decoding. Valid cached archives are reused; only missing or invalid archives are fetched at build time. The package build rejects a default DRG release without UE4SS. Users do not need to download a codec or loader separately.
 
 On macOS, the same command builds a builtin-only ad-hoc signed `.app` by default. On either host, `--game-config` selects an explicit schemaVersion=2 repository and reuses its verified packages, trust, policy and source configuration.
 
 Requires installed workspace dependencies and a native Rust toolchain. The builder compiles the static UI and four native components, pins their SHA-256 digests and assembles a verified immutable stage. Outputs are under `target/app-builds/<timestamp>-<pid>/assembled/bundles/` (`nsis/` on Windows, `macos/MintCat.app` on macOS); existing outputs are not replaced.
 
-The Windows NSIS filename includes the release channel and sub-version from `package.json` for previews, for example `MintCat_1.0.0-beta.1_x64-setup.exe`. Stable filenames and the installer's internal Windows version stay numeric.
+The Windows NSIS filename includes the release channel and sub-version from `package.json` for previews, for example `MintCat_1.0.0-beta.1_x64-setup.exe`. Stable filenames and the installer's internal Windows version stay numeric. Use the `Final Windows installer:` line at the end of packaging, not the intermediate `compiler/` path printed by Tauri.
 
 Local assembly does not change versions, reset data, ship private keys, publish releases or launch the app. Production signing is separate.
 

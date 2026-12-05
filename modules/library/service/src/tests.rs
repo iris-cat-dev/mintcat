@@ -9,7 +9,8 @@ use mintcat_runtime_artifacts::{ArtifactStore, TrustStore};
 use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
 use mintcat_sdk::{
     BatchVersionPolicy, DownloadMode, GamesListParams, GroupsCreateParams, GroupsListParams,
-    GroupsMoveParams, GroupsUpdateParams, ModsCleanupMissingParams, ModsListParams, ModsMoveParams,
+    GroupsMoveParams, GroupsUpdateParams, ModsCleanupMissingParams, ModsListParams,
+    ModsMoveBatchParams, ModsMoveParams,
     ModsRemoveParams, ModsRenameParams, ModsSetEnabledBatchParams, ModsSetVersionParams,
     ModsUpdateBatchParams, ProfilesActivateParams, ProfilesCloneParams, ProfilesCreateParams,
     ProfilesDeleteParams, ProfilesListParams, ProfilesUpdateParams, VersionSelection,
@@ -641,6 +642,52 @@ fn gate_fixture(root: &Path) -> GateFixture {
         library_mod,
         version,
     }
+}
+
+#[test]
+fn batch_move_is_atomic_and_keeps_request_order() {
+    let temporary = tempdir().unwrap();
+    let fixture = gate_fixture(temporary.path());
+    let before = fixture.store.snapshot().unwrap();
+    let profile_id = &fixture.profile.profile_id;
+    let mut selected = before
+        .profile_mods
+        .iter()
+        .filter(|item| &item.profile_id == profile_id)
+        .map(|item| item.profile_mod_id.clone())
+        .collect::<Vec<_>>();
+    selected.reverse();
+    let foreign = before.profile_mods.iter().find(|item| &item.profile_id != profile_id).unwrap();
+    let mut request = ModsMoveBatchParams {
+        profile_id: profile_id.clone(),
+        profile_mod_ids: selected.clone(),
+        group_id: None,
+        expected_content_revision: fixture.profile.content_revision,
+    };
+    request.profile_mod_ids.push(foreign.profile_mod_id.clone());
+    assert!(matches!(
+        fixture.store.move_mods_batch(&fixture.authorization, "foreign-member", &request),
+        Err(LibraryError::NotFound(id)) if id == foreign.profile_mod_id
+    ));
+    assert_eq!(fixture.store.snapshot().unwrap().profile_mods, before.profile_mods);
+
+    request.profile_mod_ids.pop();
+    let result = fixture.store.move_mods_batch(&fixture.authorization, "move-to-root", &request).unwrap();
+    assert_eq!(result.content_revision, request.expected_content_revision + 1);
+    let after = fixture.store.snapshot().unwrap();
+    let moved = after.profile_mods.iter()
+        .filter(|item| &item.profile_id == profile_id)
+        .map(|item| (item.profile_mod_id.as_str(), item.group_id.as_deref(), item.sort_order))
+        .collect::<Vec<_>>();
+    assert_eq!(moved, vec![(selected[0].as_str(), None, 0), (selected[1].as_str(), None, 1)]);
+
+    let replay = fixture.store.move_mods_batch(&fixture.authorization, "move-to-root", &request).unwrap();
+    assert_eq!(replay.operation_id, result.operation_id);
+    request.expected_content_revision = result.content_revision;
+    request.profile_mod_ids.reverse();
+    let already_there = fixture.store.move_mods_batch(&fixture.authorization, "already-at-root", &request).unwrap();
+    assert_eq!(already_there.content_revision, result.content_revision);
+    assert_eq!(fixture.store.snapshot().unwrap().profile_mods, after.profile_mods);
 }
 
 fn artifact_store(root: &Path) -> ArtifactStore {

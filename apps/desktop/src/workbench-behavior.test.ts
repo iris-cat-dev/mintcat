@@ -527,12 +527,54 @@ describe('bundled workbench pages', () => {
     expect(calls.mock.calls.filter(([, method]) => method === 'install.receipts').at(-1)?.[2]).toEqual({ installationId: 'original' });
     expect(toolbar.textContent).toContain('pinned');
   });
-  it.each(['committed', 'failed', 'cancelled', 'legacy-takeover-denied', 'legacy-takeover-approved', 'switched', 'other-receipt'])('installs in one click without extra confirmation unless taking over legacy files: %s', async outcome => {
+  it('guides imported profiles without a linked game folder to settings before installing', async () => {
+    const gameId = 'game:drg', profileId = 'imported', installationId = 'legacy-installation';
+    let installation: GameSummary['installations'][number] = { installationId, state: 'unresolved', incarnationId: 'legacy' };
+    const calls = vi.mocked(requestApplication);
+    calls.mockImplementation(async (_dir, method) => {
+      switch (method) {
+        case 'modules.list': return { generationId: 'games', modules: [{ moduleId: 'mintcat.game.drg', enabled: true,
+          game: { gameId, displayName: 'DRG', descriptor: { gameId, displayName: 'DRG', variants: [{ variantId: 'steam', displayName: 'Steam' }], sourceBindings: [] } } }] };
+        case 'games.list': return { items: [{ gameId, displayName: 'DRG', gameKey: 'drg', active: true, installations: [installation] }] };
+        case 'profiles.list': return { items: [{ profileId, gameId, displayName: 'Imported', name: 'Imported',
+          active: true, revision: 1, contentRevision: 1, incarnationId: profileId, description: '' }] };
+        case 'mods.list': return { profileId, contentRevision: 1, total: 0, items: [] };
+        case 'groups.list': return { profileId, contentRevision: 1, items: [] };
+        case 'profiles.contentState': return { profileId, contentRevision: 1, writable: true, recoveryRequired: false, operations: [] };
+        case 'install.receipts': return { installationId, items: [] };
+        case 'install.detectInputs': return { profileId, items: [] };
+        case 'games.register':
+          installation = { ...installation, state: 'configured', rootPath: '/steam/DRG' };
+          return { gameId, definitionRevision: 1, installation };
+        default: throw new Error(`Unexpected request ${method}`);
+      }
+    });
+    const { root, toolbar } = await open();
+    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(true);
+    const warning = root.querySelector('.library-status[role="alert"]')!;
+    expect(warning.textContent).toContain('尚未设置游戏安装目录');
+    expect(warning.textContent).toContain('验证并关联');
+    expect(warning.querySelector('a')?.getAttribute('href')).toBe('#/mintcat.library/game-directories');
+
+    await React.act(async () => { await workbench!.navigate('/mintcat.install/tasks'); });
+    expect(root.textContent).toContain('尚未设置游戏安装目录');
+    expect(labeledButton(root, '一键安装到游戏')?.disabled).toBe(true);
+
+    await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); });
+    await fillInput(root, '游戏安装目录', '/steam/DRG');
+    await clickButton(root, '验证并关联');
+    await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
+    expect(root.textContent).not.toContain('尚未设置游戏安装目录');
+    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(false);
+  });
+  it.each(['committed', 'failed', 'cancelled', 'legacy-takeover-denied', 'legacy-takeover-approved', 'switched', 'other-receipt', 'navigated'])('installs in one click without extra confirmation unless taking over legacy files: %s', async outcome => {
     const gameId = 'game:drg', installationId = 'i', variantId = 'steam', planHash = 'sha256:plan';
     const profiles = ['p', 'q'].map(profileId => ({ profileId, gameId, displayName: profileId, name: profileId,
       active: profileId === 'p', revision: 1, contentRevision: 1, incarnationId: profileId, description: '' }));
     const requiresTakeover = outcome.startsWith('legacy-takeover-');
     let approved = false, finished = false;
+    let packedUnits = outcome === 'navigated' ? 2 : 5;
+    if (outcome === 'navigated') vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
     const unsuccessful = outcome === 'failed' || outcome === 'cancelled';
     const calls = vi.mocked(requestApplication);
     calls.mockImplementation(async (_dir, method, params) => {
@@ -557,26 +599,51 @@ describe('bundled workbench pages', () => {
         case 'install.apply': expect(approved).toBe(true); expect(params).toEqual({ approvalRef: 'human', planHash, planId: 'plan' }); return { jobId: 'apply-job' };
         case 'jobs.watch': {
           const planning = 'jobId' in params && params.jobId === 'plan-job';
-          const state = planning ? approved ? 'succeeded' : 'awaiting-approval' : !finished ? 'running' : unsuccessful ? outcome : 'succeeded';
-          const seq = (planning ? approved : finished) ? 2 : 1;
+          const packing = planning && packedUnits < 5;
+          const state = planning ? approved ? 'succeeded' : packing ? 'running' : 'awaiting-approval' : !finished ? 'running' : unsuccessful ? outcome : 'succeeded';
+          const seq = planning ? approved ? 5 : packedUnits : finished ? 2 : 1;
           const jobId = planning ? 'plan-job' : 'apply-job';
           return { snapshot: { jobId, command: planning ? 'install.plan' : 'install.apply', state, generationId: 'g', lastSeq: seq,
             ...jobTimes,
             result: planning ? { planId: 'plan', planHash, ...(requiresTakeover ? { requiredApprovals: ['legacy-install-takeover'] } : {}) } : finished ? { disposition: 'committed', planHash } : undefined },
             events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state,
-              ...(planning ? { details: { actionId: 'human' } } : { completedUnits: 2, totalUnits: 5 }) }],
+              ...(packing ? { completedUnits: packedUnits, totalUnits: 5 }
+                : planning ? { details: { actionId: 'human' } } : { completedUnits: 2, totalUnits: 5 }) }],
             nextAfterSeq: seq };
         }
         default: throw new Error(`Unexpected deployment request ${method}`);
       }
     });
     const nativeConfirm = vi.spyOn(window, 'confirm');
-    const { toolbar } = await open();
+    const { root, toolbar } = await open();
     const button = () => toolbar.querySelector<HTMLButtonElement>('.library-install-button')!;
     expect(button().textContent).toContain('一键安装');
     await React.act(async () => { button().click(); button().click(); });
     expect(calls.mock.calls.filter(([, method]) => method === 'install.plan')).toHaveLength(1);
     expect(nativeConfirm).not.toHaveBeenCalled();
+    if (outcome === 'navigated') {
+      expect(button().textContent).toContain('打包模组 40%');
+      await React.act(async () => { await workbench!.navigate('/mintcat.desktop/settings'); });
+      packedUnits = 3;
+      await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
+      expect(button().disabled).toBe(true);
+      expect(button().textContent).toContain('打包模组 60%');
+      expect(root.querySelector('.library-deploy-hud[data-state="installing"]')?.textContent).toContain('打包模组');
+      await React.act(async () => { await workbench!.navigate('/mintcat.desktop/settings'); });
+      packedUnits = 5;
+      await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
+      expect(button().textContent).toContain('安装中 40%');
+      await React.act(async () => { await workbench!.navigate('/mintcat.desktop/settings'); });
+      finished = true;
+      await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
+      expect(button().textContent).toContain('启动游戏');
+      expect(root.querySelector('.library-deploy-hud[data-state="installing"]')).toBeNull();
+      expect(calls.mock.calls.filter(([, method]) => method === 'install.plan' || method === 'install.apply').map(([, method]) => method))
+        .toEqual(['install.plan', 'install.apply']);
+      return;
+    }
     if (requiresTakeover) {
       const dialog = document.querySelector('[role="dialog"]')!;
       expect(dialog.textContent).toContain('检测到现有模组文件');

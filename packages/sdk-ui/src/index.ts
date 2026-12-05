@@ -169,6 +169,7 @@ export interface UiContext {
   onInventoryChanged(listener: () => void | Promise<void>): Disposable;
   call<M extends CommandName>(method: M, params: CommandParams[M], idempotencyKey?: string): Promise<CommandResult[M]>;
   request<T>(method: string, params: Record<string, unknown>, idempotencyKey?: string): Promise<T>;
+  revealLocalMod?(originalPath?: string, artifactDigest?: string): Promise<void>;
   query<T>(key: string, load: () => Promise<T>, ttlMs?: number): Promise<T>;
   invalidate(prefix: string): void;
   state<T extends Json>(key: string, version: number, fallback: T): T;

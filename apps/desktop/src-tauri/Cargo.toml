@@ -24,6 +24,7 @@ tauri-codegen = "=2.5.0"
 tauri-utils = "=2.8.2"
 
 [dependencies]
+mintcat-runtime-artifacts.workspace = true
 mintcat-runtime-ipc.workspace = true
 mintcat-runtime-kernel.workspace = true
 mintcat-runtime-release.workspace = true

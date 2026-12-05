@@ -264,7 +264,7 @@ impl ArtifactStore {
         let root = layout.artifacts_dir.clone();
         let store = Self {
             modules: root.join("modules").join("sha256"),
-            blobs: root.join("blobs").join("sha256"),
+            blobs: Self::blob_directory_for_layout(layout),
             staging: root.join("staging"),
             root,
             environment,
@@ -281,6 +281,20 @@ impl ArtifactStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Directory containing the content-addressed cache files.
+    pub fn blob_directory_for_layout(layout: &RuntimeLayout) -> PathBuf {
+        layout.artifacts_dir.join("blobs").join("sha256")
+    }
+
+    /// Resolve a cached blob's location without opening the store or granting access to its contents.
+    pub fn blob_path_for_layout(
+        layout: &RuntimeLayout,
+        digest: &str,
+    ) -> Result<PathBuf, ArtifactError> {
+        let hex = digest_hex(digest)?;
+        Ok(Self::blob_directory_for_layout(layout).join(hex))
     }
 
     /// Changes signature authority for an authenticated release while preserving the exact

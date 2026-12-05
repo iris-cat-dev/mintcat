@@ -664,6 +664,14 @@ fn handle_core_request(state: &DaemonState, request: ValidatedRequest) -> Result
                 &params,
             ),
         ),
+        ApplicationCommand::ModsMoveBatch(params) => library_value(
+            &request_id,
+            state.library.move_mods_batch(
+                &state.library_authorization,
+                mutation_key.expect("validated mutation has an idempotency key"),
+                &params,
+            ),
+        ),
         ApplicationCommand::ModsRemove(params) => library_value(
             &request_id,
             state.library.remove_mod(

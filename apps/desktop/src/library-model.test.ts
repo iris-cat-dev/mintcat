@@ -66,7 +66,7 @@ describe('download overlay model', () => {
 describe('deployment status', () => {
   const profile = { profileId: 'p', incarnationId: 'p:1', gameId: 'game', name: 'A', displayName: 'A',
     active: true, description: '', revision: 12, contentRevision: 1 };
-  const installation = { installationId: 'i', incarnationId: 'i:1', rootPath: '/game', state: 'registered' };
+  const installation = { installationId: 'i', incarnationId: 'i:1', rootPath: '/game', state: 'configured' };
   const content = { profileId: 'p', contentRevision: 4, writable: true, recoveryRequired: false, operations: [] };
   const item = { receiptId: 'r', installationId: 'i', profileRevision: 11,
     planHash: 'sha256:head', fileCount: 2, committedAtMs: 1 };

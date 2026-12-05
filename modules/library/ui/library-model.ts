@@ -56,7 +56,7 @@ export function canEditProfileContent(state: ProfilesContentStateResult | undefi
   return state?.writable === true;
 }
 
-export type DeploymentStatus = 'unknown' | 'not-deployed' | 'changed' | 'applied';
+export type DeploymentStatus = 'unknown' | 'missing-installation' | 'not-deployed' | 'changed' | 'applied';
 
 export function deploymentStatus(state: Pick<LibraryState,
   'installationId' | 'installations' | 'profileId' | 'profiles' | 'variantId' | 'content' | 'receipts'
@@ -64,8 +64,9 @@ export function deploymentStatus(state: Pick<LibraryState,
   const { content, receipts } = state;
   const installation = state.installations.find(item => item.installationId === state.installationId);
   const profile = state.profiles.find(item => item.profileId === state.profileId);
-  if (!installation || !profile || !state.variantId || content?.profileId !== profile.profileId
-    || content.recoveryRequired || receipts?.installationId !== installation.installationId) return 'unknown';
+  if (!profile || !state.variantId || content?.profileId !== profile.profileId || content.recoveryRequired) return 'unknown';
+  if (installation?.state !== 'configured' || !installation.rootPath?.trim()) return 'missing-installation';
+  if (receipts?.installationId !== installation.installationId) return 'unknown';
   if (!receipts.items.length) return 'not-deployed';
   const applied = receipts.deployedProfile;
   if (!applied) return 'unknown'; // Older daemons only identify receipts by plan hash.

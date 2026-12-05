@@ -36,7 +36,7 @@ import type { DeployProgress, DeployTarget, ModSortMode } from './library-model'
 import { LibraryView } from './library-view';
 import type { LibraryPage } from './library-view';
 
-import { librarySession, loadAvailableGames, selectedTarget } from './game-inventory';
+import { gameTargetPreference, librarySession, loadAvailableGames, selectedTarget } from './game-inventory';
 import type { AvailableGame } from './game-inventory';
 
 export interface LibraryTask { profileId: string; job: JobSnapshot; action?: ActionRequired; downloadErrorCode?: string }
@@ -118,6 +118,7 @@ export interface LibraryActions {
   dismissTask(jobId: string): void;
   clearCompletedTasks(): void;
   openModPage(mod: ModSummary): Promise<void>;
+  revealLocalMod(mod: ModSummary): Promise<void>;
   copyModLinks(mods: ModSummary[]): Promise<void>;
   checkUpdates(profileModIds?: string[]): Promise<void>;
   updateMods(profileModIds?: string[]): Promise<void>;
@@ -170,15 +171,47 @@ function onlineAddDownload(snapshot: JobSnapshot): { jobId?: string; errorCode?:
   return {};
 }
 
-export function mountLibrary(root: HTMLElement, context: UiContext): Disposable {
-  return mountLibraryPage(root, context, 'mods');
+interface LibraryRuntime {
+  application: Pick<UiContext, 'call' | 'request' | 'signal'>;
+  tracked: Map<string, TrackedTask>;
+  deployments: ReadonlyMap<string, ActiveDeployment>;
+  selection?: DeployTarget;
+  selectionEpoch: number;
+  installNotice?: { target: DeployTarget; message: string };
+  view?: { update(patch: Partial<LibraryState>): void; poll(): Promise<void> };
 }
 
-export function mountDownloads(root: HTMLElement, context: UiContext): Disposable {
-  return mountLibraryPage(root, context, 'downloads');
+export interface LibraryPages {
+  mountLibrary(root: HTMLElement, context: UiContext): Disposable;
+  mountDownloads(root: HTMLElement, context: UiContext): Disposable;
 }
 
-function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPage): Disposable {
+export function createLibraryPages(application: LibraryRuntime['application']): LibraryPages {
+  // Page navigation detaches the view, not the install or its accepted jobs.
+  let runtime: LibraryRuntime | undefined;
+  const mount = (root: HTMLElement, context: UiContext, page: LibraryPage): Disposable => {
+    if (!runtime) {
+      const tracked = new Map<string, TrackedTask>();
+      const deployments = new Map<string, ActiveDeployment>();
+      for (const task of librarySession(context).jobs ?? []) {
+        tracked.set(task.jobId, { ...task, afterSeq: 0 });
+        if (task.deployTarget) {
+          deployments.set(task.deployTarget.gameId, {
+            target: task.deployTarget, jobId: task.jobId, label: tr('读取安装状态', 'Checking installation status'),
+          });
+        }
+      }
+      runtime = { application, tracked, deployments, selectionEpoch: 0 };
+    }
+    return mountLibraryPage(root, context, page, runtime);
+  };
+  return {
+    mountLibrary: (root: HTMLElement, context: UiContext) => mount(root, context, 'mods'),
+    mountDownloads: (root: HTMLElement, context: UiContext) => mount(root, context, 'downloads'),
+  };
+}
+
+function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPage, runtime: LibraryRuntime): Disposable {
   root.classList.add('library');
   const saved = librarySession(context);
   const warm = warmSnapshots.get(context.onlineModJobs);
@@ -189,7 +222,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   const warmTarget = warmGame ? selectedTarget(context, warmGame) : undefined;
   const sameWarmGame = Boolean(canUseWarm && warm && warmGame && warm.gameId === warmGame.gameId);
   const sameWarmInstall = Boolean(sameWarmGame && warm && warmTarget && warm.installationId === warmTarget.installationId && warm.variantId === warmTarget.variantId);
-  const deployments = new Map<string, ActiveDeployment>();
+  const { deployments, tracked } = runtime;
   let state: LibraryState = canUseWarm && warm && warmGame ? {
     games: warm.games,
     installations: sameWarmGame ? warm.installations : warmGame.installations,
@@ -228,7 +261,6 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   };
   let closed = false, epoch = 0, renderGeneration = 0, inventoryGeneration = 0, profileGeneration = 0;
   let pollPending = false;
-  let selectionEpoch = 0;
   let sweepTimer: number | undefined;
   let feedbackTimer: number | undefined;
   let receiptGeneration = 0, contentGeneration = 0, lastReceiptRead = 0;
@@ -237,12 +269,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   const listeners = new Set<() => void>();
   const cache = new Map<string, { mods: ModsListResult; groups: GroupSummary[] }>(warm?.cache ?? []);
   const defaultProfileCreation = new Map<string, Promise<ProfileSummary | undefined>>();
-  const tracked = new Map<string, TrackedTask>();
-  for (const task of saved.jobs ?? []) {
-    tracked.set(task.jobId, { ...task, afterSeq: 0 });
-    if (task.deployTarget) {
-      deployments.set(task.deployTarget.gameId, { target: task.deployTarget, jobId: task.jobId, label: tr('读取安装状态', 'Checking installation status') });
-    }
+  for (const task of tracked.values()) {
+    // A new view needs its own initial job and receipt refresh.
+    task.afterSeq = 0;
+    task.actionId = undefined;
+    task.refreshed = false;
   }
   const syncOnlineModJobs = (): void => {
     for (const { jobId, profileId, downloadFollowed } of context.onlineModJobs.list()) {
@@ -267,7 +298,6 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     }
     const next = { ...state, ...patch };
     if (!sameDeployTarget(state, next) || state.generation !== next.generation) {
-      selectionEpoch++;
       next.deploySweep = undefined;
       next.deployFeedback = undefined;
     } else if (next.deploySweep && deploymentStatus(next) !== 'applied') next.deploySweep = undefined;
@@ -278,11 +308,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     for (const listener of listeners) listener();
   };
   const setDeployment = (gameId: string, deployment: ActiveDeployment | undefined, patch?: Partial<LibraryState>): void => {
-    if (!alive()) return;
-    const next = new Map(state.deployments);
+    const next = new Map(runtime.deployments);
     if (deployment) next.set(gameId, deployment);
     else next.delete(gameId);
-    update({ ...patch, deployments: next });
+    runtime.deployments = next;
+    runtime.view?.update({ ...patch, deployments: next });
   };
   const saveWarmSnapshot = (): void => {
     if (!state.games.length) return;
@@ -307,11 +337,21 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       scrollTops: { ...scrollTops },
     });
   };
-  const persist = (): void => context.saveState('library', 1, {
-    gameId: state.gameId, profileId: rememberedProfileId, query: state.query,
+  const persistSelection = (): void => context.saveState('library', 1, {
+    ...librarySession(context), gameId: state.gameId, profileId: rememberedProfileId, query: state.query,
+  });
+  const persistJobs = (): void => context.saveState('library', 1, {
+    ...librarySession(context),
     jobs: [...tracked].filter(([, task]) => !task.onlineMod)
       .map(([jobId, { profileId, deployTarget }]) => ({ jobId, profileId, ...(deployTarget ? { deployTarget } : {}) })),
   });
+  const syncDeploymentSelection = (): void => {
+    if (!runtime.selection || !sameDeployTarget(runtime.selection, state)) {
+      const { gameId, profileId, installationId, variantId } = state;
+      runtime.selection = { gameId, profileId, installationId, variantId };
+      runtime.selectionEpoch++;
+    }
+  };
   const publish = (): void => publishUiSelection({ gameId: state.gameId,
     gameName: state.games.find(game => game.gameId === state.gameId)?.displayName ?? '',
     ...(state.profileId ? { profileId: state.profileId } : {}),
@@ -386,7 +426,9 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     if (!alive() || session !== epoch || profileId !== state.profileId) return;
     if (generation === contentGeneration) {
       update({ content });
-      if (shouldRefreshLibrary(state.mods?.contentRevision, content)) await loadMods(profileId, true, Boolean(state.mods));
+      if (!state.pending && shouldRefreshLibrary(state.mods?.contentRevision, content)) {
+        await loadMods(profileId, true, Boolean(state.mods));
+      }
     }
     return content;
   };
@@ -403,7 +445,12 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         conflicts: [], conflictChecked: false, conflictSkippedIds: [], updateChecks: {},
       });
     }
-    publish(); persist();
+    syncDeploymentSelection();
+    if (runtime.installNotice && sameDeployTarget(state, runtime.installNotice.target)) {
+      update({ message: runtime.installNotice.message });
+      runtime.installNotice = undefined;
+    }
+    publish(); persistSelection();
     if (profileId) await Promise.all([loadMods(profileId, false, preserveVisible), pollContent()]);
   };
   const loadProfiles = async (
@@ -501,10 +548,16 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     update({ pending: true });
     try { await operation(profileId, revision); }
     finally {
-      invalidate(profileId);
       if (alive() && session === epoch && profileId === state.profileId) {
-        update({ pending: false, versions: {}, content: undefined });
-        await Promise.all([loadMods(profileId, true), pollContent()]);
+        try {
+          await Promise.all([loadMods(profileId, true, true), pollContent()]);
+        } finally {
+          if (alive() && session === epoch && profileId === state.profileId) {
+            update({ pending: false, versions: {} });
+          }
+        }
+      } else {
+        invalidate(profileId);
       }
     }
   };
@@ -514,14 +567,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     return selected;
   };
   const track = (jobId: string, profileId: string, deployTarget?: DeployTarget, showMessage = true): void => {
-    if (!alive()) {
-      const latest = context.state('library', 1, saved);
-      latest.jobs ??= [];
-      if (!latest.jobs.some(task => task.jobId === jobId)) latest.jobs.push({ jobId, profileId, ...(deployTarget ? { deployTarget } : {}) });
-      context.saveState('library', 1, latest);
-      return;
-    }
-    tracked.set(jobId, { profileId, afterSeq: 0, deployTarget }); persist();
+    tracked.set(jobId, { profileId, afterSeq: 0, deployTarget }); persistJobs();
     if (showMessage) update({ message: tr('任务已启动，可在下载管理查看进度。', 'Task started. Check its progress in Downloads.') });
   };
   const trackOnlineModAdd = (jobId: string, profileId: string): void => {
@@ -537,7 +583,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     if (legacy) context.onlineModJobs.track(parentJobId, parent.profileId);
     context.onlineModJobs.followDownload(parentJobId, downloadJobId);
     syncOnlineModJobs();
-    if (legacy) persist();
+    if (legacy) persistJobs();
   };
   const waitForDownloadBeforeNextAdd = async (jobId: string): Promise<boolean> => {
     // A prepare-and-apply download holds the profile content lock until it settles.
@@ -598,7 +644,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           const result = pageResult.snapshot.result;
           const committed = result !== null && typeof result === 'object' && 'disposition' in result
             && result.disposition === 'committed' && !('cancelRequestedDuringCommit' in result && result.cancelRequestedDuringCommit);
-          const sweep = current && jobState === 'succeeded' && committed && apply?.selection === selectionEpoch
+          const sweep = current && jobState === 'succeeded' && committed && apply?.selection === runtime.selectionEpoch
             && apply.contentRevision === state.content?.contentRevision
             && state.receipts?.items[0]?.planHash === apply.planHash && deploymentStatus(state) === 'applied';
           const enabledCount = state.mods?.items.filter(mod => mod.enabled).length;
@@ -623,11 +669,12 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
             feedbackTimer = window.setTimeout(() => update({ deployFeedback: undefined }), 3600);
           }
           delete trackedTask.deployTarget;
-          persist();
+          persistJobs();
         }
         if (jobState === 'succeeded') {
           invalidate(trackedTask.profileId);
           if (trackedTask.profileId === state.profileId) await loadMods(trackedTask.profileId, true);
+          if (!alive() || session !== epoch) return;
         }
         if (importJobs.delete(jobId) && command === 'mods.importLocal' && jobState === 'succeeded') {
           const result = pageResult.snapshot.result;
@@ -670,6 +717,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         receipts: undefined, conflicts: [], conflictChecked: false, conflictSkippedIds: [], updateChecks: {},
         subscribedItems: [], subscribedNextCursor: undefined,
       });
+      syncDeploymentSelection();
       publish(); await loadProfiles('');
     },
     selectProfile,
@@ -743,16 +791,10 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       return context.call('mods.move', { profileId, profileModId: mod.profileModId,
         expectedContentRevision: revision, groupId, position }, crypto.randomUUID());
     }),
-    async moveModsBatch(ids, groupId) {
+    moveModsBatch: (profileModIds, groupId) => mutate((profileId, revision) => {
       if (state.query.trim()) throw new UserFacingError(tr('请先清除搜索筛选再批量移动。', 'Clear the search filter before moving multiple mods.'));
-      const target = state.profileId, session = epoch;
-      for (const profileModId of ids) {
-        if (!alive() || session !== epoch || target !== state.profileId) return;
-        const mod = state.mods?.items.find(item => item.profileModId === profileModId);
-        if (!mod || mod.groupId === groupId) continue;
-        await actions.moveMod(mod, 0, groupId);
-      }
-    },
+      return context.call('mods.moveBatch', { profileId, profileModIds, expectedContentRevision: revision, groupId }, crypto.randomUUID());
+    }),
     async sortMods(mode) {
       if (state.query.trim()) throw new UserFacingError(tr('请先清除搜索筛选再排序。', 'Clear the search filter before sorting mods.'));
       const target = state.profileId, session = epoch;
@@ -925,7 +967,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       if (tracked.get(jobId)?.deployTarget) return;
       context.onlineModJobs.dismiss(new Set([jobId]));
       tracked.delete(jobId);
-      persist();
+      persistJobs();
       update({ tasks: state.tasks.filter(task => task.job.jobId !== jobId) });
     },
     clearCompletedTasks() {
@@ -936,13 +978,23 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       );
       context.onlineModJobs.dismiss(terminalJobIds);
       for (const jobId of terminalJobIds) tracked.delete(jobId);
-      persist();
+      persistJobs();
       update({ tasks: state.tasks.filter(task => !terminalJobIds.has(task.job.jobId)) });
     },
     async openModPage(mod) {
       const url = modSourceUrl(mod);
       if (!url) throw new UserFacingError(tr('该模组没有可打开的模组页面链接。', 'This mod has no online mod page to open.'));
       await openExternalUrl(url);
+    },
+    async revealLocalMod(mod) {
+      if (!context.revealLocalMod) {
+        throw new UserFacingError(tr('仅桌面客户端支持打开资源管理器。', 'Opening the file manager requires the desktop app.'));
+      }
+      try {
+        await context.revealLocalMod(mod.url, mod.appliedArtifactDigest);
+      } catch {
+        throw new UserFacingError(tr('无法定位本地模组文件，文件可能已移动或删除。', 'Could not locate the local mod file. It may have been moved or deleted.'));
+      }
     },
     async copyModLinks(mods) {
       const urls = [...new Set(mods.map(mod => modSourceUrl(mod)).filter((url): url is string => Boolean(url)))];
@@ -1169,7 +1221,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     },
     async quickInstall() {
       const status = deploymentStatus(state);
-      if (state.deployments.has(state.gameId) || state.pending || (status !== 'changed' && status !== 'not-deployed')) return;
+      if (runtime.deployments.has(state.gameId) || state.pending || (status !== 'changed' && status !== 'not-deployed')) return;
       const selected = profile();
       const { profileId, revision } = writable();
       const { gameId, installationId, variantId } = state;
@@ -1180,17 +1232,29 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         throw new UserFacingError(tr('请先在游戏设置中关联游戏安装目录并选择游戏版本。', 'Link a game installation folder and select a game variant in Game settings first.'));
       }
       const target = { gameId, installationId, variantId, profileId };
-      const selection = selectionEpoch;
-      const isSelected = (): boolean => alive() && selection === selectionEpoch;
+      const selection = runtime.selectionEpoch;
+      const preference = gameTargetPreference(context, gameId);
+      const isSelected = (): boolean => {
+        if (runtime.application.signal.aborted || selection !== runtime.selectionEpoch) return false;
+        const current = gameTargetPreference(context, gameId);
+        return (current.installationId === preference.installationId || current.installationId === installationId)
+          && (current.variantId === preference.variantId || current.variantId === variantId);
+      };
+      const report = (message: string): void => {
+        if (!isSelected()) return;
+        if (runtime.view) runtime.view.update({ message });
+        else runtime.installNotice = { target, message };
+      };
       const progress = (value: DeployProgress): void => {
         setDeployment(gameId, { target, kind: 'install', ...value });
       };
       let handedOff = false;
+      const mods = state.mods;
       clearTimeout(feedbackTimer);
       setDeployment(gameId, { target, kind: 'install', label: tr('准备模组', 'Preparing mods') },
         { deploySweep: undefined, deployFeedback: undefined, message: '' });
       try {
-        const outcome = await runOneClickInstall(context, {
+        const outcome = await runOneClickInstall(runtime.application, {
           gameId,
           installationId,
           variantId,
@@ -1203,10 +1267,10 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           onTrackDownload: jobId => track(jobId, profileId, undefined, isSelected()),
           onTrackPlan: jobId => track(jobId, profileId, undefined, isSelected()),
           onPlanFinished: jobId => {
-            if (tracked.delete(jobId)) persist();
+            if (tracked.delete(jobId)) persistJobs();
           },
-          resolveSourceId: item => state.mods?.items.find(mod => mod.profileModId === item.profileModId)?.mod.sourceId,
-          resolveModName: profileModId => state.mods?.items.find(mod => mod.profileModId === profileModId)?.displayName,
+          resolveSourceId: item => mods?.items.find(mod => mod.profileModId === item.profileModId)?.mod.sourceId,
+          resolveModName: profileModId => mods?.items.find(mod => mod.profileModId === profileModId)?.displayName,
           onApplySubmitted: (applyJob, details) => {
             handedOff = true;
             setDeployment(gameId, {
@@ -1217,27 +1281,27 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           },
         });
         if (outcome.outcome === 'applied') {
-          await poll();
+          await runtime.view?.poll();
         } else if (outcome.outcome === 'cancelled') {
-          if (isSelected()) update({ message: tr('已取消安装。', 'Installation was canceled.') });
-        } else if (outcome.reason === 'content-changed' && isSelected()) {
-          update({ message: tr('配置内容或锁定状态已变化，请刷新后重试。', 'The profile contents or lock status have changed. Refresh and try again.') });
+          report(tr('已取消安装。', 'Installation was canceled.'));
+        } else if (outcome.reason === 'content-changed') {
+          report(tr('配置内容或锁定状态已变化，请刷新后重试。', 'The profile contents or lock status have changed. Refresh and try again.'));
         }
       } catch (error) {
-        if (isSelected()) throw error;
+        report(formatUserError(error, 'host'));
       } finally {
         if (!handedOff) setDeployment(gameId, undefined);
       }
     },
     async quickUninstall() {
-      if (state.deployments.has(state.gameId)) return;
+      if (runtime.deployments.has(state.gameId)) return;
       const latestReceipt = state.receipts?.items[0];
       if (!latestReceipt || latestReceipt.installationId !== state.installationId) {
         throw new UserFacingError(tr('当前游戏安装目录没有已安装的模组。', 'No installed mods were found in this game folder.'));
       }
       const target = { gameId: state.gameId, installationId: state.installationId, variantId: state.variantId, profileId: state.profileId };
-      const selection = selectionEpoch;
-      const isSelected = (): boolean => alive() && selection === selectionEpoch;
+      const selection = runtime.selectionEpoch;
+      const isSelected = (): boolean => alive() && selection === runtime.selectionEpoch;
       setDeployment(target.gameId, { target, kind: 'uninstall', label: tr('准备卸载', 'Preparing uninstall') },
         { deploySweep: undefined, deployFeedback: undefined, message: '' });
       try {
@@ -1292,10 +1356,13 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
     getSnapshot: () => state, actions, page, toolbar: context.toolbar,
   }));
+  const attached = { update, poll };
+  runtime.view = attached;
   const polling = context.interval(() => run(poll), 750);
   const inventorySubscription = context.onInventoryChanged(async () => {
     warmSnapshots.delete(context.onlineModJobs);
     epoch++; renderGeneration++; inventoryGeneration++; profileGeneration++; cache.clear();
+    runtime.selectionEpoch++;
     context.invalidate('mods/');
     for (const task of tracked.values()) { task.afterSeq = 0; task.actionId = undefined; task.refreshed = false; }
     update({
@@ -1318,7 +1385,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   });
   return { dispose() {
     saveWarmSnapshot();
-    persist(); closed = true; epoch++; renderGeneration++; inventoryGeneration++; profileGeneration++;
+    persistSelection(); closed = true; epoch++; renderGeneration++; inventoryGeneration++; profileGeneration++;
+    if (runtime.view === attached) runtime.view = undefined;
     clearTimeout(sweepTimer);
     clearTimeout(feedbackTimer);
     polling.dispose(); inventorySubscription.dispose(); clearTimeout(importMarkTimer); clearTimeout(searchTimer); listeners.clear(); view.dispose();

@@ -226,6 +226,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const isLaunching = deployFeedback?.kind === 'launching';
   const isApplied = !progress && deployment === 'applied';
   const needsApply = deployment === 'changed' || deployment === 'not-deployed';
+  const missingInstallation = page === 'mods' && deployment === 'missing-installation';
   const bannerActivity: BannerActivity | undefined = deployHud
     ? (deployHud.kind === 'uninstall' ? 'uninstalling' : 'installing')
     : deployFeedback?.kind === 'complete'
@@ -381,6 +382,12 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const position = siblings.findIndex(item => item.profileModId === mod.profileModId) + offset;
     if (position >= 0 && position < siblings.length) actions.run(() => actions.moveMod(mod, position, mod.groupId));
   };
+  const moveSelectedToGroup = (ids: string[], groupId?: string): void => {
+    actions.run(async () => {
+      await actions.moveModsBatch(ids, groupId);
+      setGroupByPersisted('profile');
+    });
+  };
   const modMenu = (mod: ModSummary) => {
     const url = modSourceUrl(mod);
     const isRemote = mod.mod.sourceId !== 'local';
@@ -404,6 +411,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           { key: 'open-url', label: tr('打开模组页面', 'Open mod page'), icon: icon('LinkOutlined') },
           { key: 'copy-url', label: tr('复制链接', 'Copy link'), icon: icon('CopyOutlined') },
         ] : []),
+        ...(!isRemote ? [{
+          key: 'reveal-local', label: tr('打开到资源管理器', 'Show in File Manager'), icon: icon('FolderOpenOutlined'),
+          disabled: !mod.url && !mod.appliedArtifactDigest,
+        }] : []),
         { type: 'divider' as const },
         ...(isRemote ? [
           { key: 'check-update', label: tr('检查更新', 'Check for updates'), icon: icon('SyncOutlined') },
@@ -422,12 +433,13 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         if (key === 'batch-enable') actions.run(() => actions.setBatchEnabled(currentSelectedIds, true));
         else if (key === 'batch-disable') actions.run(() => actions.setBatchEnabled(currentSelectedIds, false));
         else if (key === 'batch-update') actions.run(() => actions.updateMods(currentSelectedMods.filter(m => m.mod.sourceId !== 'local').map(m => m.profileModId)));
-        else if (key.startsWith('batch-move:')) { setGroupByPersisted('profile'); actions.run(() => actions.moveModsBatch(currentSelectedIds, key.slice(11) || undefined)); }
+        else if (key.startsWith('batch-move:')) moveSelectedToGroup(currentSelectedIds, key.slice(11) || undefined);
         else if (key === 'batch-copy') actions.run(() => actions.copyModLinks(currentSelectedMods));
         else if (key === 'batch-remove') confirm(tr('批量移除模组', 'Remove selected mods'), tr(`从当前配置中移除选中的 ${currentSelectedIds.length} 个模组？`, `Remove ${currentSelectedIds.length} selected ${currentSelectedIds.length === 1 ? 'mod' : 'mods'} from this profile?`), () => actions.removeMods(currentSelectedIds), tr('移除', 'Remove'));
         else if (key === 'new-group') { setGroupByPersisted('profile'); ask(tr('新建分组', 'New group'), '', value => actions.createGroup(value)); }
         else if (key === 'open-url') actions.run(() => actions.openModPage(mod));
         else if (key === 'copy-url') actions.run(() => actions.copyModLinks([mod]));
+        else if (key === 'reveal-local') actions.run(() => actions.revealLocalMod(mod));
         else if (key === 'check-update') actions.run(() => actions.checkUpdates([mod.profileModId]));
         else if (key === 'update-latest') actions.run(() => actions.updateMods([mod.profileModId]));
         else if (key === 'export') actions.run(() => actions.exportMod(mod));
@@ -1389,6 +1401,12 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     needsApply && statusHost ? createPortal(h('span', { className: 'library-unsaved-badge', role: 'status' }, tr('有尚未安装的更改', 'Changes not installed')), statusHost) : null,
     taskStatusNode && statusHost ? createPortal(taskStatusNode, statusHost) : null,
     showBannerMessage ? h(Antd.Alert, { type: 'info', message: state.message, showIcon: true, closable: true, className: 'library-status' }) : null,
+    missingInstallation ? h(Antd.Alert, {
+      type: 'warning', showIcon: true, className: 'library-status',
+      title: tr('尚未设置游戏安装目录', 'No game installation folder linked'),
+      description: tr('在游戏设置中选择游戏所在的文件夹，点击「验证并关联」，再回来安装模组。', 'Choose the folder where the game is installed in Game settings, click “Verify and link,” then return to install mods.'),
+      action: h(Antd.Button, { href: '#/mintcat.library/game-directories', size: 'small' }, tr('前往游戏设置', 'Open game settings')),
+    }) : null,
     state.content && !canEditProfileContent(state.content) ? h(Antd.Alert, { type: 'warning', showIcon: true, className: 'library-status',
       message: state.content.recoveryRequired ? tr('配置需要恢复，内容修改已锁定', 'This profile needs recovery. Editing is locked.') : tr(`后台任务 ${state.content.busyOperationId ?? ''} 正在修改内容`, `Background task ${state.content.busyOperationId ?? ''} is modifying this profile`),
       description: tr('搜索、切换配置和修改所有配置共用的模组名称仍然可用。', 'You can still search, switch profiles, and rename mods across profiles.') }) : null,
@@ -1509,10 +1527,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           menu: {
             items: groupChoices,
             onClick: ({ key }: { key: string }) => {
-              if (key.startsWith('move:')) {
-                setGroupByPersisted('profile');
-                actions.run(() => actions.moveModsBatch(selectedIds, key.slice(5) || undefined));
-              }
+              if (key.startsWith('move:')) moveSelectedToGroup(selectedIds, key.slice(5) || undefined);
             },
           },
         }, h(Antd.Button, { type: 'text', size: 'small', icon: icon('DragOutlined'), disabled: !writable || !selectedIds.length || !!state.query.trim() }, tr('移动到分组', 'Move to group'))),

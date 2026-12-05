@@ -3,8 +3,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-// Sign only the reviewed sizes and SHA-256 pins below. Do not resolve them
-// through update.json: that index drops older versions as stable advances.
+// Sign only the reviewed sizes and SHA-256 pins below and in the UE4SS package input.
+// Do not resolve them through the mutable update.json index.
 const origins = [
   'https://yuri-oss-hz.oss-cn-hangzhou.aliyuncs.com',
   'https://yuri-oss-sg.oss-ap-southeast-1.aliyuncs.com',
@@ -16,7 +16,10 @@ const games = [
     sha256: '83b8409f1a79eeb36a690117c45f68fe53dc26658b043c5f2e81834044d558e3' },
 ];
 
-const cacheVersion = 2; // v1's signed workers used the runtime Oodle DLL loader.
+const { archive: ue4ssArchive } = JSON.parse(readFileSync(new URL('../modules/game-drg/ue4ss-package.json', import.meta.url), 'utf8'));
+const bundleUe4ss = process.platform === 'win32';
+const archives = bundleUe4ss ? [...games, ue4ssArchive] : games;
+const cacheVersion = 4; // Supersede both the patch-only v2 cache and the old full DRG release (sequence 3).
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -76,20 +79,20 @@ async function readOnline(url, limit) {
   }
 }
 
-function isPinnedPatch(bytes, game) {
+function matchesPin(bytes, game) {
   return bytes.length === game.size && createHash('sha256').update(bytes).digest('hex') === game.sha256;
 }
 
-async function downloadPatches(cached) {
+async function downloadArchives(cached) {
   if (cached.every(Boolean)) return cached;
   const failures = [];
   for (const origin of origins) {
     try {
-      return await Promise.all(games.map(async (game, index) => {
+      return await Promise.all(archives.map(async (game, index) => {
         if (cached[index]) return cached[index];
         const path = `/releases/${game.name}/windows/stable/${game.version}/${game.file}`;
         const bytes = await readOnline(`${origin}${path}`, game.size);
-        if (!isPinnedPatch(bytes, game)) {
+        if (!matchesPin(bytes, game)) {
           throw new Error(`${game.file}: checksum or size mismatch`);
         }
         console.log(`Verified ${game.file} ${game.version} from ${origin}`);
@@ -99,7 +102,7 @@ async function downloadPatches(cached) {
       failures.push(`${origin}: ${error.message}`);
     }
   }
-  throw new Error(`Could not obtain the pinned DRG and Rogue Core patches:\n${failures.join('\n')}`);
+  throw new Error(`Could not obtain the pinned game archives:\n${failures.join('\n')}`);
 }
 
 export async function provisionOnlineGames(root, directory) {
@@ -109,11 +112,15 @@ export async function provisionOnlineGames(root, directory) {
     migrateCachedRuntime(config);
     return config;
   }
-  const patches = await downloadPatches(games.map(game => {
-    const previous = join(directory, 'online', game.file);
-    if (!existsSync(previous)) return undefined;
-    const bytes = readFileSync(previous);
-    return isPinnedPatch(bytes, game) ? bytes : undefined;
+  const assets = await downloadArchives(archives.map(archive => {
+    for (const cache of ['', 'online-v2', 'online']) {
+      const path = join(directory, cache, archive.file);
+      if (existsSync(path)) {
+        const bytes = readFileSync(path);
+        if (matchesPin(bytes, archive)) return bytes;
+      }
+    }
+    return undefined;
   }));
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const seed = join(directory, 'publisher.seed');
@@ -136,12 +143,15 @@ export async function provisionOnlineGames(root, directory) {
     return path;
   };
   try {
-    const packages = games.map((game, index) => {
+    for (const [index, archive] of archives.entries()) {
+      writeFileSync(join(stage, archive.file), assets[index], { flag: 'wx' });
+    }
+    const packages = games.map(game => {
       const project = join(root, 'modules', game.project);
-      const patch = join(stage, game.file);
-      writeFileSync(patch, patches[index], { flag: 'wx' });
       const path = join(stage, game.project);
-      const record = JSON.parse(run(binary, ['pack', project, '--target', target, '--key', seed, '--output', path, '--patch-archive', patch]));
+      const args = ['pack', project, '--target', target, '--key', seed, '--output', path, '--patch-archive', join(stage, game.file)];
+      if (bundleUe4ss && game.name === 'drg') args.push('--ue4ss-archive', join(stage, ue4ssArchive.file));
+      const record = JSON.parse(run(binary, args));
       const { policy } = JSON.parse(readFileSync(join(project, 'module-project.json'), 'utf8'));
       return { game, record, path, policy };
     });

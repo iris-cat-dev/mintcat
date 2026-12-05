@@ -19,8 +19,12 @@ export function librarySession(context: UiContext) {
 
 type GameTarget = { variantId: string; installationId: string };
 
+export function gameTargetPreference(context: UiContext, gameId: string): GameTarget {
+  return context.state<GameTarget>(`game-target/${gameId}`, 1, { variantId: '', installationId: '' });
+}
+
 export function selectedTarget(context: UiContext, game: AvailableGame): GameTarget {
-  const saved = context.state<GameTarget>(`game-target/${game.gameId}`, 1, { variantId: '', installationId: '' });
+  const saved = gameTargetPreference(context, game.gameId);
   return {
     variantId: game.variants.find(item => item.variantId === saved.variantId)?.variantId ?? game.variants[0]?.variantId ?? '',
     installationId: game.installations.find(item => item.installationId === saved.installationId)?.installationId ?? game.installations[0]?.installationId ?? '',

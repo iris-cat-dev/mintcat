@@ -11,6 +11,8 @@ import { UserFacingError, presentUiError } from './error-presentation';
 import { tr } from './language';
 import type { Json, UiContext } from './index';
 
+type InstallCommandContext = Pick<UiContext, 'call' | 'request' | 'signal'>;
+
 export interface InstallFlowProgress {
   label: string;
   percent?: number;
@@ -188,7 +190,7 @@ export function formatInstallJobProgress(job: JobSnapshot, event?: JobEvent): In
 }
 
 export async function waitForInstallJob(
-  context: UiContext,
+  context: Pick<InstallCommandContext, 'call' | 'signal'>,
   jobId: string,
   options: {
     progress?: (value: InstallFlowProgress) => void;
@@ -242,7 +244,7 @@ export async function waitForInstallJob(
 }
 
 export async function prepareInstallInputs(
-  context: UiContext,
+  context: Pick<InstallCommandContext, 'call' | 'signal'>,
   options: PrepareInstallInputsOptions,
 ): Promise<PreparedInstallInputs | undefined> {
   const { profileId, onProgress, onTrackDownload, resolveSourceId, resolveModName, overrides } = options;
@@ -372,7 +374,7 @@ export async function prepareInstallInputs(
 }
 
 export async function runOneClickInstall(
-  context: UiContext,
+  context: InstallCommandContext,
   options: OneClickInstallOptions,
 ): Promise<OneClickInstallResult> {
   const {
@@ -493,6 +495,7 @@ export async function runOneClickInstall(
     expectedRevision: action.revision,
     response: { approved: true },
   }, crypto.randomUUID());
+  if (!isSelected()) return { outcome: 'aborted', reason: 'unselected' };
 
   const applyJob = await context.call('install.apply', {
     planId: plan.planId,

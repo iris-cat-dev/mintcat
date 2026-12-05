@@ -19,3 +19,4 @@ sha2.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
 target-lexicon.workspace = true
+zip.workspace = true

@@ -2,7 +2,8 @@ import { COMMAND_SPECS } from '@mintcat/sdk-ts';
 import type { CommandName, CommandParams, CommandResult } from '@mintcat/sdk-ts';
 import { Disposables, QueryCache, SessionStore, createOnlineModJobs, getSharedRuntime, kit, mountGameSettings, mountReactView, openConfirmDialog, presentUiError, renderUiError, tr } from '@mintcat/sdk-ui';
 import type { Disposable, GameModuleList, PageMount, UiContext, UiNavigationIcon, UiOnlineModJobs } from '@mintcat/sdk-ui';
-import { mountLibrary, mountDownloads, mountGameDirectories } from '../../../modules/library/ui';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { createLibraryPages, mountGameDirectories, type LibraryPages } from '../../../modules/library/ui';
 import { mountSearch } from '../../../modules/ui-search/ui';
 import { mountInstall } from '../../../modules/install/ui';
 import { mountBackupPage } from '../../../modules/feature-backup/ui';
@@ -48,7 +49,7 @@ const emptyGameSettingsPage: Page = {
   settingsGroup: 'game',
   mount: mountGameDirectories,
 };
-const builtinPages: readonly Page[] = [
+const createBuiltinPages = ({ mountLibrary, mountDownloads }: LibraryPages): readonly Page[] => [
   { moduleId: 'mintcat.library', route: libraryRoute, title: tr('模组管理', 'Mod Library'), icon: 'home', placement: 'sidebar', mount: mountLibrary },
   { moduleId: 'mintcat.ui.search', route: '/mintcat.ui.search/search', title: tr('在线模组', 'Browse mods'), icon: 'search', placement: 'sidebar', mount: mountSearch },
   { moduleId: 'mintcat.library', route: '/mintcat.library/downloads', title: tr('下载管理', 'Downloads'), icon: 'downloads', placement: 'sidebar', mount: mountDownloads },
@@ -108,7 +109,9 @@ export class Workbench implements Disposable {
   private renderedSettingsPages?: readonly Page[];
   private mounted?: MountedPage;
   private auxiliary?: MountedAgent;
-  private pages: readonly Page[] = [...builtinPages, emptyGameSettingsPage];
+  private readonly libraryController = new AbortController();
+  private readonly builtinPages: readonly Page[];
+  private pages: readonly Page[];
   private inventory?: GameModuleList;
   private inventoryFailureTitle?: string;
   private route: string;
@@ -160,6 +163,8 @@ export class Workbench implements Disposable {
   constructor(private root: HTMLElement, private dataDir: string, private rescue: (error: unknown) => void, gamesContainer?: HTMLElement, navigationRoot?: HTMLElement, private toolbarRoot?: HTMLElement, private readonly options: WorkbenchOptions = {}) {
     this.session = new SessionStore(window.localStorage, `mintcat.workbench.session.v1/${encodeURIComponent(dataDir)}`);
     this.onlineModJobs = createOnlineModJobs(this.session);
+    this.builtinPages = createBuiltinPages(createLibraryPages(this.applicationContext(this.libraryController.signal)));
+    this.pages = [...this.builtinPages, emptyGameSettingsPage];
     this.route = this.session.get('workbench/route', 1, '');
     this.navigation.ariaLabel = tr('工作台导航', 'Workbench navigation'); this.navigation.className = 'app-sidebar';
     this.workspace.className = 'workbench-content';
@@ -213,7 +218,7 @@ export class Workbench implements Disposable {
             mount: (root, context) => mountGameSettings(root, context, game.gameId, { embedded: true }),
           }))
           : [emptyGameSettingsPage];
-        this.pages = [...builtinPages, ...gameSettingPages];
+        this.pages = [...this.builtinPages, ...gameSettingPages];
         this.gamesPanel.replaceChildren(kit.element('summary', tr('游戏支持插件', 'Game support plugins')));
         for (const module of inventory.modules) {
           if (!module.game) continue;
@@ -279,10 +284,7 @@ export class Workbench implements Disposable {
     });
     return confirmed;
   }
-  private context(mounted: MountedPage, moduleIdOverride?: string): UiContext {
-    const { page, controller, lifetime } = mounted; const signal = controller.signal;
-    const moduleId = moduleIdOverride ?? page.moduleId;
-    if (moduleIdOverride) lifetime.add({ dispose: () => this.queries.releasePending(`${moduleId}/`) });
+  private applicationContext(signal: AbortSignal): Pick<UiContext, 'call' | 'request' | 'signal'> {
     const active = (): boolean => !signal.aborted && !this.closed;
     const assertActive = (): void => { if (!active()) throw new DOMException('Page closed', 'AbortError'); };
     const check = (method: string): string => {
@@ -298,12 +300,26 @@ export class Workbench implements Disposable {
       if (classification === 'read') assertActive();
       return result;
     };
-    const workbench = this;
     return {
-      moduleId, signal, kit, onlineModJobs: this.onlineModJobs,
-      get toolbar() { return active() && mounted === workbench.mounted ? workbench.toolbarRoot : undefined; },
+      signal,
       call: <M extends CommandName>(method: M, params: CommandParams[M], key?: string): Promise<CommandResult[M]> => request(method, params, key),
       request,
+    };
+  }
+  private context(mounted: MountedPage, moduleIdOverride?: string): UiContext {
+    const { page, controller, lifetime } = mounted; const signal = controller.signal;
+    const moduleId = moduleIdOverride ?? page.moduleId;
+    if (moduleIdOverride) lifetime.add({ dispose: () => this.queries.releasePending(`${moduleId}/`) });
+    const active = (): boolean => !signal.aborted && !this.closed;
+    const assertActive = (): void => { if (!active()) throw new DOMException('Page closed', 'AbortError'); };
+    const workbench = this;
+    return {
+      ...this.applicationContext(signal), moduleId, kit, onlineModJobs: this.onlineModJobs,
+      get toolbar() { return active() && mounted === workbench.mounted ? workbench.toolbarRoot : undefined; },
+      revealLocalMod: isTauri() ? async (originalPath, artifactDigest) => {
+        assertActive();
+        await invoke('reveal_local_mod', { dataDir: this.dataDir, originalPath, artifactDigest });
+      } : undefined,
       query: async (key, load, ttl) => { assertActive(); const result = await this.queries.get(`${moduleId}/${key}`, load, ttl); assertActive(); return result; },
       invalidate: prefix => this.queries.invalidate(`${moduleId}/${prefix}`),
       state: (key, version, fallback) => this.session.get(`${moduleId}/${key}`, version, fallback),
@@ -446,7 +462,7 @@ export class Workbench implements Disposable {
   async navigate(route: string, force = false, setupEntry?: SetupEntry): Promise<void> {
     if (this.closed) return;
     if (route === agentPage.route) {
-      if (!this.mounted) await this.navigate(builtinPages[0].route, true);
+      if (!this.mounted) await this.navigate(libraryRoute, true);
       else if (location.hash === `#${route}`) history.replaceState(null, '', `#${this.route}`);
       this.openAgent();
       return;
@@ -551,6 +567,7 @@ export class Workbench implements Disposable {
   dispose(): void {
     if (this.closed) return;
     this.closed = true; this.clearNotice(); this.unmountAuxiliary(); this.unmountPage(); clearInterval(this.inventoryTimer);
+    this.libraryController.abort();
     window.removeEventListener('hashchange', this.hashHandler); window.removeEventListener('beforeunload', this.beforeUnload);
     window.removeEventListener('mintcat-ui-navigate', this.navigationHandler); window.removeEventListener('mintcat-ui-render-error', this.renderErrorHandler);
     window.removeEventListener('mintcat-open-cloud-sync', this.openCloudSync);

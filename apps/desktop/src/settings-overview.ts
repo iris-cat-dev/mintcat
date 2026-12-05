@@ -1,4 +1,5 @@
 import type { ConfiguredSource } from '@mintcat/sdk-ts';
+import { invoke } from '@tauri-apps/api/core';
 import {
   copyTextToClipboard,
   getSharedRuntime,
@@ -178,7 +179,7 @@ export function mountRuntimeSettings(
   let proxyError = '';
   let gcRunning = false;
   let gcMessage = '';
-  let dataDirPath = '';
+  let directories: { dataDir: string; cacheDir?: string; configDir?: string } | undefined;
   let redraw = (): void => {};
 
   const active = (): boolean => alive && !context.signal.aborted;
@@ -222,11 +223,14 @@ export function mountRuntimeSettings(
     loading = true;
     if (active()) redraw();
     try {
-      const [mods, src, netSettings, sysStatus] = await Promise.all([
+      const [mods, src, netSettings, paths] = await Promise.all([
         context.request<GameModuleList>('modules.list', {}),
         context.call('sources.list', {}),
         context.request<{ values: Record<string, unknown>; revision: number }>('settings.get', { scope: { kind: 'global' }, section: 'network' }).catch(() => ({ values: {} as Record<string, unknown>, revision: 0 })),
-        context.call('system.status', {}).catch(() => undefined),
+        context.call('system.status', {}).then(async ({ dataDir }) => {
+          const subdirectories = await invoke<{ cacheDir: string; configDir: string }>('data_directories', { dataDir }).catch(() => undefined);
+          return { dataDir, ...subdirectories };
+        }).catch(() => undefined),
       ]);
       if (!active()) return;
       inventory = mods;
@@ -235,7 +239,7 @@ export function mountRuntimeSettings(
       proxyRevision = netSettings.revision;
       proxyMode = netValues.mode === 'manual' ? 'manual' : 'direct';
       proxyUrl = typeof netValues.proxyUrl === 'string' ? netValues.proxyUrl : '';
-      if (sysStatus?.dataDir) dataDirPath = sysStatus.dataDir;
+      directories = paths;
     } finally {
       if (active()) {
         loading = false;
@@ -365,6 +369,24 @@ export function mountRuntimeSettings(
       }
     }
   };
+
+  const directoryRow = (title: string, action: string, path?: string) =>
+    h('div', { className: 'settings-flat-row' },
+      h('div', { className: 'settings-flat-row-info' },
+        h('div', { className: 'settings-flat-row-title' }, title),
+        h('div', { className: 'settings-flat-row-desc settings-directory-path' },
+          path || tr('无法获取目录路径。', 'Directory path unavailable.'))),
+      h(Antd.Button, {
+        size: 'small',
+        icon: h(Icons.FolderOpenOutlined),
+        disabled: !path,
+        onClick: () => {
+          if (!path) return;
+          void openDataDir(path).catch(() => {
+            if (active()) context.notify(tr('无法自动打开目录，请手动前往显示的路径。', 'Could not open the directory. Open the displayed path manually.'));
+          });
+        },
+      }, action));
 
   function RuntimeView() {
     const [, setTick] = React.useState(0);
@@ -512,20 +534,9 @@ export function mountRuntimeSettings(
               loading: gcRunning,
               onClick: () => context.guard(runCacheGc)(),
             }, tr('立即清理', 'Clean up now'))),
-          h('div', { className: 'settings-flat-row' },
-            h('div', { className: 'settings-flat-row-info' },
-              h('div', { className: 'settings-flat-row-title' }, tr('独立数据目录', 'Dedicated data directory')),
-              h('div', { className: 'settings-flat-row-desc' }, dataDirPath || tr('由桌面运行环境自动隔离管理。', 'The desktop app manages this directory automatically.'))),
-            h(Antd.Button, {
-              size: 'small',
-              icon: h(Icons.FolderOpenOutlined),
-              disabled: !dataDirPath,
-              onClick: () => {
-                void openDataDir(dataDirPath).catch(() => {
-                  if (active()) context.notify(tr('无法自动打开数据目录，请手动前往上述路径。', 'Could not open the data directory. Open the path shown above manually.'));
-                });
-              },
-            }, tr('打开目录', 'Open directory'))),
+          directoryRow(tr('缓存目录', 'Cache directory'), tr('打开缓存目录', 'Open cache directory'), directories?.cacheDir),
+          directoryRow(tr('配置目录', 'Configuration directory'), tr('打开配置目录', 'Open configuration directory'), directories?.configDir),
+          directoryRow(tr('独立数据目录', 'Dedicated data directory'), tr('打开目录', 'Open directory'), directories?.dataDir),
           h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
               h('div', { className: 'settings-flat-row-title' }, tr('后台服务诊断与恢复', 'Background service diagnostics and recovery')),

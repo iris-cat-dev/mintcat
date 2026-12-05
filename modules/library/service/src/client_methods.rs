@@ -218,6 +218,16 @@ impl LibraryStore {
         self.advance_epoch()?;
         self.owner.move_mod(authorization, idempotency_key, request)
     }
+    pub fn move_mods_batch(
+        &self,
+        authorization: &LibraryAuthorization,
+        idempotency_key: &str,
+        request: &ModsMoveBatchParams,
+    ) -> Result<LibraryMutationResult, LibraryError> {
+        let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
+        self.advance_epoch()?;
+        self.owner.move_mods_batch(authorization, idempotency_key, request)
+    }
     pub fn remove_mod(
     &self,
     authorization: &LibraryAuthorization,
