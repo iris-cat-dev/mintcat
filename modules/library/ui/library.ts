@@ -10,6 +10,7 @@ import {
   getSharedRuntime,
   launchSteamGame,
   mountReactView,
+  openConfirmDialog,
   openExternalUrl,
   pickLocalPath,
   pickSavePath,
@@ -1051,20 +1052,30 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         }
         const liveContent = isSelected() ? await context.call('profiles.contentState', { profileId }).catch(() => undefined) : undefined;
         const canApprove = isSelected() && matchesContent(liveContent);
-        if (!canApprove || !window.confirm(tr(`确认将配置“${selected.displayName}”应用到游戏目录？\n\n启用模组数：${detected.items.length}\n计划哈希：${plan.planHash.slice(0, 20)}…`,
-          `Apply the “${selected.displayName}” profile to the game folder?\n\nEnabled mods: ${detected.items.length}\nPlan hash: ${plan.planHash.slice(0, 20)}…`))) {
+        const dialogResult = canApprove ? await openConfirmDialog({
+          title: tr('确认应用配置', 'Apply profile to game folder?'),
+          description: tr(`将把配置「${selected.displayName}」中的已启用模组写入游戏目录。`, `Enabled mods from “${selected.displayName}” will be deployed to your game folder.`),
+          details: [
+            { label: tr('配置方案', 'Profile'), value: selected.displayName },
+            { label: tr('启用模组', 'Enabled mods'), value: tr(`${detected.items.length} 个`, String(detected.items.length)) },
+          ],
+          confirmText: tr('确认应用', 'Apply'),
+          cancelText: tr('取消', 'Cancel'),
+          signal: context.signal,
+        }) : { confirmed: false, checked: false };
+        const stillValid = dialogResult.confirmed && isSelected() && matchesContent(await context.call('profiles.contentState', { profileId }).catch(() => undefined));
+        if (!canApprove || !stillValid) {
           await context.call('actions.reject', {
             actionId: action.actionId, expectedRevision: action.revision, reason: '应用已取消或目标已切换',
           }, crypto.randomUUID());
-          if (isSelected()) update({ message: canApprove ? tr('已取消应用配置。', 'Applying the profile was canceled.')
+          if (isSelected()) update({ message: canApprove && !dialogResult.confirmed ? tr('已取消应用配置。', 'Applying the profile was canceled.')
             : tr('配置内容或锁定状态已变化，请刷新后重新应用。', 'The profile contents or lock status have changed. Refresh and apply the profile again.') });
           return;
         }
-        progress({ label: tr('提交人工批准', 'Submitting approval') });
+        progress({ label: tr('确认部署中', 'Confirming deployment') });
         await context.call('actions.approve', {
           actionId: action.actionId, expectedRevision: action.revision, response: { approved: true },
         }, crypto.randomUUID());
-        if (!await refreshCurrentContent()) return;
         progress({ label: tr('提交部署', 'Submitting deployment') });
         const applyJob = await context.call('install.apply', {
           planId: plan.planId, planHash: plan.planHash, approvalRef: action.actionId,
@@ -1096,8 +1107,18 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         throw new Error(tr(`卸载任务未进入待批准状态：${snapshot.error?.messageKey ?? snapshot.state}`,
           `The uninstall task did not reach the approval stage: ${snapshot.error?.messageKey ?? snapshot.state}`));
       }
-      if (!window.confirm(tr(`确认卸载已部署的模组文件？\n\n收据：${latestReceipt.receiptId.slice(0, 12)}…（${latestReceipt.fileCount} 个文件）`,
-        `Uninstall the deployed mod files?\n\nReceipt: ${latestReceipt.receiptId.slice(0, 12)}… (${latestReceipt.fileCount} ${latestReceipt.fileCount === 1 ? 'file' : 'files'})`))) {
+      const { confirmed } = await openConfirmDialog({
+        title: tr('确认卸载模组', 'Uninstall deployed mods?'),
+        description: tr('将移除当前游戏目录中由 MintCat 部署的模组文件，并恢复原有文件状态。', 'Mod files deployed by MintCat will be removed and original game files restored.'),
+        details: [
+          { label: tr('涉及文件', 'Files'), value: tr(`${latestReceipt.fileCount} 个文件`, `${latestReceipt.fileCount} ${latestReceipt.fileCount === 1 ? 'file' : 'files'}`) },
+        ],
+        confirmText: tr('确认卸载', 'Uninstall'),
+        cancelText: tr('取消', 'Cancel'),
+        danger: true,
+        signal: context.signal,
+      });
+      if (!confirmed) {
         await context.call('actions.reject', {
           actionId: action.actionId,
           expectedRevision: action.revision,

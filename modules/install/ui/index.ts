@@ -1,5 +1,5 @@
 import type { DetectedInstallInput, InstallReceiptSummary, JobRef, JobSnapshot, ProfileSummary, ModSummary } from '@mintcat/sdk-ts';
-import { getSharedRuntime, getUiLanguage, mountReactView, presentUiError, publishUiSelection, tr } from '@mintcat/sdk-ui';
+import { getSharedRuntime, getUiLanguage, mountReactView, openConfirmDialog, presentUiError, publishUiSelection, tr } from '@mintcat/sdk-ui';
 import type { Disposable, GameModuleList, GameUiDescriptor, Json, UiContext } from '@mintcat/sdk-ui';
 type TrackedTask = { jobId: string; actionId: string };
 interface InstallPlanResult { planId: string; planHash: string }
@@ -8,7 +8,7 @@ type InputMetadata = { profileModId: string; format: string; audioOnlyHint: bool
 const jobStateLabels: Record<JobSnapshot['state'], string> = {
   queued: tr('排队中', 'Queued'),
   preparing: tr('准备中', 'Preparing'),
-  'awaiting-approval': tr('等待批准', 'Awaiting approval'),
+  'awaiting-approval': tr('等待确认', 'Awaiting confirmation'),
   running: tr('运行中', 'Running'),
   committing: tr('正在提交', 'Committing'),
   succeeded: tr('成功', 'Succeeded'),
@@ -187,14 +187,29 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   const approve = async (task: TrackedTask, snapshot: JobSnapshot): Promise<void> => {
     const action = await context.call('actions.get', { actionId: task.actionId });
     if (!active()) return;
-    if (action.state !== 'pending' || !['install-approval', 'uninstall-approval'].includes(action.kind) || (action.kind === 'install-approval' ? snapshot.command !== 'install.plan' : snapshot.command !== 'install.uninstall')) throw new Error(tr('此动作与待审核安装操作不匹配。', 'This action does not match the installation operation awaiting review.'));
+    if (action.state !== 'pending' || !['install-approval', 'uninstall-approval'].includes(action.kind) || (action.kind === 'install-approval' ? snapshot.command !== 'install.plan' : snapshot.command !== 'install.uninstall')) throw new Error(tr('此动作与待确认安装操作不匹配。', 'This action does not match the installation operation awaiting confirmation.'));
     const plan = snapshot.result as InstallPlanResult | undefined;
-    if (action.kind === 'install-approval' && (!plan?.planId || plan.planHash !== action.planHash)) throw new Error(tr('已验证计划与批准目标不匹配，拒绝部署。', 'Deployment blocked: the verified plan does not match the approval target.'));
-    const prompt = tr(`以人工身份批准 ${action.kind}？`, action.kind === 'install-approval' ? 'Manually approve this installation plan?' : 'Manually approve this uninstall?');
-    if (!window.confirm(`${prompt}\n\n${JSON.stringify({ action, result: snapshot.result }, null, 2)}`)) return;
+    if (action.kind === 'install-approval' && (!plan?.planId || plan.planHash !== action.planHash)) throw new Error(tr('安装计划已变化，请重新生成计划。', 'The installation plan changed. Generate a new plan before deploying.'));
+    const isInstall = action.kind === 'install-approval';
+    const { confirmed } = await openConfirmDialog({
+      title: isInstall ? tr('确认应用安装计划', 'Apply installation plan?') : tr('确认卸载模组文件', 'Uninstall mod files?'),
+      description: isInstall
+        ? tr('确认将当前安装计划部署到游戏目录？', 'Deploy this installation plan to the game folder?')
+        : tr('确认按安装收据移除已部署模组并恢复原文件？', 'Remove the deployed mods for this receipt and restore original files?'),
+      confirmText: isInstall ? tr('确认部署', 'Deploy') : tr('确认卸载', 'Uninstall'),
+      cancelText: tr('取消', 'Cancel'),
+      danger: !isInstall,
+      signal: context.signal,
+    });
+    if (!active()) return;
+    if (!confirmed) {
+      await context.call('actions.reject', { actionId: action.actionId, expectedRevision: action.revision, reason: tr('用户取消操作', 'User canceled operation') }, crypto.randomUUID());
+      await poll();
+      return;
+    }
     await context.call('actions.approve', { actionId: action.actionId, expectedRevision: action.revision, response: { approved: true } }, crypto.randomUUID());
     if (!active()) return;
-    if (action.kind === 'install-approval') track(await context.call('install.apply', { planId: plan!.planId, planHash: plan!.planHash, approvalRef: action.actionId }, crypto.randomUUID()));
+    if (isInstall) track(await context.call('install.apply', { planId: plan!.planId, planHash: plan!.planHash, approvalRef: action.actionId }, crypto.randomUUID()));
     await poll();
   };
   function View() {
@@ -278,9 +293,10 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
         tracked.length ? h(Antd.Collapse, { size: 'small', items: tracked.map(task => {
           const snapshot = snapshots[task.jobId];
           return { key: task.jobId, label: h(Antd.Space, null, h('strong', null, snapshot ? jobCommandLabels[snapshot.command] ?? snapshot.command : task.jobId), h(Antd.Tag, { color: snapshot?.state === 'awaiting-approval' ? 'warning' : snapshot?.state === 'succeeded' ? 'success' : snapshot?.state === 'failed' ? 'error' : 'processing' }, snapshot ? jobStateLabels[snapshot.state] ?? snapshot.state : tr('正在读取', 'Loading'))), children: h('div', null,
-            h('pre', null, JSON.stringify(snapshot, null, 2)), taskErrors[task.jobId] ? h(Antd.Alert, { type: 'error', title: taskErrors[task.jobId] }) : null,
-            snapshot?.state === 'awaiting-approval' && task.actionId ? h(Antd.Button, { type: 'primary', className: 'glass-primary-action', disabled: busy, onClick: () => run(() => approve(task, snapshot)) }, tr('审核并批准不可变目标', 'Review and approve exact target')) : null,
-            snapshot && !['succeeded', 'cancelled', 'failed', 'recovery-required'].includes(snapshot.state) ? h(Antd.Button, { disabled: busy, style: { marginLeft: 8 }, onClick: () => run(async () => { await context.call('jobs.cancel', { jobId: task.jobId, expectedRevision: snapshot.lastSeq }, crypto.randomUUID()); await poll(); }) }, tr('请求取消', 'Request cancellation')) : null) };
+            taskErrors[task.jobId] ? h(Antd.Alert, { type: 'error', title: taskErrors[task.jobId], style: { marginBottom: 8 } }) : null,
+            snapshot?.state === 'awaiting-approval' && task.actionId ? h(Antd.Button, { type: 'primary', className: 'glass-primary-action', disabled: busy, onClick: () => run(() => approve(task, snapshot)) }, tr('确认执行', 'Confirm')) : null,
+            snapshot && !['succeeded', 'cancelled', 'failed', 'recovery-required'].includes(snapshot.state) ? h(Antd.Button, { disabled: busy, style: { marginLeft: 8 }, onClick: () => run(async () => { await context.call('jobs.cancel', { jobId: task.jobId, expectedRevision: snapshot.lastSeq }, crypto.randomUUID()); await poll(); }) }, tr('取消任务', 'Cancel job')) : null,
+            h('details', { style: { marginTop: 8 } }, h('summary', null, tr('查看技术详情 (JSON)', 'Technical details (JSON)')), h('pre', null, JSON.stringify(snapshot, null, 2)))) };
         }) }) : h(Antd.Empty, { image: Antd.Empty.PRESENTED_IMAGE_SIMPLE, description: tr('暂无已关联的安装或打包任务', 'No installation or packaging jobs are being tracked') })));
   }
   const view = mountReactView(root, h(View));

@@ -19,6 +19,7 @@ export interface BackupModel {
   busy: string;
   status: string;
   statusError: boolean;
+  statusLibraryNotEmpty: boolean;
   historyLoading: boolean;
   historyError: string;
   cloudUnconfigured: boolean;
@@ -28,8 +29,9 @@ export interface BackupModel {
   updateField(key: keyof Fields, value: string): void;
   updateExistingJob(value: string): void;
   expandJobs(keys: string[]): void;
-  setCredentials(actionId: string, value: boolean): void;
+  confirmPending(task: TrackedTask, reviewed: ActionRequired): Promise<void>;
   perform(name: string, action: () => Promise<void>): void;
+  clearStatus(): void;
   exportArchive(): Promise<void>;
   restoreArchive(): Promise<void>;
   importLegacy(): Promise<void>;
@@ -40,9 +42,11 @@ export interface BackupModel {
   recover(): Promise<void>;
   resolvePending(request: PendingRequest): Promise<void>;
   approve(task: TrackedTask, reviewed: ActionRequired, importCredentials: boolean): Promise<void>;
+  reject(task: TrackedTask, reviewed: ActionRequired): Promise<void>;
   restoreDownload(task: TrackedTask): Promise<void>;
   poll(): Promise<void>;
   attach(): Promise<void>;
+  removeJob(jobId: string): void;
   clearCompletedTasks(): void;
 }
 
@@ -53,16 +57,64 @@ export function isLegacyImportAction(action: ActionRequired): boolean {
     || (action.target.method === 'library.config-import' && action.target.ownerId === 'mintcat.library'));
 }
 
-function isCompletedLegacyImport(snapshot?: JobSnapshot): boolean {
+export function isTerminalJob(snapshot?: JobSnapshot): boolean {
+  return snapshot?.state === 'succeeded' || snapshot?.state === 'failed' || snapshot?.state === 'cancelled';
+}
+
+export function isCompletedLegacyImport(snapshot?: JobSnapshot): boolean {
   if (snapshot?.state !== 'succeeded') return false;
   if (snapshot.command === 'library.import-legacy') return true;
   // Configuration imports share a command; only SQLite jobs return a legacy import report.
-  const report = snapshot.result;
-  return snapshot.command === 'library.config-import' && typeof report === 'object' && report !== null
-    && 'alreadyImported' in report && typeof report.alreadyImported === 'boolean';
+  return snapshot.command === 'library.config-import' && typeof asRecord(snapshot.result)?.alreadyImported === 'boolean';
+}
+
+export type LibraryCountSummary = { games: number; profiles: number; mods: number; groups: number };
+export type LegacyImportSummary = {
+  sourceDigest?: string;
+  alreadyImported: boolean;
+  counts?: LibraryCountSummary;
+  importedCredentials: number;
+  warnings: string[];
+};
+export type PortableRestoreSummary = { counts?: LibraryCountSummary };
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseCounts(value: unknown): LibraryCountSummary | undefined {
+  const counts = asRecord(value);
+  if (!counts) return undefined;
+  const { games, profiles, mods, groups } = counts;
+  if (isCount(games) && isCount(profiles) && isCount(mods) && isCount(groups)) return { games, profiles, mods, groups };
+  return undefined;
+}
+
+export function parseLegacyImportReport(snapshot?: JobSnapshot): LegacyImportSummary | undefined {
+  if (!isCompletedLegacyImport(snapshot)) return undefined;
+  const report = asRecord(snapshot?.result);
+  if (!report) return undefined;
+  return {
+    sourceDigest: typeof report.sourceDigest === 'string' ? report.sourceDigest : undefined,
+    alreadyImported: report.alreadyImported === true,
+    counts: parseCounts(report.counts),
+    importedCredentials: isCount(report.importedCredentials) ? report.importedCredentials : 0,
+    warnings: Array.isArray(report.warnings) ? report.warnings.filter((warning): warning is string => typeof warning === 'string') : [],
+  };
+}
+
+export function parsePortableRestoreReport(snapshot?: JobSnapshot): PortableRestoreSummary | undefined {
+  if (snapshot?.state !== 'succeeded') return undefined;
+  if (snapshot.command !== 'backup.restore' && (snapshot.command !== 'library.config-import' || isCompletedLegacyImport(snapshot))) return undefined;
+  const counts = parseCounts(asRecord(snapshot.result)?.counts);
+  return snapshot.command === 'backup.restore' || counts ? { counts } : undefined;
 }
 const stateLabels: Record<string, string> = {
-  queued: tr('排队中', 'Queued'), running: tr('执行中', 'Running'), 'awaiting-approval': tr('等待人工批准', 'Awaiting manual approval'),
+  queued: tr('排队中', 'Queued'), running: tr('执行中', 'Running'), 'awaiting-approval': tr('等待确认', 'Awaiting confirmation'),
   succeeded: tr('已完成', 'Completed'), failed: tr('失败', 'Failed'), cancelled: tr('已取消', 'Cancelled'),
   preparing: tr('准备中', 'Preparing'), committing: tr('提交中', 'Committing'),
   cancelling: tr('正在取消', 'Cancelling'), 'recovery-required': tr('需要恢复', 'Recovery required'),
@@ -72,24 +124,93 @@ const commandLabels: Record<BackupMethod, string> = {
   'backup.cloud.upload': tr('云端上传', 'Cloud upload'), 'backup.cloud.download': tr('云端下载', 'Cloud download'),
   'library.import-legacy': tr('旧版 Library 导入', 'Legacy library import'), 'library.config-import': tr('配置导入', 'Configuration import'),
 };
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes)) return '-';
+export function formatBytes(value: string | number): string {
+  const bytes = typeof value === 'string' && value.trim() ? Number(value) : value;
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '-';
   if (bytes < 1024) return `${bytes.toLocaleString(getUiLanguage(), { useGrouping: false })} B`;
   const units = ['KB', 'MB', 'GB', 'TB'];
-  let value = bytes / 1024;
+  let amount = bytes / 1024;
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; ++unit; }
-  return `${value.toLocaleString(getUiLanguage(), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${units[unit]}`;
+  while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; ++unit; }
+  return `${amount.toLocaleString(getUiLanguage(), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${units[unit]}`;
 }
-function formatDate(value: string): string {
+export function formatDate(value: string | number): string {
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value || '-' : date.toLocaleString(getUiLanguage());
+  return Number.isNaN(date.getTime()) ? String(value) || '-' : date.toLocaleString(getUiLanguage());
 }
 
-export function BackupView({ model, guided = false, detectedLegacyPath }: { model: BackupModel; guided?: boolean; detectedLegacyPath?: string }) {
+function JsonDisclosure({ label, value }: { label: string; value: unknown }): ReactElement {
+  const { React } = getSharedRuntime();
+  const [open, setOpen] = React.useState(false);
+  return React.createElement('details', { className: 'mintcat-import-disclosure', onToggle: event => setOpen(event.currentTarget.hasAttribute('open')) },
+    React.createElement('summary', null, label),
+    open ? React.createElement('pre', { className: 'mintcat-backup-json' }, JSON.stringify(value, null, 2)) : null);
+}
+
+type ImportPendingProps = { model: BackupModel; task: TrackedTask; action: ActionRequired };
+
+export function ImportPendingBar({ model, task, action }: ImportPendingProps): ReactElement | null {
   const { React, Antd, Icons } = getSharedRuntime();
   const h = React.createElement;
-  const { Alert, Button, Card, Checkbox, Collapse, Flex, Input, Select, Space, Table, Tag, Typography } = Antd;
+  React.useSyncExternalStore(model.subscribe, model.getRevision, model.getRevision);
+  if (action.kind !== 'backup-owner-import' || action.state !== 'pending') return null;
+
+  const legacy = isLegacyImportAction(action);
+  return h('section', { className: 'mintcat-import-card mintcat-import-pending-bar' },
+    h('div', { className: 'mintcat-import-card-heading' },
+      h('span', { className: 'mintcat-import-card-icon', 'aria-hidden': true }, h(Icons.SafetyCertificateOutlined)),
+      h('div', null,
+        h('h4', null, legacy ? tr('旧版数据待确认导入', 'Legacy import ready to confirm') : tr('便携归档待确认恢复', 'Portable restore ready to confirm')),
+        h('p', null, task.targetPath || (legacy ? legacyImportScope : portableRestoreScope)))),
+    h('div', { className: 'mintcat-import-actions' },
+      h(Antd.Button, {
+        disabled: !!model.busy,
+        loading: model.busy === `reject:${action.actionId}`,
+        onClick: () => model.perform(`reject:${action.actionId}`, () => model.reject(task, action)),
+      }, tr('取消', 'Cancel')),
+      h(Antd.Button, {
+        type: 'primary',
+        className: 'glass-primary-action',
+        disabled: !!model.busy,
+        loading: model.busy === `confirm:${action.actionId}`,
+        onClick: () => model.perform(`confirm:${action.actionId}`, () => model.confirmPending(task, action)),
+      }, legacy ? tr('确认导入', 'Import') : tr('确认恢复', 'Restore'))));
+}
+
+export function ImportResultCard({ snapshot, footer }: { snapshot: JobSnapshot; footer?: ReactElement }): ReactElement | null {
+  const legacy = isCompletedLegacyImport(snapshot);
+  const report = legacy ? parseLegacyImportReport(snapshot) : undefined;
+  const restore = legacy ? undefined : parsePortableRestoreReport(snapshot);
+  if (!legacy && !restore) return null;
+  const counts = report?.counts ?? restore?.counts;
+  const { React, Icons } = getSharedRuntime();
+  const h = React.createElement;
+  const stats: [string, number][] = counts ? [
+    [tr('游戏', 'Games'), counts.games], [tr('配置档案', 'Profiles'), counts.profiles],
+    [tr('模组', 'Mods'), counts.mods], [tr('分组', 'Groups'), counts.groups],
+  ] : [];
+  if (report && report.importedCredentials > 0) stats.push([tr('已导入凭据', 'Imported Credentials'), report.importedCredentials]);
+  return h('section', { className: 'mintcat-import-card mintcat-import-result' },
+    h('header', { className: 'mintcat-import-card-heading' },
+      h('span', { className: 'mintcat-import-card-icon', 'aria-hidden': true }, h(Icons.CheckCircleOutlined)),
+      h('div', null,
+        h('h4', null, legacy
+          ? report?.alreadyImported ? tr('此旧版数据已导入过', 'This legacy data was already imported') : tr('旧版数据导入完成', 'Legacy data imported')
+          : tr('便携归档恢复完成', 'Portable archive restored')),
+        h('p', null, tr('已注册的游戏文件夹不会被改动。应用配置档案时，会自动尝试复用可用的旧版缓存。', 'Registered game folders are left untouched. When you apply profiles, MintCat automatically tries to reuse any available legacy cache.')))),
+    stats.length ? h('dl', { className: 'mintcat-import-facts mintcat-import-stats' },
+      ...stats.map(([label, count]) => h('div', { key: label },
+        h('dt', null, label), h('dd', null, count.toLocaleString(getUiLanguage()))))) : null,
+    report?.warnings.length ? h('details', { className: 'mintcat-import-disclosure' },
+      h('summary', null, tr(`查看导入提醒（${report.warnings.length}）`, `View import warnings (${report.warnings.length})`)),
+      h('ul', null, ...report.warnings.map((warning, index) => h('li', { key: index }, warning)))) : null,
+    footer ? h('div', { className: 'mintcat-import-result-footer' }, footer) : null);
+}
+
+export function BackupView({ model }: { model: BackupModel }) {
+  const { React, Antd, Icons } = getSharedRuntime();
+  const h = React.createElement;
+  const { Alert, Button, Collapse, Flex, Input, Select, Space, Table, Tag, Typography } = Antd;
   React.useSyncExternalStore(model.subscribe, model.getRevision, model.getRevision);
   const [showCloudDetails, setShowCloudDetails] = React.useState(false);
 
@@ -115,8 +236,7 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
     const picked = await pickLocalPath({ kind: 'file', title, extensions });
     if (picked) model.updateField(key, picked);
   };
-  const hasTerminalJobs = model.tasks.jobs.some(task => ['succeeded', 'failed', 'cancelled'].includes(model.views.get(task.jobId)?.snapshot?.state ?? ''));
-  const code = (value: unknown) => h('pre', { className: 'mintcat-backup-json' }, JSON.stringify(value, null, 2));
+  const hasTerminalJobs = model.tasks.jobs.some(task => isTerminalJob(model.views.get(task.jobId)?.snapshot));
   const error = (message: string) => message ? h(Alert, { type: 'error', showIcon: true, message, role: 'alert', className: 'mintcat-backup-feedback' }) : null;
 
   const columns: TableColumnsType<CloudBackupRecord> = [
@@ -132,7 +252,7 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
     const snapshot = view?.snapshot;
     const action = view?.action;
     const state = snapshot?.state;
-    const legacyApproval = action !== undefined && isLegacyImportAction(action);
+    const pendingImport = action?.state === 'pending' && action.kind === 'backup-owner-import';
     const legacyCompleted = isCompletedLegacyImport(snapshot);
     return {
       key: task.jobId,
@@ -142,24 +262,16 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
         h(Typography.Text, { type: 'secondary', code: true }, task.jobId)),
       children: h(Flex, { vertical: true, gap: 12 },
         error(view?.error ?? ''),
-        legacyCompleted ? h(Alert, { type: 'success', showIcon: true, message: tr('旧版数据导入完成', 'Legacy data imported'), description: tr('已注册的游戏目录保持不变。请返回模组库查看迁移结果。', 'Registered game folders were not changed. Return to the mod library to see the migration results.') }) : null,
-        code({ targetPath: task.targetPath || undefined, snapshot }),
-        h(Collapse, { size: 'small', items: [{ key: 'events', label: tr(`任务事件（${view?.events.length ?? 0}）`, `Job events (${view?.events.length ?? 0})`), children: code(view?.events ?? []) }] }),
-        state === 'awaiting-approval' && !action ? h(Alert, { type: 'warning', showIcon: true, message: tr('保留的事件中尚无批准操作 ID，不会猜测或绕过人工批准。', 'The retained events do not contain an approval action ID yet. Manual approval cannot be inferred or bypassed.') }) : null,
-        action ? h(Card, { size: 'small', title: h(Space, null, icon('SafetyCertificateOutlined'), tr('独立人工批准', 'Separate manual approval')) },
-          action.kind === 'backup-owner-import' ? h(Typography.Paragraph, null, legacyApproval ? legacyImportScope : portableRestoreScope) : null,
-          h(Typography.Paragraph, { type: 'secondary' }, tr('请核对冻结输入、schema、模块依赖与写入栅栏。批准前会再次读取并逐项比较当前操作，提交 expectedRevision；确认不是任务完成。', 'Review the frozen inputs, schema, module dependencies, and write safeguards. Before submitting approval with expectedRevision, MintCat reloads the operation and checks that it has not changed. Approval does not mean the job is complete.')),
-          code(action),
-          action.state === 'pending' && action.kind === 'backup-owner-import' ? h(Flex, { vertical: true, gap: 12 },
-            legacyApproval ? h(Checkbox, {
-              checked: model.tasks.credentials[action.actionId] === true,
-              onChange: (event: { target: { checked: boolean } }) => model.setCredentials(action.actionId, event.target.checked),
-            }, tr('明确同意将旧版凭据导入系统凭据库（默认不导入）', 'I agree to import legacy credentials into the system credential store (off by default).')) : null,
-            actionButton(`approve:${action.actionId}`, tr('批准已审阅的冻结导入', 'Approve the reviewed import'), () => model.approve(task, action, legacyApproval && model.tasks.credentials[action.actionId] === true), { primary: true })) : null) : null,
+        snapshot ? h(ImportResultCard, { snapshot }) : null,
+        pendingImport ? h(ImportPendingBar, { key: action.actionId, model, task, action })
+          : state === 'awaiting-approval' && !action ? h(Alert, { type: 'warning', showIcon: true, message: tr('正在准备确认信息，请稍候。', 'Preparing confirmation details…') }) : null,
+        h(JsonDisclosure, { label: tr('任务技术详情 (JSON)', 'Technical job details (JSON)'), value: {
+          targetPath: task.targetPath || undefined, snapshot, events: view?.events ?? [], ...(action && !pendingImport ? { action } : {}),
+        } }),
         state === 'succeeded' && snapshot?.command === 'backup.cloud.download' && task.targetPath
           ? h(Flex, { vertical: true, gap: 8 },
-            h(Typography.Text, { type: 'secondary' }, tr(`已下载至 ${task.targetPath}。恢复将创建新的导入任务，仍需独立人工批准。`, `Downloaded to ${task.targetPath}. Restoring creates a new import job that still requires separate manual approval.`)),
-            actionButton(`restore:${task.jobId}`, tr('请求恢复已下载的归档', 'Request Restore from Download'), () => model.restoreDownload(task), { icon: icon('RollbackOutlined') })) : null),
+            h(Typography.Text, { type: 'secondary' }, tr(`已下载至 ${task.targetPath}。点击下方按钮并在确认弹窗中同意后开始恢复。`, `Downloaded to ${task.targetPath}. Click below and confirm in the dialog to restore.`)),
+            actionButton(`restore:${task.jobId}`, tr('恢复已下载的归档', 'Restore Downloaded Archive'), () => model.restoreDownload(task), { icon: icon('RollbackOutlined') })) : null),
     };
   });
 
@@ -169,7 +281,7 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
   const restoreRow = h('div', { className: 'mintcat-backup-row' },
     h('div', { className: 'mintcat-backup-row-info' },
       h('div', { className: 'mintcat-backup-row-title' }, tr('从归档文件恢复', 'Restore from Archive')),
-      h('div', { className: 'mintcat-backup-row-desc' }, tr('将便携 .json 归档恢复至当前空模组库，提交后经人工核对确认生效。', 'Restore a portable .json archive to the current empty mod library. The request takes effect after manual review and approval.'))),
+      h('div', { className: 'mintcat-backup-row-desc' }, tr('将便携 .json 归档恢复至当前空模组库，弹框确认后开始恢复。', 'Restore a portable .json archive to the current empty mod library after confirming in the dialog.'))),
     h(Space.Compact, { className: 'mintcat-backup-row-control' },
       pathInput('source', tr('待恢复归档路径', 'Archive path to restore'), tr('输入待恢复的 .json 归档完整路径', 'Enter the full .json archive path')),
       h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseOpen('source', tr('选择便携备份归档 (.json)', 'Select a portable backup archive (.json)'), ['json']) }, tr('浏览', 'Browse')),
@@ -177,18 +289,14 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
   const legacyRow = h('div', { className: 'mintcat-backup-row' },
     h('div', { className: 'mintcat-backup-row-info' },
       h('div', { className: 'mintcat-backup-row-title' }, tr('旧版数据库迁移 (SQLite)', 'Legacy database migration (SQLite)')),
-      h('div', { className: 'mintcat-backup-row-desc' }, guided
-        ? detectedLegacyPath && model.fields.legacySource === detectedLegacyPath
-          ? tr('已检测到旧版 mintcat.sqlite。直接点击迁移即可审阅，不会改动旧文件。', 'A legacy mintcat.sqlite was found. Select Migrate Legacy Data to review the import. The old file will not be changed.')
-          : tr('可选择旧版 mintcat.sqlite，Windows 上通常位于 %APPDATA%\\com.mint.cat。', 'Select a legacy mintcat.sqlite file. On Windows, it is usually in %APPDATA%\\com.mint.cat.')
-        : tr('从旧版 MintCat 数据库导入模组列表与配置，账号凭据需在批准时单独勾选。', 'Import the mod list and profiles from an older MintCat database. To import account credentials, opt in separately when approving.'))),
+      h('div', { className: 'mintcat-backup-row-desc' }, tr('从旧版 MintCat 数据库只读导入模组列表与配置，可在确认弹窗中按需勾选账号凭据。', 'Import the mod list and profiles from an older MintCat database in read-only mode. Opt into account credentials in the confirmation dialog if needed.'))),
     h(Space.Compact, { className: 'mintcat-backup-row-control' },
       pathInput('legacySource', tr('旧版 SQLite 路径', 'Legacy SQLite path'), tr('旧版 SQLite 数据库完整路径', 'Full path to the legacy SQLite database')),
       h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseOpen('legacySource', tr('选择旧版 MintCat SQLite 数据库', 'Select a legacy MintCat SQLite database'), ['sqlite', 'db', 'sqlite3']) }, tr('浏览', 'Browse')),
       actionButton('legacy-import', tr('迁移旧版数据', 'Migrate Legacy Data'), model.importLegacy)));
 
-  return h('section', { className: guided ? 'mintcat-backup-page mintcat-setup-backup' : 'mintcat-backup-page', 'aria-label': guided ? tr('配置导入', 'Configuration import') : tr('备份设置', 'Backup settings') },
-    guided ? null : h('div', { className: 'mintcat-backup-header' },
+  return h('section', { className: 'mintcat-backup-page', 'aria-label': tr('备份设置', 'Backup settings') },
+    h('div', { className: 'mintcat-backup-header' },
       h('div', { className: 'mintcat-backup-heading' },
         h('h2', { className: 'mintcat-backup-title' }, tr('备份与恢复', 'Backup and Restore')),
         h('p', { className: 'mintcat-backup-subtitle' }, tr('导出或恢复本机便携备份文件，按需同步云端快照或从旧版迁移配置。', 'Export or restore portable backups, sync cloud snapshots on demand, or migrate settings from an older version.')))),
@@ -197,6 +305,7 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
       type: model.statusError ? 'error' : 'info',
       showIcon: true,
       closable: true,
+      onClose: model.clearStatus,
       message: model.status,
       role: model.statusError ? 'alert' : 'status',
       className: 'mintcat-backup-feedback',
@@ -215,7 +324,7 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
           h('div', { className: 'mintcat-backup-pending-head' },
             h('strong', null, `${commandLabels[request.method]} · ${tr('响应尚未确定', 'Response not yet confirmed')}`),
             h(Typography.Text, { code: true }, request.key)),
-          code(request.params),
+          h(JsonDisclosure, { label: tr('请求技术详情 (JSON)', 'Technical request details (JSON)'), value: request.params }),
           actionButton(`pending:${request.key}`, tr('使用原幂等键恢复请求', 'Retry with Original Idempotency Key'), () => model.resolvePending(request), { primary: true }))),
         jobItems.length ? h(Collapse, {
           size: 'small',
@@ -225,8 +334,7 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
         }) : null)) : null,
 
     /* Group 1: Clean Flat Rows for Local Portable Archive */
-    guided ? h('div', { className: 'mintcat-backup-group' },
-      h('div', { className: 'mintcat-backup-rows' }, legacyRow, restoreRow)) : h('div', { className: 'mintcat-backup-group' },
+    h('div', { className: 'mintcat-backup-group' },
       h('div', { className: 'mintcat-backup-group-header' },
         h('div', { className: 'mintcat-backup-group-title-row' },
           h('h3', { className: 'mintcat-backup-group-title' }, tr('离线便携归档', 'Portable Offline Archives')),
@@ -244,7 +352,7 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
         restoreRow)),
 
     /* Group 2: Cloud Backup */
-    guided ? null : h('div', { className: 'mintcat-backup-group', id: 'cloud-snapshot-sync', role: 'region', 'aria-label': tr('云端快照同步', 'Cloud snapshot sync'), tabIndex: -1 },
+    h('div', { className: 'mintcat-backup-group', id: 'cloud-snapshot-sync', role: 'region', 'aria-label': tr('云端快照同步', 'Cloud snapshot sync'), tabIndex: -1 },
       h('div', { className: 'mintcat-backup-group-header' },
         h('div', { className: 'mintcat-backup-group-title-row' },
           h('h3', { className: 'mintcat-backup-group-title' }, tr('云端快照同步', 'Cloud Snapshot Sync')),
@@ -273,11 +381,11 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
             pagination: false,
             scroll: { x: 600 },
             locale: { emptyText: tr('暂无云端备份记录', 'No cloud backups yet') },
-            expandable: { expandedRowRender: record => code(record) },
+            expandable: { expandedRowRender: record => h('pre', { className: 'mintcat-backup-json' }, JSON.stringify(record, null, 2)) },
           }))),
 
     /* Group 3: Folded Advanced Migration & Recovery Tools */
-    guided ? null : h(Collapse, {
+    h(Collapse, {
       className: 'mintcat-backup-advanced',
       items: [{
         key: 'advanced',
@@ -312,7 +420,7 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
           h('div', { className: 'mintcat-backup-row' },
             h('div', { className: 'mintcat-backup-row-info' },
               h('div', { className: 'mintcat-backup-row-title' }, tr('关联后台任务', 'Attach a Background Job')),
-              h('div', { className: 'mintcat-backup-row-desc' }, tr('输入已知的守护进程备份或导入任务 ID 以订阅进度与批准动作。', 'Enter an existing backup or import job ID to follow its progress and approval requests.'))),
+              h('div', { className: 'mintcat-backup-row-desc' }, tr('输入已知的守护进程备份或导入任务 ID 以查看进度与确认操作。', 'Enter an existing backup or import job ID to follow its progress and confirmations.'))),
             h(Space.Compact, { className: 'mintcat-backup-row-control' },
               h(Input, {
                 value: model.existingJob,
@@ -325,7 +433,7 @@ export function BackupView({ model, guided = false, detectedLegacyPath }: { mode
           h('div', { className: 'mintcat-backup-row' },
             h('div', { className: 'mintcat-backup-row-info' },
               h('div', { className: 'mintcat-backup-row-desc' },
-                tr('安全说明：便携归档不包含登录凭据、代理 CA 私钥或系统级授权记录；恢复要求当前模组库为空并经人工独立审阅确认。', 'Security note: Portable archives exclude login credentials, proxy CA private keys, and system authorization records. Restoring requires an empty mod library and separate manual approval.'))))),
+                tr('安全说明：便携归档不包含登录凭据或系统级授权记录；恢复要求当前模组库为空并经弹框确认。', 'Security note: Portable archives exclude login credentials and system authorization records. Restoring requires an empty mod library and confirmation in the dialog.'))))),
       }],
     }));
 }

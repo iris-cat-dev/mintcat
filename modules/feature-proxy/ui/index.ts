@@ -1,4 +1,4 @@
-import { getSharedRuntime, mountReactView, tr } from '@mintcat/sdk-ui';
+import { getSharedRuntime, mountReactView, openConfirmDialog, tr } from '@mintcat/sdk-ui';
 import type { Disposable, UiContext } from '@mintcat/sdk-ui';
 import type { ActionRequired, JobEvent, JobRef } from '@mintcat/sdk-ts';
 import { ProxyView } from './view';
@@ -25,7 +25,7 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
   };
   const errorText = (error: unknown): string => {
     const message = error instanceof Error ? error.message : typeof error === 'string' ? error : JSON.stringify(error);
-    return tr(`操作失败：${message}。若提示 permission / 权限不足，请检查守护进程授予的模块权限；系统修改仍须独立人工批准及原生系统授权。`, `Operation failed: ${message}. If access was denied, check the module permissions granted by the daemon. System changes still require separate manual approval and OS authorization.`);
+    return tr(`操作失败：${message}。若提示权限不足，请检查系统权限设置。`, `Operation failed: ${message}. If permission was denied, check your OS permissions.`);
   };
   const save = (): void => {
     context.saveState('digest', 1, model.digest.trim());
@@ -98,13 +98,38 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
       update({ busy: null });
     }
   };
+  const proxyActionLabel = (action: ActionRequired): string => {
+    const rawOp = action.target?.operation;
+    const op = typeof rawOp === 'object' && rawOp !== null && 'operation' in rawOp && typeof rawOp.operation === 'string'
+      ? rawOp.operation : '';
+    return ({
+      'create-credentials': tr('创建本机代理 CA 凭据', 'Create local proxy CA credentials'),
+      'install-certificate': tr('安装并信任代理 CA 证书', 'Install and trust the proxy CA certificate'),
+      'remove-certificate': tr('移除代理 CA 信任', 'Remove proxy CA trust'),
+      'apply-hosts': tr('应用代理 hosts 规则', 'Apply proxy hosts rules'),
+      'cleanup-hosts': tr('清理代理 hosts 规则', 'Clean up proxy hosts rules'),
+      'authorize-listen-port': tr('授权监听代理端口', 'Authorize proxy listen port'),
+    }[op] ?? tr('执行代理系统操作', 'Run proxy system operation'));
+  };
   const approve = async (reviewed: ActionRequired, jobId: string): Promise<unknown> => {
     const current = await context.call('actions.get', { actionId: reviewed.actionId });
     if (!active()) return;
-    if (current.state !== 'pending' || current.kind !== 'proxy-system-operation' || current.operationId !== `proxy:${jobId}` || JSON.stringify(current) !== JSON.stringify(reviewed)) throw new Error(tr('代理批准内容已变化；请刷新并重新审核当前不可变目标', 'The proxy approval details changed. Refresh and review the current target again.'));
-    const response = { approved: true };
-    if (!window.confirm(`${tr('作为人工审核者，批准此精确的代理系统操作？', 'Approve this exact proxy system operation as a human reviewer?')}\n\n${JSON.stringify({ action: current, response }, null, 2)}`)) return;
-    const job = await context.call('actions.approve', { actionId: current.actionId, expectedRevision: current.revision, response }, crypto.randomUUID());
+    if (current.state !== 'pending' || current.kind !== 'proxy-system-operation' || current.operationId !== `proxy:${jobId}` || JSON.stringify(current) !== JSON.stringify(reviewed)) throw new Error(tr('代理操作内容已变化，请刷新后重试。', 'The proxy operation details changed. Refresh and try again.'));
+    const label = proxyActionLabel(current);
+    const { confirmed } = await openConfirmDialog({
+      title: tr('确认代理系统操作', 'Confirm proxy system operation?'),
+      description: tr(`确认执行「${label}」？系统可能会弹出原生权限提示。`, `Proceed with “${label}”? Your operating system may prompt for permission.`),
+      confirmText: tr('确认执行', 'Confirm'),
+      cancelText: tr('取消', 'Cancel'),
+      signal: context.signal,
+    });
+    if (!active()) return;
+    if (!confirmed) {
+      const job = await context.call('actions.reject', { actionId: current.actionId, expectedRevision: current.revision, reason: tr('用户取消操作', 'User canceled operation') }, crypto.randomUUID());
+      track(job);
+      return job;
+    }
+    const job = await context.call('actions.approve', { actionId: current.actionId, expectedRevision: current.revision, response: { approved: true } }, crypto.randomUUID());
     track(job);
     return job;
   };

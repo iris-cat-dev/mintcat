@@ -5,7 +5,7 @@ import type { ChangeEvent, ReactNode } from 'react';
 import { librarySession, loadAvailableGames, saveTarget, selectedTarget } from './game-inventory';
 import type { AvailableGame } from './game-inventory';
 
-export async function mountGameDirectories(root: HTMLElement, context: UiContext, guided = false): Promise<Disposable> {
+export async function mountGameDirectories(root: HTMLElement, context: UiContext): Promise<Disposable> {
   const initialGames = await loadAvailableGames(context);
   const { React, Antd, Icons } = getSharedRuntime();
   const h = React.createElement;
@@ -17,33 +17,9 @@ export async function mountGameDirectories(root: HTMLElement, context: UiContext
     const [rootPath, setRootPath] = React.useState('');
     const [candidates, setCandidates] = React.useState<GameInstallationCandidate[]>();
     const [busy, setBusy] = React.useState(false);
-    const [detecting, setDetecting] = React.useState(false);
-    const manuallyEdited = React.useRef(false);
     const [, redraw] = React.useReducer(value => value + 1, 0);
-    const installations = guided
-      ? game.installations.filter(installation => installation.state === 'configured' && installation.rootPath)
-      : game.installations;
-    const target = selectedTarget(context, { ...game, installations });
-    React.useEffect(() => {
-      if (!guided || !game.variants.length || installations.length) return;
-      let stale = false;
-      setDetecting(true);
-      void context.call('games.discover', { gameId: game.gameId, includeSteam: true, roots: [] })
-        .then(result => {
-          if (stale || context.signal.aborted) return;
-          setCandidates(result.items);
-          if (result.items.length === 1 && !manuallyEdited.current) {
-            const [candidate] = result.items;
-            saveTarget(context, game.gameId, { ...target, variantId: candidate.variantId });
-            setRootPath(candidate.rootPath);
-          }
-        }).catch(() => {
-          if (!stale && !context.signal.aborted) setCandidates([]);
-        }).finally(() => {
-          if (!stale && !context.signal.aborted) setDetecting(false);
-        });
-      return () => { stale = true; };
-    }, [game.gameId, game.variants.length, installations.length]);
+    const { installations } = game;
+    const target = selectedTarget(context, game);
     const choose = (patch: Partial<typeof target>): void => {
       saveTarget(context, game.gameId, { ...target, ...patch }); redraw();
     };
@@ -72,7 +48,7 @@ export async function mountGameDirectories(root: HTMLElement, context: UiContext
       h('section', { className: 'settings-group-card' },
         h('h3', { className: 'settings-group-title' }, tr('模组管理使用的目标', 'Mod management target')),
         row(tr('游戏版本变体', 'Game variant'), h('select', { className: 'game-settings-control', value: target.variantId, disabled: busy || !game.variants.length, 'aria-label': tr('游戏版本', 'Game variant'),
-          onChange: (e: ChangeEvent<HTMLSelectElement>) => { manuallyEdited.current = true; choose({ variantId: e.target.value }); setCandidates(undefined); } },
+          onChange: (e: ChangeEvent<HTMLSelectElement>) => { choose({ variantId: e.target.value }); setCandidates(undefined); } },
         game.variants.length ? game.variants.map(v => option(v.variantId, v.displayName)) : option('', tr('无可用版本', 'No variants available')))),
         row(tr('已注册安装目录', 'Registered installation'), h('select', { className: 'game-settings-control', value: target.installationId, disabled: busy || !installations.length, 'aria-label': tr('已注册安装目录', 'Registered installation'),
           onChange: (e: ChangeEvent<HTMLSelectElement>) => choose({ installationId: e.target.value }) },
@@ -84,21 +60,18 @@ export async function mountGameDirectories(root: HTMLElement, context: UiContext
         game.variants.length ? h(Antd.Space, { orientation: 'vertical', style: { width: '100%' } },
           h(Antd.Space.Compact, { style: { width: '100%' } },
             h(Antd.Input, { value: rootPath, disabled: busy, 'aria-label': tr('安装目录', 'Installation folder'), placeholder: tr('游戏安装目录的绝对路径', 'Absolute path to the game installation folder'),
-              onChange: (e: ChangeEvent<HTMLInputElement>) => { manuallyEdited.current = true; setRootPath(e.target.value); } }),
+              onChange: (e: ChangeEvent<HTMLInputElement>) => setRootPath(e.target.value) }),
             h(Antd.Button, { icon: h(Icons.FolderOpenOutlined), disabled: busy, onClick: run(async () => {
               const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏安装目录', 'Select a game installation folder') });
-              if (picked) { manuallyEdited.current = true; setRootPath(picked); }
+              if (picked) setRootPath(picked);
             }) }, tr('浏览目录', 'Browse'))),
-          detecting ? h('p', { className: 'settings-group-subtitle', role: 'status' }, tr('正在查找 Steam 安装目录…', 'Looking for Steam installations…'))
-            : guided && candidates?.length === 1 && candidates[0].rootPath === rootPath
-              ? h('p', { className: 'settings-group-subtitle', role: 'status' }, tr('已自动填入 Steam 安装目录。', 'The Steam installation folder was filled in automatically.'))
-              : candidates?.length ? row(tr('发现的安装目录', 'Detected installations'), h('select', { className: 'game-settings-control', 'aria-label': tr('发现的安装目录', 'Detected installations'), disabled: busy,
+          candidates?.length ? row(tr('发现的安装目录', 'Detected installations'), h('select', { className: 'game-settings-control', 'aria-label': tr('发现的安装目录', 'Detected installations'), disabled: busy,
             value: candidates.findIndex(c => c.rootPath === rootPath && c.variantId === target.variantId),
             onChange: (e: ChangeEvent<HTMLSelectElement>) => { const candidate = candidates[Number(e.target.value)]; choose({ variantId: candidate.variantId }); setRootPath(candidate.rootPath); } },
           h('option', { value: -1, disabled: true }, tr('选择发现的安装目录', 'Select a detected installation')),
           ...candidates.map((c, i) => option(String(i), `${c.rootPath} · ${game.variants.find(v => v.variantId === c.variantId)?.displayName ?? c.variantId}`))))
             : candidates ? h('p', { className: 'settings-group-subtitle', role: 'status' }, tr('未发现安装目录，请浏览或填写游戏目录。', 'No installations found. Browse for the game folder or enter its path.')) : null,
-          h(Antd.Space, { wrap: true }, h(Antd.Button, { disabled: busy || detecting, onClick: discover }, tr('发现安装目录', 'Find installations')),
+          h(Antd.Space, { wrap: true }, h(Antd.Button, { disabled: busy, onClick: discover }, tr('发现安装目录', 'Find installations')),
             h(Antd.Button, { type: 'primary', disabled: busy || !rootPath.trim(), onClick: register }, tr('验证并注册', 'Verify and register')))) : null));
   }
 

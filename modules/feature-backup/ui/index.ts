@@ -1,8 +1,19 @@
 import type { ActionRequired, JobRef, JobSnapshot } from '@mintcat/sdk-ts';
-import { getSharedRuntime, mountReactView, presentUiError, tr } from '@mintcat/sdk-ui';
-import type { Disposable, Json, UiContext } from '@mintcat/sdk-ui';
-import { BackupView, isLegacyImportAction, legacyImportScope, portableRestoreScope } from './view';
+import { getSharedRuntime, mountReactView, openConfirmDialog, presentUiError, tr } from '@mintcat/sdk-ui';
+import type { Disposable, UiContext } from '@mintcat/sdk-ui';
+import { BackupView, isLegacyImportAction, isTerminalJob } from './view';
 import type { BackupModel, PendingRequest, TaskView, TrackedTask } from './view';
+
+export type { BackupModel, TrackedTask, TaskView, PendingRequest, LibraryCountSummary, LegacyImportSummary, PortableRestoreSummary } from './view';
+export {
+  isLegacyImportAction, isCompletedLegacyImport, parseLegacyImportReport, parsePortableRestoreReport, formatBytes, formatDate,
+  ImportPendingBar, ImportResultCard, legacyImportScope, portableRestoreScope,
+} from './view';
+export interface BackupController {
+  model: BackupModel;
+  start(): void;
+  dispose(): void;
+}
 
 type MutationParams = {
   'backup.export': { targetPath: string };
@@ -21,17 +32,22 @@ const mutationMethods: Record<keyof MutationParams, true> = {
 
 const libraryNotEmptyMessage = tr('当前模组库不符合导入条件：不会覆盖已有配置档案（Profile）或其他库数据。请在独立的空模组库中重试。如果来源是便携 .json 归档，请使用「恢复归档」，该流程也要求目标为空。', 'Import cannot overwrite existing profiles or other library data. Try again in a separate, empty mod library. For a portable .json archive, use Restore Archive, which also requires an empty library.');
 function isLibraryNotEmpty(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  if ('appError' in error) error = error.appError;
   return typeof error === 'object' && error !== null && 'messageKey' in error && error.messageKey === 'library.not_empty';
 }
 
-/** The React surface observes durable daemon jobs; unmounting never cancels them. */
-export async function mountBackupPage(root: HTMLElement, context: UiContext, guide?: { legacyPath?: string }): Promise<Disposable> {
-  const guided = guide !== undefined;
+/** The controller observes durable daemon jobs; disposal never cancels them. */
+export function createBackupController(context: UiContext, options?: { legacyPath?: string; skipCloud?: boolean }): BackupController {
+  const skipCloud = options?.skipCloud === true;
   let alive = true;
+  let subscriptions: Disposable[] | undefined;
   let pollPending = false;
   let refreshGeneration = 0;
   let pageGeneration = 0;
   let revision = 0;
+  const autoConfirmJobs = new Set<string>();
+  const confirmingActions = new Set<string>();
   const listeners = new Set<() => void>();
   const active = (): boolean => alive && !context.signal.aborted;
   const changed = (): void => {
@@ -43,7 +59,7 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
   const saved = context.state('paths', 1, { output: '', source: '', note: '', legacySource: '', configSource: '', configFormat: 'backup' });
   const fields = {
     output: saved.output ?? '', source: saved.source ?? '', note: saved.note ?? '',
-    legacySource: saved.legacySource || guide?.legacyPath || '', configSource: saved.configSource ?? '',
+    legacySource: saved.legacySource || options?.legacyPath || '', configSource: saved.configSource ?? '',
     configFormat: saved.configFormat === 'legacy-sqlite' ? 'legacy-sqlite' as const : 'backup' as const,
   };
   const tasks = context.state('tasks', 1, {
@@ -53,12 +69,11 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
   const persistFields = (): void => {
     if (!active()) return;
     context.saveState('paths', 1, fields);
-    context.dirty(!guided && fields.note.trim().length > 0);
+    if (!skipCloud) context.dirty(fields.note.trim().length > 0);
   };
   const describeError = (error: unknown): string => {
     if (isLibraryNotEmpty(error)) return libraryNotEmptyMessage;
-    if (typeof error === 'object' && error !== null && 'appError' in error) {
-      if (isLibraryNotEmpty(error.appError)) return libraryNotEmptyMessage;
+    if (typeof error === 'object' && error !== null && ('appError' in error || 'messageKey' in error)) {
       const failure = presentUiError(error);
       return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
     }
@@ -66,6 +81,15 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
     return /permission|forbidden|unauthorized|access.denied/i.test(detail)
       ? tr(`权限不足，请检查当前请求的授权。\n${detail}`, `Permission denied. Check the permissions for this request.\n${detail}`)
       : tr(`操作失败：${detail}`, `Operation failed: ${detail}`);
+  };
+  const setStatus = (status: string, error = false, libraryNotEmpty = false): void => {
+    model.status = status;
+    model.statusError = error;
+    model.statusLibraryNotEmpty = libraryNotEmpty;
+    changed();
+  };
+  const showError = (error: unknown): void => {
+    setStatus(describeError(error), true, isLibraryNotEmpty(error));
   };
   const required = (key: 'output' | 'source' | 'legacySource' | 'configSource'): string => {
     const labels = {
@@ -82,10 +106,10 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
     if (model.busy || !active()) return;
     model.busy = name;
     const generation = pageGeneration;
-    model.status = ''; model.statusError = false; changed();
+    setStatus('');
     try { await action(); }
     catch (error) {
-      if (active() && generation === pageGeneration) { model.status = describeError(error); model.statusError = true; changed(); }
+      if (active() && generation === pageGeneration) showError(error);
     } finally {
       if (active()) { model.busy = ''; changed(); }
     }
@@ -95,20 +119,22 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
     if (!tasks.jobs.some(task => task.jobId === job.jobId)) tasks.jobs.push({ jobId: job.jobId, actionId: '', targetPath });
     persistTasks(); changed();
   };
-  const resolve = async (request: PendingRequest): Promise<void> => {
+  const resolve = async (request: PendingRequest): Promise<JobRef | undefined> => {
     const generation = pageGeneration;
+    const targetPath = request.targetPath || (typeof request.params.sourcePath === 'string' ? request.params.sourcePath : '');
     try {
       const job = await context.request<JobRef>(request.method, request.params, request.key);
-      if (!active() || generation !== pageGeneration) return;
-      track(job, request.targetPath);
+      if (!active() || generation !== pageGeneration) return undefined;
+      track(job, targetPath);
       tasks.pending = tasks.pending.filter(item => item.key !== request.key);
       persistTasks();
-      model.status = tr(`已登记后台任务 ${job.jobId}，请在下方查看持久状态与输出。`, `Background job ${job.jobId} was registered. See its status and output below.`); changed();
+      setStatus(tr(`已创建后台任务 ${job.jobId}。`, `Background job ${job.jobId} created.`));
+      return job;
     } catch (error) {
-      if (!active() || generation !== pageGeneration) return;
+      if (!active() || generation !== pageGeneration) return undefined;
       if (typeof error === 'object' && error !== null && 'appError' in error) {
         const appError = error.appError as { jobId?: string };
-        if (appError.jobId) track({ jobId: appError.jobId }, request.targetPath);
+        if (appError?.jobId) track({ jobId: appError.jobId }, targetPath);
         tasks.pending = tasks.pending.filter(item => item.key !== request.key);
         persistTasks(); changed();
       }
@@ -120,10 +146,14 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
     if (!active()) return;
     const request: PendingRequest = { key: crypto.randomUUID(), method, params, targetPath };
     tasks.pending.push(request); persistTasks(); changed();
-    await resolve(request); await poll();
+    const job = await resolve(request);
+    if (job && (method === 'library.import-legacy' || method === 'backup.restore' || method === 'library.config-import')) {
+      autoConfirmJobs.add(job.jobId);
+    }
+    await poll();
   };
   const refresh = async (): Promise<void> => {
-    if (!active()) return;
+    if (!active() || skipCloud) return;
     const generation = ++refreshGeneration;
     const page = pageGeneration;
     model.historyLoading = true; model.historyError = ''; model.cloudUnconfigured = false; changed();
@@ -140,27 +170,87 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
       if (active() && generation === refreshGeneration && page === pageGeneration) { model.historyLoading = false; changed(); }
     }
   };
-  const approve = async (task: TrackedTask, reviewed: ActionRequired, importCredentials: boolean): Promise<void> => {
+  const checkedAction = async (task: TrackedTask, reviewed: ActionRequired): Promise<ActionRequired | undefined> => {
     const generation = pageGeneration;
     const current = await context.call('actions.get', { actionId: reviewed.actionId });
     if (!active() || generation !== pageGeneration) return;
     if (current.state !== 'pending' || JSON.stringify(current) !== JSON.stringify(reviewed)) {
-      await poll(); throw new Error(tr('批准对象已发生变化或不再等待批准，请重新审阅当前后台操作。', 'The approval target changed or is no longer pending. Review the current background operation again.'));
+      await poll(); throw new Error(tr('导入请求已变更或不再等待确认，请重新检查当前任务。', 'The import request changed or is no longer pending. Review the current job again.'));
     }
     if (current.kind !== 'backup-owner-import' || task.actionId !== current.actionId) throw new Error(tr('该操作不是刚刚审阅的备份导入。', 'This is not the backup import you just reviewed.'));
+    return current;
+  };
+  const approve = async (task: TrackedTask, reviewed: ActionRequired, importCredentials: boolean): Promise<void> => {
+    const generation = pageGeneration;
+    const current = await checkedAction(task, reviewed);
+    if (!current || !active() || generation !== pageGeneration) return;
     const legacy = isLegacyImportAction(current);
-    const credentialChoice = legacy ? '\n' + (importCredentials
-      ? tr('导入旧版凭据：是（已明确勾选）', 'Import legacy credentials: Yes (explicitly selected)')
-      : tr('导入旧版凭据：否', 'Import legacy credentials: No')) : '';
-    const scope = legacy ? legacyImportScope : portableRestoreScope;
-    if (!window.confirm(`${tr('是否独立批准本次冻结导入？', 'Approve this exact import as an independent reviewer?')}\n${scope}${credentialChoice}\n\n${JSON.stringify(current, null, 2)}`)) return;
-    if (!active() || generation !== pageGeneration) return;
     await context.call('actions.approve', {
       actionId: current.actionId, expectedRevision: current.revision, response: { approved: true, importCredentials: legacy && importCredentials },
     }, crypto.randomUUID());
     if (!active() || generation !== pageGeneration) return;
-    model.status = tr(`已提交任务 ${task.jobId} 的批准。请在下方查看任务结果。`, `Approval was submitted for job ${task.jobId}. See the result below.`); changed();
+    setStatus(tr('已确认导入，正在写入新模组库…', 'Import confirmed. Writing to the library…'));
     await poll();
+  };
+  const reject = async (task: TrackedTask, reviewed: ActionRequired): Promise<void> => {
+    const generation = pageGeneration;
+    const current = await checkedAction(task, reviewed);
+    if (!current || !active() || generation !== pageGeneration) return;
+    await context.call('actions.reject', {
+      actionId: current.actionId, expectedRevision: current.revision, reason: tr('用户取消导入', 'User canceled import'),
+    }, crypto.randomUUID());
+    if (!active() || generation !== pageGeneration) return;
+    setStatus(tr('已取消导入。', 'Import canceled.'));
+    await poll();
+  };
+  const confirmPending = async (task: TrackedTask, reviewed: ActionRequired): Promise<void> => {
+    if (!active() || reviewed.state !== 'pending' || reviewed.kind !== 'backup-owner-import') return;
+    if (confirmingActions.has(reviewed.actionId)) return;
+    const generation = pageGeneration;
+    confirmingActions.add(reviewed.actionId);
+    const legacy = isLegacyImportAction(reviewed);
+    try {
+      const { confirmed, checked } = await openConfirmDialog({
+        title: legacy ? tr('确认导入旧版数据', 'Import legacy data?') : tr('确认恢复备份归档', 'Restore backup archive?'),
+        description: legacy
+          ? tr('将只读读取该数据库并导入模组与配置，不会修改原文件，也不会覆盖已有配置。', 'MintCat reads this database in read-only mode to import your mods and profiles. The original file will not be changed, and existing profiles will not be overwritten.')
+          : tr('将把该便携归档恢复到当前空模组库。便携归档不包含账号凭据。', 'This portable archive will be restored into the current empty mod library. Portable archives do not contain account credentials.'),
+        details: task.targetPath ? [{ label: legacy ? tr('来源文件', 'Source file') : tr('归档文件', 'Archive file'), value: task.targetPath }] : undefined,
+        checkbox: legacy ? {
+          label: tr('同时导入旧版账号凭据', 'Also import legacy account credentials'),
+          hint: tr('默认不导入，之后也可在设置中重新配置。', 'Off by default. You can always set up credentials later in Settings.'),
+          defaultChecked: false,
+        } : undefined,
+        confirmText: legacy ? tr('确认导入', 'Import') : tr('确认恢复', 'Restore'),
+        cancelText: tr('取消', 'Cancel'),
+        signal: context.signal,
+      });
+      if (!active() || generation !== pageGeneration) return;
+      if (confirmed) await approve(task, reviewed, legacy && checked);
+      else await reject(task, reviewed);
+    } finally {
+      confirmingActions.delete(reviewed.actionId);
+    }
+  };
+  const maybePromptAutoConfirm = async (): Promise<void> => {
+    if (!active() || autoConfirmJobs.size === 0) return;
+    for (const task of tasks.jobs.slice()) {
+      if (!autoConfirmJobs.has(task.jobId)) continue;
+      const view = model.views.get(task.jobId);
+      const state = view?.snapshot?.state;
+      if (state && isTerminalJob(view?.snapshot)) {
+        autoConfirmJobs.delete(task.jobId);
+        continue;
+      }
+      if (state === 'awaiting-approval' && view?.action?.state === 'pending' && view.action.kind === 'backup-owner-import') {
+        autoConfirmJobs.delete(task.jobId);
+        try {
+          await confirmPending(task, view.action);
+        } catch (error) {
+          if (active()) showError(error);
+        }
+      }
+    }
   };
   const viewFor = (task: TrackedTask): TaskView => {
     let view = model.views.get(task.jobId);
@@ -172,16 +262,20 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
     pollPending = true;
     const generation = pageGeneration;
     try {
-      for (const task of tasks.jobs.slice()) {
+      const jobs = tasks.jobs;
+      job: for (const task of jobs.slice()) {
+        if (jobs !== tasks.jobs && !tasks.jobs.includes(task)) continue;
         const view = viewFor(task);
         try {
           let afterSeq = view.afterSeq;
           let snapshot: JobSnapshot = await context.call('jobs.get', { jobId: task.jobId });
           if (!active() || generation !== pageGeneration) return;
+          if (model.views.get(task.jobId) !== view) continue;
           const events: TaskView['events'] = [];
           for (;;) {
             const result = await context.call('jobs.watch', { jobId: task.jobId, afterSeq, limit: 200 });
             if (!active() || generation !== pageGeneration) return;
+            if (model.views.get(task.jobId) !== view) continue job;
             snapshot = result.snapshot; events.push(...result.events);
             for (const event of result.events) if (typeof event.details?.actionId === 'string') task.actionId = event.details.actionId;
             if (result.nextAfterSeq >= snapshot.lastSeq || result.nextAfterSeq <= afterSeq) { afterSeq = result.nextAfterSeq; break; }
@@ -189,8 +283,12 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
           }
           const previous = view.snapshot;
           const refused = isLibraryNotEmpty(snapshot.error);
-          view.afterSeq = afterSeq; view.snapshot = snapshot; view.events.push(...events); view.error = refused ? libraryNotEmptyMessage : '';
-          if (refused && !isLibraryNotEmpty(previous?.error)) model.expandedJobs.add(task.jobId);
+          view.afterSeq = afterSeq; view.snapshot = snapshot; view.events.push(...events);
+          view.error = snapshot.error ? describeError(snapshot.error) : '';
+          if (refused && !isLibraryNotEmpty(previous?.error)) {
+            model.expandedJobs.add(task.jobId);
+            showError(snapshot.error);
+          }
           if (snapshot.state === 'awaiting-approval' && task.actionId) {
             const action = await context.call('actions.get', { actionId: task.actionId });
             if (!active() || generation !== pageGeneration) return;
@@ -199,38 +297,53 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
           } else {
             view.action = undefined;
           }
-          if (snapshot.state === 'succeeded' && previous?.state !== 'succeeded' && snapshot.command === 'backup.cloud.upload') {
+          if (!skipCloud && snapshot.state === 'succeeded' && previous?.state !== 'succeeded' && snapshot.command === 'backup.cloud.upload') {
             context.invalidate('cloud-history'); await refresh();
             if (!active() || generation !== pageGeneration) return;
           }
           persistTasks(); changed();
         } catch (error) {
-          if (active() && generation === pageGeneration) { view.error = describeError(error); changed(); }
+          if (active() && generation === pageGeneration && model.views.get(task.jobId) === view) {
+            view.error = describeError(error);
+            if (isLibraryNotEmpty(error)) showError(error); else changed();
+          }
         }
       }
     } finally { pollPending = false; }
+    await maybePromptAutoConfirm();
   };
   const model: BackupModel = {
-    fields, tasks, records: [], views: new Map(), expandedJobs: new Set(), busy: '', status: '', statusError: false,
+    fields, tasks, records: [], views: new Map(), expandedJobs: new Set(), busy: '', status: '', statusError: false, statusLibraryNotEmpty: false,
     historyLoading: false, historyError: '', cloudUnconfigured: false, existingJob: '',
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     getRevision: () => revision,
     updateField: (key, value) => { if (active()) { Object.assign(fields, { [key]: value }); persistFields(); changed(); } },
     updateExistingJob: value => { if (active()) { model.existingJob = value; changed(); } },
     expandJobs: keys => { if (active()) { model.expandedJobs = new Set(keys); changed(); } },
-    setCredentials: (actionId, value) => { if (active()) { tasks.credentials[actionId] = value; persistTasks(); changed(); } },
+    confirmPending,
     perform: run,
+    clearStatus: () => { if (active()) setStatus(''); },
     exportArchive: () => { const targetPath = required('output'); return submit('backup.export', { targetPath }, targetPath); },
-    restoreArchive: () => submit('backup.restore', { sourcePath: required('source') }),
-    importLegacy: () => submit('library.import-legacy', { sourcePath: required('legacySource') }),
-    importConfig: () => submit('library.config-import', { sourcePath: required('configSource'), format: fields.configFormat }),
+    restoreArchive: () => { const sourcePath = required('source'); return submit('backup.restore', { sourcePath }, sourcePath); },
+    importLegacy: () => { const sourcePath = required('legacySource'); return submit('library.import-legacy', { sourcePath }, sourcePath); },
+    importConfig: () => {
+      const sourcePath = required('configSource');
+      return submit('library.config-import', { sourcePath, format: fields.configFormat }, sourcePath);
+    },
     upload: () => submit('backup.cloud.upload', { metadata: { createdAt: new Date().toISOString(), size: 0, ...(fields.note.trim() ? { note: fields.note.trim() } : {}) } }),
-    refresh: async () => { context.invalidate('cloud-history'); await refresh(); },
+    refresh: async () => { if (!skipCloud) { context.invalidate('cloud-history'); await refresh(); } },
     download: backupId => { const targetPath = required('output'); return submit('backup.cloud.download', { backupId, targetPath }, targetPath); },
     recover: () => submit('backup.recover', {}),
-    resolvePending: async request => { await resolve(request); await poll(); },
+    resolvePending: async request => {
+      const job = await resolve(request);
+      if (job && (request.method === 'library.import-legacy' || request.method === 'backup.restore' || request.method === 'library.config-import')) {
+        autoConfirmJobs.add(job.jobId);
+      }
+      await poll();
+    },
     approve,
-    restoreDownload: task => submit('backup.restore', { sourcePath: task.targetPath }),
+    reject,
+    restoreDownload: task => submit('backup.restore', { sourcePath: task.targetPath }, task.targetPath),
     poll,
     attach: async () => {
       const generation = pageGeneration;
@@ -240,36 +353,57 @@ export async function mountBackupPage(root: HTMLElement, context: UiContext, gui
       if (!Object.prototype.hasOwnProperty.call(mutationMethods, snapshot.command)) throw new Error(tr('该任务不是备份或 Library 导入操作', 'This is not a backup or library import job.'));
       track({ jobId: snapshot.jobId }); await poll();
     },
+    removeJob: jobId => {
+      if (!active() || !isTerminalJob(model.views.get(jobId)?.snapshot)) return;
+      tasks.jobs = tasks.jobs.filter(task => task.jobId !== jobId);
+      model.views.delete(jobId);
+      model.expandedJobs.delete(jobId);
+      persistTasks();
+      changed();
+    },
     clearCompletedTasks: () => {
       if (!active()) return;
-      const keep = tasks.jobs.filter(task => !['succeeded', 'failed', 'cancelled'].includes(model.views.get(task.jobId)?.snapshot?.state ?? ''));
-      for (const task of tasks.jobs) {
-        if (!keep.some(item => item.jobId === task.jobId)) {
-          model.views.delete(task.jobId);
-          model.expandedJobs.delete(task.jobId);
-        }
-      }
-      tasks.jobs = keep;
+      tasks.jobs = tasks.jobs.filter(task => {
+        if (!isTerminalJob(model.views.get(task.jobId)?.snapshot)) return true;
+        model.views.delete(task.jobId);
+        model.expandedJobs.delete(task.jobId);
+        return false;
+      });
       persistTasks();
       changed();
     },
   };
-  const { React } = getSharedRuntime();
-  const mounted = mountReactView(root, React.createElement(BackupView, { model, guided, detectedLegacyPath: guide?.legacyPath }));
-  persistFields();
-  const timer = context.interval(poll, 1_000);
-  const inventorySubscription = context.onInventoryChanged(async () => {
-    if (!active()) return;
-    ++pageGeneration;
-    if (!guided) context.invalidate('cloud-history');
-    await Promise.all([guided ? undefined : refresh(), poll()]);
-  });
-  context.guard(async () => { await Promise.all([guided ? undefined : refresh(), poll()]); })();
   return {
+    model,
+    start() {
+      if (!active() || subscriptions) return;
+      persistFields();
+      subscriptions = [context.interval(poll, 1_000), context.onInventoryChanged(async () => {
+        if (!active()) return;
+        ++pageGeneration;
+        if (!skipCloud) context.invalidate('cloud-history');
+        await Promise.all([refresh(), poll()]);
+      })];
+      context.guard(async () => { await Promise.all([refresh(), poll()]); })();
+    },
     dispose() {
       if (!alive) return;
-      persistFields(); persistTasks(); alive = false; ++pageGeneration; ++refreshGeneration;
-      timer.dispose(); inventorySubscription.dispose(); listeners.clear(); context.dirty(false); mounted.dispose();
+      if (subscriptions) {
+        persistTasks();
+        for (const subscription of subscriptions) subscription.dispose();
+        if (!skipCloud) context.dirty(false);
+      }
+      alive = false; ++pageGeneration; ++refreshGeneration;
+      autoConfirmJobs.clear(); confirmingActions.clear();
+      listeners.clear();
     },
   };
+}
+
+export async function mountBackupPage(root: HTMLElement, context: UiContext): Promise<Disposable> {
+  const controller = createBackupController(context);
+  const { React } = getSharedRuntime();
+  const mounted = mountReactView(root, React.createElement(BackupView, { model: controller.model }));
+  controller.start();
+  return { dispose() { controller.dispose(); mounted.dispose(); } };
 }

@@ -10,12 +10,22 @@ export interface ChromeContributions { icons: UiNavigationIcon[]; games: Array<{
 interface ActivePageDetail {
   route: string;
   title: string;
-  placement: 'sidebar' | 'titlebar' | 'settings';
+  placement: 'sidebar' | 'titlebar' | 'settings' | 'onboarding';
+}
+
+export function BrandEmblem({ size, className = 'brand-icon-shell' }: { size: number; className?: string }): ReactElement {
+  const h = getSharedRuntime().React.createElement;
+  return h('span', { className, 'aria-hidden': true },
+    h('svg', { width: size, height: size, viewBox: '0 0 32 32', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinejoin: 'round', strokeLinecap: 'round' },
+      h('path', { d: 'M5 21 6.4 8.5l6.2 4h7l6-4L27 21l-5.3 5H10.3Z' }),
+      h('path', { d: 'm14 8.5 1.1-4.2 5.3-.8-1.6 4.2Z', fill: 'currentColor', stroke: 'none' }),
+      h('path', { d: 'M10.8 18.7h1.4m7.6 0h1.4m-6.5 2.6 1.3 1 1.3-1' })));
 }
 
 export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot: HTMLElement, openRescue: () => void, native: boolean): Disposable {
   const { React, Antd, Icons } = getSharedRuntime();
   const h = React.createElement;
+  const shell = header.closest('.app');
   function Brand(): ReactElement {
     const [collapsed, setCollapsed] = React.useState(() => {
       try { return window.localStorage.getItem('mintcat.sidebar.collapsed') === 'true'; }
@@ -24,11 +34,7 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
     const label = collapsed ? tr('展开侧栏', 'Expand sidebar') : tr('收起侧栏', 'Collapse sidebar');
     return h('div', { className: 'sidebar-brand', 'data-tauri-drag-region': true },
       h('div', { className: 'brand-lockup' },
-        h('span', { className: 'brand-icon-shell', 'aria-hidden': true },
-          h('svg', { width: 29, height: 29, viewBox: '0 0 32 32', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinejoin: 'round', strokeLinecap: 'round' },
-            h('path', { d: 'M5 21 6.4 8.5l6.2 4h7l6-4L27 21l-5.3 5H10.3Z' }),
-            h('path', { d: 'm14 8.5 1.1-4.2 5.3-.8-1.6 4.2Z', fill: 'currentColor', stroke: 'none' }),
-            h('path', { d: 'M10.8 18.7h1.4m7.6 0h1.4m-6.5 2.6 1.3 1 1.3-1' }))),
+        h(BrandEmblem, { size: 29 }),
         h('div', { className: 'brand-meta' },
           h('h1', null, 'MintCat'),
           h('span', { className: 'app-version' }, 'v0.6.0'))),
@@ -54,14 +60,19 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
     React.useEffect(() => {
       const changed = (event: Event): void => updateContributions((event as CustomEvent<ChromeContributions>).detail);
       const selected = (event: Event): void => updateSelection((event as CustomEvent<UiSelection>).detail);
-      const paged = (event: Event): void => updateActivePage((event as CustomEvent<ActivePageDetail>).detail);
+      const paged = (event: Event): void => {
+        const detail = (event as CustomEvent<ActivePageDetail>).detail;
+        if (detail.placement === 'onboarding') shell?.setAttribute('data-onboarding', 'true');
+        else shell?.removeAttribute('data-onboarding');
+        updateActivePage(detail);
+      };
       const agentChanged = (event: Event): void => updateAgent((event as CustomEvent<AgentIndicatorStatus>).detail);
       window.addEventListener('mintcat-agent-indicator', agentChanged);
       window.addEventListener('mintcat-ui-contributions', changed);
       window.addEventListener('mintcat-ui-selection', selected);
       window.addEventListener('mintcat-ui-active-page', paged);
       const onGlobalSearchKey = (event: KeyboardEvent): void => {
-        if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
+        if (shell?.getAttribute('data-onboarding') === 'true' || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
         const pageSearch = document.querySelector<HTMLInputElement>('.library-search input, .mintcat-search-box input:not(:disabled)');
         if (pageSearch) {
           event.preventDefault();
@@ -84,6 +95,7 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
     const available = (icon: UiNavigationIcon): boolean => contributions.icons.includes(icon);
     const game = contributions.games.find(item => item.gameId === selection?.gameId);
     const isSettings = activePage?.placement === 'settings';
+    const isOnboarding = activePage?.placement === 'onboarding';
     const isInstall = activePage?.route === '/mintcat.install/tasks';
     const { message } = Antd.App.useApp();
     const theme = getUiTheme();
@@ -92,7 +104,12 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
     return h('div', { className: 'title-bar' },
       h('div', { className: 'window-drag-strip', 'data-tauri-drag-region': true }),
       h('div', { className: 'toolbar-region' }, h('div', { id: 'mc-page-toolbar', className: 'page-toolbar' }),
-        isSettings
+        isOnboarding
+          ? h('div', { className: 'chrome-fallback-toolbar chrome-onboarding-toolbar' },
+            h(BrandEmblem, { size: 23 }),
+            h('span', { className: 'chrome-context-root' }, activePage.title),
+            h('span', { className: 'chrome-context-spacer', 'data-tauri-drag-region': true }))
+          : isSettings
           ? h('div', { className: 'chrome-fallback-toolbar chrome-context-toolbar' },
             h('div', { className: 'chrome-context-breadcrumb' },
               h('span', { className: 'chrome-context-badge' }, h(Icons.SettingOutlined)),
@@ -111,8 +128,8 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
             h(Antd.Button, { className: 'chrome-search', icon: h(Icons.SearchOutlined), disabled: !available('search'), onClick: () => navigateUi('search') },
               h('span', { className: 'chrome-search-placeholder' }, tr('搜索在线模组、作者或描述…', 'Search mods, authors, or descriptions…')),
               h('kbd', { className: 'chrome-search-kbd', 'aria-hidden': true }, '⌘K')))),
-      h('div', { className: 'chrome-utilities', role: 'group', 'aria-label': tr('工作台工具', 'Workbench tools') },
-        h(Antd.Button, { type: 'text', className: `chrome-agent-btn${agent.unread ? ' chrome-agent-btn--unread' : ''}`, 'aria-label': agentLabel, title: agentLabel,
+      h('div', { className: 'chrome-utilities', role: 'group', 'aria-label': isOnboarding ? tr('引导工具', 'Setup tools') : tr('工作台工具', 'Workbench tools') },
+        !isOnboarding && h(Antd.Button, { type: 'text', className: `chrome-agent-btn${agent.unread ? ' chrome-agent-btn--unread' : ''}`, 'aria-label': agentLabel, title: agentLabel,
           'aria-expanded': agent.open, 'aria-controls': agent.open ? 'mintcat-agent-drawer' : undefined,
           'aria-busy': agent.waiting, disabled: !available('robot'), onClick: () => navigateUi('robot'),
           icon: h('svg', { className: 'chrome-agent-glyph', width: 21, height: 21, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', 'aria-hidden': true },
@@ -121,7 +138,7 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
             h('path', { d: 'M10.5 16h3' }),
             h('circle', { className: 'agent-eye', cx: 9, cy: 11.5, r: 1.55 }),
             h('circle', { className: 'agent-eye agent-eye-right', cx: 15, cy: 11.5, r: 1.55 })) }),
-        h(NotificationsButton),
+        !isOnboarding && h(NotificationsButton),
         h(Antd.Button, { type: 'text', 'aria-label': tr('帮助文档', 'Help'), title: tr('帮助文档', 'Help'), icon: h(Icons.QuestionCircleOutlined),
           onClick: () => { void openExternalUrl('https://www.mintcat.work/docs/').catch(() => { void message.error(tr('无法打开浏览器，请访问 www.mintcat.work/docs/', 'Could not open the browser. Visit www.mintcat.work/docs/.')); }); } }),
         h(Antd.Popover, { trigger: 'click', placement: 'bottomRight', open: skinOpen, onOpenChange: setSkinOpen, arrow: false,
@@ -138,9 +155,13 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
             h('span', { className: 'chrome-skin-swatch', style: { backgroundColor: option.accent } },
               theme === option.id ? h(Icons.CheckOutlined) : null), option.name))) },
           h(Antd.Button, { type: 'text', icon: h(Icons.SkinOutlined), title: tr('皮肤', 'Theme'), 'aria-label': tr('皮肤', 'Theme'), 'aria-expanded': skinOpen })),
-        h(Antd.Button, { type: 'text', title: tr('云同步', 'Cloud sync'), 'aria-label': tr('云同步', 'Cloud sync'), icon: h(Icons.CloudSyncOutlined), disabled: !available('cloud'),
-          onClick: () => window.dispatchEvent(new Event('mintcat-open-cloud-sync')) }),
-        h(AvatarButton, { canInstall: available('install'), canManageSources: available('proxy') })));
+        isOnboarding
+          ? h(Antd.Button, { type: 'text', className: 'chrome-onboarding-skip',
+            onClick: () => window.dispatchEvent(new Event('mintcat-finish-setup')) }, tr('跳过引导', 'Skip setup'))
+          : h(React.Fragment, null,
+            h(Antd.Button, { type: 'text', title: tr('云同步', 'Cloud sync'), 'aria-label': tr('云同步', 'Cloud sync'), icon: h(Icons.CloudSyncOutlined), disabled: !available('cloud'),
+              onClick: () => window.dispatchEvent(new Event('mintcat-open-cloud-sync')) }),
+            h(AvatarButton, { canInstall: available('install'), canManageSources: available('proxy') }))));
   }
   function StatusBar(): ReactElement {
     const readyLabel = tr('已连接独立后台', 'Connected to daemon');
@@ -167,5 +188,5 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
         h(Antd.Button, { type: 'text', size: 'small', className: 'status-rescue-btn', icon: h(Icons.ToolOutlined), onClick: openRescue, 'aria-label': tr('后台状态、日志与恢复', 'Daemon status, logs, and recovery') }, tr('诊断与恢复', 'Diagnostics & Recovery'))));
   }
   const title = mountReactView(header, h(TitleBar)); const status = mountReactView(footer, h(StatusBar)); const brand = mountReactView(brandRoot, h(Brand));
-  return { dispose() { title.dispose(); status.dispose(); brand.dispose(); } };
+  return { dispose() { shell?.removeAttribute('data-onboarding'); title.dispose(); status.dispose(); brand.dispose(); } };
 }

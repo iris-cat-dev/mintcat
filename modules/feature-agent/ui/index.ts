@@ -6,6 +6,7 @@ import {
   getSharedRuntime,
   getUiLanguage,
   mountReactView,
+  openConfirmDialog,
   presentUiError,
   subscribeUiSelection,
   tr,
@@ -28,13 +29,13 @@ const sessionStateLabels: Record<Session['state'], string> = {
   idle: tr('空闲', 'Idle'), sending: tr('发送中', 'Sending'), failed: tr('失败', 'Failed'),
 };
 const jobStateLabels: Record<JobSnapshot['state'], string> = {
-  queued: tr('排队中', 'Queued'), preparing: tr('准备中', 'Preparing'), 'awaiting-approval': tr('等待人工批准', 'Awaiting manual approval'),
+  queued: tr('排队中', 'Queued'), preparing: tr('准备中', 'Preparing'), 'awaiting-approval': tr('等待确认', 'Awaiting confirmation'),
   running: tr('执行中', 'Running'), committing: tr('提交中', 'Committing'), succeeded: tr('已完成', 'Completed'),
   cancelling: tr('正在取消', 'Cancelling'), cancelled: tr('已取消', 'Cancelled'), failed: tr('失败', 'Failed'),
   'recovery-required': tr('需要恢复', 'Recovery required'),
 };
 const approvalStateLabels: Record<ActionRequired['state'], string> = {
-  pending: tr('待批准', 'Pending'), approved: tr('已批准', 'Approved'), rejected: tr('已拒绝', 'Rejected'),
+  pending: tr('待确认', 'Pending'), approved: tr('已确认', 'Confirmed'), rejected: tr('已拒绝', 'Declined'),
   expired: tr('已过期', 'Expired'), consumed: tr('已使用', 'Used'),
 };
 
@@ -349,15 +350,46 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
       throw cause;
     }
   };
+  const needsCustomResponse = (action: ActionRequired): boolean => {
+    const schema = action.responseSchema;
+    const properties = typeof schema === 'object' && schema !== null && 'properties' in schema && typeof schema.properties === 'object' && schema.properties !== null
+      ? schema.properties : undefined;
+    const keys = Object.keys(properties ?? {});
+    return keys.length > 0 && keys.some(key => key !== 'approved');
+  };
+  const actionLabel = (kind: string): string => ({
+    'install-approval': tr('应用安装计划到游戏目录', 'Apply installation plan to game folder'),
+    'uninstall-approval': tr('卸载已部署模组', 'Uninstall deployed mods'),
+    'backup-owner-import': tr('导入备份或旧版数据', 'Import backup or legacy data'),
+    'proxy-system-operation': tr('执行代理系统配置操作', 'Run proxy system operation'),
+  }[kind] ?? kind);
   const approve = async (reviewed: ActionRequired): Promise<void> => {
-    const response = JSON.parse(responses[reviewed.actionId]) as Record<string, unknown>;
+    const custom = needsCustomResponse(reviewed);
+    const response = custom
+      ? JSON.parse(responses[reviewed.actionId] || '{}') as Record<string, unknown>
+      : { approved: true };
     const current = await context.call('actions.get', { actionId: reviewed.actionId });
     if (!active()) return;
-    if (current.state !== 'pending' || JSON.stringify(current) !== JSON.stringify(reviewed)) throw new Error(tr('批准目标已变化，请刷新并重新审核。', 'The approval target changed. Refresh and review it again.'));
-    if (!window.confirm(`${tr('以人工身份批准此不可变目标？', 'Approve this exact target as a human reviewer?')}\n\n${JSON.stringify({ action: current, response }, null, 2)}`)) return;
+    if (current.state !== 'pending' || JSON.stringify(current) !== JSON.stringify(reviewed)) throw new Error(tr('确认目标已变化，请刷新后重试。', 'The pending action changed. Refresh and try again.'));
+    const { confirmed } = await openConfirmDialog({
+      title: tr('确认执行操作', 'Confirm action?'),
+      description: tr(`确认执行「${actionLabel(current.kind)}」？`, `Proceed with “${actionLabel(current.kind)}”?`),
+      confirmText: tr('确认执行', 'Confirm'),
+      cancelText: tr('取消', 'Cancel'),
+      signal: context.signal,
+    });
+    if (!active() || !confirmed) return;
     const job = await context.call('actions.approve', { actionId: current.actionId, expectedRevision: current.revision, response }, crypto.randomUUID());
     if (!active()) return;
-    status = tr(`人工批准已受理 · ${job.jobId}`, `Manual approval accepted · ${job.jobId}`); await renderBindings();
+    status = tr(`已确认操作 · ${job.jobId}`, `Action confirmed · ${job.jobId}`); await renderBindings();
+  };
+  const rejectAction = async (reviewed: ActionRequired): Promise<void> => {
+    const current = await context.call('actions.get', { actionId: reviewed.actionId });
+    if (!active()) return;
+    if (current.state !== 'pending' || JSON.stringify(current) !== JSON.stringify(reviewed)) throw new Error(tr('确认目标已变化，请刷新后重试。', 'The pending action changed. Refresh and try again.'));
+    await context.call('actions.reject', { actionId: current.actionId, expectedRevision: current.revision, reason: tr('用户拒绝操作', 'User declined action') }, crypto.randomUUID());
+    if (!active()) return;
+    status = tr('已拒绝该待确认操作。', 'Pending action declined.'); await renderBindings();
   };
   const advancedLabels: Array<[string, string, boolean?]> = [
     ['credentialRef', tr('daemon 凭据引用（自动填充）', 'Daemon credential reference (filled automatically)')],
@@ -377,7 +409,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     const activeGame = games.find(item => item.gameId === fields.gameId);
     const installations = activeGame?.installations ?? [];
     return h('div', { className: 'mintcat-agent-surface' },
-      h(Antd.Drawer, { id: 'mintcat-agent-drawer', open: drawerOpen, placement: 'right', size: 540, getContainer: false, mask: false, onClose: () => setOpen(false), title: h('div', { className: 'mintcat-agent-drawer-title' }, h('span', { className: 'mintcat-agent-title-badge' }, h(Icons.RobotOutlined)), h('div', null, h('div', { className: 'mintcat-agent-title-text' }, tr('Agent 助手', 'Agent Assistant')), h(Antd.Typography.Text, { type: 'secondary', style: { fontSize: 11.5, fontWeight: 400 } }, tr('对话、工具与独立人工批准', 'Chat, tools, and separate manual approval')))), styles: { body: { padding: 0, overflow: 'hidden' } }, extra: h(Antd.Space, { size: 6 }, h(Antd.Button, { size: 'small', icon: h(Icons.SyncOutlined, { spin: targetLoading }), disabled: busy || targetLoading, onClick: () => context.guard(() => syncTargetsFromWorkbench())() }, tr('同步当前目标', 'Sync Current Target')), h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined), disabled: busy || !session, onClick: () => run(async () => { if (session) await render(await context.request<Session>('agent.sessions.get', { sessionId: session.sessionId })); }) }, tr('刷新', 'Refresh'))) },
+      h(Antd.Drawer, { id: 'mintcat-agent-drawer', open: drawerOpen, placement: 'right', size: 540, getContainer: false, mask: false, onClose: () => setOpen(false), title: h('div', { className: 'mintcat-agent-drawer-title' }, h('span', { className: 'mintcat-agent-title-badge' }, h(Icons.RobotOutlined)), h('div', null, h('div', { className: 'mintcat-agent-title-text' }, tr('Agent 助手', 'Agent Assistant')), h(Antd.Typography.Text, { type: 'secondary', style: { fontSize: 11.5, fontWeight: 400 } }, tr('对话与模组工具助手', 'Chat and mod tools assistant')))), styles: { body: { padding: 0, overflow: 'hidden' } }, extra: h(Antd.Space, { size: 6 }, h(Antd.Button, { size: 'small', icon: h(Icons.SyncOutlined, { spin: targetLoading }), disabled: busy || targetLoading, onClick: () => context.guard(() => syncTargetsFromWorkbench())() }, tr('同步当前目标', 'Sync Current Target')), h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined), disabled: busy || !session, onClick: () => run(async () => { if (session) await render(await context.request<Session>('agent.sessions.get', { sessionId: session.sessionId })); }) }, tr('刷新', 'Refresh'))) },
         h('div', { className: 'mintcat-agent-page' },
           h(Antd.Collapse, { size: 'small', defaultActiveKey: session ? [] : ['settings'], items: [{ key: 'settings', label: h(Antd.Space, { size: 6 }, h('span', null, tr('模型、API Key 与目标配置', 'Model, API Key, and Target Settings')), apiKeyConfigured ? h(Antd.Tag, { color: 'success' }, tr('已存钥匙串 Key', 'API key saved')) : null), children: h(Antd.Form, { layout: 'vertical' },
             h(Antd.Alert, { type: 'info', showIcon: true, style: { marginBottom: 10 }, title: tr('模型工具不能批准或安装；API Key 仅保存在本机系统钥匙串中。', 'Model tools cannot approve actions or install mods. The API key is stored only in the local system credential store.') }),
@@ -460,15 +492,20 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
               h('div', { className: 'mintcat-agent-empty-title' }, tr('MintCat 智能模组助手', 'MintCat Mod Assistant')),
               h('div', { className: 'mintcat-agent-empty-desc' }, tr('已自动同步当前游戏与配置目标；填入模型与 API Key 后即可创建会话开始对话。', 'The current game and profile are synced automatically. Enter your model and API key, then create a session to start chatting.'))) : null,
             ...(session?.timeline ?? []).map(item => h('div', { key: item.id, className: `mintcat-agent-message mintcat-agent-message-${item.role}` }, h('div', { className: 'mintcat-agent-message-icon' }, h(item.role === 'user' ? Icons.UserOutlined : item.role === 'assistant' ? Icons.RobotOutlined : Icons.ToolOutlined)), h('div', { className: 'mintcat-agent-message-body' }, item.toolName ? h(Antd.Tag, { style: { marginBottom: 4 } }, item.toolName) : null, h('div', { style: { whiteSpace: 'pre-wrap' } }, item.content)))),
-            ...actions.map(action => h(Antd.Card, { key: action.actionId, size: 'small', className: 'mintcat-agent-confirmation', title: tr('独立人工批准', 'Separate Manual Approval'), extra: h(Antd.Tag, { color: action.state === 'pending' ? 'warning' : undefined }, approvalStateLabels[action.state] ?? action.state) },
-              h(Antd.Typography.Text, { strong: true }, action.kind), h('pre', null, JSON.stringify({ actionId: action.actionId, revision: action.revision, target: action.target, targetRevision: action.targetRevision, planHash: action.planHash, expiresAt: action.expiresAt, responseSchema: action.responseSchema }, null, 2)),
-              action.state === 'pending' ? h('div', null, h(Antd.Input.TextArea, { value: responses[action.actionId], 'aria-label': tr(`批准响应 ${action.actionId}`, `Approval response ${action.actionId}`), disabled: busy, onChange: (event: { target: { value: string } }) => { responses[action.actionId] = event.target.value; update(); }, autoSize: { minRows: 2, maxRows: 8 } }), h(Antd.Button, { type: 'primary', className: 'glass-primary-action', icon: h(Icons.CheckOutlined), disabled: busy, style: { marginTop: 8 }, onClick: () => run(() => approve(action)) }, tr('审核并以人工身份批准', 'Review and Approve Manually'))) : null)),
+            ...actions.map(action => h(Antd.Card, { key: action.actionId, size: 'small', className: 'mintcat-agent-confirmation', title: tr('需要确认的操作', 'Action needs confirmation'), extra: h(Antd.Tag, { color: action.state === 'pending' ? 'warning' : undefined }, approvalStateLabels[action.state] ?? action.state) },
+              h(Antd.Typography.Text, { strong: true }, actionLabel(action.kind)),
+              h('details', { style: { marginTop: 6 } }, h('summary', null, tr('查看详情 (JSON)', 'View details (JSON)')), h('pre', null, JSON.stringify({ actionId: action.actionId, kind: action.kind, target: action.target }, null, 2))),
+              action.state === 'pending' ? h('div', { style: { marginTop: 8 } },
+                needsCustomResponse(action) ? h(Antd.Input.TextArea, { value: responses[action.actionId], 'aria-label': tr(`确认参数 ${action.actionId}`, `Action response ${action.actionId}`), disabled: busy, onChange: (event: { target: { value: string } }) => { responses[action.actionId] = event.target.value; update(); }, autoSize: { minRows: 2, maxRows: 6 }, style: { marginBottom: 8 } }) : null,
+                h(Antd.Space, { size: 8 },
+                  h(Antd.Button, { type: 'primary', className: 'glass-primary-action', icon: h(Icons.CheckOutlined), disabled: busy, onClick: () => run(() => approve(action)) }, tr('确认执行', 'Confirm')),
+                  h(Antd.Button, { disabled: busy, onClick: () => run(() => rejectAction(action)) }, tr('拒绝', 'Decline')))) : null)),
             jobs.length ? h(Antd.Collapse, { size: 'small', items: jobs.map(job => ({ key: job.jobId, label: `${job.command} · ${jobStateLabels[job.state] ?? job.state}`, children: h('pre', null, JSON.stringify(job, null, 2)) })) }) : null,
             error ? h(Antd.Alert, { type: 'error', showIcon: true, title: error }) : null,
             busy || turnPending || session?.state === 'sending' ? h('div', { className: 'mintcat-agent-loading' }, h(Antd.Spin, { size: 'small' }), tr('正在处理会话及工具任务…', 'Processing the conversation and tool jobs…')) : null,
             h('div', { ref: end })),
           status ? h('div', { role: 'status', className: 'mintcat-agent-status' }, status) : h('span', { role: 'status', className: 'mintcat-agent-status-empty' }),
-          h('div', { className: 'mintcat-agent-composer' }, h(Antd.Input.TextArea, { value: prompt, maxLength: 32768, disabled: busy || !session || turnPending || pendingApproval, autoSize: { minRows: 2, maxRows: 5 }, placeholder: pendingApproval ? tr('请先独立审核待批准动作', 'Review the pending approval request first') : tr('输入消息，Shift+Enter 换行…', 'Type a message. Shift+Enter for a new line…'), onChange: (event: { target: { value: string } }) => { prompt = event.target.value; persistPrompt(); update(); }, onPressEnter: (event: { shiftKey: boolean; preventDefault(): void }) => { if (!event.shiftKey) { event.preventDefault(); if (!sendDisabled) run(send); } } }), h(Antd.Button, { type: 'primary', className: 'glass-primary-action mintcat-agent-send-btn', icon: h(Icons.SendOutlined), disabled: sendDisabled, onClick: () => run(send) }, tr('发送', 'Send'))))));
+          h('div', { className: 'mintcat-agent-composer' }, h(Antd.Input.TextArea, { value: prompt, maxLength: 32768, disabled: busy || !session || turnPending || pendingApproval, autoSize: { minRows: 2, maxRows: 5 }, placeholder: pendingApproval ? tr('请先处理上方的待确认操作', 'Respond to the pending confirmation above first') : tr('输入消息，Shift+Enter 换行…', 'Type a message. Shift+Enter for a new line…'), onChange: (event: { target: { value: string } }) => { prompt = event.target.value; persistPrompt(); update(); }, onPressEnter: (event: { shiftKey: boolean; preventDefault(): void }) => { if (!event.shiftKey) { event.preventDefault(); if (!sendDisabled) run(send); } } }), h(Antd.Button, { type: 'primary', className: 'glass-primary-action mintcat-agent-send-btn', icon: h(Icons.SendOutlined), disabled: sendDisabled, onClick: () => run(send) }, tr('发送', 'Send'))))));
   }
   const view = mountReactView(root, h(View));
   publishIndicator();

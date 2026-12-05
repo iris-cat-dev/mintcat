@@ -6,7 +6,7 @@ use mintcat_runtime_ipc::{connect_or_start_desktop, IpcClient};
 use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
 use mintcat_sdk::{JsonRpcId, JsonRpcRequest, JsonRpcResponse};
 use serde_json::{json, Value};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use uuid::Uuid;
 
 // Allow the same bounded cold-start budget exercised by the standalone CLI.
@@ -231,53 +231,67 @@ fn desktop_environment(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(json!({"dataDir":data_dir,"environment":desktop_runtime_environment()}))
 }
 
-const SETUP_WINDOW_LABEL: &str = "first-run-setup";
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetectedLegacyDatabase {
+    path: PathBuf,
+    size_bytes: u64,
+    modified_at_ms: Option<u64>,
+}
+
+impl DetectedLegacyDatabase {
+    fn to_json(&self) -> Value {
+        if let Some(ms) = self.modified_at_ms {
+            json!({ "path": self.path, "sizeBytes": self.size_bytes, "modifiedAtMs": ms })
+        } else {
+            json!({ "path": self.path, "sizeBytes": self.size_bytes })
+        }
+    }
+}
+
+fn inspect_legacy_database_candidates(candidates: &[PathBuf]) -> Option<DetectedLegacyDatabase> {
+    for path in candidates {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified_at_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok());
+        return Some(DetectedLegacyDatabase {
+            path: path.clone(),
+            size_bytes: metadata.len(),
+            modified_at_ms,
+        });
+    }
+    None
+}
 
 #[tauri::command]
-async fn open_setup_window(window: tauri::WebviewWindow) -> Result<(), String> {
+fn detect_legacy_setup_database(window: tauri::WebviewWindow) -> Result<Option<Value>, String> {
     if window.label() != "main" {
-        return Err("Only the main window can open setup".into());
+        return Err("Only the main window can detect legacy configuration".into());
     }
-    let app = window.app_handle();
-    if let Some(existing) = app.get_webview_window(SETUP_WINDOW_LABEL) {
-        return existing.set_focus().map_err(|error| error.to_string());
-    }
-    tauri::WebviewWindowBuilder::new(app, SETUP_WINDOW_LABEL, tauri::WebviewUrl::default())
-        .title("MintCat · 首次启动引导")
-        .inner_size(860.0, 710.0)
-        .min_inner_size(640.0, 500.0)
-        .center()
-        .parent(&window)
-        .map_err(|error| error.to_string())?
-        .build()
-        .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
-fn close_setup_window(window: tauri::WebviewWindow) -> Result<(), String> {
-    if window.label() != SETUP_WINDOW_LABEL {
-        return Err("Only the setup window can close setup".into());
-    }
-    window.close().map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn detect_legacy_setup_database(window: tauri::WebviewWindow) -> Result<Option<PathBuf>, String> {
-    if window.label() != SETUP_WINDOW_LABEL {
-        return Err("Only the setup window can detect legacy configuration".into());
-    }
-    let path = window
-        .app_handle()
-        .path()
+    let paths = window.app_handle().path();
+    let config_candidate = paths
         .config_dir()
         .map_err(|error| error.to_string())?
         .join("com.mint.cat")
         .join("mintcat.sqlite");
-    // Discovery only: the migration owner opens and validates the selected file after confirmation.
-    Ok(std::fs::symlink_metadata(&path)
-        .is_ok_and(|metadata| metadata.is_file())
-        .then_some(path))
+    let mut candidates = vec![config_candidate];
+    if let Some(data_candidate) = paths
+        .data_dir()
+        .ok()
+        .map(|d| d.join("com.mint.cat").join("mintcat.sqlite"))
+    {
+        if data_candidate != candidates[0] {
+            candidates.push(data_candidate);
+        }
+    }
+    Ok(inspect_legacy_database_candidates(&candidates).map(|database| database.to_json()))
 }
 
 #[tauri::command]
@@ -766,17 +780,6 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::Destroyed) {
-                if window.label() == SETUP_WINDOW_LABEL {
-                    if let Some(main) = window.app_handle().get_webview_window("main") {
-                        let _ = main.emit("mintcat-setup-closed", ());
-                    }
-                } else if window.label() == "main" {
-                    if let Some(setup) = window.app_handle().get_webview_window(SETUP_WINDOW_LABEL) {
-                        let _ = setup.close();
-                    }
-                }
-            }
             #[cfg(target_os = "macos")]
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 window_surface::prepare_for_destruction(window.label());
@@ -788,8 +791,6 @@ pub fn run() {
             daemon_doctor,
             daemon_call,
             desktop_environment,
-            open_setup_window,
-            close_setup_window,
             detect_legacy_setup_database,
             rescue_log,
             open_external_url,
@@ -818,7 +819,79 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::oneshot;
 
-    use super::{request_running_daemon, validate_external_https_url, validate_steam_app_id};
+    use super::{
+        inspect_legacy_database_candidates, request_running_daemon, validate_external_https_url,
+        validate_steam_app_id, DetectedLegacyDatabase,
+    };
+
+    #[test]
+    fn legacy_database_json_uses_camel_case_and_omits_missing_timestamp() {
+        let mut database = DetectedLegacyDatabase {
+            path: "mintcat.sqlite".into(),
+            size_bytes: 6,
+            modified_at_ms: Some(123),
+        };
+        assert_eq!(
+            database.to_json(),
+            serde_json::json!({ "path": "mintcat.sqlite", "sizeBytes": 6, "modifiedAtMs": 123 })
+        );
+
+        database.modified_at_ms = None;
+        assert_eq!(
+            database.to_json(),
+            serde_json::json!({ "path": "mintcat.sqlite", "sizeBytes": 6 })
+        );
+    }
+
+    #[test]
+    fn legacy_database_candidates_ignore_missing_files() {
+        let dir = tempdir().unwrap();
+        assert_eq!(
+            inspect_legacy_database_candidates(&[dir.path().join("missing.sqlite")]),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_database_candidates_report_regular_file_metadata() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mintcat.sqlite");
+        std::fs::write(&path, b"legacy").unwrap();
+
+        let detected = inspect_legacy_database_candidates(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(detected.path, path);
+        assert_eq!(detected.size_bytes, 6);
+    }
+
+    #[test]
+    fn legacy_database_candidates_choose_first_regular_file() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("config.sqlite");
+        let data = dir.path().join("data.sqlite");
+        std::fs::write(&config, b"config").unwrap();
+        std::fs::write(&data, b"data").unwrap();
+
+        let detected = inspect_legacy_database_candidates(&[
+            dir.path().join("missing.sqlite"),
+            dir.path().to_path_buf(),
+            config.clone(),
+            data,
+        ])
+        .unwrap();
+        assert_eq!(detected.path, config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_database_candidates_reject_symlinks() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.sqlite");
+        let link = dir.path().join("mintcat.sqlite");
+        std::fs::write(&target, b"legacy").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_eq!(inspect_legacy_database_candidates(&[link]), None);
+    }
 
     #[test]
     fn steam_app_id_validation_allows_only_digits() {

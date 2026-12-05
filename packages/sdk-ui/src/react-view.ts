@@ -40,7 +40,7 @@ export function setUiTheme(name: UiThemeName): void {
     delete root.dataset.themeSwitching;
   }
 }
-function themeConfig(name: UiThemeName): ThemeConfig {
+export function getUiThemeConfig(name: UiThemeName): ThemeConfig {
   const { Antd } = getSharedRuntime();
   if (name === 'NightCity') return { ...nightCityConfig, algorithm: Antd.theme.darkAlgorithm };
   const dark = name === 'Dark';
@@ -149,7 +149,7 @@ export function mountReactView(root: HTMLElement, node: ReactNode): Disposable {
   }
   const render = (): void => {
     if (!closed) renderer.render(React.createElement(Antd.ConfigProvider, {
-      theme: themeConfig(getUiTheme()), locale: getUiLanguage() === 'en-US' ? enUS : zhCN,
+      theme: getUiThemeConfig(getUiTheme()), locale: getUiLanguage() === 'en-US' ? enUS : zhCN,
     }, React.createElement(Antd.App, { className: 'mintcat-ui-view' }, React.createElement(ViewBoundary, null, node))));
   };
   // Distinct palette keys prevent another root's cached light variables from

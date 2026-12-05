@@ -82,7 +82,7 @@ describe('deployment status', () => {
     for (const difference of [{ seq: 2 }, { generationId: 'old' }, { totalUnits: 0 }, { completedUnits: undefined }, { completedUnits: 9 }]) {
       expect(deployJobProgress(job, { ...event, ...difference })).toEqual({ label: '写入游戏目录' });
     }
-    expect(deployJobProgress({ ...job, command: 'install.plan', state: 'awaiting-approval' }, event)).toEqual({ label: '等待人工批准' });
+    expect(deployJobProgress({ ...job, command: 'install.plan', state: 'awaiting-approval' }, event)).toEqual({ label: '等待确认' });
   });
 
   it('requires a receipt for the live content, even with a stale profile list or no enabled mods', () => {

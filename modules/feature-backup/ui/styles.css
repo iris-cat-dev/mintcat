@@ -189,7 +189,7 @@
   gap: 8px;
 }
 
-.mintcat-backup-page .mintcat-backup-json {
+.mintcat-backup-json {
   margin: 8px 0;
   max-height: 260px;
   overflow: auto;
@@ -203,6 +203,108 @@
   overflow-wrap: anywhere;
   font-size: 11px;
   line-height: 1.55;
+}
+
+.mintcat-import-card {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  color: var(--mc-text);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.mintcat-import-card {
+  padding: 16px;
+  border: 1px solid color-mix(in srgb, var(--mc-accent) 24%, var(--mc-border));
+  border-radius: 12px;
+  background: var(--mc-card-bg);
+}
+.mintcat-import-card-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+.mintcat-import-card-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--mc-selected);
+  color: var(--mc-accent-strong);
+  font-size: 18px;
+}
+.mintcat-import-card-heading h4 {
+  margin: 0 0 3px;
+  font-size: 15px;
+  font-weight: 650;
+}
+.mintcat-import-card p {
+  margin: 0;
+  color: var(--mc-muted);
+  overflow-wrap: anywhere;
+}
+.mintcat-import-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 8px;
+  margin: 0;
+}
+.mintcat-import-facts > div {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--mc-border);
+  border-radius: 8px;
+  background: var(--mc-row-alt);
+}
+.mintcat-import-facts dt {
+  color: var(--mc-muted);
+  font-size: 11px;
+}
+.mintcat-import-facts dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.mintcat-import-disclosure {
+  min-width: 0;
+  color: var(--mc-muted);
+  font-size: 12px;
+}
+.mintcat-import-disclosure summary {
+  padding: 3px 0;
+  cursor: pointer;
+  color: var(--mc-accent-strong);
+}
+.mintcat-import-disclosure ul {
+  margin: 4px 0 0;
+  padding-inline-start: 20px;
+  overflow-wrap: anywhere;
+}
+.mintcat-import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.mintcat-import-result .mintcat-import-card-icon {
+  border-radius: 50%;
+}
+.mintcat-import-stats {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 100px), 1fr));
+}
+.mintcat-import-stats dd {
+  color: var(--mc-accent-strong);
+  font-family: inherit;
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.mintcat-import-result-footer {
+  padding-top: 12px;
+  border-top: 1px solid var(--mc-border);
 }
 
 .mintcat-backup-page .ant-table-thead > tr > th,

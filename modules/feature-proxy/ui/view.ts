@@ -23,12 +23,12 @@ interface ProxyViewProps {
   approve(reviewed: ActionRequired, jobId: string): void;
 }
 const stateLabels: Record<JobSnapshot['state'], string> = {
-  queued: tr('排队中', 'Queued'), preparing: tr('准备中', 'Preparing'), 'awaiting-approval': tr('等待人工批准', 'Awaiting manual approval'),
+  queued: tr('排队中', 'Queued'), preparing: tr('准备中', 'Preparing'), 'awaiting-approval': tr('等待确认', 'Awaiting confirmation'),
   running: tr('执行中', 'Running'), committing: tr('提交中', 'Committing'), succeeded: tr('已完成', 'Completed'),
   cancelling: tr('正在取消', 'Cancelling'), cancelled: tr('已取消', 'Cancelled'), failed: tr('失败', 'Failed'), 'recovery-required': tr('需要恢复', 'Recovery required'),
 };
 const approvalStateLabels: Record<ActionRequired['state'], string> = {
-  pending: tr('待批准', 'Pending'), approved: tr('已批准', 'Approved'), rejected: tr('已拒绝', 'Rejected'),
+  pending: tr('待确认', 'Pending'), approved: tr('已确认', 'Confirmed'), rejected: tr('已取消', 'Canceled'),
   expired: tr('已过期', 'Expired'), consumed: tr('已使用', 'Used'),
 };
 
@@ -75,12 +75,10 @@ export function ProxyView(props: ProxyViewProps) {
       key: snapshot.jobId,
       label: h(Space, { wrap: true }, h(Tag, { color: snapshot.state === 'failed' ? 'error' : snapshot.state === 'awaiting-approval' ? 'warning' : snapshot.state === 'succeeded' ? 'success' : 'processing' }, stateLabels[snapshot.state]), h('span', null, snapshot.command), h(Typography.Text, { type: 'secondary', className: 'accelerator-page__task-id' }, snapshot.jobId)),
       children: h(Flex, { vertical: true, gap: 12 },
-        h(Card, { size: 'small', title: tr('任务快照', 'Job Snapshot') }, h('pre', { className: 'accelerator-page__log' }, JSON.stringify(snapshot, null, 2))),
-        reviewed ? h(Card, { size: 'small', title: tr('独立人工批准', 'Separate Manual Approval') },
-          h(Alert, { type: 'warning', showIcon: true, message: tr('仅批准本次审核的不可变系统操作', 'Approve only the exact system operation reviewed'), description: tr('批准提交 {"approved":true}，不会绕过原生系统授权。证书信任、hosts 修改、凭据及特权端口均需分别审核。', 'Approval submits {"approved":true}; it does not bypass OS authorization. Certificate trust, hosts file changes, credentials, and privileged ports each require review.') }),
-          h('pre', { className: 'accelerator-page__log accelerator-page__review' }, JSON.stringify(reviewed, null, 2)),
-          canApprove ? h(Button, { type: 'primary', disabled, loading: model.busy === `approve:${snapshot.jobId}`, onClick: () => props.approve(reviewed, snapshot.jobId) }, tr('人工批准已审核的代理操作', 'Approve the Reviewed Proxy Operation')) : h(Typography.Text, { type: 'secondary' }, tr(`批准状态：${approvalState}；仅匹配此任务的待批准系统操作可提交。`, `Approval status: ${approvalState}. Only pending system operations that match this job can be approved.`)),
-        ) : null,
+        reviewed ? h(Card, { size: 'small', title: tr('待确认的系统操作', 'System operation awaiting confirmation') },
+          canApprove ? h(Button, { type: 'primary', className: 'glass-primary-action', disabled, loading: model.busy === `approve:${snapshot.jobId}`, onClick: () => props.approve(reviewed, snapshot.jobId) }, tr('确认执行', 'Confirm')) : h(Typography.Text, { type: 'secondary' }, tr(`状态：${approvalState}`, `Status: ${approvalState}`)),
+          h('details', { style: { marginTop: 8 } }, h('summary', null, tr('查看技术详情 (JSON)', 'Technical details (JSON)')), h('pre', { className: 'accelerator-page__log accelerator-page__review' }, JSON.stringify({ snapshot, reviewed }, null, 2))),
+        ) : h('details', null, h('summary', null, tr('查看任务快照 (JSON)', 'Job snapshot (JSON)')), h('pre', { className: 'accelerator-page__log' }, JSON.stringify(snapshot, null, 2))),
       ),
     };
   });
@@ -93,7 +91,7 @@ export function ProxyView(props: ProxyViewProps) {
         quick('refresh', tr('刷新状态', 'Refresh Status'), h(ReloadOutlined)),
       )),
     ),
-    h(Alert, { type: 'warning', showIcon: true, message: tr('HTTPS 代理会解密本机流量', 'The HTTPS proxy decrypts local traffic'), description: tr('当前原始 IP 加速策略不校验上游 TLS 证书。凭据、证书信任、hosts 修改及特权端口必须独立人工批准；关闭页面不会停止守护进程中的服务。', 'Direct IP acceleration does not verify upstream TLS certificates. Credentials, certificate trust, hosts file changes, and privileged ports each require separate manual approval. Closing this page does not stop the service.') }),
+    h(Alert, { type: 'warning', showIcon: true, message: tr('HTTPS 代理会解密本机流量', 'The HTTPS proxy decrypts local traffic'), description: tr('证书信任、hosts 修改及特权端口操作会弹框确认并遵循系统权限提示；关闭页面不会停止后台服务。', 'Certificate trust, hosts changes, and privileged port actions ask for confirmation and respect OS permissions. Closing this page does not stop the service.') }),
     model.error ? h(Alert, { type: 'error', showIcon: true, className: 'accelerator-page__error', message: model.error }) : null,
     h('div', { className: 'accelerator-page__hero' },
       h('div', { className: 'accelerator-page__orb' },
@@ -128,8 +126,8 @@ export function ProxyView(props: ProxyViewProps) {
             ),
           ),
         ),
-        h(Card, { size: 'small', title: tr('系统操作 · 独立人工批准', 'System Operations · Separate Manual Approval') },
-          h(Typography.Paragraph, { type: 'secondary' }, tr('以下按钮创建持久任务，并非直接执行系统修改；请审核对应任务中的目标、修订与签名后逐项批准。', 'These buttons create background jobs without applying system changes immediately. Review each job’s target, revision, and signature before approving it.')),
+        h(Card, { size: 'small', title: tr('系统配置操作', 'System Operations') },
+          h(Typography.Paragraph, { type: 'secondary' }, tr('点击下方操作创建后台任务，并在弹框确认后执行系统修改。', 'Start a system operation and confirm in the dialog before applying changes.')),
           h(Space, { wrap: true }, quick('removeCertificate', tr('移除 CA 信任', 'Remove CA Trust')), quick('applyHosts', tr('应用 hosts 规则', 'Apply Hosts Rules')), quick('cleanupHosts', tr('清理 hosts', 'Clean Up Hosts File')), quick('authorizePort', tr('授权监听端口', 'Authorize Listen Port'))),
         ),
         h(Card, { size: 'small', title: tr('持久代理任务', 'Background Proxy Jobs') },

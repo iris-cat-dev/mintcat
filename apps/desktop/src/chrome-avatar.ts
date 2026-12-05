@@ -26,11 +26,13 @@ export function AvatarButton({ canInstall, canManageSources }: { canInstall: boo
       items: [{ type: 'group', key: 'local-identity', label: identity, children: [
         { key: 'sources', label: tr('模组源凭据', 'Mod source credentials'), icon: h(Icons.KeyOutlined), disabled: !canManageSources },
         { key: 'install', label: tr('安装与打包', 'Installation and packaging'), icon: h(Icons.DeploymentUnitOutlined), disabled: !canInstall },
+        { key: 'setup', label: tr('新手引导与旧版导入', 'Quick setup and legacy import'), icon: h(Icons.RocketOutlined) },
       ] }],
       onClick: ({ key }) => {
         setOpen(false);
         if (key === 'sources') navigateUi('proxy');
         if (key === 'install') navigateUi('install');
+        if (key === 'setup') window.dispatchEvent(new Event('mintcat-open-setup'));
       },
     },
   }, h(Antd.Button, {

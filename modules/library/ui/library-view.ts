@@ -1351,7 +1351,15 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
                 : (state.installations.length ? tr('点击配置选择器旁的编辑按钮，新建或选择配置。', 'Click the edit button next to the profile selector to create or select a profile.') : tr('请先在设置中注册游戏安装目录，再创建配置。', 'Register your game installation folder in Settings, then create a profile.'))),
             h('div', { className: 'mc-empty-hero-actions' },
               !state.games.length ? h(Antd.Button, { icon: icon('CloudOutlined'), onClick: () => navigateUi('cloud') }, tr('备份与恢复', 'Backup and restore')) : null,
-              state.games.length && state.profileId ? h(Antd.Button, { icon: icon('CompassOutlined'), onClick: () => navigateUi('search') }, tr('浏览在线模组', 'Browse online mods')) : null),
+              state.games.length && state.profileId ? h(Antd.Button, { icon: icon('CompassOutlined'), onClick: () => navigateUi('search') }, tr('浏览在线模组', 'Browse online mods')) : null,
+              state.games.length && !state.profileId && !state.installations.length ? h(React.Fragment, null,
+                h(Antd.Button, { type: 'primary', className: 'glass-primary-action', icon: icon('ThunderboltOutlined'), onClick: () => {
+                  window.dispatchEvent(new CustomEvent('mintcat-open-setup', { detail: { step: 'games' } }));
+                } }, tr('打开快速设置向导', 'Open quick setup')),
+                h(Antd.Button, { icon: icon('ImportOutlined'), onClick: () => {
+                  window.dispatchEvent(new CustomEvent('mintcat-open-setup', { detail: { step: 'import', importMode: 'legacy' } }));
+                } }, tr('导入旧版数据', 'Import legacy data')),
+                h(Antd.Button, { href: '#/mintcat.library/game-directories' }, tr('前往游戏目录设置', 'Open game installation settings'))) : null),
             !state.games.length ? h('div', { className: 'mc-empty-bento' },
               h('div', { className: 'mc-empty-bento-item' },
                 h('div', { className: 'mc-empty-bento-head' }, icon('AppstoreOutlined'), tr('多配置隔离管理', 'Separate mod profiles')),

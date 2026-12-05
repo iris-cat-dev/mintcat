@@ -7,7 +7,7 @@ import { mockWindows, clearMocks } from '@tauri-apps/api/mocks';
 import { getSharedRuntime, mountReactView, navigateUi, SessionStore, setUiTheme } from '@mintcat/sdk-ui';
 import type { Disposable } from '@mintcat/sdk-ui';
 import { requestApplication } from './daemon';
-import { Workbench } from './workbench';
+import { Workbench, type WorkbenchOptions } from './workbench';
 import { mountChrome } from './chrome';
 import { NotificationsButton } from './chrome-notifications';
 import type { GameSummary, ModSummary, ProfileSummary } from '@mintcat/sdk-ts';
@@ -38,7 +38,7 @@ afterEach(async () => {
   vi.useRealTimers(); vi.restoreAllMocks(); document.body.replaceChildren();
 });
 
-async function open(setup?: ConstructorParameters<typeof Workbench>[6]) {
+async function open(setup?: WorkbenchOptions) {
   const root = document.createElement('main'), toolbar = document.createElement('header'); document.body.append(toolbar, root);
   const rescue = vi.fn();
   await React.act(async () => { workbench = new Workbench(root, '/isolated-test', rescue, undefined, undefined, toolbar, setup); await workbench.refresh(); });
@@ -51,6 +51,26 @@ function emptyBackend() {
     if (method === 'sources.list') return { sources: [{ sourceId: 'modio' }] };
     if (method === 'backup.cloud.list') return [];
     throw new Error(`Unexpected request ${method}`);
+  });
+}
+
+function labeledButton(container: ParentNode, label: string): HTMLButtonElement | undefined {
+  return [...container.querySelectorAll('button')].find(button =>
+    button.textContent?.trim() === label || button.getAttribute('aria-label') === label || button.title === label);
+}
+
+async function clickButton(container: ParentNode, label: string): Promise<void> {
+  const button = labeledButton(container, label);
+  expect(button, label).toBeDefined();
+  expect(button?.disabled, label).toBe(false);
+  await React.act(async () => { button!.click(); });
+}
+
+async function fillInput(container: ParentNode, label: string, value: string): Promise<void> {
+  const input = container.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+  await React.act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
 
@@ -104,37 +124,239 @@ describe('bundled workbench pages', () => {
     expect(vi.mocked(requestApplication).mock.calls).toHaveLength(requests);
     expect(vi.mocked(requestApplication).mock.calls.some(([, method]) => method === 'jobs.cancel')).toBe(false);
   });
-  it('opens setup separately for a fresh data directory and does not reopen after skipping', async () => {
-    vi.mocked(requestApplication).mockImplementation(async (_directory, method) => {
-      if (method === 'modules.list') return { generationId: 'games', modules: [{ moduleId: 'mintcat.game.drg', enabled: true,
-        game: { gameId: 'game:drg', displayName: 'DRG', descriptor: { variants: [{ variantId: 'steam', displayName: 'Steam' }] } } }] };
-      if (method === 'games.list') return { items: [] };
-      throw new Error(`Unexpected setup request ${method}`);
-    });
-    const openGuide = vi.fn().mockResolvedValue(undefined);
-    const first = await open({ mode: 'main', open: openGuide });
-    expect(openGuide).toHaveBeenCalledTimes(1);
-    expect(location.hash).toBe('#/mintcat.library/library');
-    expect(first.root.querySelector('[aria-label="旧版 SQLite 路径"]')).toBeNull();
-    const guideRoot = document.createElement('main');
-    document.body.append(guideRoot);
-    const close = vi.fn().mockResolvedValue(undefined);
-    const guide = new Workbench(guideRoot, '/isolated-test', first.rescue, undefined, undefined, undefined, { mode: 'guide', close });
+  it('opens setup inside the desktop shell on first run, then restores desktop chrome and remembers Skip', async () => {
+    emptyBackend();
+    const shell = document.createElement('section'); shell.className = 'app';
+    const header = document.createElement('header'), root = document.createElement('main'), footer = document.createElement('footer');
+    const brand = document.createElement('div'), navHost = document.createElement('aside');
+    shell.append(brand, navHost, header, root, footer); document.body.append(shell);
+    const rescue = vi.fn();
+    let chrome!: Disposable;
+    await React.act(async () => { chrome = mountChrome(header, footer, brand, rescue, false); });
     try {
-      await React.act(async () => { await guide.refresh(); });
-      expect(guideRoot.querySelector('[aria-label="旧版 SQLite 路径"]')).not.toBeNull();
-      expect(guideRoot.querySelector('[aria-label="工作台导航"]')).toBeNull();
-      const skip = [...guideRoot.querySelectorAll('button')].find(button => button.textContent === '跳过引导')!;
-      await React.act(async () => { skip.click(); });
-      expect(close).toHaveBeenCalledTimes(1);
+      await React.act(async () => {
+        workbench = new Workbench(root, '/isolated-test', rescue, undefined, navHost, header.querySelector<HTMLElement>('#mc-page-toolbar')!,
+          { firstRunSetup: true, detectLegacyDatabase: async () => null });
+        await workbench.refresh();
+      });
+      const navigation = navHost.querySelector<HTMLElement>('[aria-label="工作台导航"]')!;
+      expect(location.hash).toBe('#/mintcat.desktop/setup');
+      expect(shell.dataset.onboarding).toBe('true');
+      expect(navigation.hidden).toBe(true);
+      expect(root.querySelector('h2')?.textContent).toContain('欢迎使用 MintCat');
+      expect(header.textContent).toContain('首次使用引导');
+      for (const label of ['帮助文档', '皮肤', '跳过引导']) expect(labeledButton(header, label)).toBeDefined();
+      for (const label of ['MintCat Agent', '通知消息', '云同步', '用户菜单']) expect(labeledButton(header, label)).toBeUndefined();
+      expect(header.textContent).not.toContain('搜索在线模组');
+
+      await clickButton(header, '跳过引导');
+      expect(location.hash).toBe('#/mintcat.library/library');
+      expect(shell.hasAttribute('data-onboarding')).toBe(false);
+      expect(navigation.hidden).toBe(false);
+      for (const label of ['MintCat Agent', '通知消息', '云同步', '用户菜单']) expect(labeledButton(header, label)).toBeDefined();
+      expect(labeledButton(header, '跳过引导')).toBeUndefined();
+
+      await clickButton(header, '用户菜单');
+      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+        .find(menuItem => menuItem.textContent === '新手引导与旧版导入')!;
+      await React.act(async () => { item.click(); });
+      expect(location.hash).toBe('#/mintcat.desktop/setup');
+      expect(shell.dataset.onboarding).toBe('true');
+      await clickButton(header, '跳过引导');
     } finally {
-      await React.act(async () => { guide.dispose(); });
+      await React.act(async () => { workbench?.dispose(); workbench = undefined; chrome.dispose(); });
+      shell.remove();
     }
-    await React.act(async () => { workbench!.dispose(); });
     history.replaceState(null, '', '/');
-    const second = await open({ mode: 'main', open: openGuide });
-    expect(second.root.querySelector('[aria-label="旧版 SQLite 路径"]')).toBeNull();
-    expect(openGuide).toHaveBeenCalledTimes(1);
+    const second = await open({ firstRunSetup: true });
+    expect(location.hash).toBe('#/mintcat.library/library');
+    expect(second.root.querySelector<HTMLElement>('[aria-label="工作台导航"]')?.hidden).toBe(false);
+  });
+  it('bypasses automatic setup if a configured installation is found on a later game page', async () => {
+    vi.mocked(requestApplication).mockImplementation(async (_directory, method, params) => {
+      switch (method) {
+        case 'modules.list': return { generationId: 'builtins', modules: [] };
+        case 'games.list': {
+          const existing = { gameId: 'game:drg', gameKey: 'drg', displayName: 'DRG', active: true,
+            installations: [{ installationId: 'steam', rootPath: '/existing', state: 'configured', incarnationId: 'steam' }] };
+          if ('gameId' in params || 'cursor' in params) return { items: [existing] };
+          return { items: [], nextCursor: 'configured-game' };
+        }
+        case 'profiles.list':
+        case 'install.receipts': return { items: [] };
+        default: throw new Error(`Unexpected setup request ${method}`);
+      }
+    });
+    const { toolbar } = await open({ firstRunSetup: true });
+    expect(location.hash).toBe('#/mintcat.library/library');
+    expect(toolbar.textContent).toContain('DRG');
+  });
+  it('probes a legacy source without starting work, refuses a non-empty Library, and checks the reviewed revision again before import', async () => {
+    const path = '/previous-install/mintcat.sqlite';
+    let refuse = true, state = 'awaiting-approval', revision = 7;
+    const actionId = 'legacy-approval', jobId = 'legacy-import', command = 'library.import-legacy';
+    const calls = vi.mocked(requestApplication);
+    const requests = (method: string) => calls.mock.calls.filter(([, actual]) => actual === method);
+    calls.mockImplementation(async (_directory, method, params) => {
+      const lastSeq = state === 'awaiting-approval' ? 1 : state === 'running' ? 2 : 3;
+      const snapshot = { jobId, command, state, lastSeq, generationId: 'builtins',
+        createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
+        result: state === 'succeeded' ? {
+          alreadyImported: false, counts: { games: 1, profiles: 2, mods: 42, groups: 4 },
+          importedCredentials: 0, warnings: ['有一条旧版记录已跳过。'],
+        } : undefined };
+      switch (method) {
+        case 'modules.list': return { generationId: 'builtins', modules: [] };
+        case 'games.list': return { items: [] };
+        case 'library.import-legacy':
+          if (refuse) throw Object.assign(new Error('library.not_empty'), { appError: { code: 'CONFLICT', messageKey: 'library.not_empty' } });
+          return { jobId };
+        case 'jobs.get': return snapshot;
+        case 'jobs.watch': return { snapshot,
+          events: 'afterSeq' in params && params.afterSeq === 0 ? [{ seq: 1, details: { actionId } }] : [],
+          nextAfterSeq: lastSeq, retentionStartSeq: 1, resetRequired: false };
+        case 'actions.get': return { actionId, revision, kind: 'backup-owner-import', state: 'pending',
+          target: { method: command, ownerId: 'mintcat.library', sourceDigest: 'sha256:1234567890abcdef' } };
+        case 'actions.approve': state = 'running'; return {};
+        default: throw new Error(`Unexpected setup request ${method}`);
+      }
+    });
+    const { root } = await open({ firstRunSetup: true, detectLegacyDatabase: async () => ({ path, sizeBytes: 2048 }) });
+    expect(root.textContent).toContain(path);
+    expect(requests(command)).toHaveLength(0);
+    expect(requests('backup.cloud.list')).toHaveLength(0);
+    await clickButton(root, '立即导入旧版数据');
+    expect(root.querySelector<HTMLInputElement>('input[aria-label="旧版 SQLite 路径"]')?.value).toBe(path);
+    expect(requests(command)).toHaveLength(0);
+
+    await clickButton(root, '导入旧版数据');
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('不会覆盖已有配置档案');
+    expect(requests('jobs.get')).toHaveLength(0);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(requests('actions.approve')).toHaveLength(0);
+    expect(requests(command)[0]?.slice(2)).toEqual([{ sourcePath: path }, expect.any(String)]);
+
+    refuse = false;
+    await clickButton(root, '导入旧版数据');
+    const dialog = () => document.querySelector('[role="dialog"]')!;
+    expect(dialog().textContent).toContain('确认导入旧版数据');
+    expect(dialog().textContent).toContain(path);
+    expect(dialog().querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+    expect(requests('actions.approve')).toHaveLength(0);
+
+    revision++;
+    await clickButton(dialog(), '确认导入');
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('导入请求已变更');
+    expect(requests('actions.approve')).toHaveLength(0);
+    await clickButton(root, '确认导入');
+    await clickButton(dialog(), '确认导入');
+    expect(requests('actions.approve').map(call => call.slice(2))).toEqual([[{
+      actionId, expectedRevision: 8, response: { approved: true, importCredentials: false },
+    }, expect.any(String)]]);
+    expect(root.textContent).not.toContain('旧版数据导入完成');
+    state = 'succeeded';
+    await React.act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    const report = root.querySelector('.mintcat-import-result');
+    expect(report?.textContent).toContain('旧版数据导入完成');
+    expect([...report!.querySelectorAll('dl > div')].map(stat => stat.textContent)).toEqual(['游戏1', '配置档案2', '模组42', '分组4']);
+    expect(report?.querySelector('details')?.textContent).toContain('有一条旧版记录已跳过。');
+    await clickButton(root, '下一步：关联游戏目录');
+    expect(location.hash).toBe('#/mintcat.desktop/setup');
+    expect(root.querySelector('.mintcat-import-result')).toBeNull();
+  });
+  it('reviews a portable archive separately and lets the user cancel without approving it', async () => {
+    const archive = '/previous-install/portable.json';
+    const jobId = 'restore-job', actionId = 'restore-approval', command = 'backup.restore', revision = 4;
+    let cancelled = false;
+    const calls = vi.mocked(requestApplication);
+    calls.mockImplementation(async (_directory, method, params) => {
+      const state = cancelled ? 'cancelled' : 'awaiting-approval', lastSeq = cancelled ? 2 : 1;
+      const snapshot = { jobId, command, state, lastSeq, generationId: 'builtins',
+        createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
+      switch (method) {
+        case 'modules.list': return { generationId: 'builtins', modules: [] };
+        case 'games.list': return { items: [] };
+        case 'backup.restore': return { jobId };
+        case 'jobs.get': return snapshot;
+        case 'jobs.watch': return { snapshot,
+          events: 'afterSeq' in params && params.afterSeq === 0 ? [{ seq: 1, details: { actionId } }] : [],
+          nextAfterSeq: lastSeq, retentionStartSeq: 1, resetRequired: false };
+        case 'actions.get': return { actionId, revision, kind: 'backup-owner-import', state: 'pending',
+          target: { method: command, ownerId: 'mintcat.library', sourceDigest: 'sha256:1234567890abcdef' } };
+        case 'actions.reject': cancelled = true; return {};
+        default: throw new Error(`Unexpected setup request ${method}`);
+      }
+    });
+    history.replaceState(null, '', '#/mintcat.desktop/setup');
+    const { root } = await open();
+    const restoreChoice = [...root.querySelectorAll('button')].find(button => button.textContent?.startsWith('从便携备份恢复'))!;
+    await React.act(async () => { restoreChoice.click(); });
+    await fillInput(root, '待恢复归档路径', archive);
+    await clickButton(root, '恢复便携归档');
+    expect(calls).toHaveBeenCalledWith('/isolated-test', command, { sourcePath: archive }, expect.any(String));
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain('便携归档不包含账号凭据');
+    expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(calls.mock.calls.some(([, method]) => method === 'actions.approve')).toBe(false);
+    await clickButton(dialog, '取消');
+    expect(calls).toHaveBeenCalledWith('/isolated-test', 'actions.reject', {
+      actionId, expectedRevision: revision, reason: expect.any(String),
+    }, expect.any(String));
+    expect(calls.mock.calls.some(([, method]) => method === 'actions.approve')).toBe(false);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(root.textContent).toContain('导入已取消');
+    expect(root.textContent).not.toContain('便携归档恢复完成');
+  });
+  it('opens game setup from the empty Library and registers a discovered installation only on confirmation', async () => {
+    const gameId = 'game:drg', variantId = 'steam', rootPath = '/steam/DRG', installationId = 'registered-drg';
+    const otherGameId = 'game:other';
+    // The desktop's ES2020 test config does not expose Promise.withResolvers.
+    let finishOtherDiscovery!: (result: { items: [] }) => void;
+    const otherDiscovery = new Promise<{ items: [] }>(resolve => { finishOtherDiscovery = resolve; });
+    const installation = { installationId, variantId, rootPath, state: 'configured', incarnationId: 'registered-revision' };
+    let registered = false;
+    const calls = vi.mocked(requestApplication);
+    calls.mockImplementation(async (_directory, method, params) => {
+      switch (method) {
+        case 'modules.list': return { generationId: 'games', modules: [
+          { moduleId: 'mintcat.game.drg', enabled: true, game: { gameId, displayName: 'DRG', descriptor: {
+            variants: [{ variantId, displayName: 'Steam', store: 'steam', storeAppId: '548430' }], sourceBindings: [],
+          } } },
+          { moduleId: 'mintcat.game.other', enabled: true, game: { gameId: otherGameId, displayName: 'Other Game', descriptor: {
+            variants: [{ variantId, displayName: 'Steam' }],
+          } } },
+        ] };
+        case 'games.list': return { items: [{ gameId, gameKey: 'drg', displayName: 'DRG', active: true,
+          installations: registered ? [installation] : [] }] };
+        case 'games.discover':
+          if ('gameId' in params && params.gameId === otherGameId) return otherDiscovery;
+          return { items: [{ gameId, variantId, rootPath, mainPakPath: `${rootPath}/game.pak`,
+            confidence: 'store-manifest', evidence: ['found regular file game.pak'] }] };
+        case 'games.register': registered = true; return { gameId, definitionRevision: 1, installation };
+        case 'profiles.list':
+        case 'install.receipts': return { items: [] };
+        default: throw new Error(`Unexpected setup request ${method}`);
+      }
+    });
+    const { root, toolbar } = await open();
+    expect(location.hash).toBe('#/mintcat.library/library');
+    await clickButton(root, '打开快速设置向导');
+    expect(location.hash).toBe('#/mintcat.desktop/setup');
+    expect(calls).toHaveBeenCalledWith('/isolated-test', 'games.discover', { gameId, roots: [], includeSteam: true }, undefined);
+    expect(calls).toHaveBeenCalledWith('/isolated-test', 'games.discover', { gameId: otherGameId, roots: [], includeSteam: true }, undefined);
+    expect(root.textContent).toContain(rootPath);
+    expect(calls.mock.calls.some(([, method]) => method === 'games.register')).toBe(false);
+    await clickButton(root, '一键确认并注册');
+    expect(calls).toHaveBeenCalledWith('/isolated-test', 'games.register', { gameId, variantId, rootPath }, expect.any(String));
+    expect(root.querySelector('.mc-onboarding-ready')?.textContent).toContain('已就绪');
+    expect(root.querySelector('.mc-onboarding-rail')?.textContent).toContain('1/2 已就绪');
+    await React.act(async () => { finishOtherDiscovery({ items: [] }); });
+    await clickButton(root, '完成引导，进入模组管理');
+    expect(location.hash).toBe('#/mintcat.library/library');
+    expect(toolbar.textContent).toContain('DRG');
+    expect(calls).toHaveBeenCalledWith('/isolated-test', 'install.receipts', { installationId }, undefined);
+    expect(calls.mock.calls.filter(([, method]) => method === 'games.register')).toHaveLength(1);
+    expect(labeledButton(root, '打开快速设置向导')).toBeUndefined();
   });
   it.each(['reply', 'failed', 'cancelled'])('tracks a real Agent turn across drawer close and navigation: %s', async outcome => {
     const storage = new SessionStore(localStorage, `mintcat.workbench.session.v1/${encodeURIComponent('/isolated-test')}`);
@@ -282,12 +504,16 @@ describe('bundled workbench pages', () => {
         default: throw new Error(`Unexpected deployment request ${method}`);
       }
     });
-    vi.spyOn(window, 'confirm').mockReturnValue(outcome !== 'denied');
+    const nativeConfirm = vi.spyOn(window, 'confirm');
     const { toolbar } = await open();
     const button = () => toolbar.querySelector<HTMLButtonElement>('.library-install-button')!;
     expect(button().textContent).toContain('应用配置');
     await React.act(async () => { button().click(); button().click(); });
     expect(calls.mock.calls.filter(([, method]) => method === 'install.plan')).toHaveLength(1);
+    expect(nativeConfirm).not.toHaveBeenCalled();
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain('确认应用配置');
+    await clickButton(dialog, outcome === 'denied' ? '取消' : '确认应用');
     if (outcome === 'denied') {
       expect(calls.mock.calls.some(([, method]) => method === 'actions.reject')).toBe(true);
       expect(calls.mock.calls.some(([, method]) => method === 'install.apply')).toBe(false);
@@ -412,7 +638,7 @@ describe('bundled workbench pages', () => {
         default: throw new Error(`Unexpected cache preflight request ${method}`);
       }
     });
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const nativeConfirm = vi.spyOn(window, 'confirm');
     const { root, toolbar } = await open();
     const button = () => toolbar.querySelector<HTMLButtonElement>('.library-install-button')!;
     const count = (command: string) => calls.mock.calls.filter(([, method]) => method === command).length;
@@ -424,7 +650,8 @@ describe('bundled workbench pages', () => {
       expect(button().textContent).toContain('下载缺失模组 25%');
       expect(button().disabled).toBe(true);
       expect(count('install.plan')).toBe(0);
-      expect(confirm).not.toHaveBeenCalled();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(nativeConfirm).not.toHaveBeenCalled();
       if (outcome === 'switched') {
         await React.act(async () => { toolbar.querySelector('.library-profile-select input')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
         await React.act(async () => { [...document.querySelectorAll<HTMLElement>('.ant-select-item-option-content')].find(option => option.textContent === 'q')!.click(); });
@@ -454,15 +681,19 @@ describe('bundled workbench pages', () => {
     expect(count('install.restoreLegacyCache')).toBe(outcome.startsWith('legacy-') ? 1 : 0);
     if (outcome === 'downloaded' || outcome === 'legacy-reuse' || outcome === 'legacy-partial') {
       expect(detectedRevisions).toEqual(outcome === 'legacy-partial' ? [3, 4, 5] : [3, 4]);
+      expect(nativeConfirm).not.toHaveBeenCalled();
+      const dialog = document.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain('将把配置「p」中的已启用模组写入游戏目录');
+      await clickButton(dialog, '确认应用');
       expect(installed).toBe(true);
-      expect(confirm).toHaveBeenCalledWith(expect.stringContaining('确认将配置“p”应用到游戏目录'));
       expect(button().textContent).toContain('启动游戏');
       return;
     }
     expect(count('install.plan')).toBe(0);
     expect(count('actions.approve')).toBe(0);
     expect(count('install.apply')).toBe(0);
-    expect(confirm).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(nativeConfirm).not.toHaveBeenCalled();
     if (outcome === 'local-and-unsupported') {
       expect(root.textContent).toContain('请重新导入本地文件');
       expect(root.textContent).toContain('格式无法识别');
@@ -635,61 +866,46 @@ describe('bundled workbench pages', () => {
     expect(vi.mocked(requestApplication).mock.calls.some(([, method]) => method === 'jobs.cancel')).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
   });
-  it('explains a legacy import refusal and reports success only after separate approval and completion', async () => {
-    let refuse = true, approved = false;
+  it('keeps legacy import in Backup Settings and requires explicit credential consent before approving', async () => {
+    let approved = false;
     const action = { actionId: 'legacy-approval', revision: 7, kind: 'backup-owner-import', state: 'pending',
       target: { method: 'library.import-legacy', ownerId: 'mintcat.library' } };
     const job = { jobId: 'legacy-job', command: 'library.import-legacy', generationId: 'builtins',
       createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
     const calls = vi.mocked(requestApplication);
-    calls.mockImplementation(async (_directory, method, params) => {
+    calls.mockImplementation(async (_directory, method) => {
       const snapshot = { ...job, state: approved ? 'succeeded' : 'awaiting-approval', lastSeq: approved ? 2 : 1 };
       switch (method) {
         case 'modules.list': return { generationId: 'builtins', modules: [] };
         case 'games.list': return { items: [] };
         case 'backup.cloud.list': return [];
-        case 'library.import-legacy':
-          if (refuse) throw Object.assign(new Error('library.not_empty'), { appError: { code: 'CONFLICT', messageKey: 'library.not_empty' } });
-          return { jobId: job.jobId };
+        case 'library.import-legacy': return { jobId: job.jobId };
         case 'jobs.get': return snapshot;
         case 'jobs.watch': return { snapshot, events: approved ? [] : [{ seq: 1, details: { actionId: action.actionId } }],
           nextAfterSeq: snapshot.lastSeq, retentionStartSeq: 1, resetRequired: false };
         case 'actions.get': return action;
-        case 'actions.approve':
-          expect(params).toEqual({ actionId: action.actionId, expectedRevision: action.revision, response: { approved: true, importCredentials: true } });
-          approved = true; return {};
+        case 'actions.approve': approved = true; return {};
         default: throw new Error(`Unexpected request ${method}`);
       }
     });
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
     const { root } = await open();
     await React.act(async () => { await workbench!.navigate('/mintcat.feature.backup/backups'); });
     await React.act(async () => { root.querySelector<HTMLElement>('.mintcat-backup-advanced-label')!.click(); });
-    await React.act(async () => {
-      const input = root.querySelector<HTMLInputElement>('input[aria-label="旧版 SQLite 路径"]')!;
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'C:\\legacy\\mintcat.sqlite');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    const migrate = [...root.querySelectorAll('button')].find(button => button.textContent === '迁移旧版数据')!;
-    await React.act(async () => { migrate.click(); });
-    expect(root.querySelector('.mintcat-backup-feedback[role="alert"]')).not.toBeNull();
-    expect(calls.mock.calls.some(([, method]) => method === 'jobs.get')).toBe(false);
-    expect(confirm).not.toHaveBeenCalled();
-
-    refuse = false;
-    await React.act(async () => { migrate.click(); });
-    expect(root.querySelector('.mintcat-backup-feedback[role="alert"]')).toBeNull();
-    expect(root.querySelector('.mintcat-backup-page .ant-alert-success')).toBeNull();
-    const approve = [...root.querySelectorAll('button')].find(button => button.textContent === '批准已审阅的冻结导入')!;
-    const credentials = root.querySelector<HTMLInputElement>('.mintcat-backup-page input[type="checkbox"]')!;
+    const nativeConfirm = vi.spyOn(window, 'confirm');
+    await fillInput(root, '旧版 SQLite 路径', 'C:\\legacy\\mintcat.sqlite');
+    await clickButton(root, '迁移旧版数据');
+    expect(nativeConfirm).not.toHaveBeenCalled();
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain('确认导入旧版数据');
+    const credentials = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     expect(credentials.checked).toBe(false);
-    await React.act(async () => { approve.click(); });
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(calls.mock.calls.filter(([, method]) => method === 'actions.approve')).toHaveLength(0);
     await React.act(async () => { credentials.click(); });
-    await React.act(async () => { approve.click(); });
-    expect(confirm).toHaveBeenCalledTimes(2);
-    expect(root.querySelector('.mintcat-backup-page .ant-alert-success')).not.toBeNull();
+    expect(calls.mock.calls.filter(([, method]) => method === 'actions.approve')).toHaveLength(0);
+    await clickButton(dialog, '确认导入');
+    expect(calls).toHaveBeenCalledWith('/isolated-test', 'actions.approve', {
+      actionId: action.actionId, expectedRevision: action.revision, response: { approved: true, importCredentials: true },
+    }, expect.any(String));
+    expect(root.textContent).toContain('旧版数据导入完成');
   });
   it('manages remote source credentials from runtime settings without editing config files', async () => {
     let modioConfigured = false;
