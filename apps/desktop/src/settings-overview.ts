@@ -26,6 +26,7 @@ interface ThemeOption {
   sidebarBg: string;
   cardBg: string;
   accent: string;
+  swatchFg: string;
   text: string;
 }
 
@@ -38,6 +39,7 @@ export const THEME_OPTIONS: readonly ThemeOption[] = [
     sidebarBg: '#ebeee7',
     cardBg: '#fcfdf9',
     accent: '#176b57',
+    swatchFg: '#ffffff',
     text: '#192b29',
   },
   {
@@ -48,6 +50,7 @@ export const THEME_OPTIONS: readonly ThemeOption[] = [
     sidebarBg: '#121b18',
     cardBg: '#202d28',
     accent: '#7ac8a9',
+    swatchFg: '#0b0e14',
     text: '#e3ebe5',
   },
   {
@@ -58,6 +61,7 @@ export const THEME_OPTIONS: readonly ThemeOption[] = [
     sidebarBg: '#fbe2eb',
     cardBg: '#fffbfd',
     accent: '#ba376d',
+    swatchFg: '#ffffff',
     text: '#42263a',
   },
   {
@@ -68,6 +72,7 @@ export const THEME_OPTIONS: readonly ThemeOption[] = [
     sidebarBg: '#e6ecef',
     cardBg: '#fbfcfd',
     accent: '#346883',
+    swatchFg: '#ffffff',
     text: '#24333e',
   },
   {
@@ -78,6 +83,7 @@ export const THEME_OPTIONS: readonly ThemeOption[] = [
     sidebarBg: '#221332',
     cardBg: '#261c32',
     accent: '#f2f52e',
+    swatchFg: '#0b0e14',
     text: '#f5effb',
   },
 ];
@@ -107,7 +113,7 @@ export function mountAppearanceSettings(root: HTMLElement): Disposable {
       h('div', { className: 'settings-section-header' },
         h('div', null,
           h('h2', { className: 'settings-section-title' }, tr('外观偏好', 'Appearance')),
-          h('p', { className: 'settings-section-desc' }, tr('选择适合您的工作台色彩风格与视觉体验，切换后立即全局生效。', 'Customize how MintCat looks. Changes take effect immediately throughout the app.')))),
+          h('p', { className: 'settings-section-desc' }, tr('选择适合你的工作台色彩风格与视觉体验，切换后立即全局生效。', 'Customize how MintCat looks. Changes take effect immediately throughout the app.')))),
 
       h('section', { className: 'settings-group-card' },
         h('div', { className: 'settings-group-head' },
@@ -148,8 +154,8 @@ export function mountAppearanceSettings(root: HTMLElement): Disposable {
         h(WindowGlassPreference),
         h('div', { className: 'settings-flat-row' },
           h('div', { className: 'settings-flat-row-info' },
-            h('div', { className: 'settings-flat-row-title' }, tr('全局搜索快捷键', 'Global search shortcut')),
-            h('div', { className: 'settings-flat-row-desc' }, tr('在模组管理页面按下快捷键即可立即聚焦筛选输入框。', 'Use this shortcut on the mod management page to focus the filter field.'))),
+            h('div', { className: 'settings-flat-row-title' }, tr('模组列表搜索快捷键', 'Mod list search shortcut')),
+            h('div', { className: 'settings-flat-row-desc' }, tr('在模组管理或在线模组页面按下快捷键即可立即聚焦搜索输入框。', 'Press this shortcut on the Mod Library or Browse mods page to focus the search box.'))),
           h('kbd', { className: 'settings-kbd-badge' }, '⌘ / Ctrl + K'))));
   }
 
@@ -209,16 +215,16 @@ export function mountRuntimeSettings(
   };
   const openPortal = (url: string): void => {
     void openExternalUrl(url).catch(() => {
-      if (active()) context.notify(tr('无法自动打开浏览器，请点击「复制地址」后手动访问。', 'Could not open the browser. Select “Copy link” and open the link manually.'));
+      if (active()) context.notify(tr('无法自动打开浏览器，请点击「复制链接」后手动访问。', 'Could not open the browser. Select “Copy link” and open it manually.'));
     });
   };
   const copyPortal = (url: string): void => {
     void copyTextToClipboard(url).then(copied => {
       if (!active()) return;
-      if (!copied) { context.notify(tr('复制失败，请手动选中地址复制。', 'Could not copy the link. Select and copy it manually.')); return; }
+      if (!copied) { context.notify(tr('复制失败，请手动选中链接复制。', 'Could not copy the link. Select and copy it manually.')); return; }
       clearCopyTimer();
       copiedUrl = url;
-      context.notify(tr('已复制凭据获取地址。', 'Credential portal link copied.'));
+      context.notify(tr('已复制凭据获取链接。', 'Credential portal link copied.'));
       redraw();
       copyResetTimer = setTimeout(() => { copyResetTimer = undefined; copiedUrl = ''; if (active()) redraw(); }, 2_000);
     });
@@ -299,8 +305,8 @@ export function mountRuntimeSettings(
       const count = countFormat.format(removedCount);
       const cacheItems = removedCount === 1 ? 'cache item or plugin package' : 'cache items or plugin packages';
       gcMessage = removedCount > 0
-        ? tr(`已安全清理 ${count} 个未被引用的过期缓存/插件包。`, `Safely removed ${count} unused, expired ${cacheItems}.`)
-        : tr('当前所有缓存工件均被活跃配置、安装收据或回滚租约引用，无需清理。', 'Nothing to clean up. Active profiles, install receipts, or rollback leases still reference all cached files.');
+        ? tr(`已安全清理 ${count} 个未使用的过期缓存或插件包。`, `Safely removed ${count} unused, expired ${cacheItems}.`)
+        : tr('当前所有缓存文件均仍在使用中，无需清理。', 'Nothing to clean up. All cached files are still in use by active profiles or installations.');
       context.notify(gcMessage, removedCount
         ? tr(`已清理 ${count} 个过期缓存或插件包`, `Removed ${count} expired ${cacheItems}`)
         : tr('缓存检查完成，无需清理', 'Cache checked. Nothing to clean up.'));
@@ -338,7 +344,7 @@ export function mountRuntimeSettings(
       editingSourceId = undefined;
       context.invalidate('');
       const sourceName = getSourceDisplayName(targetSourceId);
-      context.notify(tr(`已保存 ${sourceName} 凭据到本机系统钥匙串。`, `Saved ${sourceName} credentials to this device’s system keychain.`));
+      context.notify(tr(`已保存 ${sourceName} 凭据到本机系统凭据库。`, `Saved ${sourceName} credentials to this device’s system credential store.`));
     } catch (cause) {
       if (!active()) return;
       const presented = presentUiError(cause, 'search');
@@ -381,15 +387,15 @@ export function mountRuntimeSettings(
     return h('div', { className: 'settings-page-shell' },
       h('div', { className: 'settings-section-header' },
         h('div', null,
-          h('h2', { className: 'settings-section-title' }, tr('扩展与后台服务', 'Extensions and background services')),
-          h('p', { className: 'settings-section-desc' }, tr('查看已签名游戏支持插件、远程模组源连接器凭据及独立守护进程运行状态。', 'View signed game plugins, remote mod source credentials, and background service status.'))),
+          h('h2', { className: 'settings-section-title' }, tr('扩展与服务', 'Extensions & services')),
+          h('p', { className: 'settings-section-desc' }, tr('查看已签名的游戏支持插件、远程模组源连接器凭据及后台服务运行状态。', 'View signed game support plugins, remote mod source credentials, and background service status.'))),
         h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined, { spin: loading }), onClick: () => context.guard(load)() }, tr('刷新状态', 'Refresh status'))),
 
       h('section', { className: 'settings-group-card' },
         h('div', { className: 'settings-group-head' },
           h('div', null,
             h('h3', { className: 'settings-group-title' }, tr('游戏支持插件', 'Game support plugins')),
-            h('p', { className: 'settings-group-subtitle' }, tr('提供游戏安装目录识别、专属运行参数与模组打包能力', 'Detect game installations, configure game-specific launch options, and package mods.')))),
+            h('p', { className: 'settings-group-subtitle' }, tr('提供游戏安装目录识别、专属运行参数与模组打包能力。', 'Detect game installations, configure game-specific launch options, and package mods.')))),
         gameModules.length
           ? h('div', { className: 'settings-row-list' }, ...gameModules.map(mod => {
             const game = mod.game!;
@@ -399,24 +405,24 @@ export function mountRuntimeSettings(
                 h('div', { className: 'settings-item-title-row' },
                   h('span', { className: 'settings-flat-row-title' }, game.displayName),
                   h(Antd.Tag, { color: mod.enabled ? 'success' : 'default' }, mod.enabled ? tr('已启用', 'Enabled') : tr('未启用', 'Disabled'))),
-                h('div', { className: 'settings-flat-row-desc' }, game.gameId, variants
-                  ? tr(` · 支持 ${countFormat.format(variants)} 个发行变体`, ` · Supports ${countFormat.format(variants)} ${variants === 1 ? 'release variant' : 'release variants'}`)
-                  : '')),
+                h('div', { className: 'settings-flat-row-desc' }, variants
+                  ? tr(`支持 ${countFormat.format(variants)} 个游戏版本`, `Supports ${countFormat.format(variants)} ${variants === 1 ? 'game variant' : 'game variants'}`)
+                  : tr('已签名的游戏支持插件', 'Signed game support plugin'))),
               mod.enabled && game.descriptor
                 ? h(Antd.Button, { size: 'small', onClick: () => onNavigateRoute(`/${mod.moduleId}/settings`) }, tr('游戏设置', 'Game settings'))
                 : null);
           }))
           : h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
-              h('div', { className: 'settings-flat-row-title' }, tr('当前未安装游戏支持插件', 'No game support plugins installed')),
-              h('div', { className: 'settings-flat-row-desc' }, tr('安装已签名游戏扩展包后，此处将自动列出游戏插件并提供专属设置入口。', 'Install a signed game extension to see its plugin and access its settings here.'))),
-            h('span', { className: 'settings-status-chip' }, tr('无游戏插件', 'No game plugins')))),
+              h('div', { className: 'settings-flat-row-title' }, tr('尚未安装游戏支持插件', 'No game support plugins installed')),
+              h('div', { className: 'settings-flat-row-desc' }, tr('安装已签名的游戏支持插件后，此处将自动列出游戏插件并提供专属设置入口。', 'Install a signed game support plugin to see it here and access its settings.'))),
+            h('span', { className: 'settings-status-chip' }, tr('无游戏支持插件', 'No game support plugins')))),
 
       h('section', { className: 'settings-group-card' },
         h('div', { className: 'settings-group-head' },
           h('div', null,
             h('h3', { className: 'settings-group-title' }, tr('在线模组源连接器', 'Online mod source connectors')),
-            h('p', { className: 'settings-group-subtitle' }, tr('管理远程模组源的访问凭据；凭据仅加密保存在本机系统钥匙串中，不写入配置文件', 'Manage remote mod source credentials. They’re encrypted in this device’s system keychain, not stored in configuration files.')))),
+            h('p', { className: 'settings-group-subtitle' }, tr('管理远程模组源的访问凭据；凭据仅加密保存在本机系统凭据库中，不写入配置文件。', 'Manage remote mod source credentials. They’re encrypted in this device’s system credential store, not stored in configuration files.')))),
         sources.length
           ? h('div', { className: 'settings-row-list' }, ...sources.map(source => {
             const guide = getSourceAuthGuide(source.sourceId);
@@ -455,7 +461,7 @@ export function mountRuntimeSettings(
         h('div', { className: 'settings-group-head' },
           h('div', null,
             h('h3', { className: 'settings-group-title' }, tr('网络代理设置', 'Network proxy')),
-            h('p', { className: 'settings-group-subtitle' }, tr('配置全局 HTTP/HTTPS 代理（如 Clash / V2Ray 本地端口），保存后立即对在线搜索、下载与 Agent 请求生效', 'Configure a global HTTP/HTTPS proxy, such as a local Clash or V2Ray port. Changes apply to search, downloads, and agent requests as soon as you save.')))),
+            h('p', { className: 'settings-group-subtitle' }, tr('配置全局 HTTP/HTTPS 代理（如 Clash / V2Ray 本地端口），保存后立即对在线搜索、下载与 Agent 助手请求生效。', 'Configure a global HTTP/HTTPS proxy, such as a local Clash or V2Ray port. Changes apply to search, downloads, and Agent assistant requests as soon as you save.')))),
         h('div', { className: 'settings-row-list' },
           h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
@@ -505,12 +511,12 @@ export function mountRuntimeSettings(
         h('div', { className: 'settings-group-head' },
           h('div', null,
             h('h3', { className: 'settings-group-title' }, tr('缓存清理与数据目录', 'Cache cleanup and data directory')),
-            h('p', { className: 'settings-group-subtitle' }, tr('按引用计数安全回收未被引用的缓存文件与旧版插件包，保护所有活跃配置与安装收据', 'Remove unused cached files and old plugin packages without affecting active profiles or install receipts.')))),
+            h('p', { className: 'settings-group-subtitle' }, tr('安全清理不再使用的下载缓存与旧版插件包，不会影响当前配置与已安装模组。', 'Safely remove unused cached files and old plugin packages without affecting active profiles or installed mods.')))),
         h('div', { className: 'settings-row-list' },
           h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
-              h('div', { className: 'settings-flat-row-title' }, tr('清理无用缓存（Artifact GC）', 'Clean up unused cache files')),
-              h('div', { className: 'settings-flat-row-desc' }, gcMessage || tr('扫描并清理孤立的下载工件、历史模块包与过期暂存文件。', 'Find and remove unused downloads, old module packages, and expired staging files.'))),
+              h('div', { className: 'settings-flat-row-title' }, tr('清理无用缓存', 'Clean up unused cache files')),
+              h('div', { className: 'settings-flat-row-desc' }, gcMessage || tr('扫描并清理不再被任何配置或安装记录引用的下载缓存、旧版插件包与临时文件。', 'Find and remove unused downloads, old plugin packages, and expired temporary files.'))),
             h(Antd.Button, {
               size: 'small',
               icon: h(Icons.ClearOutlined),
@@ -520,7 +526,7 @@ export function mountRuntimeSettings(
           h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
               h('div', { className: 'settings-flat-row-title' }, tr('独立数据目录', 'Dedicated data directory')),
-              h('div', { className: 'settings-flat-row-desc' }, dataDirPath || tr('由桌面运行环境自动隔离管理', 'The desktop app manages this directory automatically.'))),
+              h('div', { className: 'settings-flat-row-desc' }, dataDirPath || tr('由桌面运行环境自动隔离管理。', 'The desktop app manages this directory automatically.'))),
             h(Antd.Button, {
               size: 'small',
               icon: h(Icons.FolderOpenOutlined),
@@ -533,9 +539,9 @@ export function mountRuntimeSettings(
             }, tr('打开目录', 'Open directory'))),
           h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
-              h('div', { className: 'settings-flat-row-title' }, tr('后台守护进程诊断与恢复', 'Background service diagnostics and recovery')),
-              h('div', { className: 'settings-flat-row-desc' }, tr('查看独立后台进程运行状态、运行日志、安全模式与本地已确认恢复集。', 'View background service status, logs, safe mode, and locally confirmed recovery sets.'))),
-            h(Antd.Button, { size: 'small', icon: h(Icons.ToolOutlined), onClick: onOpenRescue }, tr('打开诊断与恢复', 'Open diagnostics and recovery'))))),
+              h('div', { className: 'settings-flat-row-title' }, tr('后台服务诊断与恢复', 'Background service diagnostics and recovery')),
+              h('div', { className: 'settings-flat-row-desc' }, tr('查看后台服务运行状态、运行日志、安全模式与本机已确认恢复点。', 'View background service status, logs, safe mode, and confirmed local recovery points.'))),
+            h(Antd.Button, { size: 'small', icon: h(Icons.ToolOutlined), onClick: onOpenRescue }, tr('打开诊断与恢复', 'Open diagnostics & recovery'))))),
 
       h(Antd.Modal, {
         open: Boolean(editingSourceId && modalGuide),
@@ -564,7 +570,7 @@ export function mountRuntimeSettings(
             }, modalGuide.portalUrl, ' ', h(Icons.ExportOutlined))),
           h('div', { className: 'settings-cred-portal-actions' },
             h(Antd.Button, { size: 'small', icon: h(Icons.ExportOutlined), onClick: () => openPortal(modalGuide.portalUrl) }, modalGuide.actionLabel),
-            h(Antd.Button, { size: 'small', icon: h(copiedUrl === modalGuide.portalUrl ? Icons.CheckOutlined : Icons.CopyOutlined), onClick: () => copyPortal(modalGuide.portalUrl) }, copiedUrl === modalGuide.portalUrl ? tr('已复制', 'Copied') : tr('复制地址', 'Copy link')))),
+            h(Antd.Button, { size: 'small', icon: h(copiedUrl === modalGuide.portalUrl ? Icons.CheckOutlined : Icons.CopyOutlined), onClick: () => copyPortal(modalGuide.portalUrl) }, copiedUrl === modalGuide.portalUrl ? tr('已复制', 'Copied') : tr('复制链接', 'Copy link')))),
         h('ol', { className: 'settings-cred-steps' }, ...modalGuide.steps.map((step, index) => h('li', { key: index }, step))),
         h('div', { className: 'settings-cred-field' },
           h('label', { className: 'settings-cred-field-label', htmlFor: 'settings-source-cred-input' }, modalGuide.credentialLabel),
@@ -589,7 +595,7 @@ export function mountRuntimeSettings(
           modalError ? h('div', { className: 'settings-cred-error', role: 'alert' }, modalError) : null),
         h('div', { className: 'settings-cred-note' },
           h(Icons.LockOutlined),
-          h('span', null, tr('凭据将直接加密保存在本机系统钥匙串中，不会以明文写入配置文件、数据库或日志。', 'Credentials are encrypted in this device’s system keychain and never written in plain text to configuration files, databases, or logs.')))) : null));
+          h('span', null, tr('凭据将直接加密保存在本机系统凭据库中，不会以明文写入配置文件、数据库或日志。', 'Credentials are encrypted in this device’s system credential store and never written in plain text to configuration files, databases, or logs.')))) : null));
   }
 
   const view = mountReactView(root, h(RuntimeView));

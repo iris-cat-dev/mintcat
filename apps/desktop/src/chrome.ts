@@ -97,10 +97,11 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
     const isSettings = activePage?.placement === 'settings';
     const isOnboarding = activePage?.placement === 'onboarding';
     const isInstall = activePage?.route === '/mintcat.install/tasks';
+    const usesPageToolbar = activePage?.route === '/mintcat.library/library' || activePage?.route === '/mintcat.ui.search/search';
     const { message } = Antd.App.useApp();
     const theme = getUiTheme();
     const [skinOpen, setSkinOpen] = React.useState(false);
-    const agentLabel = `MintCat Agent${agent.waiting ? tr('，等待回复', ', waiting for a reply') : ''}${agent.unread ? tr('，有未读回复', ', unread reply') : ''}`;
+    const agentLabel = `${tr('Agent 助手', 'Agent assistant')}${agent.waiting ? tr('，等待回复', ', waiting for a reply') : ''}${agent.unread ? tr('，有未读回复', ', unread reply') : ''}`;
     return h('div', { className: 'title-bar' },
       h('div', { className: 'window-drag-strip', 'data-tauri-drag-region': true }),
       h('div', { className: 'toolbar-region' }, h('div', { id: 'mc-page-toolbar', className: 'page-toolbar' }),
@@ -120,9 +121,10 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
           ? h('div', { className: 'chrome-fallback-toolbar chrome-context-toolbar' },
             h('div', { className: 'chrome-context-breadcrumb' },
               h('span', { className: 'chrome-context-badge' }, h(Icons.DeploymentUnitOutlined)),
-              h('span', { className: 'chrome-context-root' }, tr('安装与打包', 'Install & Package'))),
+              h('span', { className: 'chrome-context-root' }, tr('安装与打包', 'Install & package'))),
             h('span', { className: 'chrome-context-spacer', 'data-tauri-drag-region': true }),
             h(Antd.Button, { className: 'chrome-back-btn', icon: h(Icons.ArrowLeftOutlined), disabled: !available('home'), onClick: () => navigateUi('home') }, tr('返回模组管理', 'Back to Mod Library')))
+          : usesPageToolbar ? null
           : h('div', { className: 'chrome-fallback-toolbar' },
             h(Antd.Button, { className: 'chrome-game', icon: h(Icons.AppstoreOutlined), disabled: !available('home'), onClick: () => navigateUi('home') }, game?.displayName ?? tr('选择游戏', 'Select game')),
             h(Antd.Button, { className: 'chrome-search', icon: h(Icons.SearchOutlined), disabled: !available('search'), onClick: () => navigateUi('search') },
@@ -142,7 +144,7 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
         h(Antd.Button, { type: 'text', 'aria-label': tr('帮助文档', 'Help'), title: tr('帮助文档', 'Help'), icon: h(Icons.QuestionCircleOutlined),
           onClick: () => { void openExternalUrl('https://www.mintcat.work/docs/').catch(() => { void message.error(tr('无法打开浏览器，请访问 www.mintcat.work/docs/', 'Could not open the browser. Visit www.mintcat.work/docs/.')); }); } }),
         h(Antd.Popover, { trigger: 'click', placement: 'bottomRight', open: skinOpen, onOpenChange: setSkinOpen, arrow: false,
-          title: tr('界面皮肤', 'Theme'), content: h('div', { className: 'chrome-skin-options' }, ...THEME_OPTIONS.map(option =>
+          title: tr('界面主题', 'Theme'), content: h('div', { className: 'chrome-skin-options' }, ...THEME_OPTIONS.map(option =>
             h('button', { key: option.id, type: 'button', 'aria-pressed': theme === option.id,
               style: { backgroundColor: option.windowBg, color: option.text, borderColor: theme === option.id ? option.accent : undefined },
               onClick: () => {
@@ -152,20 +154,20 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
                   document.startViewTransition(() => setUiTheme(option.id));
                 } else setUiTheme(option.id);
               } },
-            h('span', { className: 'chrome-skin-swatch', style: { backgroundColor: option.accent } },
+            h('span', { className: 'chrome-skin-swatch', style: { backgroundColor: option.accent, color: option.swatchFg } },
               theme === option.id ? h(Icons.CheckOutlined) : null), option.name))) },
-          h(Antd.Button, { type: 'text', icon: h(Icons.SkinOutlined), title: tr('皮肤', 'Theme'), 'aria-label': tr('皮肤', 'Theme'), 'aria-expanded': skinOpen })),
+          h(Antd.Button, { type: 'text', icon: h(Icons.SkinOutlined), title: tr('主题', 'Theme'), 'aria-label': tr('主题', 'Theme'), 'aria-expanded': skinOpen })),
         isOnboarding
           ? h(Antd.Button, { type: 'text', className: 'chrome-onboarding-skip',
             onClick: () => window.dispatchEvent(new Event('mintcat-finish-setup')) }, tr('跳过引导', 'Skip setup'))
           : h(React.Fragment, null,
-            h(Antd.Button, { type: 'text', title: tr('云同步', 'Cloud sync'), 'aria-label': tr('云同步', 'Cloud sync'), icon: h(Icons.CloudSyncOutlined), disabled: !available('cloud'),
+            h(Antd.Button, { type: 'text', title: tr('云端快照同步', 'Cloud snapshot sync'), 'aria-label': tr('云端快照同步', 'Cloud snapshot sync'), icon: h(Icons.CloudSyncOutlined), disabled: !available('cloud'),
               onClick: () => window.dispatchEvent(new Event('mintcat-open-cloud-sync')) }),
             h(AvatarButton, { canInstall: available('install'), canManageSources: available('proxy') }))));
   }
   function StatusBar(): ReactElement {
-    const readyLabel = tr('已连接独立后台', 'Connected to daemon');
-    const [text, update] = React.useState(native ? tr('正在连接独立后台…', 'Connecting to daemon…') : tr('浏览器预览 · 未连接原生后台', 'Browser preview · no native daemon'));
+    const readyLabel = tr('已连接后台服务', 'Connected to background service');
+    const [text, update] = React.useState(native ? tr('正在连接后台服务…', 'Connecting to background service…') : tr('浏览器预览 · 未连接后台服务', 'Browser preview · no background service'));
     const [daemonReady, setDaemonReady] = React.useState(false);
     React.useEffect(() => {
       const handler = (event: Event): void => {
@@ -184,8 +186,8 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
           connected ? readyLabel : text),
         h('span', { id: 'mc-profile-status' }),
         secondaryNotice ? h('span', { className: 'status-secondary-notice', title: secondaryNotice }, secondaryNotice) : null),
-      h(Antd.Tooltip, { title: tr('后台状态、日志与恢复', 'Daemon status, logs, and recovery') },
-        h(Antd.Button, { type: 'text', size: 'small', className: 'status-rescue-btn', icon: h(Icons.ToolOutlined), onClick: openRescue, 'aria-label': tr('后台状态、日志与恢复', 'Daemon status, logs, and recovery') }, tr('诊断与恢复', 'Diagnostics & Recovery'))));
+      h(Antd.Tooltip, { title: tr('后台状态、日志与恢复', 'Background service status, logs, and recovery') },
+        h(Antd.Button, { type: 'text', size: 'small', className: 'status-rescue-btn', icon: h(Icons.ToolOutlined), onClick: openRescue, 'aria-label': tr('后台状态、日志与恢复', 'Background service status, logs, and recovery') }, tr('诊断与恢复', 'Diagnostics & recovery'))));
   }
   const title = mountReactView(header, h(TitleBar)); const status = mountReactView(footer, h(StatusBar)); const brand = mountReactView(brandRoot, h(Brand));
   return { dispose() { shell?.removeAttribute('data-onboarding'); title.dispose(); status.dispose(); brand.dispose(); } };

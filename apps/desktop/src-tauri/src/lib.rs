@@ -211,23 +211,27 @@ fn explicit_data_directory() -> Result<Option<PathBuf>, String> {
     Ok(directory)
 }
 
-#[tauri::command]
-fn desktop_environment(app: tauri::AppHandle) -> Result<Value, String> {
-    let data_dir = if let Some(explicit) = explicit_data_directory()? {
-        explicit
+fn resolve_desktop_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Some(explicit) = explicit_data_directory()? {
+        Ok(explicit)
     } else if let Some(directory) = app.state::<PackagedRuntime>().portable_data_dir.as_ref() {
-        directory.clone()
+        Ok(directory.clone())
     } else {
         let base = app
             .path()
             .app_data_dir()
             .map_err(|error| error.to_string())?;
         if cfg!(debug_assertions) {
-            base.join("isolated-vnext-development")
+            Ok(base.join("isolated-vnext-development"))
         } else {
-            base.join("vnext")
+            Ok(base.join("vnext"))
         }
-    };
+    }
+}
+
+#[tauri::command]
+fn desktop_environment(app: tauri::AppHandle) -> Result<Value, String> {
+    let data_dir = resolve_desktop_data_dir(&app)?;
     Ok(json!({"dataDir":data_dir,"environment":desktop_runtime_environment()}))
 }
 
@@ -907,6 +911,17 @@ pub fn run() {
             let runtime =
                 configure_packaged_runtime(app.handle()).map_err(std::io::Error::other)?;
             app.manage(runtime);
+            if let (Ok(data_dir), Ok(daemon_bin)) = (
+                resolve_desktop_data_dir(app.handle()),
+                sibling_daemon_executable(),
+            ) {
+                if let Ok(paths) = RuntimePaths::new(data_dir) {
+                    let environment = desktop_runtime_environment();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = connect_or_start_desktop(&paths, &daemon_bin, environment).await;
+                    });
+                }
+            }
             for config in app.config().app.windows.iter() {
                 // Keep task observations responsive while the workbench is in the background.
                 tauri::WebviewWindowBuilder::from_config(app.handle(), config)?

@@ -1,6 +1,41 @@
 import type { Disposable, Json, UiContext } from './index';
+import { openConfirmDialog } from './confirm-dialog';
+import { presentUiError } from './error-presentation';
 import { tr } from './language';
 
+function localizeSettingFieldLabel(key: string, schemaTitle?: string): string {
+  switch (key) {
+    case 'compression': return tr('压缩方式', 'Compression');
+    case 'ue4ssEnabled': return tr('UE4SS 加载器', 'UE4SS loader');
+    case 'launchArgs':
+    case 'launchArguments': return tr('启动参数', 'Launch arguments');
+    default: return schemaTitle?.trim() || key;
+  }
+}
+
+function localizeSettingPlaceholder(key: string, label: string): string {
+  switch (key) {
+    case 'compression': return tr('请选择压缩方式', 'Select a compression method');
+    case 'ue4ssEnabled': return tr('请选择 UE4SS 加载器状态', 'Select the UE4SS loader setting');
+    default: return tr(`请选择${label}`, `Select ${label}`);
+  }
+}
+
+function localizeSettingOption(field: { type: 'string' | 'number' | 'boolean'; enum?: Json[] }, value: Json): string {
+  if (field.type === 'boolean' && !field.enum) {
+    return value === true ? tr('启用', 'Enabled') : tr('禁用', 'Disabled');
+  }
+  if (typeof value === 'string') {
+    if (value === 'none') return tr('不压缩', 'No compression');
+    if (value === 'zlib') return tr('Zlib 压缩', 'Zlib compression');
+  }
+  return String(value);
+}
+
+function formatSettingError(error: unknown): string {
+  const presented = presentUiError(error);
+  return tr(`${presented.title}：${presented.description}`, `${presented.title}: ${presented.description}`);
+}
 export interface GameUiDescriptor {
   gameId: string; displayName: string;
   settingsSchemaVersion: number;
@@ -9,7 +44,16 @@ export interface GameUiDescriptor {
   sourceBindings: Array<{ sourceId: string; remoteGameKey: string }>;
 }
 export interface GameModuleList { generationId: string; modules: Array<{ moduleId: string; digest?: string; enabled: boolean; game?: { gameId: string; displayName: string; descriptor?: GameUiDescriptor } }> }
-export async function mountGameSettings(root: HTMLElement, context: UiContext, gameId: string): Promise<Disposable> {
+export interface GameSettingsMountOptions {
+  embedded?: boolean;
+}
+export async function mountGameSettings(
+  root: HTMLElement,
+  context: UiContext,
+  gameId: string,
+  options: GameSettingsMountOptions = {},
+): Promise<Disposable> {
+  const embedded = options.embedded === true;
   const list = await context.request<GameModuleList>('modules.list', {});
   const binding = list.modules.find(module => module.enabled && module.game?.gameId === gameId)?.game;
   if (!binding?.descriptor) throw new Error('Game settings descriptor unavailable');
@@ -45,9 +89,17 @@ export async function mountGameSettings(root: HTMLElement, context: UiContext, g
   header.className = 'game-settings-header';
   const heading = context.kit.element('div');
   heading.className = 'game-settings-heading';
-  const title = context.kit.element('h2', tr(`${binding.displayName} 游戏设置`, `${binding.displayName} Game Settings`));
+  const title = context.kit.element(
+    embedded ? 'h3' : 'h2',
+    embedded ? tr('运行参数', 'Runtime options') : tr(`${binding.displayName} 游戏设置`, `${binding.displayName} game settings`),
+  );
   title.className = 'game-settings-title';
-  const subtitle = context.kit.element('p', tr(`配置当前游戏的启动参数与运行选项 · 作用域 ${binding.gameId}`, `Configure launch arguments and runtime options · Scope: ${binding.gameId}`));
+  const subtitle = context.kit.element(
+    'p',
+    embedded
+      ? tr('配置当前游戏的打包压缩、加载器与运行选项。', 'Configure packaging, loader, and runtime options for this game.')
+      : tr('配置当前游戏的启动参数与运行选项。', 'Configure launch arguments and runtime options for this game.'),
+  );
   subtitle.className = 'game-settings-subtitle';
   heading.append(title, subtitle);
   const badges = context.kit.element('div');
@@ -60,29 +112,27 @@ export async function mountGameSettings(root: HTMLElement, context: UiContext, g
   const fieldsContainer = context.kit.element('div');
   fieldsContainer.className = 'game-settings-fields';
   root.classList.add('game-settings');
+  if (embedded) root.classList.add('game-settings--embedded');
   const fields = Object.entries(descriptor.settingsSchema.properties);
   for (const [key, field] of fields) {
     const label = context.kit.element('label');
     label.className = 'game-settings-field';
     const meta = context.kit.element('span');
     meta.className = 'game-settings-field-meta';
-    const fieldTitle = context.kit.element('span', field.title ?? key);
+    const fieldLabel = localizeSettingFieldLabel(key, field.title);
+    const fieldTitle = context.kit.element('span', fieldLabel);
     fieldTitle.className = 'game-settings-field-title';
-    const fieldKey = context.kit.element('span', key);
-    fieldKey.className = 'game-settings-field-key';
-    meta.append(fieldTitle, fieldKey);
+    meta.append(fieldTitle);
     label.append(meta);
     if (field.enum || field.type === 'boolean') {
       const select = context.kit.element('select');
       select.className = 'game-settings-control';
       controls.set(key, select);
-      const unset = context.kit.element('option', tr(`请选择 ${field.title ?? key}`, `Select ${field.title ?? key}`));
+      const unset = context.kit.element('option', localizeSettingPlaceholder(key, fieldLabel));
       unset.value = ''; unset.disabled = true; select.append(unset);
       select.required = descriptor.settingsSchema.required?.includes(key) ?? false;
       for (const value of field.enum ?? [true, false]) {
-        const display = field.type === 'boolean' && !field.enum
-          ? (value === true ? tr('启用 (true)', 'Enabled (true)') : tr('禁用 (false)', 'Disabled (false)'))
-          : String(value);
+        const display = localizeSettingOption(field, value);
         const option = context.kit.element('option', display);
         option.value = JSON.stringify(value);
         select.append(option);
@@ -104,7 +154,7 @@ export async function mountGameSettings(root: HTMLElement, context: UiContext, g
     fieldsContainer.append(label);
   }
   if (!fields.length) {
-    const empty = context.kit.element('p', tr('当前游戏插件未声明额外设置项。', 'This game plugin does not provide any additional settings.'));
+    const empty = context.kit.element('p', tr('当前游戏支持插件未声明额外设置项。', 'This game support plugin does not provide any additional settings.'));
     empty.className = 'game-settings-empty';
     fieldsContainer.append(empty);
   }
@@ -113,20 +163,30 @@ export async function mountGameSettings(root: HTMLElement, context: UiContext, g
     Object.assign(values, authoritative);
     for (const [key, control] of controls) control.value = control instanceof HTMLSelectElement ? values[key] === undefined ? '' : JSON.stringify(values[key]) : String(values[key] ?? '');
   };
-  const save = context.kit.button(tr('保存设置', 'Save Settings'), () => { form.requestSubmit(); });
+  const save = context.kit.button(tr('保存设置', 'Save settings'), () => { form.requestSubmit(); });
   save.className = 'game-settings-save';
-  const discard = context.kit.button(tr('放弃草稿并重新加载', 'Discard Draft and Reload'), context.guard(async () => {
-    if (dirty && !window.confirm(tr('放弃未保存的游戏设置修改，并重新读取当前生效值？', 'Discard unsaved game settings and reload the saved values?'))) return;
+  const discard = context.kit.button(tr('放弃草稿并重新加载', 'Discard draft and reload'), context.guard(async () => {
+    if (dirty) {
+      const { confirmed } = await openConfirmDialog({
+        title: tr('放弃未保存修改', 'Discard unsaved changes'),
+        description: tr('放弃未保存的游戏设置修改，并重新读取当前生效值？', 'Discard unsaved game settings and reload the saved values?'),
+        confirmText: tr('放弃并重新加载', 'Discard and reload'),
+        cancelText: tr('取消', 'Cancel'),
+        danger: true,
+        signal: context.signal,
+      });
+      if (!confirmed || context.signal.aborted) return;
+    }
     if (pending) return;
     pending = true;
     const discardedGeneration = editGeneration;
     save.disabled = discard.disabled = true;
     try {
       const current = await context.request<{ values: Record<string, Json>; revision: number }>('settings.get', { scope, section: 'game' });
-      if (editGeneration !== discardedGeneration) { context.notify(tr('存在更新的未保存修改，未覆盖当前草稿', 'The draft was kept because there are newer unsaved changes.')); return; }
+      if (editGeneration !== discardedGeneration) { context.notify(tr('存在更新的未保存修改，未覆盖当前草稿。', 'The draft was kept because there are newer unsaved changes.')); return; }
       replaceValues(current.values); revision = current.revision; dirty = false; editGeneration++;
-      context.dirty(false); saveDraft(); context.notify(tr('已重新加载游戏设置并丢弃草稿', 'Game settings reloaded and draft discarded'), tr('游戏设置已重新加载', 'Game Settings Reloaded'));
-    } catch (error) { context.notify(error instanceof Error ? error.message : String(error)); }
+      context.dirty(false); saveDraft(); context.notify(tr('已重新加载游戏设置并放弃草稿。', 'Game settings reloaded and draft discarded.'), tr('游戏设置已重新加载', 'Game settings reloaded'));
+    } catch (error) { context.notify(formatSettingError(error)); }
     finally { pending = false; if (!context.signal.aborted) save.disabled = discard.disabled = false; }
   }));
   discard.className = 'game-settings-discard';
@@ -154,10 +214,10 @@ export async function mountGameSettings(root: HTMLElement, context: UiContext, g
           dirty = editGeneration !== submittedGeneration;
           if (!dirty) replaceValues(updated.values);
           context.dirty(dirty); saveDraft();
-          const savedNotice = tr('游戏设置已保存', 'Game Settings Saved');
-          context.notify(dirty ? tr('已提交保存，较新的输入仍保留在草稿中', 'Settings saved. Newer changes are still in the draft.') : savedNotice, savedNotice);
+          const savedNotice = tr('游戏设置已保存', 'Game settings saved');
+          context.notify(dirty ? tr('已提交保存，较新的输入仍保留在草稿中。', 'Settings saved. Newer changes are still in the draft.') : savedNotice, savedNotice);
         }
-      } catch (error) { context.notify(error instanceof Error ? error.message : String(error)); }
+      } catch (error) { context.notify(formatSettingError(error)); }
       finally { pending = false; if (!context.signal.aborted) save.disabled = discard.disabled = false; }
     })();
   });

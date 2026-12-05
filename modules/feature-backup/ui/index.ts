@@ -30,7 +30,12 @@ const mutationMethods: Record<keyof MutationParams, true> = {
   'library.import-legacy': true, 'library.config-import': true,
 };
 
-const libraryNotEmptyMessage = tr('当前模组库不符合导入条件：不会覆盖已有配置档案（Profile）或其他库数据。请在独立的空模组库中重试。如果来源是便携 .json 归档，请使用「恢复归档」，该流程也要求目标为空。', 'Import cannot overwrite existing profiles or other library data. Try again in a separate, empty mod library. For a portable .json archive, use Restore Archive, which also requires an empty library.');
+class ValidationError extends Error {}
+
+const libraryNotEmptyMessage = tr(
+  '当前模组库不符合导入条件：不会覆盖已有配置或其他库数据。请在独立的空模组库中重试。如果来源是便携备份（.json），请使用「恢复备份」，该流程同样要求目标模组库为空。',
+  'Import cannot overwrite existing profiles or other library data. Try again in a separate, empty mod library. For a portable backup (.json), use Restore backup, which also requires an empty library.',
+);
 function isLibraryNotEmpty(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   if ('appError' in error) error = error.appError;
@@ -73,14 +78,9 @@ export function createBackupController(context: UiContext, options?: { legacyPat
   };
   const describeError = (error: unknown): string => {
     if (isLibraryNotEmpty(error)) return libraryNotEmptyMessage;
-    if (typeof error === 'object' && error !== null && ('appError' in error || 'messageKey' in error)) {
-      const failure = presentUiError(error);
-      return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
-    }
-    const detail = error instanceof Error ? error.message : typeof error === 'string' ? error : JSON.stringify(error, null, 2) ?? String(error);
-    return /permission|forbidden|unauthorized|access.denied/i.test(detail)
-      ? tr(`权限不足，请检查当前请求的授权。\n${detail}`, `Permission denied. Check the permissions for this request.\n${detail}`)
-      : tr(`操作失败：${detail}`, `Operation failed: ${detail}`);
+    if (error instanceof ValidationError) return error.message;
+    const failure = presentUiError(error);
+    return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
   };
   const setStatus = (status: string, error = false, libraryNotEmpty = false): void => {
     model.status = status;
@@ -93,13 +93,13 @@ export function createBackupController(context: UiContext, options?: { legacyPat
   };
   const required = (key: 'output' | 'source' | 'legacySource' | 'configSource'): string => {
     const labels = {
-      output: tr('输出归档路径', 'output archive path'),
-      source: tr('待恢复归档路径', 'archive path to restore'),
-      legacySource: tr('旧版 SQLite 路径', 'legacy SQLite path'),
+      output: tr('备份导出路径', 'backup export path'),
+      source: tr('待恢复备份路径', 'backup path to restore'),
+      legacySource: tr('旧版 SQLite 数据库路径', 'legacy SQLite database path'),
       configSource: tr('配置快照路径', 'configuration snapshot path'),
     };
     const value = fields[key].trim();
-    if (!value) throw new Error(tr(`请填写${labels[key]}`, `Enter the ${labels[key]}.`));
+    if (!value) throw new ValidationError(tr(`请填写${labels[key]}。`, `Enter the ${labels[key]}.`));
     return value;
   };
   const run = context.guard(async (name: string, action: () => Promise<void>) => {
@@ -128,7 +128,7 @@ export function createBackupController(context: UiContext, options?: { legacyPat
       track(job, targetPath);
       tasks.pending = tasks.pending.filter(item => item.key !== request.key);
       persistTasks();
-      setStatus(tr(`已创建后台任务 ${job.jobId}。`, `Background job ${job.jobId} created.`));
+      setStatus(tr(`已创建后台任务（${job.jobId}）。`, `Background job created (${job.jobId}).`));
       return job;
     } catch (error) {
       if (!active() || generation !== pageGeneration) return undefined;
@@ -175,9 +175,9 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     const current = await context.call('actions.get', { actionId: reviewed.actionId });
     if (!active() || generation !== pageGeneration) return;
     if (current.state !== 'pending' || JSON.stringify(current) !== JSON.stringify(reviewed)) {
-      await poll(); throw new Error(tr('导入请求已变更或不再等待确认，请重新检查当前任务。', 'The import request changed or is no longer pending. Review the current job again.'));
+      await poll(); throw new ValidationError(tr('导入请求已变更或不再等待确认，请重新检查当前任务。', 'The import request changed or is no longer pending. Review the current job again.'));
     }
-    if (current.kind !== 'backup-owner-import' || task.actionId !== current.actionId) throw new Error(tr('该操作不是刚刚审阅的备份导入。', 'This is not the backup import you just reviewed.'));
+    if (current.kind !== 'backup-owner-import' || task.actionId !== current.actionId) throw new ValidationError(tr('该操作不是刚刚审阅的备份导入。', 'This is not the backup import you just reviewed.'));
     return current;
   };
   const approve = async (task: TrackedTask, reviewed: ActionRequired, importCredentials: boolean): Promise<void> => {
@@ -189,7 +189,7 @@ export function createBackupController(context: UiContext, options?: { legacyPat
       actionId: current.actionId, expectedRevision: current.revision, response: { approved: true, importCredentials: legacy && importCredentials },
     }, crypto.randomUUID());
     if (!active() || generation !== pageGeneration) return;
-    setStatus(tr('已确认导入，正在写入新模组库…', 'Import confirmed. Writing to the library…'));
+    setStatus(tr('已确认导入，正在写入新模组库…', 'Import confirmed. Writing to the mod library…'));
     await poll();
   };
   const reject = async (task: TrackedTask, reviewed: ActionRequired): Promise<void> => {
@@ -211,11 +211,11 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     const legacy = isLegacyImportAction(reviewed);
     try {
       const { confirmed, checked } = await openConfirmDialog({
-        title: legacy ? tr('确认导入旧版数据', 'Import legacy data?') : tr('确认恢复备份归档', 'Restore backup archive?'),
+        title: legacy ? tr('确认导入旧版数据', 'Import legacy data?') : tr('确认恢复便携备份', 'Restore portable backup?'),
         description: legacy
-          ? tr('将只读读取该数据库并导入模组与配置，不会修改原文件，也不会覆盖已有配置。', 'MintCat reads this database in read-only mode to import your mods and profiles. The original file will not be changed, and existing profiles will not be overwritten.')
-          : tr('将把该便携归档恢复到当前空模组库。便携归档不包含账号凭据。', 'This portable archive will be restored into the current empty mod library. Portable archives do not contain account credentials.'),
-        details: task.targetPath ? [{ label: legacy ? tr('来源文件', 'Source file') : tr('归档文件', 'Archive file'), value: task.targetPath }] : undefined,
+          ? tr('将以只读方式读取数据库并导入模组与配置，不会修改原文件或覆盖已有配置。', 'MintCat reads this database in read-only mode to import your mods and profiles. The original file will not be changed, and existing profiles will not be overwritten.')
+          : tr('将把该便携备份恢复到当前空模组库。便携备份不包含账号凭据。', 'This portable backup will be restored into the current empty mod library. Portable backups do not contain account credentials.'),
+        details: task.targetPath ? [{ label: legacy ? tr('来源文件', 'Source file') : tr('备份文件', 'Backup file'), value: task.targetPath }] : undefined,
         checkbox: legacy ? {
           label: tr('同时导入旧版账号凭据', 'Also import legacy account credentials'),
           hint: tr('默认不导入，之后也可在设置中重新配置。', 'Off by default. You can always set up credentials later in Settings.'),
@@ -347,10 +347,10 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     poll,
     attach: async () => {
       const generation = pageGeneration;
-      const jobId = model.existingJob.trim(); if (!jobId) throw new Error(tr('请填写后台任务 ID', 'Enter a background job ID.'));
+      const jobId = model.existingJob.trim(); if (!jobId) throw new ValidationError(tr('请填写后台任务 ID。', 'Enter a background job ID.'));
       const snapshot = await context.call('jobs.get', { jobId });
       if (!active() || generation !== pageGeneration) return;
-      if (!Object.prototype.hasOwnProperty.call(mutationMethods, snapshot.command)) throw new Error(tr('该任务不是备份或 Library 导入操作', 'This is not a backup or library import job.'));
+      if (!Object.prototype.hasOwnProperty.call(mutationMethods, snapshot.command)) throw new ValidationError(tr('该任务不是备份或模组库导入任务。', 'This is not a backup or mod library import job.'));
       track({ jobId: snapshot.jobId }); await poll();
     },
     removeJob: jobId => {

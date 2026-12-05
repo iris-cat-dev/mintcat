@@ -145,7 +145,24 @@ export function mountReactView(root: HTMLElement, node: ReactNode): Disposable {
       failure = error;
       queueMicrotask(() => { if (!closed) window.dispatchEvent(new CustomEvent('mintcat-ui-render-error', { detail: { root, error } })); });
     }
-    render(): ReactNode { return this.state.error ? React.createElement(Antd.Result, { status: 'error', title: tr('页面加载失败', 'Page failed to load'), subTitle: this.state.error.message }) : this.props.children; }
+    render(): ReactNode {
+      if (!this.state.error) return this.props.children;
+      const detail = this.state.error.message?.trim();
+      return React.createElement(
+        Antd.Result,
+        {
+          status: 'error',
+          title: tr('页面加载失败', 'Page failed to load'),
+          subTitle: tr('页面加载失败。请重新加载页面；如仍失败，请查看技术详情。', 'The page could not load. Reload the page; if the problem persists, see technical details.'),
+        },
+        detail ? React.createElement(
+          'details',
+          { className: 'mc-error-details' },
+          React.createElement('summary', { className: 'mc-error-summary' }, tr('技术详情', 'Technical details')),
+          React.createElement('pre', { className: 'mc-error-pre' }, detail),
+        ) : null,
+      );
+    }
   }
   const render = (): void => {
     if (!closed) renderer.render(React.createElement(Antd.ConfigProvider, {

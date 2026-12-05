@@ -22,6 +22,25 @@
   --mc-selected: #4a2d63;
   --mc-table-header-bg: #2c1d3a;
   --mc-primary-bg: var(--neon-yellow);
+  --mc-primary-fg: #0b0e14;
+  --mc-accent-secondary: #00f0ff;
+  --mc-danger: #ff7a90;
+  --mc-danger-bg: rgba(255, 73, 125, .18);
+  --mc-danger-border: rgba(255, 122, 144, .44);
+  --mc-warning: #ffc77e;
+  --mc-warning-bg: rgba(255, 180, 84, .18);
+  --mc-warning-border: rgba(255, 199, 126, .42);
+  --mc-success: #7ee2ba;
+  --mc-success-bg: rgba(110, 221, 178, .16);
+  --mc-success-border: rgba(126, 226, 186, .38);
+  --mc-info: #52e5ed;
+  --mc-info-bg: rgba(82, 229, 237, .16);
+  --mc-info-border: rgba(82, 229, 237, .4);
+  --mc-switch-checked-bg: var(--neon-cyan);
+  --mc-switch-checked-fg: #12303a;
+  --mc-chip-active-bg: var(--neon-cyan);
+  --mc-chip-active-border: #156775;
+  --mc-chip-active-fg: var(--neon-ink);
   --mc-shadow: 0 12px 32px #0008;
   --library-brass: var(--neon-pink);
   --library-mint: var(--mc-accent);
@@ -36,8 +55,8 @@
   .chrome-utilities .chrome-agent-btn:not(:disabled) { color: #ffd0db; background: #5d254b; }
   .library-toolbar .library-add-button:not(:disabled) { border-color: #397c86; color: #a3f6fa; background: #142834; }
   .brand-icon-shell, .glass-primary-action.ant-btn-primary:not(:disabled), .library-install-button.ant-btn-primary:not(:disabled),
-  .settings-sidebar-link[aria-current="page"], .game-settings button.game-settings-save, .rescue button.rescue-btn--primary, .page-error-retry { color: var(--neon-ink); }
-  .app[data-onboarding="true"] .ant-btn-primary:not(:disabled) { color: var(--neon-ink); }
+  .settings-sidebar-link[aria-current="page"], .game-settings button.game-settings-save, .rescue button.rescue-btn--primary, .page-error-retry { color: var(--mc-primary-fg); }
+  .app[data-onboarding="true"] .ant-btn-primary:not(:disabled) { color: var(--mc-primary-fg); }
   .library-install-button.ant-btn-primary:not(:disabled), .brand-icon-shell { box-shadow: inset 0 -2px #bdc700; }
   .brand-lockup h1, .library-atlas h2 { color: var(--neon-yellow); }
   .app-sidebar .ant-menu-item-selected {
@@ -101,8 +120,8 @@
   .mc-profile-marker, .mc-profile-description, .mc-profile-counts { color: var(--mc-accent-strong); }
   .mc-profile-marker::before { background: var(--mc-accent); }
   .mc-profile-plate::after { filter: grayscale(1) sepia(.8) hue-rotate(227deg) saturate(2); }
-  .library-unsaved-badge, .game-settings-badge--dirty { color: #ffc77e; background: #392d23; }
-  .game-settings-badge--clean { color: #7ee2ba; }
+  .library-unsaved-badge, .game-settings-badge--dirty { color: var(--mc-warning); background: var(--mc-warning-bg); }
+  .game-settings-badge--clean { color: var(--mc-success); }
   @media (prefers-reduced-motion: no-preference) {
     /* Entry uses ::after; pointer replays use ::before. Leaving hover never restarts entry. */
     header.library-atlas--drg {

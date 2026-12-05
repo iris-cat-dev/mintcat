@@ -48,8 +48,11 @@ export function NotificationsButton(): ReactElement {
       h('strong', null, label),
       items.length ? h(Antd.Button, { type: 'text', size: 'small', onClick: () => { setItems([]); trigger.current?.focus(); } }, tr('清空', 'Clear')) : null),
     items.length ? h('ul', { className: 'chrome-inbox-list' }, ...items.map(item =>
-      h('li', { key: item.id },
-        h(item.tone === 'error' ? Icons.ExclamationCircleOutlined : Icons.InfoCircleOutlined, { 'aria-label': item.tone === 'error' ? tr('异常', 'Error') : tr('提示', 'Information'), className: 'chrome-inbox-kind' }),
+      h('li', { key: item.id, className: item.tone === 'error' ? 'chrome-inbox-item chrome-inbox-item--error' : 'chrome-inbox-item' },
+        h(item.tone === 'error' ? Icons.ExclamationCircleOutlined : Icons.InfoCircleOutlined, {
+          'aria-label': item.tone === 'error' ? tr('异常', 'Error') : tr('提示', 'Information'),
+          className: item.tone === 'error' ? 'chrome-inbox-kind chrome-inbox-kind--error' : 'chrome-inbox-kind',
+        }),
         h('div', null, h('div', { className: 'chrome-inbox-message' }, item.title),
           h('time', { dateTime: item.time.toISOString() }, timeFormat.format(item.time))))))
       : h(Antd.Empty, { image: Antd.Empty.PRESENTED_IMAGE_SIMPLE, description: tr('本次会话暂无通知', 'No notifications this session') }));

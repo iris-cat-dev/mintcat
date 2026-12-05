@@ -3,7 +3,7 @@
   min-height: 0;
   overflow: auto;
   box-sizing: border-box;
-  padding: 18px 20px 22px;
+  padding: 22px 26px 28px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -14,14 +14,9 @@
 .mintcat-install-page > .ant-card {
   flex: 0 0 auto;
   border-color: var(--mc-border, rgba(100, 116, 148, .15));
-  border-radius: var(--mc-radius-lg, 14px);
+  border-radius: var(--mc-radius-card, 10px);
   background: var(--mc-card-bg, rgba(255, 255, 255, .74));
-  box-shadow: 0 4px 16px rgba(24, 34, 60, .035), inset 0 1px 0 var(--mc-frame-edge);
-  transition: border-color .2s ease, box-shadow .22s ease;
-}
-.mintcat-install-page > .ant-card:hover {
-  border-color: color-mix(in srgb, var(--mc-accent, #ec4899) 22%, var(--mc-border-strong, rgba(100, 116, 148, .24)));
-  box-shadow: 0 8px 24px rgba(24, 34, 60, .06), inset 0 1px 0 var(--mc-frame-edge);
+  box-shadow: none;
 }
 .mintcat-install-header {
   display: flex;
@@ -32,15 +27,25 @@
 .mintcat-install-heading {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+}
+.mintcat-install-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--mc-text, var(--ant-color-text));
 }
 .mintcat-install-header .anticon { color: var(--mc-accent, #ec4899); }
 .mintcat-install-subtitle {
-  color: var(--mc-muted, #5b6478);
-  font-size: 12px;
+  color: var(--mc-text-muted, var(--mc-muted, #5b6478));
+  font-size: 12.5px;
 }
 .mintcat-install-count-meta {
-  color: var(--mc-muted, #5b6478);
+  color: var(--mc-text-muted, var(--mc-muted, #5b6478));
   font-size: 12px;
   font-weight: 500;
 }
@@ -115,9 +120,10 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  color: var(--mc-muted, #5b6478);
+  color: var(--mc-text-muted, var(--mc-muted, #5b6478));
   padding: 4px 0;
 }
+.mintcat-install-clean-state .anticon { color: var(--mc-success, #16a34a); }
 .mintcat-install-task-list {
   display: flex;
   flex-direction: column;
@@ -140,7 +146,7 @@
 }
 .mintcat-install-advanced {
   border: 1px solid var(--mc-border, rgba(100, 116, 148, .15));
-  border-radius: var(--mc-radius-lg, 14px);
+  border-radius: var(--mc-radius-card, 10px);
   background: var(--mc-card-bg, rgba(255, 255, 255, .64));
   padding: 10px 14px;
 }

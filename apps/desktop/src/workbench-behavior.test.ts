@@ -110,7 +110,7 @@ describe('bundled workbench pages', () => {
     for (const [route, label] of [
       ['/mintcat.library/game-directories', '尚未安装游戏支持插件'],
       ['/mintcat.library/downloads', '下载管理'],
-      ['/mintcat.install/tasks', '一键安装到游戏'], ['/mintcat.feature.backup/backups', '离线便携归档'],
+      ['/mintcat.install/tasks', '一键安装到游戏'], ['/mintcat.feature.backup/backups', '便携备份（.json）'],
       ['/mintcat.ui.search/search', '尚未安装游戏支持插件'],
     ]) {
       await React.act(async () => { await workbench!.navigate(route); }); expect(root.textContent).toContain(label);
@@ -145,20 +145,20 @@ describe('bundled workbench pages', () => {
       expect(navigation.hidden).toBe(true);
       expect(root.querySelector('h2')?.textContent).toContain('欢迎使用 MintCat');
       expect(header.textContent).toContain('首次使用引导');
-      for (const label of ['帮助文档', '皮肤', '跳过引导']) expect(labeledButton(header, label)).toBeDefined();
-      for (const label of ['MintCat Agent', '通知消息', '云同步', '用户菜单']) expect(labeledButton(header, label)).toBeUndefined();
+      for (const label of ['帮助文档', '主题', '跳过引导']) expect(labeledButton(header, label)).toBeDefined();
+      for (const label of ['Agent 助手', '通知消息', '云端快照同步', '用户菜单']) expect(labeledButton(header, label)).toBeUndefined();
       expect(header.textContent).not.toContain('搜索在线模组');
 
       await clickButton(header, '跳过引导');
       expect(location.hash).toBe('#/mintcat.library/library');
       expect(shell.hasAttribute('data-onboarding')).toBe(false);
       expect(navigation.hidden).toBe(false);
-      for (const label of ['MintCat Agent', '通知消息', '云同步', '用户菜单']) expect(labeledButton(header, label)).toBeDefined();
+      for (const label of ['Agent 助手', '通知消息', '云端快照同步', '用户菜单']) expect(labeledButton(header, label)).toBeDefined();
       expect(labeledButton(header, '跳过引导')).toBeUndefined();
 
       await clickButton(header, '用户菜单');
       const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-        .find(menuItem => menuItem.textContent === '新手引导与旧版导入')!;
+        .find(menuItem => menuItem.textContent === '使用引导与旧版导入')!;
       await React.act(async () => { item.click(); });
       expect(location.hash).toBe('#/mintcat.desktop/setup');
       expect(shell.dataset.onboarding).toBe('true');
@@ -247,7 +247,7 @@ describe('bundled workbench pages', () => {
     await React.act(async () => {
       [...root.querySelectorAll<HTMLButtonElement>('button.mc-onboarding-choice')].find(button => button.textContent?.includes('导入数据'))!.click();
     });
-    expect(root.textContent).toContain('历史版本数据目录');
+    expect(root.textContent).toContain('旧版数据目录');
     expect(root.textContent).toContain('0.5 / 0.6');
     expect(root.textContent).toContain('/previous-mint/config');
     await clickButton(root, '打开 0.2 目录');
@@ -255,7 +255,7 @@ describe('bundled workbench pages', () => {
     expect(requests(command)).toHaveLength(0);
 
     await clickButton(root, '导入');
-    expect(root.querySelector('[role="alert"]')?.textContent).toContain('不会覆盖已有配置档案');
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('不会覆盖已有配置');
     expect(requests('jobs.get')).toHaveLength(0);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(requests('actions.approve')).toHaveLength(0);
@@ -283,7 +283,7 @@ describe('bundled workbench pages', () => {
     await React.act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     const report = root.querySelector('.mintcat-import-result');
     expect(report?.textContent).toContain('旧版数据导入完成');
-    expect([...report!.querySelectorAll('dl > div')].map(stat => stat.textContent)).toEqual(['游戏1', '配置档案2', '模组42', '分组4']);
+    expect([...report!.querySelectorAll('dl > div')].map(stat => stat.textContent)).toEqual(['游戏1', '配置2', '模组42', '分组4']);
     expect(report?.querySelector('details')?.textContent).toContain('有一条旧版记录已跳过。');
     await clickButton(root, '下一步：关联游戏目录');
     expect(location.hash).toBe('#/mintcat.desktop/setup');
@@ -320,10 +320,10 @@ describe('bundled workbench pages', () => {
       await React.act(async () => {
         [...root.querySelectorAll<HTMLButtonElement>('button.mc-onboarding-choice')].find(button => button.textContent?.includes('导入数据'))!.click();
       });
-      await clickButton(root, '恢复便携归档 (.json)');
+      await clickButton(root, '恢复便携备份（.json）');
       expect(calls).toHaveBeenCalledWith('/isolated-test', command, { sourcePath: archive }, expect.any(String));
       const dialog = document.querySelector('[role="dialog"]')!;
-      expect(dialog.textContent).toContain('便携归档不包含账号凭据');
+      expect(dialog.textContent).toContain('便携备份不包含账号凭据');
       expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
       expect(calls.mock.calls.some(([, method]) => method === 'actions.approve')).toBe(false);
       await clickButton(dialog, '取消');
@@ -333,7 +333,7 @@ describe('bundled workbench pages', () => {
       expect(calls.mock.calls.some(([, method]) => method === 'actions.approve')).toBe(false);
       expect(document.querySelector('[role="dialog"]')).toBeNull();
       expect(root.textContent).toContain('导入已取消');
-      expect(root.textContent).not.toContain('便携归档恢复完成');
+      expect(root.textContent).not.toContain('便携备份恢复完成');
     } finally {
       vi.stubGlobal('isTauri', false);
       clearMocks();
@@ -391,7 +391,7 @@ describe('bundled workbench pages', () => {
     expect(calls).not.toHaveBeenCalledWith('/isolated-test', 'games.discover', { gameId: otherGameId, roots: [], includeSteam: true }, undefined);
     expect(root.textContent).toContain(rootPath);
     expect(calls.mock.calls.some(([, method]) => method === 'games.register')).toBe(false);
-    await clickButton(root, '一键确认并注册');
+    await clickButton(root, '关联此目录');
     expect(calls).toHaveBeenCalledWith('/isolated-test', 'games.register', { gameId, variantId, rootPath }, expect.any(String));
     expect(root.querySelector('.mc-onboarding-ready')?.textContent).toContain('已就绪');
     expect(root.querySelector('.mc-onboarding-rail')?.textContent).toContain('1/2 已就绪');
@@ -502,21 +502,26 @@ describe('bundled workbench pages', () => {
     });
     history.replaceState(null, '', '#/mintcat.library/game-directories');
     const { root, toolbar } = await open();
+    expect(location.hash).toBe('#/mintcat.game.drg/settings');
+    const settingsNavText = root.querySelector('.settings-sidebar')?.textContent ?? '';
+    expect(settingsNavText).toContain('DRG');
+    expect(settingsNavText).not.toContain('游戏安装目录');
+    expect(root.querySelector('select[aria-label="游戏"]')).toBeNull();
     const select = (label: string) => root.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
     const button = (label: string) => [...root.querySelectorAll('button')].find(item => item.textContent === label)!;
     expect(calls.mock.calls.some(([, method]) => method === 'profiles.list')).toBe(false);
-    await React.act(async () => { button('发现安装目录').click(); });
-    await React.act(async () => { const choices = select('发现的安装目录'); choices.value = '0'; choices.dispatchEvent(new Event('change', { bubbles: true })); });
+    await React.act(async () => { button('查找安装目录').click(); });
+    await React.act(async () => { const choices = select('查找到的安装目录'); choices.value = '0'; choices.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(select('游戏版本').value).toBe('other');
-    expect(root.querySelector<HTMLInputElement>('input[aria-label="安装目录"]')!.value).toBe('/new-copy');
-    await React.act(async () => { button('验证并注册').click(); });
-    expect(select('已注册安装目录').value).toBe('new');
+    expect(root.querySelector<HTMLInputElement>('input[aria-label="游戏安装目录"]')!.value).toBe('/new-copy');
+    await React.act(async () => { button('验证并关联').click(); });
+    expect(select('已关联目录').value).toBe('new');
     await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
     expect(toolbar.textContent).toContain('pinned');
     expect(calls.mock.calls.filter(([, method]) => method === 'install.receipts').map(([, , params]) => params)).toContainEqual({ installationId: 'new' });
     await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); });
     expect(select('游戏版本').value).toBe('other');
-    await React.act(async () => { const dirs = select('已注册安装目录'); dirs.value = 'original'; dirs.dispatchEvent(new Event('change', { bubbles: true })); });
+    await React.act(async () => { const dirs = select('已关联目录'); dirs.value = 'original'; dirs.dispatchEvent(new Event('change', { bubbles: true })); });
     await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
     expect(calls.mock.calls.filter(([, method]) => method === 'install.receipts').at(-1)?.[2]).toEqual({ installationId: 'original' });
     expect(toolbar.textContent).toContain('pinned');
@@ -790,10 +795,15 @@ describe('bundled workbench pages', () => {
       if (method === 'backup.cloud.list') return [];
       throw new Error(`Unexpected request ${method}`);
     });
-    const { root } = await open(); vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const { root } = await open();
     await React.act(async () => { await workbench!.navigate('/mintcat.game.drg/settings'); });
+    expect(root.textContent).toContain('安装目录');
+    expect(root.textContent).toContain('运行参数');
     const drg = root.querySelector<HTMLInputElement>('.game-settings input')!; drg.value = '/draft'; drg.dispatchEvent(new Event('input', { bubbles: true }));
-    await React.act(async () => { await workbench!.navigate('/mintcat.game.rogue-core/settings'); });
+    let leaveNav!: Promise<void>;
+    await React.act(async () => { leaveNav = workbench!.navigate('/mintcat.game.rogue-core/settings'); });
+    await clickButton(document.querySelector('[role="dialog"]')!, '离开页面');
+    await React.act(async () => { await leaveNav; });
     expect(root.querySelector<HTMLInputElement>('.game-settings input')!.value).toBe('/rogue');
     await React.act(async () => { await workbench!.navigate('/mintcat.game.drg/settings'); });
     expect(root.querySelector<HTMLInputElement>('.game-settings input')!.value).toBe('/draft');
@@ -909,20 +919,20 @@ describe('bundled workbench pages', () => {
     const { root } = await open();
     await React.act(async () => { await workbench!.navigate('/mintcat.feature.backup/backups'); });
     await React.act(async () => {
-      const input = root.querySelector<HTMLInputElement>('input[aria-label="输出归档路径"]')!;
+      const input = root.querySelector<HTMLInputElement>('input[aria-label="备份导出路径"]')!;
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '/isolated-test/archive.json');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await React.act(async () => { [...root.querySelectorAll('button')].find(button => button.textContent?.includes('导出离线备份'))!.click(); });
+    await React.act(async () => { [...root.querySelectorAll('button')].find(button => button.textContent?.includes('导出备份'))!.click(); });
     expect(submitted).toBe(true);
     await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); finish({ jobId: snapshot.jobId }); });
     expect(vi.mocked(requestApplication).mock.calls.some(([, method]) => method === 'jobs.cancel')).toBe(false);
     await React.act(async () => { await workbench!.navigate('/mintcat.feature.backup/backups'); });
-    expect(root.textContent).toContain('响应尚未确定');
-    await React.act(async () => { [...root.querySelectorAll('button')].find(button => button.textContent === '使用原幂等键恢复请求')!.click(); });
+    expect(root.textContent).toContain('尚未取得提交结果');
+    await React.act(async () => { [...root.querySelectorAll('button')].find(button => button.textContent === '重新获取任务')!.click(); });
     const submissions = vi.mocked(requestApplication).mock.calls.filter(([, method]) => method === 'backup.export');
     expect(submissions).toHaveLength(2); expect(submissions[0][3]).toEqual(expect.any(String)); expect(submissions[1][3]).toBe(submissions[0][3]);
-    expect(root.textContent).not.toContain('响应尚未确定');
+    expect(root.textContent).not.toContain('尚未取得提交结果');
     await React.act(async () => { workbench!.dispose(); });
     expect(vi.mocked(requestApplication).mock.calls.some(([, method]) => method === 'jobs.cancel')).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
@@ -953,8 +963,8 @@ describe('bundled workbench pages', () => {
     await React.act(async () => { await workbench!.navigate('/mintcat.feature.backup/backups'); });
     await React.act(async () => { root.querySelector<HTMLElement>('.mintcat-backup-advanced-label')!.click(); });
     const nativeConfirm = vi.spyOn(window, 'confirm');
-    await fillInput(root, '旧版 SQLite 路径', 'C:\\legacy\\mintcat.sqlite');
-    await clickButton(root, '迁移旧版数据');
+    await fillInput(root, '旧版 SQLite 数据库路径', 'C:\\legacy\\mintcat.sqlite');
+    await clickButton(root, '导入旧版数据');
     expect(nativeConfirm).not.toHaveBeenCalled();
     const dialog = document.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain('确认导入旧版数据');
@@ -1054,7 +1064,7 @@ describe('bundled workbench pages', () => {
     expect(document.querySelector('.ant-modal')).toBeNull();
     expect(root.textContent).toContain('已添加');
     expect(root.textContent).toContain('前往模组管理一键安装');
-    expect(root.querySelector('.module-notice')?.textContent).toContain('已添加到「new」并开始下载');
+    expect(root.querySelector('.module-notice')?.textContent).toContain('已提交添加到“new”的任务，将尝试下载模组文件');
     // Navigating away and back clears the stale banner and immediately restores cached catalog items.
     await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
     expect(root.querySelector('.module-notice')?.textContent).toBe('');
@@ -1183,7 +1193,7 @@ describe('bundled workbench pages', () => {
     expect(root.textContent).not.toContain('页面加载失败');
     await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
     expect(root.textContent).toContain('导入本地模组');
-    expect(root.textContent).toContain('已中断（需重试）');
+    expect(root.textContent).toContain('需要恢复');
     expect(root.textContent).toContain('旧版未完成任务已失效');
     expect(root.textContent).toContain('深岩日常方案');
     await React.act(async () => {

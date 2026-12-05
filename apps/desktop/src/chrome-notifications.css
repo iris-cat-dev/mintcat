@@ -5,6 +5,8 @@
 .chrome-inbox .ant-empty { margin: 16px 0 12px; }
 .chrome-inbox-list { list-style: none; max-height: min(340px, 56vh); overflow-y: auto; margin: 6px 0 0; padding: 0; }
 .chrome-inbox-list li { display: flex; align-items: flex-start; gap: 10px; padding: 10px 2px; border-top: 1px solid var(--mc-border); }
-.chrome-inbox-kind { color: var(--mc-accent); margin-top: 3px; }
+.chrome-inbox-kind { color: var(--mc-accent); margin-top: 3px; flex-shrink: 0; }
+.chrome-inbox-kind--error { color: var(--mc-danger); }
 .chrome-inbox-message { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.chrome-inbox-item--error .chrome-inbox-message { color: var(--mc-danger); }
 .chrome-inbox time { display: block; margin-top: 3px; font-size: 11px; font-variant-numeric: tabular-nums; }

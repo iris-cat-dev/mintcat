@@ -35,13 +35,13 @@
 .mintcat-search-game-control {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex: 0 1 236px;
-  min-width: 160px;
-  height: 36px;
+  gap: 6px;
+  flex: 0 1 220px;
+  min-width: 120px;
+  height: 32px;
   padding-left: 5px;
   border: 1px solid var(--mc-border-control, var(--mc-border, rgba(100, 116, 148, .18)));
-  border-radius: var(--mc-radius-md, 10px);
+  border-radius: var(--mc-radius-control, 8px);
   background: var(--mc-control-bg, rgba(255, 255, 255, .84));
   box-shadow: var(--mc-control-shadow, none);
   transition: border-color .15s ease, background-color .15s ease;
@@ -54,18 +54,18 @@
 .mintcat-search-game-badge {
   display: grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
+  width: 22px;
+  height: 22px;
   flex-shrink: 0;
-  border-radius: 7px;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--mc-accent, #ec4899) 18%, transparent), color-mix(in srgb, #6366f1 14%, transparent));
+  border-radius: 6px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--mc-accent, #ec4899) 18%, transparent), color-mix(in srgb, var(--mc-accent-secondary, #6366f1) 14%, transparent));
   color: var(--mc-accent, #ec4899);
-  font-size: 13px;
+  font-size: 12px;
 }
 .mintcat-search-game-select.ant-select {
   flex: 1;
   min-width: 0;
-  height: 34px;
+  height: 30px;
   background: transparent;
   font-weight: 600;
 }
@@ -73,13 +73,13 @@
 .mintcat-search-box {
   display: flex;
   align-items: center;
-  flex: 1 1 220px;
+  flex: 1 1 180px;
   gap: 8px;
-  min-width: 140px;
-  height: 36px;
-  padding: 0 11px;
+  min-width: 110px;
+  height: 32px;
+  padding: 0 10px;
   border: 1px solid var(--mc-border-control, var(--mc-border, rgba(100, 116, 148, .18)));
-  border-radius: var(--mc-radius-md, 10px);
+  border-radius: var(--mc-radius-control, 8px);
   background: var(--mc-control-bg, rgba(255, 255, 255, .84));
   box-shadow: var(--mc-control-shadow, none);
   color: var(--mc-muted, #5b6478);
@@ -132,12 +132,12 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  flex: 0 1 188px;
-  min-width: 136px;
-  height: 36px;
-  padding-left: 9px;
+  flex: 0 1 176px;
+  min-width: 110px;
+  height: 32px;
+  padding-left: 8px;
   border: 1px solid var(--mc-border-control, var(--mc-border, rgba(100, 116, 148, .18)));
-  border-radius: var(--mc-radius-md, 10px);
+  border-radius: var(--mc-radius-control, 8px);
   background: var(--mc-control-bg, rgba(255, 255, 255, .84));
   box-shadow: var(--mc-control-shadow, none);
   transition: border-color .15s ease, background-color .15s ease;
@@ -163,19 +163,19 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  height: 36px;
+  height: 32px;
   padding: 0 3px;
   border: 1px solid var(--mc-border-control, var(--mc-border, rgba(100, 116, 148, .18)));
-  border-radius: var(--mc-radius-md, 10px);
+  border-radius: var(--mc-radius-control, 8px);
   background: var(--mc-control-bg, rgba(255, 255, 255, .84));
   box-shadow: var(--mc-control-shadow, none);
   flex-shrink: 0;
 }
 .mintcat-search-toolbar-group .ant-btn {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   padding: 0;
-  border-radius: 7px;
+  border-radius: 6px;
   color: var(--mc-muted, #5b6478);
 }
 .mintcat-search-toolbar-group .ant-btn:not(:disabled):hover {
@@ -276,10 +276,10 @@
   width: 100%;
   max-width: 680px;
   padding: 26px 28px 22px;
-  border-radius: 20px;
+  border-radius: var(--mc-radius-hero, 18px);
   border: 1px solid var(--mc-border, rgba(100, 116, 148, .18));
   background:
-    radial-gradient(420px 180px at 14% 0%, rgba(245, 158, 11, .11), transparent 72%),
+    radial-gradient(420px 180px at 14% 0%, color-mix(in srgb, var(--mc-warning, #f59e0b) 12%, transparent), transparent 72%),
     radial-gradient(360px 180px at 88% 0%, color-mix(in srgb, var(--mc-accent, #ec4899) 9%, transparent), transparent 72%),
     linear-gradient(180deg, var(--mc-card-bg, rgba(255, 255, 255, .88)) 0%, color-mix(in srgb, var(--mc-card-bg, rgba(255, 255, 255, .88)) 82%, transparent) 100%);
   box-shadow: 0 14px 38px rgba(24, 34, 60, .06), inset 0 1px 0 var(--mc-frame-edge);
@@ -297,13 +297,12 @@
   height: 52px;
   flex-shrink: 0;
   border-radius: 15px;
-  background: linear-gradient(135deg, rgba(245, 158, 11, .20), color-mix(in srgb, var(--mc-accent, #ec4899) 18%, transparent));
-  border: 1px solid color-mix(in srgb, #f59e0b 32%, var(--mc-border));
-  box-shadow: 0 8px 22px rgba(245, 158, 11, .14);
-  color: #d97706;
+  background: linear-gradient(135deg, var(--mc-warning-bg, rgba(245, 158, 11, .20)), color-mix(in srgb, var(--mc-accent, #ec4899) 18%, transparent));
+  border: 1px solid var(--mc-warning-border, color-mix(in srgb, var(--mc-warning, #f59e0b) 32%, var(--mc-border)));
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--mc-warning, #f59e0b) 14%, transparent);
+  color: var(--mc-warning, #d97706);
   font-size: 22px;
 }
-:root[data-ui-theme="Dark"] .mintcat-auth-guide-orb { color: #fbbf24; }
 .mintcat-auth-guide-heading {
   flex: 1;
   min-width: 0;
@@ -333,23 +332,21 @@
   height: 20px;
   padding: 0 8px;
   border-radius: 6px;
-  background: rgba(245, 158, 11, .14);
-  border: 1px solid rgba(245, 158, 11, .28);
-  color: #b45309;
+  background: var(--mc-warning-bg, rgba(245, 158, 11, .14));
+  border: 1px solid var(--mc-warning-border, rgba(245, 158, 11, .28));
+  color: var(--mc-warning, #b45309);
   font-size: 11px;
   font-weight: 600;
 }
-:root[data-ui-theme="Dark"] .mintcat-auth-state-chip { color: #fbbf24; }
 .mintcat-search-cred-btn {
-  border-radius: 8px;
+  border-radius: var(--mc-radius-control, 8px);
   font-size: 11.5px;
   font-weight: 550;
 }
 .mintcat-search-cred-btn--set {
-  border-color: rgba(16, 185, 129, .32);
-  color: #059669;
+  border-color: var(--mc-success-border, rgba(16, 185, 129, .32));
+  color: var(--mc-success, #059669);
 }
-:root[data-ui-theme="Dark"] .mintcat-search-cred-btn--set { color: #34d399; }
 .mintcat-auth-guide-title {
   margin: 0 0 6px;
   font-size: 16.5px;
@@ -372,7 +369,7 @@
   gap: 12px 16px;
   margin-top: 18px;
   padding: 14px 16px;
-  border-radius: 14px;
+  border-radius: var(--mc-radius-dialog, 14px);
   border: 1px solid color-mix(in srgb, var(--mc-accent, #ec4899) 26%, var(--mc-border));
   background: color-mix(in srgb, var(--mc-accent, #ec4899) 5.5%, var(--mc-control-bg, rgba(255, 255, 255, .84)));
   box-shadow: inset 0 1px 0 var(--mc-frame-edge);
@@ -424,7 +421,7 @@
 .mintcat-auth-form {
   margin-top: 14px;
   padding: 14px 16px;
-  border-radius: 14px;
+  border-radius: var(--mc-radius-dialog, 14px);
   border: 1px solid color-mix(in srgb, var(--mc-accent, #ec4899) 24%, var(--mc-border));
   background: var(--mc-control-bg, rgba(255, 255, 255, .86));
   box-shadow: inset 0 1px 0 var(--mc-frame-edge);
@@ -462,12 +459,12 @@
   margin-top: 8px;
   font-size: 12px;
   line-height: 1.5;
-  color: #dc2626;
+  color: var(--mc-danger, #dc2626);
 }
-:root[data-ui-theme="Dark"] .mintcat-auth-form-error { color: #f87171; }
 .mintcat-cred-modal-body {
   display: flex;
   flex-direction: column;
+  gap: 2px;
 }
 .mintcat-cred-modal-footer {
   display: flex;
@@ -478,7 +475,7 @@
 .mintcat-auth-steps {
   margin-top: 14px;
   padding: 14px 16px;
-  border-radius: 14px;
+  border-radius: var(--mc-radius-dialog, 14px);
   border: 1px solid var(--mc-border, rgba(100, 116, 148, .15));
   background: var(--mc-row-alt, rgba(110, 126, 162, .045));
 }
@@ -637,7 +634,7 @@
   height: 100%;
   display: grid;
   place-items: center;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--mc-accent, #ec4899) 14%, transparent), color-mix(in srgb, #6366f1 12%, transparent));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--mc-accent, #ec4899) 14%, transparent), color-mix(in srgb, var(--mc-accent-secondary, #6366f1) 12%, transparent));
   color: var(--mc-accent, #ec4899);
   font-size: 22px;
 }
@@ -693,15 +690,13 @@
   color: var(--mc-accent, #ec4899);
 }
 .mintcat-search-source-tag--modcat {
-  background: rgba(139, 92, 246, .14);
-  color: #8b5cf6;
+  background: var(--mc-info-bg, rgba(139, 92, 246, .14));
+  color: var(--mc-accent-secondary, #8b5cf6);
 }
 .mintcat-search-source-tag--nexusmods {
-  background: rgba(245, 158, 11, .14);
-  color: #d97706;
+  background: var(--mc-warning-bg, rgba(245, 158, 11, .14));
+  color: var(--mc-warning, #d97706);
 }
-:root[data-ui-theme="Dark"] .mintcat-search-source-tag--modcat { color: #a78bfa; }
-:root[data-ui-theme="Dark"] .mintcat-search-source-tag--nexusmods { color: #fbbf24; }
 .mintcat-search-meta-chip {
   background: var(--mc-row-alt);
   color: var(--mc-muted);
@@ -723,16 +718,16 @@
 .mintcat-search-added-btn.ant-btn {
   height: 32px;
   padding-inline: 12px;
-  border-radius: 8px;
+  border-radius: var(--mc-radius-control, 8px);
   font-weight: 600;
-  color: #16a34a !important;
-  border-color: color-mix(in srgb, #16a34a 32%, var(--mc-border)) !important;
-  background: color-mix(in srgb, #16a34a 10%, var(--mc-control-bg)) !important;
+  color: var(--mc-success, #16a34a) !important;
+  border-color: var(--mc-success-border, color-mix(in srgb, var(--mc-success, #16a34a) 32%, var(--mc-border))) !important;
+  background: var(--mc-success-bg, color-mix(in srgb, var(--mc-success, #16a34a) 10%, var(--mc-control-bg))) !important;
 }
 .mintcat-search-add-btn.ant-btn {
   height: 32px;
   padding-inline: 12px;
-  border-radius: 8px;
+  border-radius: var(--mc-radius-control, 8px);
   font-weight: 600;
   border-color: color-mix(in srgb, var(--mc-accent, #ec4899) 34%, var(--mc-border));
   color: var(--mc-accent, #ec4899);
@@ -742,7 +737,7 @@
 .mintcat-search-add-btn.ant-btn:not(:disabled):hover {
   background: var(--mc-primary-bg, var(--mc-accent)) !important;
   border-color: transparent !important;
-  color: #fff !important;
+  color: var(--mc-primary-fg, #ffffff) !important;
   transform: translateY(-1px);
   box-shadow: 0 6px 16px color-mix(in srgb, var(--mc-accent, #ec4899) 30%, transparent);
 }
@@ -793,12 +788,13 @@
 }
 
 @media (max-width: 1120px) {
-  .mintcat-search-game-control { flex-basis: 176px; min-width: 136px; }
-  .mintcat-search-profile-control { flex-basis: 152px; min-width: 120px; }
+  .mintcat-search-game-control { flex-basis: 156px; min-width: 108px; }
+  .mintcat-search-profile-control { flex-basis: 136px; min-width: 100px; }
+  .mintcat-search-profile-label { display: none; }
   .mintcat-search-box kbd { display: none; }
 }
 @media (max-width: 768px) {
-  .mintcat-search-header { flex-wrap: wrap; }
+  .mintcat-search-header:not(.mintcat-search-header--portal) { flex-wrap: wrap; }
   .mintcat-search-card { flex-wrap: wrap; }
   .mintcat-search-media { width: 100%; height: 140px; }
   .mintcat-auth-guide-card { padding: 20px 18px 18px; }

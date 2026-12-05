@@ -1,10 +1,11 @@
-import { getSharedRuntime, mountReactView, openConfirmDialog, tr } from '@mintcat/sdk-ui';
+import { getSharedRuntime, mountReactView, openConfirmDialog, presentUiError, tr } from '@mintcat/sdk-ui';
 import type { Disposable, UiContext } from '@mintcat/sdk-ui';
 import type { ActionRequired, JobEvent, JobRef } from '@mintcat/sdk-ts';
 import { ProxyView } from './view';
 import type { ProxyModel, ProxyOperation } from './view';
 
 type PrivilegeOperation = { operation: 'create-credentials' | 'install-certificate' | 'remove-certificate' | 'apply-hosts' | 'cleanup-hosts' } | { operation: 'authorize-listen-port'; port: number };
+class ValidationError extends Error {}
 
 export async function mountProxyPage(root: HTMLElement, context: UiContext): Promise<Disposable> {
   let disposed = false;
@@ -24,8 +25,9 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
     for (const listener of listeners) listener(model);
   };
   const errorText = (error: unknown): string => {
-    const message = error instanceof Error ? error.message : typeof error === 'string' ? error : JSON.stringify(error);
-    return tr(`操作失败：${message}。若提示权限不足，请检查系统权限设置。`, `Operation failed: ${message}. If permission was denied, check your OS permissions.`);
+    if (error instanceof ValidationError) return error.message;
+    const failure = presentUiError(error);
+    return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
   };
   const save = (): void => {
     context.saveState('digest', 1, model.digest.trim());
@@ -103,18 +105,18 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
     const op = typeof rawOp === 'object' && rawOp !== null && 'operation' in rawOp && typeof rawOp.operation === 'string'
       ? rawOp.operation : '';
     return ({
-      'create-credentials': tr('创建本机代理 CA 凭据', 'Create local proxy CA credentials'),
-      'install-certificate': tr('安装并信任代理 CA 证书', 'Install and trust the proxy CA certificate'),
-      'remove-certificate': tr('移除代理 CA 信任', 'Remove proxy CA trust'),
-      'apply-hosts': tr('应用代理 hosts 规则', 'Apply proxy hosts rules'),
-      'cleanup-hosts': tr('清理代理 hosts 规则', 'Clean up proxy hosts rules'),
-      'authorize-listen-port': tr('授权监听代理端口', 'Authorize proxy listen port'),
+      'create-credentials': tr('创建代理 CA 凭据', 'Create proxy CA credentials'),
+      'install-certificate': tr('安装代理 CA 证书', 'Install proxy CA certificate'),
+      'remove-certificate': tr('移除代理证书信任', 'Remove proxy certificate trust'),
+      'apply-hosts': tr('应用 hosts 规则', 'Apply hosts rules'),
+      'cleanup-hosts': tr('清理 hosts 规则', 'Clean up hosts rules'),
+      'authorize-listen-port': tr('授权监听端口', 'Authorize listen port'),
     }[op] ?? tr('执行代理系统操作', 'Run proxy system operation'));
   };
   const approve = async (reviewed: ActionRequired, jobId: string): Promise<unknown> => {
     const current = await context.call('actions.get', { actionId: reviewed.actionId });
     if (!active()) return;
-    if (current.state !== 'pending' || current.kind !== 'proxy-system-operation' || current.operationId !== `proxy:${jobId}` || JSON.stringify(current) !== JSON.stringify(reviewed)) throw new Error(tr('代理操作内容已变化，请刷新后重试。', 'The proxy operation details changed. Refresh and try again.'));
+    if (current.state !== 'pending' || current.kind !== 'proxy-system-operation' || current.operationId !== `proxy:${jobId}` || JSON.stringify(current) !== JSON.stringify(reviewed)) throw new ValidationError(tr('代理操作内容已变化，请刷新后重试。', 'The proxy operation details changed. Refresh and try again.'));
     const label = proxyActionLabel(current);
     const { confirmed } = await openConfirmDialog({
       title: tr('确认代理系统操作', 'Confirm proxy system operation?'),
@@ -143,9 +145,11 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
     applyHosts: () => privileged({ operation: 'apply-hosts' }),
     authorizePort: () => privileged({ operation: 'authorize-listen-port', port: model.port }),
     attach: async () => {
-      const snapshot = await context.call('jobs.get', { jobId: model.existing.trim() });
+      const jobId = model.existing.trim();
+      if (!jobId) throw new ValidationError(tr('请输入后台代理任务 ID。', 'Enter a background proxy job ID.'));
+      const snapshot = await context.call('jobs.get', { jobId });
       if (!active()) return;
-      if (!snapshot.command.startsWith('proxy.')) throw new Error(tr('此任务不是代理操作', 'This is not a proxy job.'));
+      if (!snapshot.command.startsWith('proxy.')) throw new ValidationError(tr('此任务不是代理操作。', 'This is not a proxy job.'));
       track(snapshot);
       return snapshot;
     },

@@ -42,6 +42,6 @@ export function WindowGlassPreference() {
     h(Antd.Switch, { ...{ 'aria-label': label, 'aria-describedby': descriptionId },
       checked: supported && enabled, disabled: !supported, onChange: checked => {
         try { setWindowGlassEnabled(checked); setEnabled(checked); }
-        catch { void message.error(tr('无法保存窗口材质偏好。', 'Could not save the window material preference.')); }
+        catch { void message.error(tr('无法保存窗口材质偏好。', 'Could not save the window blur preference.')); }
       } }));
 }

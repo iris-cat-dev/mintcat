@@ -50,7 +50,7 @@ const safeReasons: Readonly<Record<string, string>> = {
   credential_empty: tr('凭据内容为空', 'Credential is empty'),
   credential_invalid_format: tr('凭据包含空白或无效字符', 'Credential contains whitespace or invalid characters'),
   credential_vault_unavailable: tr('系统凭据库不可用', 'System credential store unavailable'),
-  'source snapshot identity mismatch': tr('应用或游戏插件版本已更新，旧任务的快照版本不再匹配', 'The app or game plugin was updated and the old task snapshot no longer matches'),
+  'source snapshot identity mismatch': tr('应用或游戏支持插件版本已更新，旧任务的快照版本不再匹配', 'The app or game support plugin was updated and the old task snapshot no longer matches'),
 };
 export function presentUiError(cause: unknown, context: UiErrorContext = 'host'): UiErrorPresentation {
   const failure = payload(cause);
@@ -68,7 +68,7 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
     kind = 'generic';
     if (key === 'source.frozen_configuration_unavailable' || /snapshot identity mismatch/i.test(reason)) {
       title = tr('旧版未完成任务已失效', 'An unfinished task can no longer resume');
-      description = tr('由于应用或游戏插件版本已更新，上次中断的后台任务无法自动继续。您可以直接移除这条记录，然后重新执行导入或下载操作。', 'The app or game plugin was updated, so the interrupted background task cannot resume automatically. Remove this entry, then start the import or download again.');
+      description = tr('由于应用或游戏支持插件版本已更新，上次中断的后台任务无法自动继续。你可以直接移除这条记录，然后重新执行导入或下载操作。', 'The app or game support plugin was updated, so the interrupted background task cannot resume automatically. Remove this entry, then start the import or download again.');
     } else {
       title = tr('后台任务已中断', 'Background task interrupted');
       description = tr('该任务在后台异常中断，无法自动续传。请移除这条记录后重新发起操作。', 'The task stopped unexpectedly and cannot resume automatically. Remove this entry, then start the operation again.');
@@ -89,12 +89,12 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
     title = tr('凭据格式无效', 'Invalid credential format');
     description = reason === 'credential_empty'
       ? tr('请输入有效的凭据后再保存。', 'Enter a valid credential before saving.')
-      : tr('凭据不能包含空格、换行或非 ASCII 字符，请仅粘贴官方生成的令牌或 API Key 本身。', 'Credentials cannot contain spaces, line breaks, or non-ASCII characters. Paste only the token or API key issued by the source.');
+      : tr('凭据不能包含空格、换行或非 ASCII 字符，请仅粘贴官方生成的令牌或 API 密钥本身。', 'Credentials cannot contain spaces, line breaks, or non-ASCII characters. Paste only the token or API key issued by the source.');
     retryable = false;
   } else if (reason === 'credential_vault_unavailable') {
     kind = 'source-unavailable';
     title = tr('无法访问系统凭据库', 'Cannot access the system credential store');
-    description = tr('读取、保存或清除凭据时无法访问本机系统钥匙串，请确认钥匙串已解锁并允许访问后重试。', 'Unlock the system credential store and allow access, then try again.');
+    description = tr('读取、保存或清除凭据时无法访问本机系统凭据库，请确认系统凭据库已解锁并允许访问后重试。', 'Unlock the system credential store and allow access, then try again.');
     retryable = true;
   } else if (reason === 'source_configuration' || code === 'SOURCE_CONFIGURATION_INVALID' || (code === 'INVALID_ARGUMENT' && (context === 'search' || key.startsWith('source.')))) {
     kind = 'source-configuration';
@@ -123,9 +123,9 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
     retryable = true;
   } else if (reason === 'source_network' || (!code && /network|fetch|connection|timeout|offline|ECONN/i.test(ordinary))) {
     kind = 'source-network';
-    title = context === 'host' ? tr('后台连接失败', 'Could not connect to the backend') : tr('暂时无法连接来源', 'Could not connect to the source');
+    title = context === 'host' ? tr('后台连接失败', 'Could not connect to the background service') : tr('暂时无法连接来源', 'Could not connect to the source');
     description = context === 'host'
-      ? tr('请打开“后台状态与恢复”检查后台状态，再重试操作。', 'Open “Backend Status & Recovery” to check the backend, then try again.')
+      ? tr('请打开“后台状态与恢复”检查后台服务状态，再重试操作。', 'Open “Background service status & recovery” to check the service, then try again.')
       : tr('请检查网络连接，稍后重试；也可手动切换到其他已启用的来源。', 'Check your network connection and try again later, or switch to another enabled source.');
     retryable = true;
   } else if (code === 'SOURCE_UNAVAILABLE' || reason === 'source_unavailable') {
@@ -135,18 +135,18 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
     retryable = true;
   } else if (code === 'GAME_NOT_ENROLLED' || code === 'GAME_NOT_FOUND' || ((code === 'NOT_FOUND' || code === 'INVALID_ARGUMENT') && context === 'bindings')) {
     kind = 'game-not-enrolled';
-    title = tr('游戏尚未注册或注册信息无效', 'Game registration is missing or invalid');
-    description = tr('请在游戏设置中注册真实安装目录，再到模组管理创建配置。来源浏览不需要添加配置。', 'Register the game’s installation folder in Game Settings, then create a profile in the Mod Library. You don’t need a profile to browse sources.');
+    title = tr('游戏尚未关联或关联信息无效', 'Game installation folder is not linked or invalid');
+    description = tr('请在游戏设置中关联游戏安装目录，再到模组管理创建配置。浏览在线模组无需创建配置。', 'Link the game installation folder in game settings, then create a profile in Mod Library. You don’t need a profile to browse online mods.');
     retryable = false;
   } else if (code === 'PROFILE_NOT_FOUND' || ((code === 'NOT_FOUND' || code === 'INVALID_ARGUMENT') && context === 'add')) {
     kind = 'profile-not-found';
     title = tr('目标配置不可用', 'Target profile unavailable');
-    description = tr('请重新读取配置并选择有效的目标配置；没有配置时，请先在模组管理中创建。', 'Reload the profiles and choose a valid target. If there are no profiles, create one in the Mod Library.');
+    description = tr('请刷新配置并选择有效的目标配置；没有配置时，请先在模组管理中创建。', 'Refresh profiles and choose a valid target. If there are no profiles, create one in Mod Library.');
     retryable = false;
   } else if (code === 'RESOURCE_BUSY' || code === 'CONFLICT' || code === 'REVISION_CONFLICT' || reason === 'resource_busy') {
     kind = 'resource-busy';
     title = tr('配置正在处理或已发生变更', 'Profile is busy or has changed');
-    description = tr('请等待当前任务完成，并重新读取配置后再操作。', 'Wait for the current task to finish, then reload the profile before trying again.');
+    description = tr('请等待当前任务完成，并刷新配置后再操作。', 'Wait for the current task to finish, then refresh the profile before trying again.');
     retryable = false;
   } else if (code === 'PERMISSION_DENIED' || code === 'SYSTEM_AUTHORIZATION_REQUIRED') {
     kind = 'permission-denied';
@@ -155,7 +155,7 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
     retryable = false;
   } else if (context === 'bindings') {
     title = tr('读取配置失败', 'Could not load profiles');
-    description = tr('请重试读取配置。仍可浏览来源；添加模组需要有效的游戏注册信息和目标配置。', 'Try loading profiles again. You can still browse sources, but adding mods requires a registered game and a valid target profile.');
+    description = tr('请重试加载配置。仍可浏览在线模组；添加模组需要已关联的游戏安装目录和有效的目标配置。', 'Try loading profiles again. You can still browse online mods, but adding mods requires a linked game installation folder and a valid target profile.');
   } else if (context === 'search') {
     title = tr('来源浏览失败', 'Could not browse the source');
     description = tr('请稍后重试，或手动切换到其他已启用的来源。', 'Try again later, or switch to another enabled source.');
@@ -200,4 +200,20 @@ export function renderUiError(target: HTMLElement, error: UiErrorPresentation): 
     details.append(summary, text);
     target.append(details);
   }
+}
+export class UserFacingError extends Error {
+  readonly userFacing = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'UserFacingError';
+  }
+}
+export function isUserFacingError(error: unknown): error is UserFacingError {
+  return error instanceof UserFacingError
+    || (record(error) && error.userFacing === true && typeof error.message === 'string');
+}
+export function formatUserError(cause: unknown, context: UiErrorContext = 'host'): string {
+  if (isUserFacingError(cause)) return cause.message;
+  const presented = presentUiError(cause, context);
+  return presented.description || presented.title;
 }

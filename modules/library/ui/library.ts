@@ -4,15 +4,18 @@ import type {
   ModUpdateCheckItem, ModsListResult, ProfileSummary, ProfilesContentStateResult,
   SourceSearchItem,
 } from '@mintcat/sdk-ts';
-import type { Disposable, UiContext } from '@mintcat/sdk-ui';
+import type { Disposable, UiContext, UiOnlineModJobs } from '@mintcat/sdk-ui';
 import {
+  UserFacingError,
   copyTextToClipboard,
+  formatUserError,
   getSharedRuntime,
   launchSteamGame,
   mountReactView,
   openExternalUrl,
   pickLocalPath,
   pickSavePath,
+  presentUiError,
   publishUiSelection,
   runOneClickInstall,
   runOneClickUninstall,
@@ -22,6 +25,7 @@ import {
 import {
   canEditProfileContent,
   compareModsForSort,
+  downloadPhaseLabel,
   deploymentStatus,
   deployJobProgress,
   sameDeployTarget,
@@ -58,7 +62,7 @@ export interface LibraryState {
   gameId: string; profileId: string; installationId: string; variantId: string; query: string;
   mods?: ModsListResult; groups: GroupSummary[]; content?: ProfilesContentStateResult;
   versions: Record<string, ModDetails>;
-  tasks: LibraryTask[]; loading: boolean; pending: boolean; message: string; generation: number;
+  tasks: LibraryTask[]; loading: boolean; initializing?: boolean; pending: boolean; message: string; generation: number;
   newImportRowId?: string;
   receipts?: InstallReceiptsResult;
   deploying?: DeployProgress & { target: DeployTarget; jobId?: string };
@@ -111,7 +115,32 @@ export interface LibraryActions {
   launchGame(): Promise<void>;
   quickInstall(): Promise<void>;
   quickUninstall(): Promise<void>;
+  getScrollTop(scrollKey: string): number;
+  setScrollTop(scrollKey: string, top: number): void;
 }
+
+interface LibraryWarmSnapshot {
+  games: AvailableGame[];
+  installations: GameSummary['installations'];
+  profiles: ProfileSummary[];
+  gameId: string;
+  profileId: string;
+  installationId: string;
+  variantId: string;
+  mods?: ModsListResult;
+  groups: GroupSummary[];
+  content?: ProfilesContentStateResult;
+  receipts?: InstallReceiptsResult;
+  conflicts: ModConflictItem[];
+  conflictChecked: boolean;
+  conflictSkippedIds: string[];
+  updateChecks: Record<string, ModUpdateCheckItem>;
+  tasks: LibraryTask[];
+  cache: Array<[string, { mods: ModsListResult; groups: GroupSummary[] }]>;
+  scrollTops: Record<string, number>;
+}
+
+const warmSnapshots = new WeakMap<UiOnlineModJobs, LibraryWarmSnapshot>();
 
 const TERMINAL_JOB_STATES = new Set(['succeeded', 'failed', 'cancelled', 'recovery-required']);
 
@@ -138,10 +167,45 @@ export function mountDownloads(root: HTMLElement, context: UiContext): Disposabl
 function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPage): Disposable {
   root.classList.add('library');
   const saved = librarySession(context);
-  let rememberedProfileId = saved.profileId;
-  let state: LibraryState = {
+  const warm = warmSnapshots.get(context.onlineModJobs);
+  const scrollTops: Record<string, number> = warm ? { ...warm.scrollTops } : {};
+  let rememberedProfileId = saved.profileId || warm?.profileId || '';
+  const warmGame = warm?.games.find(item => item.gameId === (saved.gameId || warm.gameId)) ?? warm?.games[0];
+  const canUseWarm = Boolean(warm && warmGame);
+  const warmTarget = warmGame ? selectedTarget(context, warmGame) : undefined;
+  const sameWarmGame = Boolean(canUseWarm && warm && warmGame && warm.gameId === warmGame.gameId);
+  const sameWarmInstall = Boolean(sameWarmGame && warm && warmTarget && warm.installationId === warmTarget.installationId && warm.variantId === warmTarget.variantId);
+  let state: LibraryState = canUseWarm && warm && warmGame ? {
+    games: warm.games,
+    installations: sameWarmGame ? warm.installations : warmGame.installations,
+    profiles: sameWarmGame ? warm.profiles : [],
+    gameId: warmGame.gameId,
+    profileId: sameWarmGame ? (warm.profiles.some(item => item.profileId === rememberedProfileId) ? rememberedProfileId : warm.profileId) : '',
+    installationId: warmTarget?.installationId ?? '',
+    variantId: warmTarget?.variantId ?? '',
+    query: saved.query,
+    mods: sameWarmGame && !saved.query.trim() ? warm.mods : undefined,
+    groups: sameWarmGame ? warm.groups : [],
+    content: sameWarmGame ? warm.content : undefined,
+    versions: {},
+    tasks: warm.tasks,
+    loading: false,
+    initializing: false,
+    pending: false,
+    message: '',
+    generation: 0,
+    receipts: sameWarmInstall ? warm.receipts : undefined,
+    conflicts: sameWarmGame ? warm.conflicts : [],
+    conflictChecked: sameWarmGame ? warm.conflictChecked : false,
+    conflictSkippedIds: sameWarmGame ? warm.conflictSkippedIds : [],
+    updateChecks: sameWarmGame ? warm.updateChecks : {},
+    checkingUpdates: false,
+    checkingConflicts: false,
+    loadingSubscribed: false,
+    subscribedItems: [],
+  } : {
     games: [], installations: [], profiles: [], gameId: saved.gameId, profileId: '', installationId: '', variantId: '',
-    query: saved.query, groups: [], versions: {}, tasks: [], loading: false, pending: false, message: '', generation: 0,
+    query: saved.query, groups: [], versions: {}, tasks: [], loading: false, initializing: page === 'mods', pending: false, message: '', generation: 0,
     conflicts: [], conflictChecked: false, conflictSkippedIds: [], updateChecks: {},
     checkingUpdates: false, checkingConflicts: false, loadingSubscribed: false, subscribedItems: [],
   };
@@ -154,12 +218,12 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   let searchTimer: number | undefined;
   let importJobs = new Set<string>(), importMarkTimer: number | undefined;
   const listeners = new Set<() => void>();
-  const cache = new Map<string, { mods: ModsListResult; groups: GroupSummary[] }>();
+  const cache = new Map<string, { mods: ModsListResult; groups: GroupSummary[] }>(warm?.cache ?? []);
   const defaultProfileCreation = new Map<string, Promise<ProfileSummary | undefined>>();
   const tracked = new Map<string, TrackedTask>();
   for (const task of saved.jobs ?? []) {
     tracked.set(task.jobId, { ...task, afterSeq: 0 });
-    if (task.deployTarget) state.deploying = { target: task.deployTarget, jobId: task.jobId, label: tr('读取部署状态', 'Checking deployment status') };
+    if (task.deployTarget) state.deploying = { target: task.deployTarget, jobId: task.jobId, label: tr('读取安装状态', 'Checking installation status') };
   }
   const syncOnlineModJobs = (): void => {
     for (const { jobId, profileId, downloadFollowed } of context.onlineModJobs.list()) {
@@ -188,7 +252,33 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       next.deploySweep = undefined;
     } else if (next.deploySweep && deploymentStatus(next) !== 'applied') next.deploySweep = undefined;
     state = next;
+    if (next.games.length > 0 && (!next.initializing || Boolean(next.mods))) {
+      saveWarmSnapshot();
+    }
     for (const listener of listeners) listener();
+  };
+  const saveWarmSnapshot = (): void => {
+    if (!state.games.length) return;
+    warmSnapshots.set(context.onlineModJobs, {
+      games: state.games,
+      installations: state.installations,
+      profiles: state.profiles,
+      gameId: state.gameId,
+      profileId: state.profileId,
+      installationId: state.installationId,
+      variantId: state.variantId,
+      mods: state.query.trim() ? warmSnapshots.get(context.onlineModJobs)?.mods : state.mods,
+      groups: state.groups,
+      content: state.content,
+      receipts: state.receipts,
+      conflicts: state.conflicts,
+      conflictChecked: state.conflictChecked,
+      conflictSkippedIds: state.conflictSkippedIds,
+      updateChecks: state.updateChecks,
+      tasks: state.tasks,
+      cache: [...cache.entries()].slice(-12),
+      scrollTops: { ...scrollTops },
+    });
   };
   const persist = (): void => context.saveState('library', 1, {
     gameId: state.gameId, profileId: rememberedProfileId, query: state.query,
@@ -222,11 +312,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       }
     }
   };
-  const loadMods = async (profileId: string, force = false): Promise<void> => {
+  const loadMods = async (profileId: string, force = false, silent = false): Promise<void> => {
     if (!profileId || !alive()) return;
     const generation = ++renderGeneration, session = epoch, query = state.query.trim();
     const key = `${profileId}\u0000${query}`;
-    update({ loading: true });
+    if (!silent) update({ loading: true });
     try {
       let result = force ? undefined : cache.get(key);
       if (!result) {
@@ -237,11 +327,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           const items = [...first.items]; let cursor = first.nextCursor;
           while (cursor) {
             const pageResult = await context.call('mods.list', { ...params, cursor });
-            if (pageResult.contentRevision !== first.contentRevision) throw new Error(tr('列表在加载期间发生变更，请刷新配置', 'The mod list changed while loading. Refresh the profile.'));
+            if (pageResult.contentRevision !== first.contentRevision) throw new UserFacingError(tr('列表在加载期间发生变更，请刷新配置。', 'The mod list changed while loading. Refresh the profile.'));
             items.push(...pageResult.items); cursor = pageResult.nextCursor;
           }
           const groups = await context.call('groups.list', { profileId });
-          if (groups.contentRevision !== first.contentRevision) throw new Error(tr('分组在加载期间发生变更，请刷新配置', 'Mod groups changed while loading. Refresh the profile.'));
+          if (groups.contentRevision !== first.contentRevision) throw new UserFacingError(tr('分组在加载期间发生变更，请刷新配置。', 'Mod groups changed while loading. Refresh the profile.'));
           return { mods: { ...first, items, nextCursor: undefined }, groups: groups.items };
         });
         if (session !== epoch || !alive()) return;
@@ -250,7 +340,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       if (generation !== renderGeneration || session !== epoch || profileId !== state.profileId || !alive()) return;
       update({ mods: result.mods, groups: result.groups, loading: false });
     } finally {
-      if (generation === renderGeneration && session === epoch && profileId === state.profileId) update({ loading: false });
+      if (generation === renderGeneration && session === epoch && profileId === state.profileId && state.loading) update({ loading: false });
     }
   };
   const pollContent = async (): Promise<ProfilesContentStateResult | undefined> => {
@@ -269,37 +359,59 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     if (!alive() || session !== epoch || profileId !== state.profileId) return;
     if (generation === contentGeneration) {
       update({ content });
-      if (shouldRefreshLibrary(state.mods?.contentRevision, content)) await loadMods(profileId, true);
+      if (shouldRefreshLibrary(state.mods?.contentRevision, content)) await loadMods(profileId, true, Boolean(state.mods));
     }
     return content;
   };
-  const selectProfile = async (profileId: string): Promise<void> => {
+  const selectProfile = async (profileId: string, silent = false): Promise<void> => {
     if (!alive()) return;
+    const preserveVisible = silent && profileId === state.profileId && Boolean(state.mods);
     rememberedProfileId = profileId;
     renderGeneration++;
-    update({
-      profileId, mods: undefined, content: undefined, groups: [], versions: {}, message: '', pending: false,
-      conflicts: [], conflictChecked: false, conflictSkippedIds: [], updateChecks: {},
-    });
+    if (preserveVisible) {
+      update({ profileId });
+    } else {
+      update({
+        profileId, mods: undefined, content: undefined, groups: [], versions: {}, message: '', pending: false,
+        conflicts: [], conflictChecked: false, conflictSkippedIds: [], updateChecks: {},
+      });
+    }
     publish(); persist();
-    if (profileId) await Promise.all([loadMods(profileId), pollContent()]);
+    if (profileId) await Promise.all([loadMods(profileId, false, preserveVisible), pollContent()]);
   };
-  const loadProfiles = async (desiredProfileId = rememberedProfileId): Promise<void> => {
+  const loadProfiles = async (
+    desiredProfileId = rememberedProfileId,
+    knownGames?: AvailableGame[],
+    silent = false,
+  ): Promise<void> => {
     const generation = ++profileGeneration, session = epoch, gameId = state.gameId;
-    if (!gameId) { await selectProfile(''); return; }
-    const games = await context.call('games.list', { gameId, pageSize: 100 });
-    if (!alive() || session !== epoch || generation !== profileGeneration || gameId !== state.gameId) return;
-    const game = games.items.find(item => item.gameId === gameId);
+    if (!gameId) { await selectProfile('', silent); return; }
+    let installations: GameSummary['installations'];
+    let enrolled = false;
+    const knownGame = knownGames?.find(item => item.gameId === gameId);
+    if (knownGame) {
+      installations = knownGame.installations;
+      enrolled = knownGame.enrolled === true;
+    } else {
+      const games = await context.call('games.list', { gameId, pageSize: 100 });
+      if (!alive() || session !== epoch || generation !== profileGeneration || gameId !== state.gameId) return;
+      const game = games.items.find(item => item.gameId === gameId);
+      installations = game?.installations ?? [];
+      enrolled = Boolean(game);
+    }
     const profiles: ProfileSummary[] = []; let cursor: string | undefined;
-    if (game) {
+    if (enrolled) {
       do {
         const pageResult = await context.call('profiles.list', { gameId, pageSize: 100, ...(cursor ? { cursor } : {}) });
         if (!alive() || session !== epoch || generation !== profileGeneration || gameId !== state.gameId) return;
-        profiles.push(...pageResult.items); cursor = pageResult.nextCursor;
+        profiles.push(...pageResult.items.map(item => (
+          item.name === 'Default' && (item.displayName === 'Default' || item.displayName === '默认配置')
+            ? { ...item, displayName: tr('默认配置', 'Default') }
+            : item
+        ))); cursor = pageResult.nextCursor;
       } while (cursor);
     }
-    const installations = game?.installations ?? [];
-    if (game && installations.length > 0 && profiles.length === 0) {
+    if (enrolled && installations.length > 0 && profiles.length === 0) {
       let creating = defaultProfileCreation.get(gameId);
       if (!creating) {
         creating = (async (): Promise<ProfileSummary | undefined> => {
@@ -331,25 +443,26 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       ? state.installationId : installations[0]?.installationId ?? '';
     update({ profiles, installations, installationId: nextInstallationId });
     const selectedProfile = profiles.find(item => item.profileId === desiredProfileId) ?? profiles.find(item => item.active) ?? profiles[0];
-    await Promise.all([selectProfile(selectedProfile?.profileId ?? ''), loadReceipts(nextInstallationId)]);
+    await Promise.all([selectProfile(selectedProfile?.profileId ?? '', silent), loadReceipts(nextInstallationId)]);
     if (!alive() || session !== epoch || generation !== profileGeneration || gameId !== state.gameId) return;
     const support = state.games.find(item => item.gameId === gameId);
-    if (!support?.variants.length && alive()) update({ message: tr('此游戏的支持插件不可用；已有配置和模组元数据仍可浏览、编辑。发现安装目录、安装与本地导入需先安装游戏支持。', 'The support plugin for this game is unavailable. You can still view and edit existing profiles and mod metadata. Install game support to find installations, install mods, or import local files.') });
-    else if (!selectedProfile && alive()) update({ message: installations.length ? tr('请选择或新建配置。', 'Select or create a profile.') : tr('请先在「设置 → 游戏安装目录」注册目录，再开始管理模组。', 'Register an installation in Settings → Game Installations to start managing mods.') });
+    if (!support?.variants.length && alive()) update({ message: tr('此游戏的支持插件不可用；已有配置和模组元数据仍可浏览、编辑。查找安装目录、安装与本地导入需先安装游戏支持插件。', 'The support plugin for this game is unavailable. You can still view and edit existing profiles and mod metadata. Install the game support plugin to find installations, install mods, or import local files.') });
+    else if (!selectedProfile && alive()) update({ message: installations.length ? tr('请选择或新建配置。', 'Select or create a profile.') : tr('请先在游戏设置中关联游戏安装目录，再开始管理模组。', 'Link a game installation folder in Game settings to start managing mods.') });
   };
-  const loadInventory = async (): Promise<void> => {
+  const loadInventory = async (): Promise<AvailableGame[] | undefined> => {
     const generation = ++inventoryGeneration, session = epoch;
     const available = await loadAvailableGames(context);
     if (!alive() || session !== epoch || generation !== inventoryGeneration) return;
     const game = available.find(item => item.gameId === state.gameId) ?? available[0];
     update({ games: available, gameId: game?.gameId ?? '',
       ...(game ? selectedTarget(context, game) : { variantId: '', installationId: '' }),
-      message: available.length ? '' : tr('尚未安装游戏支持插件。安装游戏支持后可注册游戏并创建配置；备份和 Agent 仍可使用。', 'No game support plugins are installed. Install game support to register a game and create profiles. Backups and Agent are still available.') });
+      message: available.length ? '' : tr('尚未安装游戏支持插件。安装游戏支持插件后即可关联游戏安装目录并创建配置；备份与恢复和 Agent 助手仍可使用。', 'No game support plugins are installed. Install a game support plugin to link a game folder and create profiles. Backup & restore and Agent assistant are still available.') });
     publish();
+    return available;
   };
   const writable = (): { profileId: string; revision: number } => {
     if (!canEditProfileContent(state.content) || !state.mods || state.mods.profileId !== state.profileId) {
-      throw new Error(state.content?.busyOperationId
+      throw new UserFacingError(state.content?.busyOperationId
         ? tr(`配置内容由下载任务 ${state.content.busyOperationId} 锁定，请先查看或取消任务。`, `Download task ${state.content.busyOperationId} has locked this profile. Check or cancel the task first.`)
         : tr('配置尚未加载或需要恢复，暂时无法修改内容。', 'This profile has not loaded or needs to be recovered. Its contents cannot be edited yet.'));
     }
@@ -357,7 +470,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   };
   const mutate = async (operation: (profileId: string, revision: number) => Promise<unknown>): Promise<void> => {
     const { profileId, revision } = writable(), session = epoch;
-    if (state.pending) throw new Error(tr('请等待当前操作完成', 'Wait for the current operation to finish.'));
+    if (state.pending) throw new UserFacingError(tr('请等待当前操作完成。', 'Wait for the current operation to finish.'));
     update({ pending: true });
     try { await operation(profileId, revision); }
     finally {
@@ -370,7 +483,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   };
   const profile = (): ProfileSummary => {
     const selected = state.profiles.find(item => item.profileId === state.profileId);
-    if (!selected) throw new Error(tr('请选择配置', 'Select a profile.'));
+    if (!selected) throw new UserFacingError(tr('请选择配置。', 'Select a profile.'));
     return selected;
   };
   const track = (jobId: string, profileId: string, deployTarget?: DeployTarget, showMessage = true): void => {
@@ -498,7 +611,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   const run = context.guard(async (action: () => Promise<void>) => {
     if (!alive()) return;
     try { await action(); }
-    catch (error) { update({ message: error instanceof Error ? error.message : String(error) }); }
+    catch (error) { update({ message: formatUserError(error, 'host') }); }
   });
   const actions: LibraryActions = {
     run,
@@ -522,7 +635,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     async refresh() { await loadInventory(); await loadProfiles(); await poll(); },
     async createProfile(name) {
       const gameId = state.gameId, session = epoch;
-      if (!state.installationId) throw new Error(tr('请先注册游戏安装目录', 'Register a game installation first.'));
+      if (!state.installationId) throw new UserFacingError(tr('请先关联游戏安装目录。', 'Link a game installation folder first.'));
       const created = await context.call('profiles.create', { gameId, name, active: true }, crypto.randomUUID());
       if (session === epoch && gameId === state.gameId && alive()) await loadProfiles(created.profileId);
     },
@@ -581,12 +694,12 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       if (session === epoch && target === state.profileId && alive()) await loadMods(target, true);
     },
     moveMod: (mod, position, groupId) => mutate((profileId, revision) => {
-      if (state.query.trim()) throw new Error(tr('请先清除搜索筛选再调整顺序', 'Clear the search filter before reordering mods.'));
+      if (state.query.trim()) throw new UserFacingError(tr('请先清除搜索筛选再调整顺序。', 'Clear the search filter before reordering mods.'));
       return context.call('mods.move', { profileId, profileModId: mod.profileModId,
         expectedContentRevision: revision, groupId, position }, crypto.randomUUID());
     }),
     async moveModsBatch(ids, groupId) {
-      if (state.query.trim()) throw new Error(tr('请先清除搜索筛选再批量移动', 'Clear the search filter before moving multiple mods.'));
+      if (state.query.trim()) throw new UserFacingError(tr('请先清除搜索筛选再批量移动。', 'Clear the search filter before moving multiple mods.'));
       const target = state.profileId, session = epoch;
       for (const profileModId of ids) {
         if (!alive() || session !== epoch || target !== state.profileId) return;
@@ -596,7 +709,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       }
     },
     async sortMods(mode) {
-      if (state.query.trim()) throw new Error(tr('请先清除搜索筛选再排序', 'Clear the search filter before sorting mods.'));
+      if (state.query.trim()) throw new UserFacingError(tr('请先清除搜索筛选再排序。', 'Clear the search filter before sorting mods.'));
       const target = state.profileId, session = epoch;
       const groups = new Set(state.mods?.items.map(mod => mod.groupId));
       for (const groupId of groups) {
@@ -638,7 +751,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const { profileId, revision } = writable(), session = epoch;
       const originJobs = importJobs;
       const remoteGameKey = state.games.find(game => game.gameId === state.gameId)?.localRemoteGameKey;
-      if (!remoteGameKey) throw new Error(tr('当前游戏暂不支持本地导入', 'This game does not support local imports.'));
+      if (!remoteGameKey) throw new UserFacingError(tr('当前游戏暂不支持本地导入。', 'This game does not support local imports.'));
       let chosenPath = preselectedPath ?? null;
       if (!chosenPath) {
         const picked = await pickLocalPath({
@@ -683,14 +796,14 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const { profileId } = writable(), session = epoch;
       const originJobs = importJobs;
       const remoteGameKey = state.games.find(game => game.gameId === state.gameId)?.localRemoteGameKey;
-      if (!remoteGameKey) throw new Error(tr('当前游戏暂不支持本地导入', 'This game does not support local imports.'));
+      if (!remoteGameKey) throw new UserFacingError(tr('当前游戏暂不支持本地导入。', 'This game does not support local imports.'));
       let imported = 0;
       const failed: string[] = [];
       for (const filePath of paths) {
         if (!alive() || session !== epoch || originJobs !== importJobs || state.profileId !== profileId) break;
         try {
           const currentState = await context.call('profiles.contentState', { profileId });
-          if (!canEditProfileContent(currentState)) throw new Error(tr('配置正在处理中，请稍后重试', 'Another task is modifying this profile. Try again later.'));
+          if (!canEditProfileContent(currentState)) throw new UserFacingError(tr('配置正在处理中，请稍后重试。', 'Another task is modifying this profile. Try again later.'));
           const job = await context.call('mods.importLocal', {
             profileId,
             remoteGameKey,
@@ -725,8 +838,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         update({
           message: failed.length
             ? tr(`已导入 ${imported} 个本地模组，${failed.length} 个失败（${failed.slice(0, 3).join('、')}）。`,
-              `Imported ${imported} local mods; ${failed.length} failed (${failed.slice(0, 3).join(', ')}).`)
-            : tr(`已一键导入 ${imported} 个本地模组。`, `Imported ${imported} local mods.`),
+              `Imported ${imported} local ${imported === 1 ? 'mod' : 'mods'}; ${failed.length} failed (${failed.slice(0, 3).join(', ')}).`)
+            : tr(`已一键导入 ${imported} 个本地模组。`, `Imported ${imported} local ${imported === 1 ? 'mod' : 'mods'}.`),
         });
       }
     },
@@ -757,9 +870,9 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       await context.call('actions.reject', { actionId: action.actionId, expectedRevision: action.revision, reason: '用户取消选择' }, crypto.randomUUID()); await poll();
     },
     async approveSelection(task, path) {
-      if (!task.action || task.job.command !== 'mods.importLocal') throw new Error(tr('任务不是本地导入选择', 'This task is not asking for a local import path.'));
+      if (!task.action || task.job.command !== 'mods.importLocal') throw new UserFacingError(tr('任务不是本地导入选择。', 'This task is not asking for a local import path.'));
       const action = await context.call('actions.get', { actionId: task.action.actionId });
-      if (!['select-file', 'select-directory'].includes(action.kind) || action.state !== 'pending') throw new Error(tr('选择请求已失效', 'The selection request is no longer active.'));
+      if (!['select-file', 'select-directory'].includes(action.kind) || action.state !== 'pending') throw new UserFacingError(tr('选择请求已失效。', 'The selection request is no longer active.'));
       await context.call('actions.approve', { actionId: action.actionId, expectedRevision: action.revision,
         response: { selectedPath: path.trim() } }, crypto.randomUUID()); await poll();
     },
@@ -783,18 +896,18 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     },
     async openModPage(mod) {
       const url = modSourceUrl(mod);
-      if (!url) throw new Error(tr('该模组没有可打开的在线源主页链接', 'This mod has no online source page to open.'));
+      if (!url) throw new UserFacingError(tr('该模组没有可打开的模组页面链接。', 'This mod has no online mod page to open.'));
       await openExternalUrl(url);
     },
     async copyModLinks(mods) {
       const urls = [...new Set(mods.map(mod => modSourceUrl(mod)).filter((url): url is string => Boolean(url)))];
-      if (!urls.length) throw new Error(tr('所选模组中没有可复制的在线链接', 'The selected mods have no online links to copy.'));
+      if (!urls.length) throw new UserFacingError(tr('所选模组中没有可复制的在线链接。', 'The selected mods have no online links to copy.'));
       await copyTextToClipboard(urls.join('\n'));
       update({ message: tr(`已复制 ${urls.length} 条模组链接到剪贴板。`, `Copied ${urls.length} mod ${urls.length === 1 ? 'link' : 'links'} to the clipboard.`) });
     },
     async checkUpdates(profileModIds) {
       const target = state.profileId, session = epoch;
-      if (!target) throw new Error(tr('请先选择配置', 'Select a profile first.'));
+      if (!target) throw new UserFacingError(tr('请先选择配置。', 'Select a profile first.'));
       update({ checkingUpdates: true });
       try {
         const result = await context.call('mods.checkUpdates', {
@@ -828,7 +941,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     },
     async checkConflicts() {
       const target = state.profileId, session = epoch;
-      if (!target) throw new Error(tr('请先选择配置', 'Select a profile first.'));
+      if (!target) throw new UserFacingError(tr('请先选择配置。', 'Select a profile first.'));
       update({ checkingConflicts: true });
       try {
         const result = await context.call('mods.checkConflicts', { profileId: target });
@@ -849,8 +962,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     },
     async exportMod(mod) {
       const target = state.profileId;
-      if (!target) throw new Error(tr('请先选择配置', 'Select a profile first.'));
-      if (!mod.appliedArtifactDigest) throw new Error(tr('该模组尚未下载缓存文件，请先更新或下载后再导出', 'This mod has no cached file. Update or download it before exporting.'));
+      if (!target) throw new UserFacingError(tr('请先选择配置。', 'Select a profile first.'));
+      if (!mod.appliedArtifactDigest) throw new UserFacingError(tr('该模组尚未下载缓存文件，请先更新或下载后再导出。', 'This mod has no cached file. Update or download it before exporting.'));
       const safeName = mod.displayName.replace(/[\\/:*?"<>|]/g, '_').trim() || mod.profileModId;
       const destinationPath = await pickSavePath({
         title: tr(`导出模组缓存：${mod.displayName}`, `Export cached mod: ${mod.displayName}`),
@@ -863,13 +976,20 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         profileModId: mod.profileModId,
         destinationPath,
       }, crypto.randomUUID());
-      update({ message: tr(`已导出 ${mod.displayName}（${result.detectedFormat}，${result.fileSize} 字节）到 ${result.destinationPath}`,
-        `Exported ${mod.displayName} (${result.detectedFormat}, ${result.fileSize} ${result.fileSize === 1 ? 'byte' : 'bytes'}) to ${result.destinationPath}`) });
+      const formatLabel = result.detectedFormat === 'pak'
+        ? tr('PAK 文件', 'PAK file')
+        : result.detectedFormat === 'zip'
+          ? tr('ZIP 压缩包', 'ZIP archive')
+          : result.detectedFormat === 'directory-snapshot'
+            ? tr('目录快照', 'Directory snapshot')
+            : tr('未知格式', 'Unknown format');
+      update({ message: tr(`已导出 ${mod.displayName}（${formatLabel}，${result.fileSize} 字节）到 ${result.destinationPath}。`,
+        `Exported ${mod.displayName} (${formatLabel}, ${result.fileSize} ${result.fileSize === 1 ? 'byte' : 'bytes'}) to ${result.destinationPath}.`) });
     },
     async addModsFromUrls(urls, groupId) {
       const targetGame = state.gameId;
       const { profileId } = writable();
-      if (!targetGame) throw new Error(tr('请先选择游戏', 'Select a game first.'));
+      if (!targetGame) throw new UserFacingError(tr('请先选择游戏。', 'Select a game first.'));
       let added = 0, previousDownloadId: string | undefined;
       const failed: Array<{ url: string; reason: string }> = [];
       for (const [index, rawUrl] of urls.entries()) {
@@ -882,7 +1002,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           previousDownloadId = undefined;
           const resolved = await context.call('sources.resolveUrl', { gameId: targetGame, url: rawUrl });
           const currentState = await context.call('profiles.contentState', { profileId });
-          if (!currentState.writable) throw new Error(tr('配置当前正在被其他任务修改，请稍后重试', 'Another task is modifying this profile. Try again later.'));
+          if (!currentState.writable) throw new UserFacingError(tr('配置当前正在被其他任务修改，请稍后重试。', 'Another task is modifying this profile. Try again later.'));
           const job = await context.call('mods.add', {
             profileId,
             reference: resolved.reference,
@@ -896,23 +1016,24 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
             previousDownloadId = onlineAddDownload(outcome.snapshot).jobId;
             if (previousDownloadId) followAddDownload(job.jobId, previousDownloadId);
           } else {
-            failed.push({ url: rawUrl, reason: outcome.snapshot.error?.messageKey ?? outcome.snapshot.state });
+            const presented = outcome.snapshot.error ? presentUiError(outcome.snapshot.error, 'host') : undefined;
+            failed.push({ url: rawUrl, reason: presented ? (presented.description || presented.title) : downloadPhaseLabel(outcome.snapshot.state) });
           }
         } catch (error) {
-          failed.push({ url: rawUrl, reason: error instanceof Error ? error.message : String(error) });
+          failed.push({ url: rawUrl, reason: formatUserError(error, 'host') });
         }
       }
       invalidate(profileId);
       if (alive() && profileId === state.profileId) {
         await Promise.all([loadMods(profileId, true), poll()]);
-        update({ message: tr(`URL 批量添加完成：成功 ${added} 个${failed.length ? `，失败 ${failed.length} 个` : ''}。`,
-          `Finished adding from URLs: ${added} added${failed.length ? `, ${failed.length} failed` : ''}.`) });
+        update({ message: tr(`链接批量添加完成：成功 ${added} 个${failed.length ? `，失败 ${failed.length} 个` : ''}。`,
+          `Finished adding from links: ${added} added${failed.length ? `, ${failed.length} failed` : ''}.`) });
       }
       return { added, failed };
     },
     async loadSubscribed(append = false) {
       const targetGame = state.gameId, session = epoch;
-      if (!targetGame) throw new Error(tr('请先选择游戏', 'Select a game first.'));
+      if (!targetGame) throw new UserFacingError(tr('请先选择游戏。', 'Select a game first.'));
       update({ loadingSubscribed: true });
       try {
         const result = await context.call('sources.listSubscribed', {
@@ -941,7 +1062,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         }
         previousDownloadId = undefined;
         const currentState = await context.call('profiles.contentState', { profileId });
-        if (!currentState.writable) throw new Error(tr('配置当前正在被其他任务修改，请稍后重试', 'Another task is modifying this profile. Try again later.'));
+        if (!currentState.writable) throw new UserFacingError(tr('配置当前正在被其他任务修改，请稍后重试。', 'Another task is modifying this profile. Try again later.'));
         const job = await context.call('mods.add', {
           profileId,
           reference: item.reference,
@@ -967,11 +1088,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const game = state.games.find(item => item.gameId === state.gameId);
       const variant = game?.variants.find(item => item.variantId === state.variantId) ?? game?.variants[0];
       if (!variant?.storeAppId) {
-        throw new Error(tr('当前游戏变体未声明 Steam App ID，请手动启动游戏', 'This game variant does not specify a Steam App ID. Launch the game manually.'));
+        throw new UserFacingError(tr('当前游戏版本未声明 Steam App ID，请手动启动游戏。', 'This game variant does not specify a Steam App ID. Launch the game manually.'));
       }
       await launchSteamGame(variant.storeAppId);
-      update({ message: tr(`已请求 Steam 启动 ${game?.displayName ?? state.gameId}（AppID ${variant.storeAppId}）。`,
-        `Asked Steam to launch ${game?.displayName ?? state.gameId} (App ID ${variant.storeAppId}).`) });
+      update({ message: tr(`已请求 Steam 启动 ${game?.displayName ?? state.gameId}（Steam App ID ${variant.storeAppId}）。`,
+        `Asked Steam to launch ${game?.displayName ?? state.gameId} (Steam App ID ${variant.storeAppId}).`) });
     },
     async quickInstall() {
       const status = deploymentStatus(state);
@@ -980,10 +1101,10 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const { profileId, revision } = writable();
       const { gameId, installationId, variantId } = state;
       if (revision !== state.content?.contentRevision) {
-        throw new Error(tr('配置内容已变化，请刷新后重试', 'The profile contents have changed. Refresh and try again.'));
+        throw new UserFacingError(tr('配置内容已变化，请刷新后重试。', 'The profile contents have changed. Refresh and try again.'));
       }
       if (!installationId || !variantId) {
-        throw new Error(tr('请先在「设置 → 游戏安装目录」注册安装目录并选择游戏变体', 'Register an installation and select a game variant in Settings → Game Installations first.'));
+        throw new UserFacingError(tr('请先在游戏设置中关联游戏安装目录并选择游戏版本。', 'Link a game installation folder and select a game variant in Game settings first.'));
       }
       const target = { gameId, installationId, variantId, profileId };
       const selection = selectionEpoch;
@@ -1034,7 +1155,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     async quickUninstall() {
       const latestReceipt = state.receipts?.items[0];
       if (!latestReceipt || latestReceipt.installationId !== state.installationId) {
-        throw new Error(tr('当前游戏安装目录尚未安装任何模组', 'No deployed mods were found in this game installation.'));
+        throw new UserFacingError(tr('当前游戏安装目录没有已安装的模组。', 'No installed mods were found in this game folder.'));
       }
       const target = { gameId: state.gameId, installationId: state.installationId, variantId: state.variantId, profileId: state.profileId };
       const selection = selectionEpoch;
@@ -1063,6 +1184,12 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         if (isSelected()) update({ deploying: undefined });
       }
     },
+    getScrollTop(scrollKey) {
+      return scrollTops[scrollKey] ?? 0;
+    },
+    setScrollTop(scrollKey, top) {
+      scrollTops[scrollKey] = top;
+    },
   };
   const { React } = getSharedRuntime();
   const view = mountReactView(root, React.createElement(LibraryView, {
@@ -1071,6 +1198,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   }));
   const polling = context.interval(() => run(poll), 750);
   const inventorySubscription = context.onInventoryChanged(async () => {
+    warmSnapshots.delete(context.onlineModJobs);
     epoch++; renderGeneration++; inventoryGeneration++; profileGeneration++; cache.clear();
     context.invalidate('mods/');
     for (const task of tracked.values()) { task.afterSeq = 0; task.actionId = undefined; task.refreshed = false; }
@@ -1078,10 +1206,22 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       mods: undefined, content: undefined, groups: [], versions: {}, pending: false, generation: epoch,
       receipts: undefined, conflicts: [], conflictChecked: false, conflictSkippedIds: [], updateChecks: {},
     });
-    await loadInventory(); await loadProfiles(); await poll();
+    const available = await loadInventory();
+    await loadProfiles(undefined, available);
+    await poll();
   });
-  run(async () => { await loadInventory(); await loadProfiles(); await poll(); });
+  run(async () => {
+    try {
+      const available = await loadInventory();
+      await loadProfiles(undefined, available, canUseWarm);
+      if (alive() && state.initializing) update({ initializing: false });
+      await poll();
+    } finally {
+      if (alive() && state.initializing) update({ initializing: false });
+    }
+  });
   return { dispose() {
+    saveWarmSnapshot();
     persist(); closed = true; epoch++; renderGeneration++; inventoryGeneration++; profileGeneration++;
     clearTimeout(sweepTimer);
     polling.dispose(); inventorySubscription.dispose(); clearTimeout(importMarkTimer); clearTimeout(searchTimer); listeners.clear(); view.dispose();

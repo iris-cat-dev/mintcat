@@ -34,12 +34,19 @@ interface FileListProps extends HTMLAttributes<HTMLDivElement> {
   banner: ReactNode;
   tools: ReactNode;
   scrollKey: string;
+  initialScrollTop?: number;
+  onScrollTop?: (scrollKey: string, top: number) => void;
 }
 
-export function FileListArea({ targetRef, scanning, newRowId, banner, tools, scrollKey, children, ...areaProps }: FileListProps) {
+export function FileListArea({
+  targetRef, scanning, newRowId, banner, tools, scrollKey, initialScrollTop = 0, onScrollTop, children, ...areaProps
+}: FileListProps) {
   const { React } = getSharedRuntime();
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const toolsRef = React.useRef<HTMLDivElement>(null);
+  const previousScrollKey = React.useRef<string | undefined>(undefined);
+  const initialScrollTopRef = React.useRef(initialScrollTop);
+  initialScrollTopRef.current = initialScrollTop;
   React.useLayoutEffect(() => {
     const scroll = scrollRef.current, controls = toolsRef.current;
     if (!scroll || !controls) return;
@@ -50,7 +57,11 @@ export function FileListArea({ targetRef, scanning, newRowId, banner, tools, scr
     return () => observer.disconnect();
   }, []);
   React.useLayoutEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    if (!scrollRef.current) return;
+    if (previousScrollKey.current === undefined || previousScrollKey.current !== scrollKey) {
+      scrollRef.current.scrollTop = initialScrollTopRef.current;
+    }
+    previousScrollKey.current = scrollKey;
   }, [scrollKey]);
   React.useLayoutEffect(() => {
     if (!newRowId) return;
@@ -66,7 +77,11 @@ export function FileListArea({ targetRef, scanning, newRowId, banner, tools, scr
     else if (item.bottom > bounds.bottom) scroll.scrollTop += item.bottom - bounds.bottom;
   }, [newRowId, targetRef]);
   return React.createElement('div', { className: 'library-file-stage', 'data-file-scan': scanning || undefined },
-    React.createElement('div', { className: 'library-mod-scroll', ref: scrollRef },
+    React.createElement('div', {
+      className: 'library-mod-scroll',
+      ref: scrollRef,
+      onScroll: onScrollTop ? (event: React.UIEvent<HTMLDivElement>) => onScrollTop(scrollKey, event.currentTarget.scrollTop) : undefined,
+    },
       React.createElement('div', { className: 'library-scroll-banner' }, banner),
       React.createElement('div', { className: 'library-scroll-tools', ref: toolsRef }, tools),
       React.createElement('div', { ...areaProps, ref: targetRef }, children)),

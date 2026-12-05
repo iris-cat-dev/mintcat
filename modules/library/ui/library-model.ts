@@ -128,11 +128,11 @@ export function downloadPhaseLabel(phase?: string, fallbackState?: JobSnapshot['
     case 'download-failed':
     case 'failed': return tr('下载失败', 'Download failed');
     case 'cancel-requested':
-    case 'cancelling': return tr('正在取消', 'Cancelling');
+    case 'cancelling': return tr('正在取消', 'Canceling');
     case 'download-cancelled':
     case 'cancelled-at-safe-point':
     case 'cancelled-from-recovery':
-    case 'cancelled': return tr('已取消', 'Cancelled');
+    case 'cancelled': return tr('已取消', 'Canceled');
     case 'download-recovery-required':
     case 'commit-state-unknown':
     case 'recovery-required': return tr('任务已中断，无法自动继续', 'Task interrupted and cannot resume automatically');
@@ -171,7 +171,7 @@ export function modCategoryTags(tags: readonly string[]): string[] {
 }
 
 export function modCategoryLabel(category: string): string {
-  return category === 'QoL' ? tr('QoL', 'Quality of life') : category;
+  return category === 'QoL' ? tr('易用性改进', 'Quality of life') : category;
 }
 
 export function modMultiplayerRequirement(tags: readonly string[]): MultiplayerRequirement | undefined {
@@ -180,9 +180,9 @@ export function modMultiplayerRequirement(tags: readonly string[]): MultiplayerR
 
 export function modMultiplayerLabel(requirement?: MultiplayerRequirement): string {
   switch (requirement) {
-    case 'RequiredByAll': return tr('全员必装', 'Required for all');
-    case 'RecommendedForAll': return tr('推荐全员', 'Recommended for all');
-    case 'Optional': return tr('客户端可选', 'Client optional');
+    case 'RequiredByAll': return tr('所有玩家必装', 'Required for all players');
+    case 'RecommendedForAll': return tr('推荐所有玩家安装', 'Recommended for all players');
+    case 'Optional': return tr('仅客户端，可选', 'Client-side, optional');
     default: return '—';
   }
 }

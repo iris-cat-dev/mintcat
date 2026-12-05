@@ -1,6 +1,6 @@
 import { COMMAND_SPECS } from '@mintcat/sdk-ts';
 import type { CommandName, CommandParams, CommandResult } from '@mintcat/sdk-ts';
-import { Disposables, QueryCache, SessionStore, createOnlineModJobs, getSharedRuntime, kit, mountGameSettings, mountReactView, presentUiError, renderUiError, tr } from '@mintcat/sdk-ui';
+import { Disposables, QueryCache, SessionStore, createOnlineModJobs, getSharedRuntime, kit, mountGameSettings, mountReactView, openConfirmDialog, presentUiError, renderUiError, tr } from '@mintcat/sdk-ui';
 import type { Disposable, GameModuleList, PageMount, UiContext, UiNavigationIcon, UiOnlineModJobs } from '@mintcat/sdk-ui';
 import { mountLibrary, mountDownloads, mountGameDirectories } from '../../../modules/library/ui';
 import { mountSearch } from '../../../modules/ui-search/ui';
@@ -19,7 +19,9 @@ import { mountOnboarding, type LegacyDataDirectory, type OnboardingOptions } fro
 
 interface Page {
   moduleId: string; route: string; title: string; subtitle?: string; icon: UiNavigationIcon;
-  placement: 'sidebar' | 'titlebar' | 'settings'; settingsGroup?: 'system' | 'game'; mount: PageMount;
+  placement: 'sidebar' | 'titlebar' | 'settings'; settingsGroup?: 'system' | 'game';
+  gameId?: string;
+  mount: PageMount;
 }
 interface MountedPage { page: Page | typeof onboardingPage; disposable?: Disposable; controller: AbortController; lifetime: Disposables; dirty: boolean }
 type MountedAgent = MountedPage & { disposable?: AgentPanel };
@@ -30,19 +32,28 @@ export interface WorkbenchOptions {
 }
 type SetupEntry = Pick<OnboardingOptions, 'initialStep' | 'initialImportMode'>;
 
-const agentPage = { moduleId: 'mintcat.feature.agent', route: '/mintcat.feature.agent/agent', title: tr('Agent 助手', 'Agent Assistant'), icon: 'robot', placement: 'titlebar', mount: mountAgentPage } satisfies Page;
+const agentPage = { moduleId: 'mintcat.feature.agent', route: '/mintcat.feature.agent/agent', title: tr('Agent 助手', 'Agent assistant'), icon: 'robot', placement: 'titlebar', mount: mountAgentPage } satisfies Page;
 
 const libraryRoute = '/mintcat.library/library';
+const legacyGameDirectoriesRoute = '/mintcat.library/game-directories';
 const setupRoute = '/mintcat.desktop/setup';
 const onboardingPage = { moduleId: 'mintcat.desktop', route: setupRoute, title: tr('首次使用引导', 'First-run setup'), placement: 'onboarding' } as const;
 const setupDismissedKey = 'workbench/setup-dismissed';
-
+const emptyGameSettingsPage: Page = {
+  moduleId: 'mintcat.library',
+  route: legacyGameDirectoriesRoute,
+  title: tr('游戏设置', 'Game settings'),
+  icon: 'settings',
+  placement: 'settings',
+  settingsGroup: 'game',
+  mount: mountGameDirectories,
+};
 const builtinPages: readonly Page[] = [
   { moduleId: 'mintcat.library', route: libraryRoute, title: tr('模组管理', 'Mod Library'), icon: 'home', placement: 'sidebar', mount: mountLibrary },
-  { moduleId: 'mintcat.ui.search', route: '/mintcat.ui.search/search', title: tr('在线模组', 'Browse Mods'), icon: 'search', placement: 'sidebar', mount: mountSearch },
+  { moduleId: 'mintcat.ui.search', route: '/mintcat.ui.search/search', title: tr('在线模组', 'Browse mods'), icon: 'search', placement: 'sidebar', mount: mountSearch },
   { moduleId: 'mintcat.library', route: '/mintcat.library/downloads', title: tr('下载管理', 'Downloads'), icon: 'downloads', placement: 'sidebar', mount: mountDownloads },
   agentPage,
-  { moduleId: 'mintcat.install', route: '/mintcat.install/tasks', title: tr('安装与打包', 'Install & Package'), icon: 'install', placement: 'titlebar', mount: mountInstall },
+  { moduleId: 'mintcat.install', route: '/mintcat.install/tasks', title: tr('安装与打包', 'Install & package'), icon: 'install', placement: 'titlebar', mount: mountInstall },
   {
     moduleId: 'mintcat.desktop.appearance',
     route: '/mintcat.desktop/settings',
@@ -53,18 +64,9 @@ const builtinPages: readonly Page[] = [
     mount: root => mountAppearanceSettings(root),
   },
   {
-    moduleId: 'mintcat.library',
-    route: '/mintcat.library/game-directories',
-    title: tr('游戏安装目录', 'Game Installations'),
-    icon: 'settings',
-    placement: 'settings',
-    settingsGroup: 'game',
-    mount: mountGameDirectories,
-  },
-  {
     moduleId: 'mintcat.feature.backup',
     route: '/mintcat.feature.backup/backups',
-    title: tr('备份与恢复', 'Backup & Restore'),
+    title: tr('备份与恢复', 'Backup & restore'),
     icon: 'cloud',
     placement: 'settings',
     settingsGroup: 'system',
@@ -73,7 +75,7 @@ const builtinPages: readonly Page[] = [
   {
     moduleId: 'mintcat.desktop.runtime',
     route: '/mintcat.desktop/runtime',
-    title: tr('扩展与服务', 'Extensions & Services'),
+    title: tr('扩展与服务', 'Extensions & services'),
     icon: 'proxy',
     placement: 'settings',
     settingsGroup: 'system',
@@ -106,7 +108,7 @@ export class Workbench implements Disposable {
   private renderedSettingsPages?: readonly Page[];
   private mounted?: MountedPage;
   private auxiliary?: MountedAgent;
-  private pages: readonly Page[] = builtinPages;
+  private pages: readonly Page[] = [...builtinPages, emptyGameSettingsPage];
   private inventory?: GameModuleList;
   private inventoryFailureTitle?: string;
   private route: string;
@@ -180,7 +182,7 @@ export class Workbench implements Disposable {
     window.addEventListener('mintcat-open-setup', this.openSetup);
     window.addEventListener('mintcat-finish-setup', this.finishSetup);
     window.addEventListener('mintcat-ui-render-error', this.renderErrorHandler);
-    this.inventoryTimer = window.setInterval(() => { void this.refresh(); }, 2_000);
+    this.inventoryTimer = window.setInterval(() => { void this.refresh(); }, 10_000);
   }
 
   refresh(): Promise<void> {
@@ -198,16 +200,26 @@ export class Workbench implements Disposable {
       this.inventory = inventory;
       if (changed) {
         const games = inventory.modules.flatMap(module => module.enabled && module.game?.descriptor ? [{ moduleId: module.moduleId, game: module.game }] : []);
-        this.pages = [...builtinPages, ...games.map(({ moduleId, game }): Page => ({
-          moduleId, route: `/${moduleId}/settings`, title: game.displayName, subtitle: tr('游戏运行参数', 'Game runtime options'), icon: 'settings', placement: 'settings', settingsGroup: 'game',
-          mount: (root, context) => mountGameSettings(root, context, game.gameId),
-        }))];
-        this.gamesPanel.replaceChildren(kit.element('summary', tr('游戏插件', 'Game Plugins')));
+        const gameSettingPages: Page[] = games.length
+          ? games.map(({ moduleId, game }): Page => ({
+            moduleId,
+            route: `/${moduleId}/settings`,
+            title: game.displayName,
+            subtitle: tr('安装目录与运行参数', 'Installations & runtime options'),
+            icon: 'settings',
+            placement: 'settings',
+            settingsGroup: 'game',
+            gameId: game.gameId,
+            mount: (root, context) => mountGameSettings(root, context, game.gameId, { embedded: true }),
+          }))
+          : [emptyGameSettingsPage];
+        this.pages = [...builtinPages, ...gameSettingPages];
+        this.gamesPanel.replaceChildren(kit.element('summary', tr('游戏支持插件', 'Game support plugins')));
         for (const module of inventory.modules) {
           if (!module.game) continue;
           const row = kit.element('div'); row.className = 'game-plugin-row';
           const name = kit.element('span', module.game.displayName); name.className = 'game-plugin-name';
-          const badge = kit.element('span', module.enabled ? tr('可用', 'Enabled') : tr('未启用', 'Disabled'));
+          const badge = kit.element('span', module.enabled ? tr('已启用', 'Enabled') : tr('未启用', 'Disabled'));
           badge.className = `game-plugin-badge ${module.enabled ? 'game-plugin-badge--enabled' : 'game-plugin-badge--disabled'}`;
           row.append(name, badge);
           if (module.digest) {
@@ -219,7 +231,7 @@ export class Workbench implements Disposable {
           this.gamesPanel.append(row);
         }
         if (!games.length) {
-          const empty = kit.element('p', tr('尚未安装游戏支持插件；模组管理、备份和 Agent 仍可使用。', 'No game support plugins are installed. You can still use the Mod Library, backups, and Agent.'));
+          const empty = kit.element('p', tr('尚未安装游戏支持插件；模组管理、备份与恢复和 Agent 助手仍可使用。', 'No game support plugins are installed. You can still use Mod Library, Backup & restore, and Agent assistant.'));
           empty.className = 'game-plugin-empty';
           this.gamesPanel.append(empty);
         }
@@ -236,7 +248,7 @@ export class Workbench implements Disposable {
         if (!this.pageOpened) await this.navigate(openSetup ? setupRoute : route, true);
       }
       this.inventoryFailureTitle = undefined;
-      if (!this.closed && !this.notice.textContent) window.dispatchEvent(new CustomEvent('mintcat-ui-notice', { detail: tr('已连接独立后台', 'Connected to daemon') }));
+      if (!this.closed && !this.notice.textContent) window.dispatchEvent(new CustomEvent('mintcat-ui-notice', { detail: tr('已连接后台服务', 'Connected to background service') }));
     } catch (error) {
       if (!this.closed) { this.showFailure(error, 'inventory'); if (!this.inventory) this.rescue(error); }
     }
@@ -256,8 +268,16 @@ export class Workbench implements Disposable {
       return false;
     }
   }
-  private allowDiscard(): boolean {
-    return !this.mounted?.dirty || window.confirm(tr('离开未保存的页面？草稿将保留，后台任务继续运行。', 'Leave this page with unsaved changes? Your draft is kept and background tasks continue.'));
+  private async allowDiscard(): Promise<boolean> {
+    if (!this.mounted?.dirty) return true;
+    const { confirmed } = await openConfirmDialog({
+      title: tr('离开当前页面', 'Leave this page?'),
+      description: tr('当前页面有未保存修改。离开后草稿将保留，后台任务会继续运行。', 'This page has unsaved changes. Your draft will be kept and background tasks will continue running.'),
+      confirmText: tr('离开页面', 'Leave page'),
+      cancelText: tr('留在此页', 'Stay here'),
+      signal: this.mounted.controller.signal,
+    });
+    return confirmed;
   }
   private context(mounted: MountedPage, moduleIdOverride?: string): UiContext {
     const { page, controller, lifetime } = mounted; const signal = controller.signal;
@@ -432,11 +452,13 @@ export class Workbench implements Disposable {
       return;
     }
     if (!force && route === this.route && this.mounted) return;
-    if (!force && !this.allowDiscard()) { history.replaceState(null, '', `#${this.route}`); return; }
+    if (!force && !await this.allowDiscard()) { if (!this.closed) history.replaceState(null, '', `#${this.route}`); return; }
+    if (this.closed) return;
     this.clearNotice();
     this.auxiliary?.disposable?.setOpen(false);
     this.unmountPage();
-    const page = route === setupRoute ? onboardingPage : this.pages.find(page => page.route === route) ?? this.pages[0];
+    const resolvedRoute = route === legacyGameDirectoriesRoute ? this.resolveGameSettingsRoute() : route;
+    const page = resolvedRoute === setupRoute ? onboardingPage : this.pages.find(page => page.route === resolvedRoute) ?? this.pages[0];
     this.pageOpened = true;
     this.route = page.route;
     if (page.placement !== 'onboarding') this.session.set('workbench/route', 1, this.route);
@@ -453,9 +475,59 @@ export class Workbench implements Disposable {
           onComplete: this.finishSetup,
           onDataChanged: () => this.queries.invalidate('mintcat.library/'),
         })
-        : page.mount(pageRoot, this.context(mounted)));
+        : page.settingsGroup === 'game' && page.gameId
+          ? this.mountUnifiedGameSettings(pageRoot, mounted, page)
+          : page.mount(pageRoot, this.context(mounted)));
       if (this.mounted !== mounted || mounted.controller.signal.aborted) disposable.dispose(); else mounted.disposable = disposable;
     } catch (error) { if (!mounted.controller.signal.aborted) this.pageError(error); }
+  }
+  private resolveGameSettingsRoute(): string {
+    const gamePages = this.pages.filter(page => page.settingsGroup === 'game' && page.gameId);
+    if (!gamePages.length) return legacyGameDirectoriesRoute;
+    const savedLibrary = this.session.get<{ gameId?: string }>('mintcat.library/library', 1, {});
+    const matched = savedLibrary.gameId ? gamePages.find(page => page.gameId === savedLibrary.gameId) : undefined;
+    return (matched ?? gamePages[0]).route;
+  }
+  private async mountUnifiedGameSettings(pageRoot: HTMLElement, mounted: MountedPage, page: Page): Promise<Disposable> {
+    const gameId = page.gameId!;
+    const disposables = new Disposables();
+    const shell = kit.element('div');
+    shell.className = 'settings-page-shell';
+    const header = kit.element('div');
+    header.className = 'settings-section-header';
+    const heading = kit.element('div');
+    const title = kit.element('h2', page.title);
+    title.className = 'settings-section-title';
+    const desc = kit.element('p', tr('管理游戏安装目录、游戏版本与运行参数。', 'Manage game installation folders, game variants, and runtime options.'));
+    desc.className = 'settings-section-desc';
+    heading.append(title, desc);
+    header.append(heading);
+    const directoriesHost = kit.element('div');
+    directoriesHost.className = 'settings-game-section';
+    const paramsHost = kit.element('div');
+    paramsHost.className = 'settings-game-section';
+    shell.append(header, directoriesHost, paramsHost);
+    pageRoot.append(shell);
+
+    const libraryContext = this.context(mounted, 'mintcat.library');
+    disposables.add(await mountGameDirectories(directoriesHost, libraryContext, { gameId, embedded: true }));
+    if (mounted.controller.signal.aborted) { disposables.dispose(); return disposables; }
+
+    const descriptor = this.inventory?.modules.find(module => module.enabled && module.game?.gameId === gameId)?.game?.descriptor;
+    const hasSettingsSchema = Boolean(
+      descriptor
+      && Number.isSafeInteger(descriptor.settingsSchemaVersion)
+      && descriptor.settingsSchemaVersion >= 1
+      && descriptor.settingsSchema
+      && typeof descriptor.settingsSchema === 'object'
+      && descriptor.settingsSchema.properties,
+    );
+    if (hasSettingsSchema) {
+      disposables.add(await mountGameSettings(paramsHost, this.context(mounted), gameId, { embedded: true }));
+    } else {
+      paramsHost.remove();
+    }
+    return disposables;
   }
   private pageError(error: unknown): void {
     this.unmountPage();

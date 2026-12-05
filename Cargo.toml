@@ -113,3 +113,14 @@ mintcat-feature-agent = { path = "modules/feature-agent" }
 mintcat-feature-proxy = { package = "mintcat-module-feature-proxy", path = "modules/feature-proxy" }
 mintcat-runtime-release = { path = "runtime/release" }
 mintcat-runtime-updates = { path = "runtime/updates" }
+
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.md-5]
+opt-level = 3

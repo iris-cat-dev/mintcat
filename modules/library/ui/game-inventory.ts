@@ -1,5 +1,6 @@
 import type { InstallationSummary } from '@mintcat/sdk-ts';
 import type { UiContext } from '@mintcat/sdk-ui';
+import { tr } from '@mintcat/sdk-ui';
 import type { DeployTarget } from './library-model';
 
 export interface AvailableGame {
@@ -7,6 +8,7 @@ export interface AvailableGame {
   displayName: string;
   variants: Array<{ variantId: string; displayName: string; store?: string; storeAppId?: string }>;
   installations: InstallationSummary[];
+  enrolled?: boolean;
   localRemoteGameKey?: string;
   sourceIds: string[];
 }
@@ -40,16 +42,20 @@ export async function loadAvailableGames(context: UiContext): Promise<AvailableG
     registered.push(...page.items); cursor = page.nextCursor;
   }
   const games = new Map<string, AvailableGame>(registered.map(game => [game.gameId, {
-    gameId: game.gameId, displayName: game.displayName, installations: game.installations, variants: [], sourceIds: [],
+    gameId: game.gameId, displayName: game.displayName, installations: game.installations, enrolled: true, variants: [], sourceIds: [],
   }]));
   for (const { enabled, game } of inventory.modules) {
     if (!enabled || !game || !Array.isArray(game.descriptor.variants)) continue;
     const variants: AvailableGame['variants'] = game.descriptor.variants.flatMap(value => {
       if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
       const { variantId, displayName, store, storeAppId } = value as Record<string, unknown>;
-      return typeof variantId === 'string' && typeof displayName === 'string'
-        ? [{ variantId, displayName, ...(typeof store === 'string' ? { store } : {}), ...(typeof storeAppId === 'string' ? { storeAppId } : {}) }]
-        : [];
+      if (typeof variantId !== 'string' || typeof displayName !== 'string') return [];
+      const localizedDisplayName = displayName === 'Steam Release'
+        ? tr('Steam 正式版', 'Steam release')
+        : displayName === 'Steam Playtest'
+          ? tr('Steam 测试版', 'Steam playtest')
+          : displayName;
+      return [{ variantId, displayName: localizedDisplayName, ...(typeof store === 'string' ? { store } : {}), ...(typeof storeAppId === 'string' ? { storeAppId } : {}) }];
     });
     const sourceIds: string[] = [];
     let localRemoteGameKey: string | undefined;
@@ -62,8 +68,11 @@ export async function loadAvailableGames(context: UiContext): Promise<AvailableG
         if (sourceId === 'local' && typeof remoteGameKey === 'string') localRemoteGameKey = remoteGameKey;
       }
     }
+    const existing = games.get(game.gameId);
     games.set(game.gameId, { gameId: game.gameId, displayName: game.displayName, variants, sourceIds,
-      installations: games.get(game.gameId)?.installations ?? [], ...(localRemoteGameKey ? { localRemoteGameKey } : {}),
+      installations: existing?.installations ?? [],
+      enrolled: existing?.enrolled ?? false,
+      ...(localRemoteGameKey ? { localRemoteGameKey } : {}),
     });
   }
   return [...games.values()];

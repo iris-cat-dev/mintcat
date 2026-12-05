@@ -50,6 +50,16 @@ function isFinished(snapshot?: JobSnapshot): boolean {
   return snapshot?.state === 'succeeded' || snapshot?.state === 'failed' || snapshot?.state === 'cancelled';
 }
 
+function localizeGameVariantName(variantId: string, displayName?: string): string {
+  const raw = (displayName ?? variantId).trim();
+  const normalized = `${variantId} ${raw}`.toLowerCase();
+  if (normalized.includes('playtest')) return tr('Steam 测试版', 'Steam playtest');
+  if (normalized.includes('steam') && (normalized.includes('release') || variantId.toLowerCase() === 'steam')) {
+    return tr('Steam 正式版', 'Steam release');
+  }
+  return raw || variantId;
+}
+
 export function mountOnboarding(root: HTMLElement, backup: UiContext, library: UiContext, options: OnboardingOptions): Disposable {
   const { React, Antd, Icons } = getSharedRuntime();
   const h = React.createElement;
@@ -60,7 +70,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
   backup.saveState(sessionKey, 1, initial);
 
   const steps = [
-    { id: 'welcome', name: tr('欢迎与方式', 'Welcome'), icon: Icons.CompassOutlined },
+    { id: 'welcome', name: tr('欢迎', 'Welcome'), icon: Icons.CompassOutlined },
     { id: 'import', name: tr('导入数据', 'Import data'), icon: Icons.ImportOutlined },
     { id: 'games', name: tr('游戏目录', 'Game folders'), icon: Icons.FolderOpenOutlined },
   ] as const;
@@ -104,7 +114,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
             } else setUiTheme(item.id);
           },
         }, h('span', { className: 'mc-onboarding-swatch', style: { backgroundColor: item.accent, borderColor: item.windowBg } })))),
-      h('div', { className: 'mc-onboarding-pills', role: 'group', 'aria-label': tr('界面语言', 'Display language') },
+      h('div', { className: 'mc-onboarding-pills', role: 'group', 'aria-label': tr('界面语言', 'Interface language') },
         h(Icons.GlobalOutlined, { 'aria-hidden': true }),
         ...([['zh-CN', '简体中文'], ['en-US', 'English']] as const).map(([id, label]) => h('button', {
           key: id, type: 'button', lang: id, 'aria-pressed': language === id,
@@ -124,7 +134,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
         h('div', { className: 'mc-onboarding-hero mc-onboarding-hero--welcome' },
           h(BrandEmblem, { className: 'mc-onboarding-emblem', size: 38 }),
           heading(tr('欢迎使用 MintCat', 'Welcome to MintCat'), tr('选择导入现有模组数据或全新开始，关联游戏目录后即可管理模组。', 'Import an existing mod library or start fresh, then link a game folder to manage mods.'))),
-        scanning ? status(tr('正在扫描本机历史版本数据目录…', 'Scanning historical data folders…'), true) : null,
+        scanning ? status(tr('正在扫描本机旧版数据目录…', 'Scanning legacy data folders…'), true) : null,
         h('div', { className: 'mc-onboarding-choices' },
           h('button', {
             type: 'button',
@@ -184,14 +194,14 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       model.perform('prepare-import', model.importLegacy);
     };
     const browseAndImportLegacy = () => model.perform('browse-legacy', async () => {
-      const picked = await pickLocalPath({ kind: 'file', title: tr('选择旧版 MintCat 数据库 (.sqlite)', 'Select legacy MintCat database (.sqlite)'), extensions: ['sqlite', 'sqlite3', 'db'] });
+      const picked = await pickLocalPath({ kind: 'file', title: tr('选择旧版 MintCat 数据库（.sqlite）', 'Select legacy MintCat database (.sqlite)'), extensions: ['sqlite', 'sqlite3', 'db'] });
       if (!picked) return;
       model.clearStatus();
       model.updateField('legacySource', picked);
       await model.importLegacy();
     });
     const browseAndRestoreArchive = () => model.perform('browse-archive', async () => {
-      const picked = await pickLocalPath({ kind: 'file', title: tr('选择便携备份归档 (.json)', 'Select portable backup archive (.json)'), extensions: ['json'] });
+      const picked = await pickLocalPath({ kind: 'file', title: tr('选择便携备份归档（.json）', 'Select portable backup archive (.json)'), extensions: ['json'] });
       if (!picked) return;
       model.clearStatus();
       model.updateField('source', picked);
@@ -200,8 +210,8 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
 
     return h(React.Fragment, null,
       h('div', { className: 'mc-onboarding-body' },
-        heading(tr('导入数据', 'Import data'), tr('可直接从本机历史版本目录一键导入，或选择其他旧版数据库与便携备份文件。', 'Import directly from a detected historical folder, or choose another legacy database or portable backup file.')),
-        scanning ? status(tr('正在扫描历史版本数据目录…', 'Scanning historical data folders…'), true) : null,
+        heading(tr('导入数据', 'Import data'), tr('可直接从本机旧版数据目录一键导入，或选择其他旧版数据库与便携备份文件。', 'Import directly from a detected legacy data folder, or choose another legacy database or portable backup file.')),
+        scanning ? status(tr('正在扫描旧版数据目录…', 'Scanning legacy data folders…'), true) : null,
         model.statusLibraryNotEmpty ? h('section', { className: 'mc-onboarding-card mc-onboarding-refusal' },
           h('div', { role: 'alert' }, h('strong', null, tr('现有模组库已保留', 'Your existing library is safe')), h('p', null, model.status)),
           h('div', { className: 'mc-onboarding-actions' },
@@ -210,16 +220,16 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
           : model.statusError ? status(model.status, false, true) : null,
         unresolved ? status(tr('正在检查后台导入任务…', 'Checking background imports…'), true) : null,
         pending && !ongoing.length ? h('div', { className: 'mc-onboarding-card mc-onboarding-task' },
-          h('strong', null, tr('上次提交尚未确认', 'The previous submission is not confirmed')),
+          h('strong', null, tr('尚未取得上次提交结果', 'Could not confirm the previous submission')),
           h('span', { className: 'mc-onboarding-path', title: pending.targetPath }, pending.targetPath),
-          h(Antd.Button, { disabled: !!model.busy, onClick: () => model.perform('reattach-import', () => model.resolvePending(pending)) }, tr('重新连接导入任务', 'Reconnect import job'))) : null,
+          h(Antd.Button, { disabled: !!model.busy, onClick: () => model.perform('reattach-import', () => model.resolvePending(pending)) }, tr('重新获取导入任务', 'Check import job'))) : null,
         ...current.map(({ task, view, snapshot }) => {
           if (view.action?.state === 'pending' && view.action.kind === 'backup-owner-import') return h(ImportPendingBar, { key: task.jobId, model, task, action: view.action });
           if (snapshot.state === 'succeeded') return h(ImportResultCard, { key: task.jobId, snapshot,
             footer: primary(tr('下一步：关联游戏目录', 'Next: link a game folder'), next) });
           const stopped = isFinished(snapshot) || snapshot.state === 'recovery-required';
-          const text = snapshot.state === 'failed' ? tr('导入失败', 'Import failed') : snapshot.state === 'cancelled' ? tr('导入已取消', 'Import cancelled')
-            : snapshot.state === 'recovery-required' ? tr('此任务需要恢复，请在备份与恢复中查看。', 'This job needs recovery. Open Backup & Restore for details.')
+          const text = snapshot.state === 'failed' ? tr('导入失败', 'Import failed') : snapshot.state === 'cancelled' ? tr('导入已取消', 'Import canceled')
+            : snapshot.state === 'recovery-required' ? tr('此任务需要恢复，请在备份与恢复中查看。', 'This job needs recovery. Open Backup & restore for details.')
               : snapshot.state === 'awaiting-approval' ? tr('正在打开确认弹窗…', 'Opening confirmation dialog…')
                 : snapshot.state === 'committing' ? tr('正在写入导入数据…', 'Writing imported data…')
                   : tr('正在准备导入文件…', 'Preparing import file…');
@@ -231,16 +241,16 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
               model.clearStatus();
             } }, tr('关闭提示', 'Dismiss'))) : null);
         }),
-        !scanning && !hasResult ? h('section', { className: 'mc-onboarding-card mc-onboarding-history', 'aria-label': tr('历史版本数据目录', 'Historical data directories') },
+        !scanning && !hasResult ? h('section', { className: 'mc-onboarding-card mc-onboarding-history', 'aria-label': tr('旧版数据目录', 'Legacy data folders') },
           h('div', { className: 'mc-onboarding-section-row' },
             h('div', { className: 'mc-onboarding-history-title' },
-              h('strong', null, tr('历史版本数据目录', 'Historical version directories')),
+              h('strong', null, tr('旧版数据目录', 'Legacy data folders')),
               h('span', { className: 'mc-onboarding-count' }, directories.length
                 ? tr(`已发现 ${directories.length} 处`, `${directories.length} found`)
                 : tr('未发现默认目录', 'None found'))),
             h('div', { className: 'mc-onboarding-actions' },
               h(Antd.Button, { size: 'small', icon: h(Icons.DatabaseOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-legacy', onClick: browseAndImportLegacy }, tr('选择其他数据库', 'Choose database')),
-              h(Antd.Button, { size: 'small', icon: h(Icons.InboxOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-archive', onClick: browseAndRestoreArchive }, tr('恢复便携归档 (.json)', 'Restore archive (.json)')))),
+              h(Antd.Button, { size: 'small', icon: h(Icons.InboxOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-archive', onClick: browseAndRestoreArchive }, tr('恢复便携备份（.json）', 'Restore portable backup (.json)')))),
           directories.length ? h('ul', { className: 'mc-onboarding-history-list' },
             ...directories.map(entry => {
               const importable = entry.format === 'legacy-sqlite' && !!entry.importPath;
@@ -249,9 +259,9 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
                 entry.modifiedAtMs !== undefined ? formatDate(entry.modifiedAtMs) : '',
               ].filter(Boolean).join(' · ');
               const formatNote = entry.format === 'legacy-json'
-                ? tr('旧版 JSON 配置目录', 'Legacy JSON folder')
+                ? tr('旧版配置目录（JSON）', 'Legacy configuration folder (JSON)')
                 : entry.format === 'vnext-dir'
-                  ? tr('旧版 vNext 目录（可导出 .json 恢复）', 'vNext folder (export .json to restore)')
+                  ? tr('其他 MintCat 数据目录（可导出 .json 恢复）', 'Another MintCat data folder (export .json to restore)')
                   : '';
               return h('li', { key: `${entry.id}:${entry.directoryPath}`, className: `mc-onboarding-history-item${importable ? ' is-selected' : ''}` },
                 h('div', { className: 'mc-onboarding-history-info' },
@@ -277,7 +287,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
                     onClick: () => { void options.openLegacyDirectory!(entry.directoryPath).catch(() => {}); },
                   }, tr('打开目录', 'Open')) : null));
             }))
-            : h('p', { className: 'mc-onboarding-hint' }, tr('未在默认位置检测到历史版本数据目录，请点击右上角选择旧版数据库或便携归档文件。', 'No historical folders detected in default locations. Use the buttons above to choose a database or portable archive.'))) : null),
+            : h('p', { className: 'mc-onboarding-hint' }, tr('未在默认位置检测到旧版数据目录，请点击右上角选择旧版数据库或便携备份文件。', 'No legacy data folders were detected in default locations. Use the buttons above to choose a database or portable backup.'))) : null),
       h('div', { className: 'mc-onboarding-actions mc-onboarding-step-footer' },
         h(Antd.Button, { onClick: () => go('welcome') }, tr('返回', 'Back')),
         !hasResult ? h(Antd.Button, { onClick: next }, tr('暂不导入，下一步', 'Skip import and continue')) : null));
@@ -334,14 +344,14 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       finally { locked.current = false; if (active()) setBusy(false); }
     };
     const browse = () => { void perform(async () => {
-      const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏目录', 'Choose a game folder') });
+      const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏安装目录', 'Choose a game installation folder') });
       if (picked && active()) setPath(picked);
     }); };
     const register = (rootPath: string, selectedVariant: string) => { void perform(async () => {
       const { installation } = await library.call('games.register', { gameId, variantId: selectedVariant, rootPath }, crypto.randomUUID());
       if (library.signal.aborted) return;
       if (!installation || typeof installation !== 'object' || !('installationId' in installation) || typeof installation.installationId !== 'string') {
-        throw new Error(tr('注册结果缺少目录标识。', 'Registration did not return an installation ID.'));
+        throw new Error(tr('关联结果缺少目录标识。', 'Linking did not return an installation ID.'));
       }
       const session = librarySession(library);
       if (!session.gameId) library.saveState('library', 1, { ...session, gameId });
@@ -361,7 +371,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
     const chosenVariant = game.variants.some(item => item.variantId === variantId) ? variantId : target.variantId;
     const showManual = hasVariants && (manualOpen || !ready && !candidate && !discovering);
     const folderId = `mc-onboarding-game-folder-${gameId}`;
-    const selectedVariantLabel = game.variants.find(variant => variant.variantId === chosenVariant)?.displayName ?? chosenVariant;
+    const selectedVariantLabel = localizeGameVariantName(chosenVariant, game.variants.find(variant => variant.variantId === chosenVariant)?.displayName);
     return h('article', { className: 'mc-onboarding-card mc-onboarding-game' },
       h('div', { className: 'mc-onboarding-section-row' },
         h('div', { className: 'mc-onboarding-game-title' },
@@ -378,7 +388,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
             }).catch(cause => { if (active()) setDiscoverError(displayError(cause)); })
               .finally(() => { if (active()) setDiscovering(false); });
           },
-        }, tr('重新扫描 Steam', 'Rescan Steam')) : null),
+        }, tr('重新查找 Steam 游戏目录', 'Scan for Steam game folders again')) : null),
       ready ? h('div', { className: 'mc-onboarding-ready-strip mc-onboarding-ready' },
         h('span', { className: 'mc-onboarding-card-icon', 'aria-hidden': true }, h(Icons.CheckCircleOutlined)),
         h('div', { className: 'mc-onboarding-card-copy' }, h('strong', { className: 'mc-onboarding-ready-label' }, tr('已就绪', 'Ready')),
@@ -386,36 +396,36 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
         hasVariants ? h(Antd.Button, { 'aria-expanded': showManual, onClick: () => setManualOpen(show => !show), disabled: busy },
           tr('添加或更换目录', 'Add or change folder')) : null) : null,
       error ? status(error, false, true) : null,
-      !hasVariants ? status(tr('此游戏没有可用的支持插件，无法注册新目录。', 'This game has no enabled support plugin. A new folder cannot be registered.')) : null,
-      discovering ? status(tr('正在查找 Steam 目录…', 'Looking for Steam folders…'), true) : null,
-      discoverError ? status(tr(`未能查找 Steam 目录。\n${discoverError}`, `Steam discovery failed.\n${discoverError}`), false, true) : null,
-      !discovering && candidateList && !candidate ? status(ready ? tr('未发现其他 Steam 目录。', 'No additional Steam folders found.')
-        : tr('未自动发现 Steam 目录，可在下方手动选择。', 'No Steam folder found automatically. Choose a folder manually below.')) : null,
+      !hasVariants ? status(tr('此游戏尚未启用游戏支持插件，无法关联新目录。', 'This game has no enabled game support plugin. A new folder cannot be linked.')) : null,
+      discovering ? status(tr('正在查找 Steam 游戏目录…', 'Looking for Steam game folders…'), true) : null,
+      discoverError ? status(tr(`未能查找 Steam 游戏目录。\n${discoverError}`, `Could not search Steam game folders.\n${discoverError}`), false, true) : null,
+      !discovering && candidateList && !candidate ? status(ready ? tr('未发现其他 Steam 游戏目录。', 'No additional Steam game folders found.')
+        : tr('未自动发现 Steam 游戏目录，可在下方手动选择。', 'No Steam game folder found automatically. Choose a folder manually below.')) : null,
       candidate && !discovering ? h('div', { className: 'mc-onboarding-detected-strip mc-onboarding-detected' },
         h('span', { className: 'mc-onboarding-card-icon', 'aria-hidden': true }, h(Icons.FolderOpenOutlined)),
-        h('div', { className: 'mc-onboarding-card-copy' }, h('strong', null, tr('已发现 Steam 目录', 'Steam folder found')),
-          candidates.length > 1 ? field(tr('发现的安装目录', 'Detected installation'), h('select', { value: String(candidateIndex), disabled: busy,
+        h('div', { className: 'mc-onboarding-card-copy' }, h('strong', null, tr('已发现 Steam 游戏目录', 'Steam game folder found')),
+          candidates.length > 1 ? field(tr('发现的游戏安装目录', 'Detected game installation folder'), h('select', { value: String(candidateIndex), disabled: busy,
             onChange: (event: ChangeEvent<HTMLSelectElement>) => setCandidateIndex(Number(event.target.value)) },
-          ...candidates.map((item, index) => option(String(index), `${item.rootPath} · ${game.variants.find(variant => variant.variantId === item.variantId)?.displayName ?? item.variantId}`))))
+          ...candidates.map((item, index) => option(String(index), `${item.rootPath} · ${localizeGameVariantName(item.variantId, game.variants.find(variant => variant.variantId === item.variantId)?.displayName)}`))))
             : h(React.Fragment, null,
               h('p', { className: 'mc-onboarding-path', title: candidate.rootPath }, candidate.rootPath),
-              h('span', { className: 'mc-onboarding-label' }, game.variants.find(variant => variant.variantId === candidate.variantId)?.displayName ?? candidate.variantId))),
+              h('span', { className: 'mc-onboarding-label' }, localizeGameVariantName(candidate.variantId, game.variants.find(variant => variant.variantId === candidate.variantId)?.displayName)))),
         h('div', { className: 'mc-onboarding-actions' },
           h(Antd.Button, { type: 'primary', className: 'glass-primary-action', disabled: busy,
             onClick: () => register(candidate.rootPath, candidate.variantId) }, candidates.length === 1
-            ? tr('一键确认并注册', 'Confirm and register') : tr('注册所选目录', 'Register selected folder')),
+            ? tr('关联此目录', 'Link this folder') : tr('关联所选目录', 'Link selected folder')),
           !ready ? h(Antd.Button, { disabled: busy, 'aria-expanded': showManual, onClick: () => { setManualOpen(true); browse(); } },
             tr('浏览其他目录', 'Browse other folders')) : null)) : null,
       showManual ? h('form', { className: 'mc-onboarding-manual-form', onSubmit: (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault(); if (path.trim() && chosenVariant) register(path.trim(), chosenVariant);
       } },
       game.variants.length > 1 ? field(tr('游戏版本', 'Game variant'), h('select', { value: chosenVariant, disabled: busy,
-        onChange: (event: ChangeEvent<HTMLSelectElement>) => setVariantId(event.target.value) }, ...game.variants.map(variant => option(variant.variantId, variant.displayName)))) : null,
-      h('div', { className: 'mc-onboarding-field' }, h('label', { htmlFor: folderId }, tr('安装目录', 'Installation folder')),
+        onChange: (event: ChangeEvent<HTMLSelectElement>) => setVariantId(event.target.value) }, ...game.variants.map(variant => option(variant.variantId, localizeGameVariantName(variant.variantId, variant.displayName))))) : null,
+      h('div', { className: 'mc-onboarding-field' }, h('label', { htmlFor: folderId }, tr('游戏安装目录', 'Game installation folder')),
         h('div', { className: 'mc-onboarding-input-row' }, h(Antd.Input, { id: folderId, value: path, disabled: busy,
           placeholder: tr('游戏安装目录的绝对路径', 'Absolute path to the game folder'), onChange: (event: ChangeEvent<HTMLInputElement>) => setPath(event.target.value) }),
         h(Antd.Button, { disabled: busy, onClick: browse, icon: h(Icons.FolderOpenOutlined) }, tr('浏览目录', 'Browse folder')))),
-      h('div', { className: 'mc-onboarding-actions' }, h(Antd.Button, { htmlType: 'submit', type: 'primary', className: 'glass-primary-action', disabled: busy || !chosenVariant || !path.trim() }, tr('验证并注册', 'Verify and register')))) : null);
+      h('div', { className: 'mc-onboarding-actions' }, h(Antd.Button, { htmlType: 'submit', type: 'primary', className: 'glass-primary-action', disabled: busy || !chosenVariant || !path.trim() }, tr('验证并关联', 'Verify and link')))) : null);
   }
 
 
@@ -432,7 +442,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
     };
     return h(React.Fragment, null,
       h('div', { className: 'mc-onboarding-body' },
-        heading(tr('关联游戏目录', 'Link a game folder'), tr('先选择要配置的游戏，MintCat 会自动查找 Steam 目录或让你手动指定。', 'Choose a game first. MintCat looks for its Steam folder or lets you choose one manually.')),
+        heading(tr('关联游戏目录', 'Link a game folder'), tr('先选择要配置的游戏，MintCat 会自动查找 Steam 游戏目录，也可以由你手动指定。', 'Choose a game first. MintCat looks for its Steam game folder or lets you choose one manually.')),
         error ? status(error, false, true) : !games ? status(tr('正在加载游戏…', 'Loading games…'), true) : null,
         games && !games.length ? status(tr('尚未安装游戏支持插件。可以先完成引导，稍后再设置。', 'No game support plugins are installed. You can finish setup and add them later.')) : null,
         games && games.length ? h('div', { className: 'mc-onboarding-game-picker', role: 'group', 'aria-label': tr('选择游戏', 'Select game') },

@@ -1,5 +1,5 @@
 export { mountGameSettings } from './game-settings';
-export type { GameUiDescriptor, GameModuleList } from './game-settings';
+export type { GameUiDescriptor, GameModuleList, GameSettingsMountOptions } from './game-settings';
 export { getLastUiSelection, getUiTheme, isDarkUiTheme, mountReactView, navigateUi, publishUiSelection, setUiTheme, subscribeUiSelection } from './react-view';
 export type { UiNavigationIcon, UiSelection, UiThemeName } from './react-view';
 export { openConfirmDialog } from './confirm-dialog';
@@ -15,7 +15,7 @@ export type {
   PrepareInstallInputsOptions,
   PreparedInstallInputs,
 } from './install-flow';
-export { presentUiError, renderUiError } from './error-presentation';
+export { UserFacingError, formatUserError, isUserFacingError, presentUiError, renderUiError } from './error-presentation';
 export type { UiErrorContext, UiErrorKind, UiErrorPresentation } from './error-presentation';
 export { getUiLanguage, saveUiLanguage, tr } from './language';
 export type { UiLanguage } from './language';

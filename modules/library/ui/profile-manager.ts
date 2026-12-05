@@ -1,5 +1,5 @@
 import type { ChangeEvent, FormEvent, ReactElement } from 'react';
-import { getSharedRuntime, tr } from '@mintcat/sdk-ui';
+import { formatUserError, getSharedRuntime, tr } from '@mintcat/sdk-ui';
 import type { LibraryActions, LibraryState } from './library';
 import './profile-manager.css';
 
@@ -35,7 +35,7 @@ export function ProfileManager({ state, actions, writable, onClose, onDelete }: 
         else await actions.createProfile(name.trim());
         setMode('list');
       } catch (failure) {
-        setError(failure instanceof Error ? failure.message : String(failure));
+        setError(formatUserError(failure, 'host'));
       } finally { setSaving(false); }
     });
   };
@@ -53,7 +53,7 @@ export function ProfileManager({ state, actions, writable, onClose, onDelete }: 
         mods && h('div', { className: 'mc-profile-counts' },
           h('span', null, tr(`${mods.total} 个模组`, `${mods.total} ${mods.total === 1 ? 'mod' : 'mods'}`)),
           h('span', null, tr(`${enabledModCount} 个已启用`, `${enabledModCount} enabled`))))
-        : h('p', { className: 'mc-profiles-empty' }, state.installationId ? tr('尚无配置', 'No profiles yet') : tr('请先在设置中注册游戏安装目录。', 'Register a game installation in Settings first.')),
+        : h('p', { className: 'mc-profiles-empty' }, state.installationId ? tr('尚无配置', 'No profiles yet') : tr('请先在游戏设置中关联游戏安装目录。', 'Link a game installation folder in Game settings first.')),
       others.length > 0 && h('div', { className: 'mc-profiles-others' }, h('h4', null, tr('切换配置', 'Switch profile')),
         h('ul', null, others.map(item => h('li', { key: item.profileId }, h('button', { type: 'button',
           onClick: () => actions.run(() => actions.selectProfile(item.profileId)) }, h(Icons.ProfileOutlined),

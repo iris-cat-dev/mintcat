@@ -61,16 +61,16 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
   };
   const openPortalUrl = (url: string): void => {
     void openExternalUrl(url).catch(() => {
-      if (active()) context.notify(tr('无法自动打开浏览器，请点击「复制地址」后手动访问。', 'Could not open the browser. Click Copy URL to open it manually.'));
+      if (active()) context.notify(tr('无法自动打开浏览器，请点击“复制链接”后手动访问。', 'Could not open the browser. Click Copy link to open it manually.'));
     });
   };
   const copyPortalUrl = (url: string): void => {
     void copyTextToClipboard(url).then(copied => {
       if (!active()) return;
-      if (!copied) { context.notify(tr('复制失败，请手动选中地址复制。', 'Could not copy the URL. Select and copy it manually.')); return; }
+      if (!copied) { context.notify(tr('复制失败，请手动选中链接复制。', 'Could not copy the link. Select and copy it manually.')); return; }
       clearCopyTimer();
       copiedUrl = url;
-      context.notify(tr('已复制凭据获取地址。', 'Credential portal URL copied.'));
+      context.notify(tr('已复制凭据获取链接。', 'Credential portal link copied.'));
       update();
       copyResetTimer = setTimeout(() => { copyResetTimer = undefined; copiedUrl = ''; update(); }, 2_000);
     });
@@ -108,7 +108,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
       resetCredentialDraft();
       credentialModalSource = undefined;
       context.invalidate('');
-      context.notify(tr(`已保存 ${getSourceDisplayName(targetSourceId)} 凭据到本机系统钥匙串。`, `Saved the ${getSourceDisplayName(targetSourceId)} credential to your system keychain.`));
+      context.notify(tr(`已保存 ${getSourceDisplayName(targetSourceId)} 凭据到系统凭据库。`, `Saved the ${getSourceDisplayName(targetSourceId)} credentials to the system credential store.`));
       if (errorContext === 'add' && error?.kind === 'source-unauthorized') error = undefined;
       credentialSaving = false;
       update();
@@ -201,7 +201,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
       profiles = loaded; profileId = (profiles.find(item => item.profileId === desiredProfile) ?? profiles.find(item => item.active) ?? profiles[0])?.profileId ?? '';
       profileHint = profileId ? '' : enrolled
         ? tr('可浏览模组；当前暂无可用配置，请在模组管理中检查配置后再添加。', 'You can browse mods now. Open the Mod Library to check your profile before adding mods.')
-        : tr('可浏览模组；请先在游戏设置中注册真实安装目录，即可自动创建默认配置并添加模组。', 'You can browse mods now. Register your game installation folder in Game Settings to create a default profile and add mods.');
+        : tr('可浏览模组；请先在游戏设置中关联游戏安装目录，即可自动创建默认配置并添加模组。', 'You can browse mods now. Link your game installation folder in Game Settings to create a default profile and add mods.');
       persist(); selection(); update();
       if (profileId) void loadProfileMods(profileId);
       else { existingModKeys = new Set(); }
@@ -253,7 +253,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
       const response = await context.query(JSON.stringify(params), () => context.call('sources.search', params), SEARCH_CACHE_TTL_MS);
       if (!active() || generation !== requestGeneration) return;
       items = next ? [...items, ...response.items] : response.items; cursor = response.nextCursor;
-      status = cursor ? tr('还有更多来源结果。', 'More results are available.') : tr('已显示全部来源结果。', 'All results are shown.');
+      status = cursor ? tr('还有更多模组可加载。', 'More mods are available.') : tr('已显示全部结果。', 'All results are shown.');
     } catch (cause) {
       if (active() && generation === requestGeneration) { cursor = undefined; fail(cause, 'search'); }
     } finally { if (active() && generation === requestGeneration) { loading = false; update(); } }
@@ -332,7 +332,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
       });
     return [{
       value: ROOT_GROUP_VALUE,
-      title: h('span', { className: 'mintcat-search-tree-opt' }, h(Icons.HomeOutlined), tr(' 根目录（未分组）', ' Root (ungrouped)')),
+      title: h('span', { className: 'mintcat-search-tree-opt' }, h(Icons.HomeOutlined), tr(' 未分组', ' Ungrouped')),
       children: walk(undefined),
     }];
   };
@@ -369,8 +369,8 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
       selected = undefined;
       hasSubmittedAdd = true;
       status = tr(
-        `已添加到「${target.displayName}」并开始下载，可在模组管理一键安装到游戏。`,
-        `Added to “${target.displayName}” and started downloading. Open Mod Library to install in one click.`,
+        `已提交添加到“${target.displayName}”的任务，将尝试下载模组文件。可在下载管理中查看进度。`,
+        `Submitted a task to add this mod to “${target.displayName}” and download its files. Check Downloads for progress.`,
       );
       context.notify(status, tr('已提交模组添加任务', 'Mod add job submitted'));
     } catch (cause) {
@@ -407,7 +407,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
             id: `mintcat-cred-input-${targetSource}`,
             className: 'mintcat-auth-input',
             value: credentialInput,
-            placeholder: targetGuide?.placeholder ?? tr('粘贴官方生成的访问令牌或 API Key', 'Paste an access token or API key from the official source'),
+            placeholder: targetGuide?.placeholder ?? tr('粘贴官方生成的访问令牌或 API 密钥', 'Paste an access token or API key from the official source'),
             'aria-label': tr('来源凭据输入框', 'Source credential'),
             autoComplete: 'off',
             spellCheck: false,
@@ -451,15 +451,15 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
             type: 'link',
             icon: h(copiedUrl === authGuide.portalUrl ? Icons.CheckOutlined : Icons.CopyOutlined),
             onClick: () => copyPortalUrl(authGuide.portalUrl),
-          }, copiedUrl === authGuide.portalUrl ? tr('已复制', 'Copied') : tr('复制地址', 'Copy URL'))) : null,
+          }, copiedUrl === authGuide.portalUrl ? tr('已复制', 'Copied') : tr('复制链接', 'Copy link'))) : null,
         isAuthFailure && activeRemoteSource && errorContext === 'add'
-          ? renderCredentialEntry(activeRemoteSource, false, tr('保存凭据', 'Save credential'))
+          ? renderCredentialEntry(activeRemoteSource, false, tr('保存凭据', 'Save credentials'))
           : null,
         error.diagnostics.length ? h('details', null, h('summary', null, tr('技术详情', 'Technical details')), h('pre', null, error.diagnostics.join('\n'))) : null),
       action: h('div', { className: 'mintcat-search-alert-actions' },
         error.retryable && errorContext !== 'add' ? h(Antd.Button, { size: 'small', disabled: loading || bindingsLoading, onClick: () => {
           context.invalidate(''); if (errorContext === 'bindings') run(() => refreshModules(true), 'bindings'); else run(() => search());
-        } }, errorContext === 'bindings' ? tr('重新读取配置', 'Reload configuration') : tr('重试', 'Retry')) : null,
+        } }, errorContext === 'bindings' ? tr('刷新配置', 'Refresh profiles') : tr('重试', 'Retry')) : null,
         errorContext === 'search' ? alternatives.map(binding => h(Antd.Button, { key: binding.sourceId, size: 'small', onClick: () => switchSource(binding.sourceId) }, tr(`切换到 ${getSourceDisplayName(binding.sourceId)}`, `Switch to ${getSourceDisplayName(binding.sourceId)}`))) : null),
     }) : null;
     const authGuideCard = showAuthGuideCard && error ? h('div', { className: 'mintcat-auth-guide' },
@@ -494,7 +494,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
             h(Antd.Button, {
               icon: h(copiedUrl === authGuide.portalUrl ? Icons.CheckOutlined : Icons.CopyOutlined),
               onClick: () => copyPortalUrl(authGuide.portalUrl),
-            }, copiedUrl === authGuide.portalUrl ? tr('已复制', 'Copied') : tr('复制地址', 'Copy URL')))) : null,
+            }, copiedUrl === authGuide.portalUrl ? tr('已复制', 'Copied') : tr('复制链接', 'Copy link')))) : null,
         activeRemoteSource ? renderCredentialEntry(activeRemoteSource, true, tr('保存并重新加载', 'Save and reload')) : null,
         authGuide ? h('div', { className: 'mintcat-auth-steps' },
           h('div', { className: 'mintcat-auth-steps-title' }, tr('获取步骤', 'How to get a credential')),
@@ -503,7 +503,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
             h('span', { className: 'mintcat-auth-step-text' }, step))))) : null,
         h('div', { className: 'mintcat-auth-note' },
           h(Icons.LockOutlined, { className: 'mintcat-auth-note-icon', 'aria-hidden': true }),
-          h('span', null, tr('凭据将直接加密保存在本机系统钥匙串中，不会以明文写入配置文件、数据库或日志。', 'Credentials are encrypted in your system keychain and never written in plain text to configuration files, databases, or logs.'))),
+          h('span', null, tr('凭据将加密保存在系统凭据库中，不会以明文写入配置文件、数据库或日志。', 'Credentials are encrypted in the system credential store and never written in plain text to configuration files, databases, or logs.'))),
         h('div', { className: 'mintcat-auth-actions' },
           h(Antd.Button, {
             icon: h(Icons.ReloadOutlined, { spin: loading }),
@@ -516,7 +516,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
             loading: credentialClearing,
             disabled: credentialBusy,
             onClick: () => context.guard(() => clearCredential(activeRemoteSource))(),
-          }, tr('清除已保存凭据', 'Clear saved credential')) : null,
+          }, tr('清除凭据', 'Clear credentials')) : null,
           ...alternatives.map(binding => h(Antd.Button, {
             key: binding.sourceId,
             disabled: credentialBusy,
@@ -558,7 +558,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
     return h('div', { className: `mintcat-search-page${context.toolbar ? ' mintcat-search-page--portal' : ''}` },
       context.toolbar ? createPortal(toolbar, context.toolbar) : toolbar,
       sourceBindings.length ? h('div', { className: 'mintcat-search-subbar' },
-        h(Antd.Tabs, { activeKey: sourceId, size: 'small', className: 'mintcat-search-tabs', items: sourceBindings.map(binding => ({ key: binding.sourceId, label: binding.sourceId })), onChange: switchSource }),
+        h(Antd.Tabs, { activeKey: sourceId, size: 'small', className: 'mintcat-search-tabs', items: sourceBindings.map(binding => ({ key: binding.sourceId, label: getSourceDisplayName(binding.sourceId) })), onChange: switchSource }),
         h('div', { className: 'mintcat-search-filters' },
           h(Antd.Select<string>, {
             size: 'small',
@@ -586,7 +586,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
             className: `mintcat-search-cred-btn${hasSavedCredential ? ' mintcat-search-cred-btn--set' : ''}`,
             icon: h(Icons.KeyOutlined),
             onClick: () => openCredentialModal(activeRemoteSource),
-          }, hasSavedCredential ? tr('已配置凭据', 'Credential configured') : tr('配置凭据', 'Configure credential')) : null)) : null,
+          }, hasSavedCredential ? tr('更换凭据', 'Replace credentials') : tr('配置凭据', 'Set credentials')) : null)) : null,
       (!selected || errorContext !== 'add') && !showAuthGuideCard ? errorAlert : null,
       profileHint ? h(Antd.Alert, { type: 'info', showIcon: true, className: 'mintcat-search-alert', title: profileHint }) : null,
       authGuideCard,
@@ -600,11 +600,11 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
           h('div', { className: 'mc-empty-hero-actions' },
             descriptors.length
               ? h(Antd.Button, { type: 'primary', className: 'glass-primary-action', icon: h(Icons.ImportOutlined), onClick: () => navigateUi('local') }, tr('前往本地导入', 'Go to Local Import'))
-              : h(Antd.Button, { type: 'primary', className: 'glass-primary-action', icon: h(Icons.CloudOutlined), onClick: () => navigateUi('cloud') }, tr('备份与恢复', 'Backup and Restore'))),
+              : h(Antd.Button, { type: 'primary', className: 'glass-primary-action', icon: h(Icons.CloudOutlined), onClick: () => navigateUi('cloud') }, tr('备份与恢复', 'Backup & restore'))),
           !descriptors.length ? h('div', { className: 'mc-empty-bento' },
             h('div', { className: 'mc-empty-bento-item' },
               h('div', { className: 'mc-empty-bento-head' }, h(Icons.SafetyCertificateOutlined), tr('签名游戏扩展', 'Signed game extensions')),
-              h('span', { className: 'mc-empty-bento-text' }, tr('接入已签名游戏包后自动解锁 mod.io、ModCat 与 Nexus 在线检索。', 'Add a signed game package to enable online search on mod.io, ModCat, and Nexus.'))),
+              h('span', { className: 'mc-empty-bento-text' }, tr('接入已签名游戏包后自动解锁 mod.io、ModCat 与 Nexus Mods 在线检索。', 'Add a signed game package to enable online search on mod.io, ModCat, and Nexus Mods.'))),
             h('button', { type: 'button', className: 'mc-empty-bento-item', onClick: () => navigateUi('cloud') },
               h('div', { className: 'mc-empty-bento-head' }, h(Icons.CloudUploadOutlined), tr('备份与迁移', 'Backup and Migration')),
               h('span', { className: 'mc-empty-bento-text' }, tr('随时导出便携归档、管理云快照或导入旧版配置数据。', 'Export portable archives, manage cloud snapshots, or import legacy profile data.')))) : null)) : null,
@@ -680,14 +680,14 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
         })())))) : null,
       cursor ? h(Antd.Button, { block: true, className: 'mintcat-search-more-btn', loading, onClick: () => run(() => search(true)) }, tr('加载更多结果', 'Load more results')) : null,
       showFooterStatus ? h('div', { className: 'mintcat-search-footer-status' },
-        h(Antd.Typography.Text, { type: 'secondary', role: 'status' }, bindingsLoading ? tr('正在读取配置…', 'Loading configuration…') : status),
+        h(Antd.Typography.Text, { type: 'secondary', role: 'status' }, bindingsLoading ? tr('正在加载配置…', 'Loading profiles…') : status),
         hasSubmittedAdd && !bindingsLoading ? h(Antd.Space, { size: 4 },
           h(Antd.Button, { size: 'small', type: 'link', onClick: () => navigateUi('home') }, tr('前往模组管理一键安装', 'Go to Mod Library to install')),
           h(Antd.Button, { size: 'small', type: 'link', onClick: () => navigateUi('downloads') }, tr('查看下载管理', 'View Downloads'))) : null) : null,
       h(Antd.Modal, { open: Boolean(selected), title: tr('添加模组到配置', 'Add mod to profile'), okText: tr('添加并下载', 'Add and download'), cancelText: tr('取消', 'Cancel'), confirmLoading: adding, okButtonProps: { disabled: !profileId || adding, className: 'glass-primary-action' }, onCancel: () => { if (!adding) { selected = undefined; if (errorContext === 'add') error = undefined; resetCredentialDraft(); update(); } }, onOk: () => { if (selected) run(() => add(selected!.reference), 'add'); } },
         h('div', { className: 'mintcat-add-modal-body' },
           h('div', { className: 'mintcat-add-modal-name' }, selected?.displayName),
-          h(Antd.Typography.Text, { type: 'secondary' }, tr('添加后会尝试将模组文件下载到本地缓存，不会自动部署到游戏。', 'MintCat will try to download the mod files to the local cache without deploying them to the game.')),
+          h(Antd.Typography.Text, { type: 'secondary' }, tr('添加后会尝试将模组文件下载到本地缓存，不会自动安装到游戏。', 'MintCat will try to download the mod files to the local cache. They will not be installed into the game automatically.')),
           errorAlert,
           h('div', { className: 'mintcat-add-field' },
             h('span', { className: 'mintcat-add-field-label' }, tr('目标配置', 'Target profile')),
@@ -700,17 +700,17 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
               onChange: (value: string) => { profileId = value; persist(); selection(); void loadTargetGroups(value); update(); },
             })),
           h('div', { className: 'mintcat-add-field' },
-            h('span', { className: 'mintcat-add-field-label' }, tr('导入目录', 'Import folder')),
+            h('span', { className: 'mintcat-add-field-label' }, tr('目标分组', 'Target group')),
             h(Antd.TreeSelect<string>, {
               style: { width: '100%' },
-              'aria-label': tr('导入目标目录', 'Import destination folder'),
+              'aria-label': tr('目标分组', 'Target group'),
               loading: targetGroupsLoading,
               value: targetGroupId ?? ROOT_GROUP_VALUE,
               treeData: buildGroupTree(),
               treeDefaultExpandAll: true,
               showSearch: true,
               treeNodeFilterProp: 'title',
-              placeholder: tr('选择目标分组目录', 'Select a destination group'),
+              placeholder: tr('选择目标分组', 'Select a target group'),
               onChange: (value: string) => { targetGroupId = !value || value === ROOT_GROUP_VALUE ? undefined : value; update(); },
             })),
           h(Antd.Checkbox, {
@@ -720,8 +720,8 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
       h(Antd.Modal, {
         open: Boolean(credentialModalSource && modalGuide),
         title: modalGuide
-          ? modalHasSavedCredential ? tr(`更换 ${modalGuide.sourceName} 凭据`, `Replace ${modalGuide.sourceName} credential`) : tr(`配置 ${modalGuide.sourceName} 凭据`, `Configure ${modalGuide.sourceName} credential`)
-          : tr('配置来源凭据', 'Configure source credential'),
+          ? modalHasSavedCredential ? tr(`更换 ${modalGuide.sourceName} 凭据`, `Replace ${modalGuide.sourceName} credentials`) : tr(`配置 ${modalGuide.sourceName} 凭据`, `Set ${modalGuide.sourceName} credentials`)
+          : tr('配置来源凭据', 'Set source credentials'),
         footer: null,
         destroyOnHidden: true,
         onCancel: closeCredentialModal,
@@ -746,11 +746,11 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
               size: 'small',
               icon: h(copiedUrl === modalGuide.portalUrl ? Icons.CheckOutlined : Icons.CopyOutlined),
               onClick: () => copyPortalUrl(modalGuide.portalUrl),
-            }, copiedUrl === modalGuide.portalUrl ? tr('已复制', 'Copied') : tr('复制地址', 'Copy URL')))),
-        renderCredentialEntry(credentialModalSource, Boolean(searched || error), tr('保存凭据', 'Save credential')),
+            }, copiedUrl === modalGuide.portalUrl ? tr('已复制', 'Copied') : tr('复制链接', 'Copy link')))),
+        renderCredentialEntry(credentialModalSource, Boolean(searched || error), tr('保存凭据', 'Save credentials')),
         h('div', { className: 'mintcat-auth-note' },
           h(Icons.LockOutlined, { className: 'mintcat-auth-note-icon', 'aria-hidden': true }),
-          h('span', null, tr('凭据将直接加密保存在本机系统钥匙串中，不会以明文写入配置文件、数据库或日志。', 'Credentials are encrypted in your system keychain and never written in plain text to configuration files, databases, or logs.'))),
+          h('span', null, tr('凭据将加密保存在系统凭据库中，不会以明文写入配置文件、数据库或日志。', 'Credentials are encrypted in the system credential store and never written in plain text to configuration files, databases, or logs.'))),
         modalHasSavedCredential ? h('div', { className: 'mintcat-cred-modal-footer' },
           h(Antd.Button, {
             danger: true,
@@ -759,7 +759,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
             loading: credentialClearing,
             disabled: credentialBusy,
             onClick: () => context.guard(() => clearCredential(credentialModalSource!))(),
-          }, tr('清除已保存凭据', 'Clear saved credential'))) : null) : null));
+          }, tr('清除凭据', 'Clear credentials'))) : null) : null));
   }
   const view = mountReactView(root, h(View));
   const refreshModules = async (invalidateCache = false): Promise<void> => {

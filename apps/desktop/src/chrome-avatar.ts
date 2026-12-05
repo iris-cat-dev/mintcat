@@ -25,8 +25,8 @@ export function AvatarButton({ canInstall, canManageSources }: { canInstall: boo
     menu: {
       items: [{ type: 'group', key: 'local-identity', label: identity, children: [
         { key: 'sources', label: tr('模组源凭据', 'Mod source credentials'), icon: h(Icons.KeyOutlined), disabled: !canManageSources },
-        { key: 'install', label: tr('安装与打包', 'Installation and packaging'), icon: h(Icons.DeploymentUnitOutlined), disabled: !canInstall },
-        { key: 'setup', label: tr('新手引导与旧版导入', 'Quick setup and legacy import'), icon: h(Icons.RocketOutlined) },
+        { key: 'install', label: tr('安装与打包', 'Install & package'), icon: h(Icons.DeploymentUnitOutlined), disabled: !canInstall },
+        { key: 'setup', label: tr('使用引导与旧版导入', 'Setup and legacy import'), icon: h(Icons.RocketOutlined) },
       ] }],
       onClick: ({ key }) => {
         setOpen(false);

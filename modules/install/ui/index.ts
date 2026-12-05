@@ -36,8 +36,8 @@ const jobStateLabels: Record<JobSnapshot['state'], string> = {
   running: tr('进行中', 'Running'),
   committing: tr('正在写入', 'Writing'),
   succeeded: tr('已完成', 'Completed'),
-  cancelling: tr('正在取消', 'Cancelling'),
-  cancelled: tr('已取消', 'Cancelled'),
+  cancelling: tr('正在取消', 'Canceling'),
+  cancelled: tr('已取消', 'Canceled'),
   failed: tr('失败', 'Failed'),
   'recovery-required': tr('需要恢复', 'Recovery required'),
 };
@@ -46,7 +46,7 @@ const jobCommandLabels: Partial<Record<string, string>> = {
   'install.plan': tr('准备安装包', 'Prepare mod package'),
   'mods.pack': tr('打包模组', 'Package mods'),
   'install.apply': tr('安装模组到游戏', 'Install mods to game'),
-  'install.uninstall': tr('卸载已安装模组', 'Uninstall deployed mods'),
+  'install.uninstall': tr('卸载已安装模组', 'Uninstall installed mods'),
   'library.download.apply': tr('下载缺失模组', 'Download missing mods'),
 };
 
@@ -57,12 +57,15 @@ function formatReceiptFiles(item: InstallReceiptSummary): string {
   return tr(`共 ${item.fileCount} 个文件 · 安装于 ${date}`, `${count} ${item.fileCount === 1 ? 'file' : 'files'} · Installed ${date}`);
 }
 
+function formatModInputFormat(format: string | undefined): string {
+  if (!format) return '';
+  if (format === 'directory-snapshot') return tr('目录快照', 'Directory snapshot');
+  return format.toUpperCase();
+}
+
 function formatCause(cause: unknown): string {
-  if (typeof cause === 'object' && cause !== null && 'appError' in cause) {
-    const failure = presentUiError(cause);
-    return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
-  }
-  return cause instanceof Error ? cause.message : JSON.stringify(cause, null, 2) ?? String(cause);
+  const failure = presentUiError(cause);
+  return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
 }
 
 export async function mountInstall(root: HTMLElement, context: UiContext): Promise<Disposable> {
@@ -200,7 +203,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     try {
       const descriptor = descriptors.find(item => item.gameId === current);
       if (!descriptor) {
-        status = tr('尚未启用游戏支持插件，请先在设置中检查扩展状态。', 'No game support plugin is enabled yet. Check Extensions in Settings.');
+        status = tr('尚未启用游戏支持插件，请在“扩展与服务”中检查游戏支持插件状态。', 'No game support plugin is enabled yet. Check the game support plugin in Extensions & services.');
         return;
       }
       variantId = descriptor.variants.find(item => item.variantId === desiredVariant)?.variantId ?? descriptor.variants[0]?.variantId ?? '';
@@ -208,7 +211,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       if (!active() || generation !== selectionGeneration || current !== gameId) return;
       const enrolled = games.items.find(item => item.gameId === current);
       if (!enrolled || !enrolled.installations.length) {
-        status = tr('请先在设置中关联游戏安装目录，即可一键安装模组。', 'Register your game installation folder in Settings to install mods in one click.');
+        status = tr('请先在设置中关联游戏安装目录，即可一键安装模组。', 'Link your game installation folder in Settings to install mods in one click.');
         persist();
         selection();
         return;
@@ -461,10 +464,10 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     }
     const isInstall = action.kind === 'install-approval';
     const { confirmed } = await openConfirmDialog({
-      title: isInstall ? tr('确认安装模组到游戏', 'Install mods to game folder?') : tr('确认卸载模组', 'Uninstall deployed mods?'),
+      title: isInstall ? tr('确认安装模组到游戏', 'Install mods to game folder?') : tr('确认卸载模组', 'Uninstall installed mods?'),
       description: isInstall
-        ? tr('确认将此待执行任务中的模组写入游戏目录？', 'Deploy the mods from this pending task to your game folder?')
-        : tr('确认移除已部署模组并恢复游戏原状？', 'Remove the deployed mods and restore your game folder?'),
+        ? tr('确认将此待执行任务中的模组写入游戏目录？', 'Install the mods from this pending task into your game folder?')
+        : tr('确认移除已安装模组并恢复游戏原状？', 'Remove the installed mods and restore your game folder?'),
       confirmText: isInstall ? tr('确认安装', 'Install') : tr('确认卸载', 'Uninstall'),
       cancelText: tr('取消', 'Cancel'),
       danger: !isInstall,
@@ -500,7 +503,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const info = detectedInputs[mod.profileModId];
     const overrideFormat = metadata[mod.profileModId]?.format;
     if (info?.verified) {
-      const fmt = (overrideFormat || info.format || '').toUpperCase();
+      const fmt = formatModInputFormat(overrideFormat || info.format);
       if (fmt) return h(Antd.Tag, { color: 'success' }, tr(`已就绪 · ${fmt}`, `Ready · ${fmt}`));
       return h(Antd.Tag, { color: 'warning' }, tr('格式未识别', 'Unrecognized format'));
     }
@@ -529,8 +532,8 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     return h('div', { className: 'mintcat-install-page' },
       h('div', { className: 'mintcat-install-header' },
         h('div', { className: 'mintcat-install-heading' },
-          h(Antd.Typography.Title, { level: 5, style: { margin: 0 } }, h(Icons.DeploymentUnitOutlined), tr(' 安装与打包', ' Install & Package')),
-          h('span', { className: 'mintcat-install-subtitle' }, tr('一键将当前配置安装到游戏目录、导出独立整合包，或恢复纯净游戏', 'Install the current profile in one click, export a standalone package, or restore a clean game.'))),
+          h('h2', { className: 'mintcat-install-title' }, h(Icons.DeploymentUnitOutlined), h('span', null, tr('安装与打包', 'Install & package'))),
+          h('span', { className: 'mintcat-install-subtitle' }, tr('一键将当前配置安装到游戏目录、生成独立模组包，或恢复纯净游戏。', 'Install the current profile in one click, create a standalone mod package, or restore a clean game.'))),
         h(Antd.Button, { icon: h(Icons.ReloadOutlined), disabled: busy, onClick: () => run(async () => { await loadGame(); await poll(); }) }, tr('刷新', 'Refresh'))),
       error ? h(Antd.Alert, { type: 'error', showIcon: true, closable: true, onClose: () => { error = ''; update(); }, title: error }) : null,
       status ? h(Antd.Alert, { type: 'success', showIcon: true, role: 'status', title: status }) : h('span', { role: 'status', className: 'mintcat-install-sr-status' }),
@@ -565,12 +568,12 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
             'aria-label': tr('配置', 'Profile'),
             onChange: (value: string) => { profileId = value; run(loadProfile); },
           })),
-          h(Antd.Form.Item, { label: tr('安装位置', 'Installation location') }, h(Antd.Select<string>, {
+          h(Antd.Form.Item, { label: tr('游戏安装目录', 'Game installation folder') }, h(Antd.Select<string>, {
             value: installationId || undefined,
             disabled: busy || loading || !installations.length,
-            options: installations.map(item => ({ value: item.installationId, label: item.rootPath || item.installationId })),
-            placeholder: tr('尚未关联游戏目录', 'No game folder registered'),
-            'aria-label': tr('安装位置', 'Installation location'),
+            options: installations.map(item => ({ value: item.installationId, label: item.rootPath || tr('目录信息不可用', 'Folder information unavailable') })),
+            placeholder: tr('尚未关联游戏安装目录', 'No game installation folder linked'),
+            'aria-label': tr('游戏安装目录', 'Game installation folder'),
             onChange: (value: string) => { installationId = value; persist(); run(loadReceipts); },
           })),
           h(Antd.Form.Item, { label: tr('游戏版本', 'Game variant') }, h(Antd.Select<string>, {
@@ -585,7 +588,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
         type: 'info',
         showIcon: true,
         style: { marginBottom: 12 },
-        title: tr('请先确保已关联游戏目录并选中配置，即可一键安装。', 'Register a game folder and select a profile to enable one-click installation.'),
+        title: tr('请先关联游戏安装目录并选择配置，即可一键安装。', 'Link a game installation folder and select a profile to enable one-click installation.'),
       }) : null,
       enabledMods.length ? h('div', { className: 'mintcat-install-mod-list' }, ...enabledMods.map(mod =>
         h('div', { key: mod.profileModId, className: 'mintcat-install-mod-row' },
@@ -605,7 +608,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
           icon: h(Icons.InboxOutlined),
           disabled: busy || !canInstall,
           onClick: () => run(oneClickPack),
-        }, tr('仅打包产物', 'Export package only')))),
+        }, tr('仅打包', 'Package only')))),
       h(Antd.Card, {
         size: 'small',
         title: tr('当前游戏安装状态', 'Game installation status'),
@@ -627,7 +630,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
           ],
         }, h(Antd.List.Item.Meta, {
           title: h(Antd.Space, { size: 8 },
-            h(Antd.Tag, { color: 'success' }, index === 0 ? tr('已安装', 'Installed') : tr('历史部署', 'Previous')),
+            h(Antd.Tag, { color: 'success' }, index === 0 ? tr('已安装', 'Installed') : tr('历史安装', 'Previous installation')),
             h('span', null, formatReceiptFiles(item))),
         })),
       }) : h('div', { className: 'mintcat-install-clean-state' },
@@ -640,7 +643,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
         const snapshot = snapshots[task.jobId];
         return h('div', { key: task.jobId, className: 'mintcat-install-task-item' },
           h('div', { className: 'mintcat-install-task-meta' },
-            h('strong', null, snapshot ? jobCommandLabels[snapshot.command] ?? snapshot.command : task.jobId),
+            h('strong', null, snapshot ? jobCommandLabels[snapshot.command] ?? tr('后台任务', 'Background task') : tr('后台任务', 'Background task')),
             h(Antd.Tag, {
               color: snapshot?.state === 'awaiting-approval' ? 'warning' : snapshot?.state === 'failed' ? 'error' : 'processing',
             }, snapshot ? jobStateLabels[snapshot.state] ?? snapshot.state : tr('读取中', 'Loading'))),
@@ -686,20 +689,20 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
                     'aria-label': tr(`${mod.displayName} 的输入格式`, `Input format for ${mod.displayName}`),
                     disabled: busy,
                     options: [
-                      { value: 'pak', label: tr('PAK 归档 (.pak)', 'PAK archive (.pak)') },
-                      { value: 'zip', label: tr('ZIP 压缩包 (.zip)', 'ZIP archive (.zip)') },
+                      { value: 'pak', label: tr('PAK 文件（.pak）', 'PAK file (.pak)') },
+                      { value: 'zip', label: tr('ZIP 压缩包（.zip）', 'ZIP archive (.zip)') },
                       { value: 'directory-snapshot', label: tr('目录快照', 'Directory snapshot') },
                     ],
                     onChange: (value: string) => { metadata[mod.profileModId].format = value; persist(); update(); },
                   }),
                 },
                 {
-                  title: tr('仅音频提示', 'Audio-only'),
-                  width: 96,
+                  title: tr('标记为纯音频模组', 'Mark as audio-only'),
+                  width: 120,
                   align: 'center' as const,
                   render: (_: unknown, mod: ModSummary) => h(Antd.Checkbox, {
                     checked: metadata[mod.profileModId]?.audioOnlyHint,
-                    ...{ 'aria-label': tr(`${mod.displayName} 的仅音频提示`, `Audio-only hint for ${mod.displayName}`) },
+                    ...{ 'aria-label': tr(`${mod.displayName} 标记为纯音频模组`, `Mark ${mod.displayName} as audio-only`) },
                     disabled: busy,
                     onChange: (event: { target: { checked: boolean } }) => { metadata[mod.profileModId].audioOnlyHint = event.target.checked; persist(); update(); },
                   }),
@@ -717,7 +720,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
                   persist();
                   update();
                 },
-              }, tr('清除已完成', 'Clear finished')) : null),
+              }, tr('清除已结束记录', 'Clear finished tasks')) : null),
             h(Antd.Space.Compact, { style: { width: '100%', marginBottom: 10 } },
               h(Antd.Input, {
                 size: 'small',
@@ -748,7 +751,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
                 return {
                   key: task.jobId,
                   label: h(Antd.Space, null,
-                    h('strong', null, snapshot ? jobCommandLabels[snapshot.command] ?? snapshot.command : task.jobId),
+                    h('strong', null, snapshot ? jobCommandLabels[snapshot.command] ?? tr('后台任务', 'Background task') : tr('后台任务', 'Background task')),
                     h(Antd.Tag, {
                       color: snapshot?.state === 'awaiting-approval' ? 'warning' : snapshot?.state === 'succeeded' ? 'success' : snapshot?.state === 'failed' ? 'error' : 'processing',
                     }, snapshot ? jobStateLabels[snapshot.state] ?? snapshot.state : tr('读取中', 'Loading'))),

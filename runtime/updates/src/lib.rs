@@ -52,6 +52,7 @@ struct Inner {
     policy: VerificationPolicy,
     installation_id: String,
     supervisors: Mutex<HashMap<String, ModuleSupervisor>>,
+    verified_generations: Mutex<HashSet<String>>,
     prepared: Mutex<HashSet<String>>,
     recovered: AtomicBool,
     startup_readonly: AtomicBool,
@@ -63,7 +64,7 @@ impl UpdatesCoordinator {
         require(layout.initialized && !installation_id.is_empty(), "initialized layout and stable installation identity required")?;
         database.apply_migration("runtime.updates", 1, "CREATE TABLE update_state(id INTEGER PRIMARY KEY CHECK(id=1), state_json TEXT NOT NULL); CREATE TABLE update_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL);")?;
         database.connection()?.execute("INSERT OR IGNORE INTO update_state(id,state_json) VALUES(1,?1)", [serde_json::to_string(&UpdateState::default())?])?;
-        let coordinator = Self { inner: Arc::new(Inner { layout, database, artifacts, verifier, policy, installation_id, supervisors: Mutex::new(HashMap::new()), prepared: Mutex::new(HashSet::new()), recovered: AtomicBool::new(false), startup_readonly: AtomicBool::new(false), leases_reconciled: AtomicBool::new(false), lifecycle: tokio::sync::Mutex::new(()) }) };
+        let coordinator = Self { inner: Arc::new(Inner { layout, database, artifacts, verifier, policy, installation_id, supervisors: Mutex::new(HashMap::new()), verified_generations: Mutex::new(HashSet::new()), prepared: Mutex::new(HashSet::new()), recovered: AtomicBool::new(false), startup_readonly: AtomicBool::new(false), leases_reconciled: AtomicBool::new(false), lifecycle: tokio::sync::Mutex::new(()) }) };
         coordinator.migrate_legacy_state()?;
         Ok(coordinator)
     }

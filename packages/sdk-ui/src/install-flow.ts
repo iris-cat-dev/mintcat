@@ -7,6 +7,7 @@ import type {
   ProfilesContentStateResult,
 } from '@mintcat/sdk-ts';
 import { openConfirmDialog } from './confirm-dialog';
+import { UserFacingError, presentUiError } from './error-presentation';
 import { tr } from './language';
 import type { Json, UiContext } from './index';
 
@@ -100,12 +101,20 @@ const ONLINE_DOWNLOAD_SOURCES: Record<string, true> = {
 
 const LEGACY_TAKEOVER_APPROVAL = 'legacy-install-takeover';
 
-function snapshotFailureReason(snapshot: JobSnapshot): string {
-  const details = snapshot.error?.details;
-  if (details && typeof details === 'object' && 'reason' in details && typeof details.reason === 'string' && details.reason.trim()) {
-    return details.reason.trim();
+function formatSnapshotFailure(snapshot: JobSnapshot): string {
+  if (snapshot.error) {
+    const presented = presentUiError({ appError: snapshot.error });
+    if (presented.kind !== 'generic' || snapshot.error.code) {
+      return tr(`${presented.title}：${presented.description}`, `${presented.title}: ${presented.description}`);
+    }
   }
-  return snapshot.error?.messageKey ?? snapshot.state;
+  if (snapshot.state === 'cancelled') {
+    return tr('任务已取消。', 'The task was canceled.');
+  }
+  if (snapshot.state === 'recovery-required') {
+    return tr('后台任务已中断，需要恢复后再试。', 'The background task was interrupted and requires recovery.');
+  }
+  return tr('请稍后重试，或在下载管理与诊断日志中查看详情。', 'Try again later, or check Downloads and diagnostic logs for details.');
 }
 
 export function formatInstallJobProgress(job: JobSnapshot, event?: JobEvent): InstallFlowProgress {
@@ -115,20 +124,31 @@ export function formatInstallJobProgress(job: JobSnapshot, event?: JobEvent): In
     running: tr('下载缺失模组', 'Downloading missing mods'),
     'awaiting-approval': tr('下载等待手动操作', 'Download needs your attention'),
     committing: tr('写入模组缓存', 'Writing to the mod cache'),
-    cancelling: tr('正在取消下载', 'Cancelling download'),
+    cancelling: tr('正在取消下载', 'Canceling download'),
     succeeded: tr('模组下载完成', 'Mod download complete'),
-    cancelled: tr('下载已取消', 'Download cancelled'),
+    cancelled: tr('下载已取消', 'Download canceled'),
     failed: tr('下载失败', 'Download failed'),
     'recovery-required': tr('下载需要恢复', 'Download needs recovery'),
-  } : job.command === 'install.plan' || job.command === 'mods.pack' ? {
-    queued: tr('准备打包模组', 'Preparing mods'),
-    preparing: tr('准备打包模组', 'Preparing mods'),
+  } : job.command === 'mods.pack' ? {
+    queued: tr('准备打包模组', 'Preparing to package mods'),
+    preparing: tr('准备打包模组', 'Preparing to package mods'),
+    running: tr('打包模组', 'Packaging mods'),
+    'awaiting-approval': tr('等待确认', 'Waiting for confirmation'),
+    committing: tr('生成安装包', 'Finalizing package'),
+    cancelling: tr('正在取消打包', 'Canceling packaging'),
+    succeeded: tr('打包完成', 'Package ready'),
+    cancelled: tr('打包已取消', 'Packaging canceled'),
+    failed: tr('打包失败', 'Packaging failed'),
+    'recovery-required': tr('需要恢复', 'Recovery required'),
+  } : job.command === 'install.plan' ? {
+    queued: tr('准备打包模组', 'Preparing to package mods'),
+    preparing: tr('准备打包模组', 'Preparing to package mods'),
     running: tr('打包模组', 'Packaging mods'),
     'awaiting-approval': tr('准备写入游戏', 'Preparing installation'),
     committing: tr('生成安装包', 'Finalizing package'),
-    cancelling: tr('正在取消', 'Cancelling'),
+    cancelling: tr('正在取消', 'Canceling'),
     succeeded: tr('打包完成', 'Package ready'),
-    cancelled: tr('安装已取消', 'Installation cancelled'),
+    cancelled: tr('安装已取消', 'Installation canceled'),
     failed: tr('打包失败', 'Packaging failed'),
     'recovery-required': tr('需要恢复', 'Recovery required'),
   } : job.command === 'install.uninstall' ? {
@@ -137,9 +157,9 @@ export function formatInstallJobProgress(job: JobSnapshot, event?: JobEvent): In
     running: tr('卸载中', 'Uninstalling'),
     'awaiting-approval': tr('确认卸载', 'Confirming uninstall'),
     committing: tr('恢复游戏目录', 'Restoring game folder'),
-    cancelling: tr('正在取消', 'Cancelling'),
+    cancelling: tr('正在取消', 'Canceling'),
     succeeded: tr('卸载完成', 'Uninstall complete'),
-    cancelled: tr('卸载已取消', 'Uninstall cancelled'),
+    cancelled: tr('卸载已取消', 'Uninstall canceled'),
     failed: tr('卸载失败', 'Uninstall failed'),
     'recovery-required': tr('需要恢复', 'Recovery required'),
   } : {
@@ -148,9 +168,9 @@ export function formatInstallJobProgress(job: JobSnapshot, event?: JobEvent): In
     running: tr('安装中', 'Installing'),
     'awaiting-approval': tr('等待确认', 'Waiting for confirmation'),
     committing: tr('写入游戏目录', 'Writing to the game folder'),
-    cancelling: tr('正在取消', 'Cancelling'),
+    cancelling: tr('正在取消', 'Canceling'),
     succeeded: tr('安装完成', 'Installation complete'),
-    cancelled: tr('安装已取消', 'Installation cancelled'),
+    cancelled: tr('安装已取消', 'Installation canceled'),
     failed: tr('安装失败', 'Installation failed'),
     'recovery-required': tr('需要恢复', 'Recovery required'),
   };
@@ -178,8 +198,8 @@ export async function waitForInstallJob(
   const stopOnAwaitingApproval = options.stopOnAwaitingApproval ?? true;
   const pollIntervalMs = options.pollIntervalMs ?? 250;
   const checkSelection = (): void => {
-    if (context.signal.aborted) throw new Error(tr('页面已关闭', 'The page has been closed.'));
-    if (options.isSelected?.() === false) throw new Error(tr('安装目标已切换', 'The installation target has changed.'));
+    if (context.signal.aborted) throw new UserFacingError(tr('页面已关闭。', 'The page has been closed.'));
+    if (options.isSelected?.() === false) throw new UserFacingError(tr('安装目标已切换。', 'The installation target has changed.'));
   };
   let afterSeq = 0;
   let actionId: string | undefined;
@@ -215,7 +235,7 @@ export async function waitForInstallJob(
     }
     await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
   }
-  throw new Error(tr('等待后台任务响应超时，请稍后刷新查看。', 'The background task did not respond in time. Refresh to check its status.'));
+  throw new UserFacingError(tr('等待后台任务响应超时，请稍后刷新查看。', 'The background task did not respond in time. Refresh to check its status.'));
 }
 
 export async function prepareInstallInputs(
@@ -232,7 +252,7 @@ export async function prepareInstallInputs(
     const live = await context.call('profiles.contentState', { profileId });
     if (!isSelected()) return false;
     if (!matchesContent(live)) {
-      throw new Error(tr('配置内容或锁定状态已变化，请刷新后重试', 'The profile contents or lock status have changed. Refresh and try again.'));
+      throw new UserFacingError(tr('配置内容或锁定状态已变化，请刷新后重试。', 'The profile contents or lock status have changed. Refresh and try again.'));
     }
     return true;
   };
@@ -262,7 +282,7 @@ export async function prepareInstallInputs(
       detected = await detectAtRevision(true);
       if (!detected) return;
     } else if (restored.contentRevision !== contentRevision) {
-      throw new Error(tr('配置内容已变化，请刷新后重试', 'The profile contents have changed. Refresh and try again.'));
+      throw new UserFacingError(tr('配置内容已变化，请刷新后重试。', 'The profile contents have changed. Refresh and try again.'));
     }
   }
 
@@ -292,20 +312,20 @@ export async function prepareInstallInputs(
     });
     if (!isSelected()) return;
     if (snapshot.state === 'awaiting-approval') {
-      throw new Error(tr('下载需要手动操作。请在下载管理完成操作，下载完成后重试安装。', 'The download requires your input. Complete it in Downloads, then install again.'));
+      throw new UserFacingError(tr('下载需要手动操作。请在下载管理完成操作，下载完成后重试安装。', 'The download requires your input. Complete it in Downloads, then install again.'));
     }
     if (snapshot.state === 'cancelled') {
-      throw new Error(tr('下载已取消，未安装模组。', 'The download was canceled. No mods were installed.'));
+      throw new UserFacingError(tr('下载已取消，未安装模组。', 'The download was canceled. No mods were installed.'));
     }
     if (snapshot.state !== 'succeeded') {
-      throw new Error(tr('下载失败，未安装模组。请在下载管理查看详情。', 'The download failed and no mods were installed. Check Downloads for details.'));
+      throw new UserFacingError(tr('下载失败，未安装模组。请在下载管理查看详情。', 'The download failed and no mods were installed. Check Downloads for details.'));
     }
     const result = snapshot.result;
     if (snapshot.command !== 'library.download.apply' || !result || typeof result !== 'object'
       || !('applied' in result) || result.applied !== true || !('contentRevision' in result)
       || typeof result.contentRevision !== 'number' || !Number.isSafeInteger(result.contentRevision)
       || result.contentRevision < contentRevision) {
-      throw new Error(tr('无法确认下载已写入当前配置，请在下载管理查看详情。', 'Could not confirm that the download was saved to the current profile. Check Downloads for details.'));
+      throw new UserFacingError(tr('无法确认下载已写入当前配置，请在下载管理查看详情。', 'Could not confirm that the download was saved to the current profile. Check Downloads for details.'));
     }
     contentRevision = result.contentRevision;
     detected = await detectAtRevision(true);
@@ -337,7 +357,7 @@ export async function prepareInstallInputs(
     return tr(`${items.length} 个已启用模组${issue}（如 ${names}），${fix}。`,
       `${items.length} enabled ${items.length === 1 ? 'mod' : 'mods'}: ${issue} (e.g., ${names}). ${fix}.`);
   });
-  if (problems.length) throw new Error(problems.join(tr('', ' ')));
+  if (problems.length) throw new UserFacingError(problems.join(tr('', ' ')));
 
   const inputMetadata = detected.items.map(item => ({
     profileModId: item.profileModId,
@@ -382,7 +402,7 @@ export async function runOneClickInstall(
   const beforePlanContent = await context.call('profiles.contentState', { profileId });
   if (!isSelected()) return { outcome: 'aborted', reason: 'unselected' };
   if (!matchesContent(beforePlanContent)) {
-    throw new Error(tr('配置内容或锁定状态已变化，请刷新后重试', 'The profile contents or lock status have changed. Refresh and try again.'));
+    throw new UserFacingError(tr('配置内容或锁定状态已变化，请刷新后重试。', 'The profile contents or lock status have changed. Refresh and try again.'));
   }
 
   const planJob = await context.call('install.plan', {
@@ -402,8 +422,8 @@ export async function runOneClickInstall(
 
   const { snapshot, action } = await waitForInstallJob(context, planJob.jobId, { progress: onProgress });
   if (!action || action.kind !== 'install-approval' || action.state !== 'pending') {
-    const reason = snapshotFailureReason(snapshot);
-    throw new Error(tr(`打包模组失败：${reason}`, `Failed to prepare mod installation: ${reason}`));
+    const reason = formatSnapshotFailure(snapshot);
+    throw new UserFacingError(tr(`打包模组失败。${reason}`, `Could not prepare mod installation. ${reason}`));
   }
 
   const plan = snapshot.result as PlanResultPayload | undefined;
@@ -414,7 +434,7 @@ export async function runOneClickInstall(
       reason: '安装目标校验不一致',
     }, crypto.randomUUID()).catch(() => undefined);
     onPlanFinished?.(planJob.jobId);
-    throw new Error(tr('安装包校验不一致，已取消写入游戏目录', 'The installation package did not match its verification target. Installation was canceled.'));
+    throw new UserFacingError(tr('安装包校验不一致，已取消写入游戏目录。', 'The installation package did not match its verification target. Installation was canceled.'));
   }
 
   const liveContent = isSelected()
@@ -442,7 +462,7 @@ export async function runOneClickInstall(
         `This game folder already has mod files not managed by MintCat. Installing “${profileDisplayName}” will take over and replace them.`,
       ),
       details: [
-        { label: tr('配置方案', 'Profile'), value: profileDisplayName },
+        { label: tr('配置', 'Profile'), value: profileDisplayName },
         { label: tr('启用模组', 'Enabled mods'), value: tr(`${items.length} 个`, String(items.length)) },
       ],
       confirmText: tr('接管并安装', 'Take over & install'),
@@ -511,7 +531,7 @@ export async function runOneClickUninstall(
     waitForCompletion = true,
   } = options;
   const { confirmed } = await openConfirmDialog({
-    title: tr('卸载已安装模组', 'Uninstall deployed mods?'),
+    title: tr('卸载已安装模组', 'Uninstall installed mods?'),
     description: tr(
       '将移除游戏目录中由 MintCat 安装的模组文件，恢复到未安装模组状态。',
       'Mod files installed by MintCat will be removed and your game folder will be restored.',
@@ -536,8 +556,8 @@ export async function runOneClickUninstall(
 
   const { snapshot, action } = await waitForInstallJob(context, job.jobId, { progress: onProgress });
   if (!action || action.kind !== 'uninstall-approval' || action.state !== 'pending') {
-    const reason = snapshotFailureReason(snapshot);
-    throw new Error(tr(`卸载启动失败：${reason}`, `Could not start uninstall: ${reason}`));
+    const reason = formatSnapshotFailure(snapshot);
+    throw new UserFacingError(tr(`卸载启动失败。${reason}`, `Could not start uninstall. ${reason}`));
   }
 
   onProgress?.({ label: tr('卸载中', 'Uninstalling') });

@@ -11,6 +11,7 @@
   height: clamp(138px, 18vh, 174px);
   margin: 0;
   padding: 18px clamp(22px, 2.4vw, 38px);
+  box-sizing: border-box;
   overflow: hidden;
   border-radius: 12px;
   color: #f0f6e9;
@@ -92,7 +93,7 @@
 .library-atlas--drg .library-atlas-kicker { color: #ead8a5; }
 .library-atlas--drg { --atlas-rule: #efb451; }
 
-.library-survey { position: absolute; inset: 0; pointer-events: none; z-index: -1; overflow: hidden; }
+.library-survey { position: absolute; inset: 0; max-width: 100%; box-sizing: border-box; pointer-events: none; z-index: -1; overflow: hidden; contain: layout paint; }
 .library-survey::before { content: ''; position: absolute; inset: 7px; background: linear-gradient(90deg,#dcb97d,transparent) left top/47px 1px, linear-gradient(#dcb97d,transparent) left top/1px 19px, linear-gradient(270deg,#eac487,transparent) right bottom/47px 1px, linear-gradient(0deg,#eac487,transparent) right bottom/1px 19px; background-repeat: no-repeat; }
 .survey-dust { position: absolute; inset: -18% 0; background-image: radial-gradient(ellipse 2px 3px at 30% 38%, #ffc26f, transparent), radial-gradient(ellipse 2px 4px at 72% 41%, #ffe3a3, transparent), radial-gradient(ellipse 3px 4px at 82% 76%, #ffca79, transparent), radial-gradient(ellipse 2px 3px at 94% 29%, #ffecb0, transparent), radial-gradient(circle at 63% 80%, #ffdda2 1px, transparent 2.5px); }
 .survey-dust--far { inset: -21% 6% -8% 13%; transform: scaleX(-1); opacity: .6; }

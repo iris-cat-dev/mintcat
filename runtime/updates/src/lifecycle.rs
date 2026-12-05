@@ -58,6 +58,29 @@ impl UpdatesCoordinator {
     pub(super) fn verify_offline(&self, generation: &ScopeGeneration) -> Result<()> {
         // Confirmed startup intentionally does not require fresh network timestamp/expiry.
         // Signature, the exact authenticated committed root, and every installed byte apply.
+        if self
+            .inner
+            .verified_generations
+            .lock()
+            .expect("verified generation registry poisoned")
+            .contains(&generation.generation_id)
+        {
+            let modules_root = self.inner.layout.artifacts_dir.join("modules/sha256");
+            let present = generation.targets.signed.packages.keys().all(|digest| {
+                digest.strip_prefix("sha256:").is_some_and(|hex| {
+                    let root = modules_root.join(hex);
+                    root.join("module.json").is_file() && root.join("signature.json").is_file()
+                })
+            });
+            if present {
+                return Ok(());
+            }
+            self.inner
+                .verified_generations
+                .lock()
+                .expect("verified generation registry poisoned")
+                .remove(&generation.generation_id);
+        }
         let root = mintcat_runtime_release::trust_pinned_root(generation.verified_root.clone(), 0)?;
         let artifacts = self.generation_store(generation)?;
         root.verify("targets", &generation.targets)?;
@@ -67,6 +90,11 @@ impl UpdatesCoordinator {
             require(installed.manifest == record.manifest && installed.signature == record.signature, "offline installed package differs from persisted signed record")?;
             root.verify_package_signature(&installed.manifest, &installed.signature, &mintcat_runtime_artifacts::module_manifest_signing_digest(&installed.manifest)?)?;
         }
+        self.inner
+            .verified_generations
+            .lock()
+            .expect("verified generation registry poisoned")
+            .insert(generation.generation_id.clone());
         Ok(())
     }
     /// Pending game activation rolls back using exact committed packages. Builtin
@@ -93,22 +121,52 @@ impl UpdatesCoordinator {
         let environment = self.environment()?;
         for (scope, generation) in &environment.scopes {
             require(generation.confirmed, format!("scope {scope} has no confirmed recovery closure"))?;
-            let result: Result<()> = async {
-                self.verify_offline(generation)?;
-                let state = self.read_state()?;
-                // Never relaunch withdrawn code on restart. In the live runtime its
-                // already-running, needed consumers retain their immutable realm.
-                if generation.digests().iter().any(|digest| state.revoked.contains(digest)) { return Ok(()); }
-                let supervisor = self.start_generation(generation).await?;
-                self.inner.supervisors.lock().expect("supervisor registry poisoned").insert(generation.generation_id.clone(), supervisor);
-                self.change("confirmed-scope-ready", |state| { state.scope_blockers.remove(scope); Ok(()) })?;
-                Ok(())
-            }.await;
-            if let Err(error) = result {
-                let active_operation = self.operations()?.into_iter().find(|op| op.generation.generation_id == generation.generation_id);
-                let restored = if let Some(op) = active_operation { self.rollback(&op.operation_id, &format!("offline confirmed startup: {error}")).await.is_ok() } else { false };
-                if !restored {
-                    self.change("confirmed-game-startup-blocked", |s| { s.scope_blockers.insert(scope.clone(), error.to_string()); Ok(()) })?;
+        }
+        let revoked = self.read_state()?.revoked;
+        let mut join_set = tokio::task::JoinSet::new();
+        for (scope, generation) in environment.scopes {
+            let coordinator = self.clone();
+            let revoked = revoked.clone();
+            join_set.spawn(async move {
+                let coordinator_verify = coordinator.clone();
+                let generation_verify = generation.clone();
+                let verified = tokio::task::spawn_blocking(move || coordinator_verify.verify_offline(&generation_verify))
+                    .await
+                    .map_err(|error| UpdateError::Blocked(format!("offline startup verification panicked: {error}")))
+                    .and_then(|outcome| outcome);
+                let outcome = match verified {
+                    Ok(()) => {
+                        // Never relaunch withdrawn code on restart. In the live runtime its
+                        // already-running, needed consumers retain their immutable realm.
+                        if generation.digests().iter().any(|digest| revoked.contains(digest)) {
+                            Ok(None)
+                        } else {
+                            coordinator.start_generation(&generation).await.map(Some)
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                (scope, generation, outcome)
+            });
+        }
+        let mut outcomes = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            outcomes.push(joined.map_err(|error| UpdateError::Blocked(format!("startup scope recovery task failed: {error}")))?);
+        }
+        outcomes.sort_by(|left, right| left.0.cmp(&right.0));
+        for (scope, generation, outcome) in outcomes {
+            match outcome {
+                Ok(Some(supervisor)) => {
+                    self.inner.supervisors.lock().expect("supervisor registry poisoned").insert(generation.generation_id.clone(), supervisor);
+                    self.change("confirmed-scope-ready", |state| { state.scope_blockers.remove(&scope); Ok(()) })?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let active_operation = self.operations()?.into_iter().find(|op| op.generation.generation_id == generation.generation_id);
+                    let restored = if let Some(op) = active_operation { self.rollback(&op.operation_id, &format!("offline confirmed startup: {error}")).await.is_ok() } else { false };
+                    if !restored {
+                        self.change("confirmed-game-startup-blocked", |s| { s.scope_blockers.insert(scope.clone(), error.to_string()); Ok(()) })?;
+                    }
                 }
             }
         }
@@ -223,8 +281,8 @@ impl UpdatesCoordinator {
         }
         for op in state.operations.values().filter(|op| !matches!(op.phase, UpdatePhase::Confirmed | UpdatePhase::Rejected | UpdatePhase::RolledBack)) { live_generations.insert(op.generation.generation_id.clone()); if let Some(previous) = &op.previous { live_generations.insert(previous.generation_id.clone()); } }
         let stale: Vec<_> = { let mut supervisors = self.inner.supervisors.lock().expect("supervisor registry poisoned"); let stale: Vec<_> = supervisors.keys().filter(|g| !live_generations.contains(*g)).cloned().collect(); stale.into_iter().filter_map(|g| supervisors.remove(&g)).collect() };
+        self.inner.verified_generations.lock().expect("verified generation registry poisoned").retain(|g| live_generations.contains(g));
         for supervisor in stale { supervisor.shutdown_all().await?; }
-        // Recompute under the durable state writer lock so a newly admitted scope/lease cannot
         // race the deletion pass. ArtifactStore also rechecks live process grants.
         self.change("artifact-gc", |s| {
             let mut retained = external_retained.clone();

@@ -204,7 +204,7 @@ describe('search failure transitions', () => {
     const root = await open(context);
     expect(root.querySelector<HTMLAnchorElement>('.mintcat-auth-portal-url')?.getAttribute('href')).toBe('https://modcat.top');
     expect(root.textContent).toContain('已保存凭据 · 可能已失效');
-    await React.act(async () => click(root, '清除已保存凭据'));
+    await React.act(async () => click(root, '清除凭据'));
     expect(clearCalls).toHaveLength(1);
     expect(clearCalls[0].params).toEqual({ sourceId: 'modcat' });
     expect(clearCalls[0].key).toEqual(expect.any(String));
@@ -213,11 +213,11 @@ describe('search failure transitions', () => {
     await React.act(async () => click(root, '切换到 Nexus Mods'));
     const nexusUrl = 'https://www.nexusmods.com/users/myaccount?tab=api%20access';
     expect(root.querySelector<HTMLAnchorElement>('.mintcat-auth-portal-url')?.getAttribute('href')).toBe(nexusUrl);
-    expect(root.textContent).toContain('Personal API Key');
+    expect(root.textContent).toContain('个人 API 密钥');
     expect(root.textContent).not.toContain('runtime.json');
     await React.act(async () => click(root, '前往 Nexus Mods 获取密钥'));
     expect(openSpy).toHaveBeenCalledWith(nexusUrl, '_blank', 'noopener,noreferrer');
-    await React.act(async () => click(root, '复制地址'));
+    await React.act(async () => click(root, '复制链接'));
     expect(writeText).toHaveBeenCalledWith(nexusUrl);
 
     // Invalid whitespace inside token is rejected locally before calling daemon.
@@ -234,7 +234,7 @@ describe('search failure transitions', () => {
     expect(setCalls[0].key).toEqual(expect.any(String));
     expect(root.textContent).toContain('授权后可见模组');
     expect(root.textContent).not.toContain('来源授权失败');
-    expect(root.textContent).toContain('已配置凭据');
+    expect(root.textContent).toContain('更换凭据');
     expect(hostFailure).not.toHaveBeenCalled();
     openSpy.mockRestore();
   });
@@ -265,7 +265,7 @@ describe('search failure transitions', () => {
       },
     );
     const root = await open(context);
-    expect(root.textContent).toContain('Personal Access Token');
+    expect(root.textContent).toContain('个人访问令牌');
 
     // Oversized paste (> 32768 chars) is still rejected locally before calling daemon.
     typePassword(root, 'X'.repeat(32769));
@@ -291,7 +291,7 @@ describe('search failure transitions', () => {
     const root = await open(context);
     expect(root.textContent).toContain('读取配置失败');
     expect(root.textContent).not.toContain('正在读取配置');
-    await React.act(async () => click(root, '重新读取配置'));
+    await React.act(async () => click(root, '刷新配置'));
     expect(root.textContent).not.toContain('读取配置失败');
     expect(root.textContent).toContain('可浏览模组');
     expect(attempts).toBe(2);
@@ -301,7 +301,7 @@ describe('search failure transitions', () => {
     const { context, hostFailure } = contextFor(params => params.sourceId === 'modio'
       ? new Promise((_resolve, reject) => { rejectOld = reject; }) : Promise.resolve({ items: [] }));
     const root = await open(context);
-    const modcatTab = [...root.querySelectorAll<HTMLElement>('[role="tab"]')].find(item => item.textContent === 'modcat');
+    const modcatTab = [...root.querySelectorAll<HTMLElement>('[role="tab"]')].find(item => item.textContent === 'ModCat');
     expect(modcatTab).toBeDefined();
     await React.act(async () => modcatTab!.click());
     await React.act(async () => rejectOld!({ code: 'SOURCE_UNAUTHORIZED', messageKey: 'source.operation', details: {} }));
@@ -324,7 +324,7 @@ describe('search failure transitions', () => {
     const search = vi.fn(async (params: CommandParams['sources.search']) => ({ items: params.sourceId === 'nexusmods' && params.remoteGameKey === 'deeprockgalactic' ? [{ reference: { sourceId: 'nexusmods', remoteGameKey: 'deeprockgalactic', remoteModId: 'retained-nexus' }, displayName: '真实绑定来源结果' }] : [] }));
     const { context } = contextFor(search, undefined, inventory, ['nexusmods']);
     const root = await open(context);
-    expect([...root.querySelectorAll('[role="tab"]')].map(tab => tab.textContent)).toEqual(['nexusmods']);
+    expect([...root.querySelectorAll('[role="tab"]')].map(tab => tab.textContent)).toEqual(['Nexus Mods']);
     expect(root.textContent).toContain('真实绑定来源结果');
   });
 });
