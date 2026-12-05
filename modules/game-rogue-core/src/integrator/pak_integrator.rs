@@ -12,9 +12,6 @@ use mintcat_integrator_core::common::ue4ss::{
 use mintcat_integrator_core::common::unpacked_mod::UnpackedMod;
 use mintcat_integrator_core::common::zip::read_files_from_zip_by_extension;
 use mintcat_integrator_core::progress::{json_value, text, InstallEvent, InstallProgress};
-use mintcat_integrator_core::uasset_utils::asset_registry::{
-    AssetRegistry, Dependencies, Names, Readable as _, Store,
-};
 use mintcat_integrator_core::uasset_utils::paths::PakPath;
 use mintcat_integrator_core::{ModInfo, ReadSeek};
 use anyhow::{Context, Result};
@@ -23,8 +20,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Cursor, Read};
 use std::path::{Path, PathBuf};
-use unreal_asset::engine_version::EngineVersion;
-use unreal_asset::AssetBuilder;
 use zip::read::ZipArchive;
 
 use crate::integrator::{
@@ -33,55 +28,8 @@ use crate::integrator::{
 
 type ModFileReaders = (Option<Box<dyn ReadSeek>>, Option<Box<dyn ReadSeek>>);
 
-/// 当游戏主 pak 使用 Oodle 压缩且运行时无法加载 Oodle（如网络超时）时，使用空 AssetRegistry 继续，
-/// 仅合并 mod 内的资源到 registry。
-fn empty_asset_registry() -> AssetRegistry {
-    AssetRegistry {
-        version: [0u8; 16],
-        version_int: 0,
-        hash_version: 0,
-        names: Names(indexmap::IndexSet::new()),
-        store: Store {
-            pair_count: 0,
-            texts: vec![],
-            nbl_names: vec![],
-            names: vec![],
-            nbl_export_paths: vec![],
-            export_paths: vec![],
-            ansi_strings: vec![],
-            wide_strings: vec![],
-            pairs: vec![],
-        },
-        asset_data: vec![],
-        dependencies: Dependencies {
-            dependencies_size: 0,
-            dependencies: vec![],
-            package_data_buffer_size: 0,
-        },
-    }
-}
-
-fn is_oodle_or_network_error(e: &anyhow::Error) -> bool {
-    let msg = format!("{:#}", e);
-    msg.contains("Oodle")
-        || msg.contains("Timeout")
-        || msg.contains("ureq")
-        || msg.contains("Global")
-}
-
-/// 解析失败但可回退到空 registry 的情况（如 UE5.6 与 uasset_utils 格式/编码差异）
-fn is_asset_registry_parse_fallback(e: &anyhow::Error) -> bool {
-    let msg = format!("{:#}", e);
-    msg.contains("invalid utf-16")
-        || msg.contains("lone surrogate")
-        || msg.contains("Failed to parse AssetRegistry")
-        || msg.contains("unexpected magic")
-        || msg.contains("unsupported format")
-}
-
 pub struct RcPakIntegrator {
     installation: RcInstallation,
-    asset_registry: AssetRegistry,
     bundle: ModBundleWriter<BufWriter<fs::File>>,
     added_paths: HashSet<String>,
 }
@@ -91,7 +39,6 @@ impl RcPakIntegrator {
         let pak_path = game_pak_path.as_ref();
         let installation = RcInstallation::from_pak_path(pak_path)
             .context("Failed to determine RC installation")?;
-        let ar_path = installation.asset_registry_pak_path();
 
         let mut reader = BufReader::new(
             fs::File::open(pak_path)
@@ -101,42 +48,7 @@ impl RcPakIntegrator {
             .reader(&mut reader)
             .context("Failed to parse RC game pak")?;
 
-        let file_list: Vec<String> = rc_pak
-            .files()
-            .iter()
-            .map(|p| p.as_str().to_string())
-            .collect();
-
-        let asset_registry = match rc_pak.get(ar_path, &mut reader) {
-            Ok(ar_bytes) => match AssetRegistry::read(&mut Cursor::new(ar_bytes)) {
-                Ok(ar) => ar,
-                Err(e) => {
-                    let err = e.context("Failed to parse AssetRegistry");
-                    if is_asset_registry_parse_fallback(&err) {
-                        log::warn!(
-                            "RC game pak AssetRegistry parse failed (e.g. format/encoding): {:#}. Using empty registry and merging mod assets only.",
-                            err
-                        );
-                        empty_asset_registry()
-                    } else {
-                        return Err(err);
-                    }
-                }
-            },
-            Err(e) => {
-                let err =
-                    anyhow::Error::from(e).context("Failed to read AssetRegistry from game pak");
-                if is_oodle_or_network_error(&err) {
-                    log::warn!(
-                        "RC game pak AssetRegistry unavailable (Oodle/network): {:#}. Using empty registry and merging mod assets only.",
-                        err
-                    );
-                    empty_asset_registry()
-                } else {
-                    return Err(err.context(format!("path: {}", ar_path)));
-                }
-            }
-        };
+        let file_list = rc_pak.files();
 
         let mod_pak_path = installation.paks_path().join(installation.mod_pak_name());
         let bundle = ModBundleWriter::new(
@@ -155,7 +67,6 @@ impl RcPakIntegrator {
 
         Ok(Self {
             installation,
-            asset_registry,
             bundle,
             added_paths: HashSet::new(),
         })
@@ -246,7 +157,6 @@ impl RcPakIntegrator {
             }
         }
 
-        self.serialize_asset_registry()?;
         if ue4ss_enabled {
             ensure_rogue_core_ue4ss_settings_file(&self.installation.binaries_directory())?;
         }
@@ -477,26 +387,6 @@ impl RcPakIntegrator {
             .load_files(self.installation.content_prefix())
             .with_context(|| format!("Failed to load unpacked mod files: {:?}", mod_path))?;
 
-        for asset_base in unpacked_mod.get_asset_names() {
-            if let Some((uasset_data, uexp_data)) = unpacked_mod.get_asset_pair(&asset_base) {
-                let normalized_path = PathBuf::from(&asset_base);
-                let asset =
-                    AssetBuilder::new(Cursor::new(uasset_data.clone()), EngineVersion::VER_UE4_27)
-                        .bulk(Cursor::new(uexp_data.clone()))
-                        .skip_data(true)
-                        .build()
-                        .with_context(|| format!("Failed to build asset: {}", asset_base))?;
-                self.asset_registry
-                    .populate(normalized_path.to_str().unwrap(), &asset)
-                    .with_context(|| {
-                        format!(
-                            "Failed to populate asset registry for: {:?}",
-                            normalized_path
-                        )
-                    })?;
-            }
-        }
-
         for (pak_path, data) in unpacked_mod.iter() {
             let lowercase = pak_path.to_lowercase();
             if self.added_paths.contains(&lowercase) {
@@ -545,7 +435,6 @@ impl RcPakIntegrator {
             .context("Failed to parse mod pak")?;
         let mount = PakPath::new(pak.mount_point());
         let pak_files = self.normalize_pak_paths(&pak, mount)?;
-        self.process_asset_registry(&pak, &pak_files, pak_buf)?;
         self.write_mod_assets(pak, pak_files, pak_buf)?;
         Ok(())
     }
@@ -565,63 +454,6 @@ impl RcPakIntegrator {
                 Ok((PathBuf::from(normalized.as_str()), p))
             })
             .collect()
-    }
-
-    /// 从 mod pak 中的 uasset/uexp 填充 AssetRegistry。单个 asset 解析失败（如 UE5.6 格式差异）
-    /// 时仅跳过并打 log，不中断整包；write_mod_assets 仍会按原始字节写入该文件。
-    fn process_asset_registry(
-        &mut self,
-        pak: &repak::PakReader,
-        pak_files: &HashMap<PathBuf, String>,
-        pak_buf: &mut Box<dyn ReadSeek>,
-    ) -> Result<()> {
-        for (normalized, pak_path) in pak_files {
-            if let Some("uasset" | "umap") = normalized.extension().and_then(|e| e.to_str()) {
-                if !pak_files.contains_key(&normalized.with_extension("uexp")) {
-                    continue;
-                }
-                let uasset = match pak.get(pak_path, pak_buf) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        log::warn!(
-                            "Skip registry for {}: failed to read uasset: {}",
-                            pak_path,
-                            e
-                        );
-                        continue;
-                    }
-                };
-                let uexp_path = PakPath::new(pak_path).with_extension("uexp");
-                let uexp = match pak.get(uexp_path.as_str(), pak_buf) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        log::warn!("Skip registry for {}: failed to read uexp: {}", pak_path, e);
-                        continue;
-                    }
-                };
-                let asset = match AssetBuilder::new(Cursor::new(uasset), EngineVersion::VER_UE4_27)
-                    .bulk(Cursor::new(uexp))
-                    .skip_data(true)
-                    .build()
-                {
-                    Ok(a) => a,
-                    Err(e) => {
-                        log::warn!(
-                            "Skip registry for {} (e.g. UE5.6 format): {:#}. File will still be written as raw bytes.",
-                            pak_path, e
-                        );
-                        continue;
-                    }
-                };
-                if let Err(e) = self
-                    .asset_registry
-                    .populate(normalized.with_extension("").to_str().unwrap(), &asset)
-                {
-                    log::warn!("Skip registry populate for {}: {:#}", pak_path, e);
-                }
-            }
-        }
-        Ok(())
     }
 
     fn write_mod_assets(
@@ -652,18 +484,6 @@ impl RcPakIntegrator {
                 .with_context(|| format!("Failed to write mod file: {:?}", pak_file))?;
             self.added_paths.insert(lowercase);
         }
-        Ok(())
-    }
-
-    fn serialize_asset_registry(&mut self) -> Result<()> {
-        // RC 生成 AssetRegistry.bin 的逻辑暂时屏蔽（UE 5.6 格式兼容未就绪）
-        // let mut buf = Vec::new();
-        // self.asset_registry
-        //     .write(&mut buf)
-        //     .context("Failed to serialize asset registry")?;
-        // self.bundle
-        //     .write_file(&buf, self.installation.asset_registry_pak_path())
-        //     .context("Failed to write asset registry to mod pak")?;
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 import type { ActionRequired, JobRef, JobSnapshot } from '@mintcat/sdk-ts';
 import { getSharedRuntime, mountReactView, openConfirmDialog, presentUiError, tr } from '@mintcat/sdk-ui';
 import type { Disposable, UiContext } from '@mintcat/sdk-ui';
-import { BackupView, isLegacyImportAction, isTerminalJob, parseLegacyImportReport } from './view';
+import { BackupView, isLegacyImportAction, isLegacyReplacementAction, isTerminalJob, legacyReplacementScope, parseLegacyImportReport } from './view';
 import type { BackupModel, PendingRequest, TaskView, TrackedTask } from './view';
 
 export type { BackupModel, TrackedTask, TaskView, PendingRequest, LibraryCountSummary, LegacyImportSummary, PortableRestoreSummary } from './view';
@@ -21,7 +21,7 @@ type MutationParams = {
   'backup.recover': Record<string, never>;
   'backup.cloud.upload': { metadata: { createdAt: string; size: number; note?: string } };
   'backup.cloud.download': { backupId: string; targetPath: string };
-  'library.import-legacy': { sourcePath: string };
+  'library.import-legacy': { sourcePath: string; replaceExisting?: boolean };
   'library.config-import': { sourcePath: string; format: 'backup' | 'legacy-sqlite' };
 };
 const mutationMethods: Record<keyof MutationParams, true> = {
@@ -114,18 +114,26 @@ export function createBackupController(context: UiContext, options?: { legacyPat
       if (active()) { model.busy = ''; changed(); }
     }
   });
-  const track = (job: JobRef, targetPath = ''): void => {
+  const track = (job: JobRef, targetPath = '', replacement = false): void => {
     if (!active()) return;
-    if (!tasks.jobs.some(task => task.jobId === job.jobId)) tasks.jobs.push({ jobId: job.jobId, actionId: '', targetPath });
+    let task = tasks.jobs.find(task => task.jobId === job.jobId);
+    if (!task) {
+      task = { jobId: job.jobId, actionId: '', targetPath };
+      tasks.jobs.push(task);
+    } else if (targetPath) {
+      task.targetPath = targetPath;
+    }
+    if (replacement) task.replaceExisting = true;
     persistTasks(); changed();
   };
   const resolve = async (request: PendingRequest): Promise<JobRef | undefined> => {
     const generation = pageGeneration;
     const targetPath = request.targetPath || (typeof request.params.sourcePath === 'string' ? request.params.sourcePath : '');
+    const replacement = request.method === 'library.import-legacy' && request.params.replaceExisting === true;
     try {
       const job = await context.request<JobRef>(request.method, request.params, request.key);
       if (!active() || generation !== pageGeneration) return undefined;
-      track(job, targetPath);
+      track(job, targetPath, replacement);
       tasks.pending = tasks.pending.filter(item => item.key !== request.key);
       persistTasks();
       setStatus(tr(`已创建后台任务（${job.jobId}）。`, `Background job created (${job.jobId}).`));
@@ -134,7 +142,7 @@ export function createBackupController(context: UiContext, options?: { legacyPat
       if (!active() || generation !== pageGeneration) return undefined;
       if (typeof error === 'object' && error !== null && 'appError' in error) {
         const appError = error.appError as { jobId?: string };
-        if (appError?.jobId) track({ jobId: appError.jobId }, targetPath);
+        if (appError?.jobId) track({ jobId: appError.jobId }, targetPath, replacement);
         tasks.pending = tasks.pending.filter(item => item.key !== request.key);
         persistTasks(); changed();
       }
@@ -185,11 +193,14 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     const current = await checkedAction(task, reviewed);
     if (!current || !active() || generation !== pageGeneration) return;
     const legacy = isLegacyImportAction(current);
+    const replacement = isLegacyReplacementAction(current);
     await context.call('actions.approve', {
-      actionId: current.actionId, expectedRevision: current.revision, response: { approved: true, importCredentials: legacy && importCredentials },
+      actionId: current.actionId, expectedRevision: current.revision,
+      response: { approved: true, importCredentials: legacy && importCredentials, ...(replacement ? { replaceExisting: true } : {}) },
     }, crypto.randomUUID());
     if (!active() || generation !== pageGeneration) return;
-    setStatus(tr('已确认导入，正在写入新模组库…', 'Import confirmed. Writing to the mod library…'));
+    setStatus(replacement ? tr('已确认替换，正在写入模组库…', 'Replacement confirmed. Writing to the mod library…')
+      : tr('已确认导入，正在写入新模组库…', 'Import confirmed. Writing to the mod library…'));
     await poll();
   };
   const reject = async (task: TrackedTask, reviewed: ActionRequired): Promise<void> => {
@@ -208,11 +219,20 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     if (confirmingActions.has(reviewed.actionId)) return;
     const generation = pageGeneration;
     confirmingActions.add(reviewed.actionId);
-    const legacy = isLegacyImportAction(reviewed);
     try {
+      let action = reviewed;
+      if (isLegacyReplacementAction(reviewed) || task.replaceExisting === true) {
+        const current = await checkedAction(task, reviewed);
+        if (!current || !active() || generation !== pageGeneration) return;
+        if (!isLegacyReplacementAction(current)) throw new ValidationError(tr('该任务没有待确认的模组库替换操作。', 'This job does not have a pending mod library replacement.'));
+        action = current;
+      }
+      const legacy = isLegacyImportAction(action);
+      const replacement = isLegacyReplacementAction(action);
       const { confirmed, checked } = await openConfirmDialog({
-        title: legacy ? tr('确认导入旧版数据', 'Import legacy data?') : tr('确认恢复便携备份', 'Restore portable backup?'),
-        description: legacy
+        title: replacement ? tr('确认替换当前模组库？', 'Replace the current mod library?')
+          : legacy ? tr('确认导入旧版数据', 'Import legacy data?') : tr('确认恢复便携备份', 'Restore portable backup?'),
+        description: replacement ? legacyReplacementScope : legacy
           ? tr('将以只读方式读取数据库并导入模组与配置，不会修改原文件或覆盖已有配置。', 'MintCat reads this database in read-only mode to import your mods and profiles. The original file will not be changed, and existing profiles will not be overwritten.')
           : tr('将把该便携备份恢复到当前空模组库。便携备份不包含账号凭据。', 'This portable backup will be restored into the current empty mod library. Portable backups do not contain account credentials.'),
         details: task.targetPath ? [{ label: legacy ? tr('来源文件', 'Source file') : tr('备份文件', 'Backup file'), value: task.targetPath }] : undefined,
@@ -221,13 +241,14 @@ export function createBackupController(context: UiContext, options?: { legacyPat
           hint: tr('默认不导入，之后也可在设置中重新配置。', 'Off by default. You can always set up credentials later in Settings.'),
           defaultChecked: false,
         } : undefined,
-        confirmText: legacy ? tr('确认导入', 'Import') : tr('确认恢复', 'Restore'),
+        confirmText: replacement ? tr('确认替换', 'Replace') : legacy ? tr('确认导入', 'Import') : tr('确认恢复', 'Restore'),
         cancelText: tr('取消', 'Cancel'),
+        danger: replacement,
         signal: context.signal,
       });
       if (!active() || generation !== pageGeneration) return;
-      if (confirmed) await approve(task, reviewed, legacy && checked);
-      else await reject(task, reviewed);
+      if (confirmed) await approve(task, action, legacy && checked);
+      else await reject(task, action);
     } finally {
       confirmingActions.delete(reviewed.actionId);
     }
@@ -293,6 +314,7 @@ export function createBackupController(context: UiContext, options?: { legacyPat
             const action = await context.call('actions.get', { actionId: task.actionId });
             if (!active() || generation !== pageGeneration) return;
             view.action = action;
+            if (isLegacyReplacementAction(action)) task.replaceExisting = true;
             if (previous?.state !== snapshot.state) model.expandedJobs.add(task.jobId);
           } else {
             view.action = undefined;
@@ -329,6 +351,7 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     exportArchive: () => { const targetPath = required('output'); return submit('backup.export', { targetPath }, targetPath); },
     restoreArchive: () => { const sourcePath = required('source'); return submit('backup.restore', { sourcePath }, sourcePath); },
     importLegacy: () => { const sourcePath = required('legacySource'); return submit('library.import-legacy', { sourcePath }, sourcePath); },
+    replaceLegacy: () => { const sourcePath = required('legacySource'); return submit('library.import-legacy', { sourcePath, replaceExisting: true }, sourcePath); },
     importConfig: () => {
       const sourcePath = required('configSource');
       return submit('library.config-import', { sourcePath, format: fields.configFormat }, sourcePath);
@@ -344,7 +367,6 @@ export function createBackupController(context: UiContext, options?: { legacyPat
       }
       await poll();
     },
-    approve,
     reject,
     restoreDownload: task => submit('backup.restore', { sourcePath: task.targetPath }, task.targetPath),
     poll,

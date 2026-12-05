@@ -41,7 +41,7 @@ pnpm dev                 # Native Tauri host + locally signed DRG and Rogue Core
 pnpm --filter @mintcat/desktop-vnext dev  # Browser-only preview; no native RPC.
 ```
 
-On the first native development launch, `pnpm dev` follows the legacy `origin/dev` OSS `update.json` download path: Hangzhou first, Singapore as fallback. It fetches the pinned stable Windows patches `DRG.zip` 0.9.0 and `RC.zip` 0.11.0, checks size, manifest MD5 and the checked-in SHA-256, then builds and signs both game workers into `dev-games.local/online`. Later starts reuse that local repository without downloading. The daemon still verifies both signed releases before activating them; production packaging is unchanged.
+On the first native development launch, `pnpm dev` obtains the pinned Windows patches `DRG.zip` 0.9.0 and `RC.zip` 0.11.0, checking size and SHA-256 from an existing cache or the legacy `origin/dev` OSS mirrors (Hangzhou first, Singapore as fallback). It builds and signs both game workers into `dev-games.local/online-v2`; old signed binaries in `dev-games.local/online` are not reused. Later starts reuse the new local repository without downloading. The daemon still verifies both signed releases before activating them.
 
 The automatic development config enables mod.io, ModCat and Nexus Mods for games that bind them. An existing generated config without `sources` gains those defaults without changing its signed release pins. The Online Mods page guides users to the provider's own credential page when authorization is required. Credentials are stored separately in the OS vault; explicit runtime overrides are never modified.
 
@@ -175,7 +175,7 @@ cargo test -p mintcat-runtime-file-transactions
 
 `modules/engine-unreal-pak` accepts immutable `ArtifactGrant` inputs in PAK, single-PAK ZIP, or versioned directory-snapshot form. It inspects index metadata, normalizes portable paths, reports first-wins conflicts in caller order, and emits a verified content-addressed PAK artifact plus a complete file/digest/winner manifest. It never receives a game installation path. Entry payloads stream into a bounded temporary file and are memory-mapped only for repak's contiguous writer API; an entire input archive is not copied into process memory.
 
-`algorithms/unreal-pak` owns PAK parsing, path/case normalization, deterministic version-11 writing, duplicate rejection, and explicit codec metadata. Output supports uncompressed or Zlib PAKs. Inputs using repak's built-in uncompressed/Zlib/Gzip/Zstd/LZ4 readers are accepted; encrypted indexes and Oodle builds are rejected until a keyed/approved codec artifact contract exists. The same ordered inputs, reference casing, target, and plan hash produce the same artifact digest.
+`algorithms/unreal-pak` owns PAK parsing, path/case normalization, deterministic version-11 writing, duplicate rejection, and explicit codec metadata. Output supports uncompressed or Zlib PAKs. The generic engine accepts uncompressed/Zlib/Gzip/Zstd/LZ4 inputs and still rejects encrypted indexes and Oodle-compressed inputs for generic builds. Signed game workers can read Oodle PAK entries using the embedded Rust decoder. The same ordered inputs, reference casing, target, and plan hash produce the same artifact digest.
 
 ```shell
 # Exercise baseline PAK/ZIP fixtures, directory artifacts, first-wins conflicts,
@@ -213,7 +213,7 @@ cargo test -p mintcat-game-drg
 
 ### vNext Rogue Core adapter
 
-`modules/game-rogue-core` is a separate `mintcat.game-adapter@2` worker for Steam release and Playtest installations. Both variants use the explicit `RogueCore/Content/Paks/RogueCore-Windows.pak` layout, Rogue Core process names, Nexus/ModCat/local source keys, a UE 5.6 compatibility declaration, and independent signed patch/UE4SS resource locks. Validation accepts only supported unencrypted V11 PAKs whose `RogueCore/AssetRegistry.bin` can actually be read and parsed; it never falls back to a plausible empty result.
+`modules/game-rogue-core` is a separate `mintcat.game-adapter@2` worker for Steam release and Playtest installations. Both variants use the explicit `RogueCore/Content/Paks/RogueCore-Windows.pak` layout, Rogue Core process names, Nexus/ModCat/local source keys, and independent signed patch/UE4SS resource locks. Enrollment and staged builds read and validate the unencrypted V11 main PAK's `RogueCore/AssetRegistry.bin`, including the UE 5.6 cooked version 21 layout. Oodle decompression is compiled into the signed worker and requires no DLL or runtime download. As in the legacy installer, the generated mod PAK does not replace the game's AssetRegistry.
 
 Its artifact-only builder creates `RogueCore-Windows_Mods.pak` in isolated staging, verifies published PAK outputs, and emits a clean zero-input build when previously selected Mods disappear. Compression and UE4SS options are bound to `game:rogue-core`; a DRG snapshot is rejected. Running-game checks consume the validated game descriptor's exact process names rather than a shared `FSD.exe` default.
 
@@ -249,6 +249,8 @@ The daemon owns one Library writer at `state/mintcat.library/library.sqlite`; GU
 The daemon replays Library outbox rows into `runtime/jobs` with the Library operation ID as the kernel idempotency key, then `runtime/downloads` executes that fixed plan. It marks an event delivered only after durable job registration. Restart or heartbeat expiry changes an active lease to `suspect`/`recovery-required`; safe job checkpoints requeue and resume under a fresh fence. Internal owner recovery snapshots retain operational state; portable user backup format2 excludes executable outbox, mutation receipts and leases rather than transplanting task authority.
 
 `LibraryStore::import_legacy` opens an explicitly selected legacy database read-only and reads one SQLite transaction, including committed WAL rows without modifying the old database. The daemon freezes that snapshot and requests approval before writing to the empty Library. The importer records legacy ID mappings, preserves group hierarchy, membership, order, enabled state and `usedVersion`, and uses the original Profile names when multiple Profiles in one game share a legacy display label. The desktop defaults to custom groups when the Profile has groups and no view preference is saved. Old cache paths and `installedHash` remain unverified migration hints—not artifacts or installation receipts.
+
+In Backup Settings, **Replace current mod library** is separate from the non-overwriting import. It requires a legacy SQLite database and explicit confirmation. The CLI/API request and its approval each require `replaceExisting: true`. Approval binds the frozen source and the current Library revision. The replacement commits in one SQLite transaction; invalid input, a changed Library, or an unsuccessful import does not clear existing data. Export a portable backup first if you want to keep your current profiles. Uninstall active MintCat deployments before replacing the Library. Verified game registrations, physical game files, and unrelated owners are not replaced.
 
 Credential migration is opt-in. Approved secrets go through `CredentialVault`; only opaque keychain references enter Library storage. Configured online sources adopt imported credentials once, without replacing existing credentials. Clearing a source credential does not restore the legacy key.
 
@@ -310,11 +312,13 @@ pnpm package --game-config /path/to/runtime.json --output target/my-app-build
 pnpm package --help
 ```
 
-On Windows x64, `pnpm package` builds an unsigned NSIS installer with both DRG and Rogue Core. It reuses the locally signed repository at `dev-games.local/online`, or on first use downloads the version-pinned official patch archives, checks their size and SHA-256, and builds and locally signs both plugins. Missing or invalid default plugins fail the build rather than producing a builtin-only installer.
+On Windows x64, `pnpm package` builds an unsigned NSIS installer with both DRG and Rogue Core. It reuses the locally signed `dev-games.local/online-v2` repository, or builds and signs both plugins from version-pinned official patch archives. Matching archives from the previous cache are verified and reused; only missing or invalid patches need to be fetched at build time. The installer already contains Oodle decoding in the signed workers. Missing or invalid default plugins fail the build rather than producing a builtin-only installer.
 
 On macOS, the same command builds a builtin-only ad-hoc signed `.app` by default. On either host, `--game-config` selects an explicit schemaVersion=2 repository and reuses its verified packages, trust, policy and source configuration.
 
 Requires installed workspace dependencies and a native Rust toolchain. The builder compiles the static UI and four native components, pins their SHA-256 digests and assembles a verified immutable stage. Outputs are under `target/app-builds/<timestamp>-<pid>/assembled/bundles/` (`nsis/` on Windows, `macos/MintCat.app` on macOS); existing outputs are not replaced.
+
+The Windows NSIS filename includes the release channel and sub-version from `package.json` for previews, for example `MintCat_1.0.0-beta.1_x64-setup.exe`. Stable filenames and the installer's internal Windows version stay numeric.
 
 Local assembly does not change versions, reset data, ship private keys, publish releases or launch the app. Production signing is separate.
 

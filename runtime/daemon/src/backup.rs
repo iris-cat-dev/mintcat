@@ -67,9 +67,8 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
         let runtime = inspect(&state, None).map_err(|e| error(request_id, e))?;
         ensure_quiescent(&runtime.blockers)?;
         let snapshot = state.library.backup_snapshot().map_err(|e| error(request_id, e.into()))?;
-        ensure_importable_library(&snapshot, &target).map_err(|e| error(request_id, e))?;
-        state.features.ensure_empty().map_err(|e|error(request_id,e))?;
-        target.owner_epochs=Some(state.features.portable_epochs()?);
+        ensure_import_admission(&state, &snapshot, &target).map_err(|e| error(request_id, e))?;
+        target.owner_epochs = Some(import_owner_epochs(&state, &target).map_err(|e| error(request_id, e))?);
         let bound_snapshot=if legacy(&target) {digest_json(&snapshot)} else {portable_snapshot(&state).and_then(|snapshot|digest_json(&snapshot))};
         target.library_digest = Some(bound_snapshot.map_err(|e| error(request_id, e))?);
         target.library_revision=Some(state.library.write_epoch().map_err(|e|error(request_id,e.into()))?);
@@ -79,8 +78,19 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
         fs::create_dir_all(&directory).map_err(|e| error(request_id, e.into()))?;
         let frozen = directory.join(format!("{}.input", target.operation_id));
         if legacy(&target) {
-            mintcat_library_service::LibraryStore::snapshot_legacy_source(&source, &frozen).map_err(|e| error(request_id, e.into()))?;
-            target.source_digest = Some(mintcat_library_service::LibraryStore::legacy_source_digest(&frozen).map_err(|e| error(request_id, e.into()))?);
+            let freeze = if replaces_library(&target) {
+                mintcat_library_service::LibraryStore::snapshot_legacy_database
+            } else {
+                mintcat_library_service::LibraryStore::snapshot_legacy_source
+            };
+            freeze(&source, &frozen).map_err(|e| error(request_id, e.into()))?;
+            target.source_digest = Some(match mintcat_library_service::LibraryStore::legacy_source_digest(&frozen) {
+                Ok(digest) => digest,
+                Err(failure) => {
+                    let _ = fs::remove_file(&frozen);
+                    return Err(error(request_id, failure.into()));
+                }
+            });
         } else {
             let bytes = fs::read(source).map_err(|e| error(request_id, e.into()))?;
             let (_,decoded)=codec2.decode(&bytes,&runtime.modules).map_err(|e|error(request_id,e))?;
@@ -111,11 +121,16 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
     if approved {
         let publication=(||->Result<(),Box<AppError>> {
         let binding = binding(&state, &target).map_err(|e| error(request_id, e))?;
+        let mut response_schema = json!({"type":"object","properties":{"approved":{"const":true},"importCredentials":{"type":"boolean"}},"required":["approved","importCredentials"],"additionalProperties":false});
+        if replaces_library(&target) {
+            response_schema["properties"]["replaceExisting"] = json!({"const":true});
+            response_schema["required"] = json!(["approved", "importCredentials", "replaceExisting"]);
+        }
         state.jobs.create_action(&registration.job.job_id, ActionSpec {
             kind: "backup-owner-import".into(), operation_id: target.operation_id.clone(), target: binding.target,
             target_revision: binding.target_revision, plan_hash: binding.plan_hash, module_lock_digest: binding.module_lock_digest,
             expires_at_ms: super::now_ms().map_err(|e| error(request_id, BackupError::Io(e)))?.saturating_add(30 * 60 * 1000),
-            response_schema: json!({"type":"object","properties":{"approved":{"const":true},"importCredentials":{"type":"boolean"}},"required":["approved","importCredentials"],"additionalProperties":false}),
+            response_schema,
         }).map_err(|e| Box::new(super::job_error(request_id, e)))?;
         Ok(())
         })();
@@ -188,7 +203,9 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
         let action = action.ok_or_else(|| error(request_id, BackupError::Invalid("independent approval required".into())))?.to_owned();
         let result = tokio::task::spawn_blocking(move || import(&state2, &job2, &target2, &action,admitted_codec)).await
             .map_err(|e| Box::new(super::internal_error(request_id, e.to_string())))??;
-        state.jobs.finish_commit(job_id, result).map_err(|e| Box::new(super::job_error(request_id, e)))?;
+        if let Some(result) = result {
+            state.jobs.finish_commit(job_id, result).map_err(|e| Box::new(super::job_error(request_id, e)))?;
+        }
         return Ok(());
     }
     state.jobs.append_event(job_id, EventUpdate::state("backup-started", JobState::Running)).map_err(|e| Box::new(super::job_error(request_id, e)))?;
@@ -245,7 +262,7 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
     Ok(())
 }
 
-fn import(state: &Arc<DaemonState>, job_id: &str, target: &Target, action_id: &str,admitted_codec:Arc<mintcat_feature_backup::BackupCodec>) -> Result<Value, Box<AppError>> {
+fn import(state: &Arc<DaemonState>, job_id: &str, target: &Target, action_id: &str,admitted_codec:Arc<mintcat_feature_backup::BackupCodec>) -> Result<Option<Value>, Box<AppError>> {
     if legacy(target) {
         let gate = MaintenanceGate::exclusive(&state.layout, false).map_err(|e| error(job_id, e))?;
         let runtime = inspect(state, Some(job_id)).map_err(|e| error(job_id, e))?;
@@ -253,18 +270,43 @@ fn import(state: &Arc<DaemonState>, job_id: &str, target: &Target, action_id: &s
         let binding = binding(state, target).map_err(|e| error(job_id, e))?;
         verify_binding(state, target, &binding).map_err(|e| error(job_id, e))?;
         let consumed = state.jobs.consume_action(action_id, &binding).map_err(|e| Box::new(super::job_error(job_id, e)))?;
-        if consumed.job.job_id != job_id || consumed.response.get("approved") != Some(&Value::Bool(true)) { return Err(error(job_id, BackupError::Invalid("approval does not authorize this job".into()))); }
+        let replace = replaces_library(target);
+        if consumed.job.job_id != job_id || consumed.response.get("approved") != Some(&Value::Bool(true))
+            || (replace && consumed.response["replaceExisting"] != Value::Bool(true)) {
+            return Err(error(job_id, BackupError::Invalid("approval does not authorize this job".into())));
+        }
         state.jobs.begin_commit(job_id).map_err(|e| Box::new(super::job_error(job_id, e)))?;
-        // The marker records the exact before-image, including any earlier
-        // game registrations, until the owner can prove the atomic import.
-        gate.mark(&MaintenanceMarker { format_version: 1, owner_id: "mintcat.library".into(), operation_id: Some(target.operation_id.clone()), phase: MaintenancePhase::ImportingEmptyOwner,
-            snapshot_digest: target.library_digest.clone().ok_or_else(|| error(job_id, BackupError::Invalid("target digest missing".into())))? }).map_err(|e| error(job_id, e))?;
+        let before_digest = target.library_digest.as_deref().ok_or_else(|| error(job_id, BackupError::Invalid("target digest missing".into())))?;
+        // The marker records the exact before-image until the owner can prove commit.
+        gate.mark(&MaintenanceMarker { format_version: 1, owner_id: "mintcat.library".into(), operation_id: Some(target.operation_id.clone()),
+            phase: if replace { MaintenancePhase::ReplacingLibrary } else { MaintenancePhase::ImportingEmptyOwner },
+            snapshot_digest: before_digest.to_owned() }).map_err(|e| error(job_id, e))?;
         let vault = ImportVault { credentials: &state.credential_vault };
         let vault = (consumed.response.get("importCredentials") == Some(&Value::Bool(true)))
             .then_some(&vault as &dyn LibraryVault);
         let source = target.frozen_source.as_ref().ok_or_else(|| error(job_id, BackupError::Invalid("immutable source missing".into())))?;
         let expected_digest=target.source_digest.as_deref().ok_or_else(||error(job_id,BackupError::Invalid("approved source digest missing".into())))?;
-        let report = state.library.import_legacy_checked(source,expected_digest,vault).map_err(|e| error(job_id, e.into()))?;
+        let imported = if replace {
+            state.library.replace_legacy_checked(source, expected_digest, binding.target_revision, &target.operation_id, vault)
+        } else {
+            state.library.import_legacy_checked(source, expected_digest, vault)
+        };
+        let report = match imported {
+            Ok(report) => report,
+            Err(failure) => {
+                let mut failure = error(job_id, failure.into());
+                let rolled_back = replace && state.library.backup_snapshot().ok()
+                    .and_then(|snapshot| digest_json(&snapshot).ok()).as_deref() == Some(before_digest);
+                if rolled_back {
+                    // No destructive write survived. Release maintenance and report the import error.
+                    gate.clear().map_err(|e| error(job_id, e))?;
+                    failure.job_id = Some(job_id.to_owned());
+                    state.jobs.finish_uncommitted(job_id, Some(*failure)).map_err(|e| Box::new(super::job_error(job_id, e)))?;
+                    return Ok(None);
+                }
+                return Err(failure);
+            }
+        };
         let snapshot = state.library.backup_snapshot().map_err(|e| error(job_id, e.into()))?;
         save_committed_checkpoint(state, job_id, json!(report), &snapshot)?;
         if report.imported_credentials > 0 {
@@ -272,7 +314,7 @@ fn import(state: &Arc<DaemonState>, job_id: &str, target: &Target, action_id: &s
         }
         gate.mark(&MaintenanceMarker { format_version: 1, owner_id: "mintcat.library".into(), operation_id: Some(target.operation_id.clone()), phase: MaintenancePhase::RestoreCommitted, snapshot_digest: digest_json(&snapshot).map_err(|e| error(job_id, e))? }).map_err(|e| error(job_id, e))?;
         gate.clear().map_err(|e| error(job_id, e))?;
-        Ok(json!(report))
+        Ok(Some(json!(report)))
     } else {
         let source = target.frozen_source.as_ref().ok_or_else(|| error(job_id, BackupError::Invalid("immutable source missing".into())))?;
         let bytes = fs::read(source).map_err(|e| error(job_id, e.into()))?;
@@ -290,7 +332,7 @@ fn import(state: &Arc<DaemonState>, job_id: &str, target: &Target, action_id: &s
             Ok(runtime)
         }).map_err(|e| error(job_id, e))?;
 
-        Ok(json!(result))
+        Ok(Some(json!(result)))
     }
 }
 fn commit_output(state:&DaemonState,job_id:&str,path:&Path,bytes:&[u8],result:Value)->Result<Value,Box<AppError>> {
@@ -322,13 +364,14 @@ fn recover(state: &DaemonState, job_id: &str) -> Result<bool, Box<AppError>> {
     let snapshot = state.library.backup_snapshot().map_err(|e| error(job_id,e.into()))?;
     let snapshot_digest = digest_json(&snapshot).map_err(|e| error(job_id,e))?;
     let write_epoch = state.library.write_epoch().map_err(|e| error(job_id,e.into()))?;
-    let portable=portable_snapshot(state).map_err(|e|error(job_id,e))?;
     let connection = state.jobs.database().connection().map_err(|e| Box::new(super::internal_error(job_id,e.to_string())))?;
     let mut statement = connection.prepare("SELECT job_id,target_json,checkpoint_json FROM jobs WHERE owner_scope=?1 AND state='recovery-required' AND command IN ('backup.restore','library.import-legacy','library.config-import','backup.export','backup.cloud.download','backup.recover') ORDER BY job_id")
         .map_err(|e| Box::new(super::internal_error(job_id,e.to_string())))?;
     let records = statement.query_map([LOCAL_OWNER_SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?)))
         .map_err(|e| Box::new(super::internal_error(job_id,e.to_string())))?
         .collect::<Result<Vec<_>,_>>().map_err(|e| Box::new(super::internal_error(job_id,e.to_string())))?;
+    drop(statement); drop(connection);
+    let mut portable = None;
     let marker = gate.read().map_err(|e| error(job_id,e))?;
     let mut proven = Vec::new();
     let mut uncommitted = Vec::new();
@@ -347,7 +390,15 @@ fn recover(state: &DaemonState, job_id: &str) -> Result<bool, Box<AppError>> {
             continue;
         }
         if target.method=="backup.recover" {uncommitted.push(id);continue;}
-        let result = if let Some(checkpoint) = checkpoint.filter(|checkpoint| legacy(&target)
+        // A prior import of the same source is not proof that this replacement
+        // committed. The exact before-image is proof that it did not.
+        let legacy_before = legacy(&target)
+            && target.library_digest.as_deref() == Some(snapshot_digest.as_str())
+            && (replaces_library(&target) || snapshot.can_import_legacy())
+            && target.owner_epochs.as_ref() == Some(&import_owner_epochs(state, &target).map_err(|e| error(job_id, e))?);
+        let result = if legacy_before {
+            None
+        } else if let Some(checkpoint) = checkpoint.filter(|checkpoint| legacy(&target)
             && checkpoint["snapshotDigest"].as_str() == Some(snapshot_digest.as_str())
             && checkpoint["writeEpoch"].as_u64() == Some(write_epoch)) {
             Some(checkpoint["result"].clone())
@@ -366,11 +417,14 @@ fn recover(state: &DaemonState, job_id: &str) -> Result<bool, Box<AppError>> {
             }
             let unchanged_fence=state.library.write_epoch().map_err(|e|error(job_id,e.into()))?==target.library_revision.and_then(|epoch|epoch.checked_add(1)).ok_or_else(||error(job_id,BackupError::RecoveryRequired))?
                 && state.features.portable_epochs()?==expected_epochs;
-            if portable == expected && unchanged_fence { Some(json!(result)) } else { None }
+            if portable.is_none() { portable = Some(portable_snapshot(state).map_err(|e|error(job_id,e))?); }
+            if portable.as_ref() == Some(&expected) && unchanged_fence { Some(json!(result)) } else { None }
         } else {
             let digest = target.source_digest.as_deref().ok_or_else(|| error(job_id,BackupError::RecoveryRequired))?;
             let outcome = state.library.legacy_import_outcome(digest).map_err(|e| error(job_id,e.into()))?;
-            outcome.filter(|outcome| outcome.snapshot_digest == snapshot_digest).map(|outcome|json!(outcome.result))
+            outcome.filter(|outcome| outcome.snapshot_digest == snapshot_digest
+                && target.library_revision.and_then(|epoch| epoch.checked_add(1)) == Some(outcome.write_epoch))
+                .map(|outcome|json!(outcome.result))
         };
         if let Some(result) = result {
             if marker.as_ref().is_some_and(|marker| marker.owner_id == "mintcat.library" && marker.operation_id.as_deref() == Some(target.operation_id.as_str())) {
@@ -378,20 +432,14 @@ fn recover(state: &DaemonState, job_id: &str) -> Result<bool, Box<AppError>> {
             }
             proven.push((id, result));
         } else {
-            let unchanged = if legacy(&target) {
-                snapshot.can_import_legacy()
-                    && target.library_digest.as_deref() == Some(snapshot_digest.as_str())
-                    && target.owner_epochs.as_ref() == Some(&state.features.portable_epochs()?)
-            } else {
-                snapshot == LibrarySnapshot::default()
-            };
-            if !unchanged || state.features.ensure_empty().is_err() {
+            let unchanged = if legacy(&target) { legacy_before } else { snapshot == LibrarySnapshot::default() };
+            if !unchanged || (!replaces_library(&target) && state.features.ensure_empty().is_err()) {
                 return Err(error(job_id, BackupError::RecoveryRequired));
             }
             uncommitted.push(id);
         }
     }
-    drop(statement); drop(connection); drop(gate);
+    drop(gate);
     let service = service(state,job_id,codec(state,job_id)?)?;
     let cleared = service.recover_maintenance(|| inspect(state,Some(job_id))).map_err(|e| error(job_id,e))?;
     for (id,result) in proven {
@@ -446,7 +494,12 @@ fn binding(state: &DaemonState, target: &Target) -> Result<ActionBinding, Backup
     let module_digest = module_lock(state)?;
     let source = target.frozen_source.as_ref().ok_or_else(|| BackupError::Invalid("immutable source missing".into()))?;
     let source_digest = if legacy(target) { mintcat_library_service::LibraryStore::legacy_source_digest(source)? } else { digest_file(source)? };
-    let bound_target = json!({"ownerId":if legacy(target) {"mintcat.library"} else {"mintcat.backup.portable"},"ownerSchemas":{"mintcat.library":5,"mintcat.feature.agent":1,"mintcat.feature.proxy":1},"ownerEpochs":state.features.portable_epochs().map_err(|e|BackupError::Invalid(format!("{}: {}",e.code,e.message_key)))?,"dataDirectory":state.layout.state_dir,"method":target.method,"sourceDigest":source_digest,"targetDigest":library_digest});
+    let owner_epochs = import_owner_epochs(state, target)?;
+    let mut bound_target = json!({"ownerId":if legacy(target) {"mintcat.library"} else {"mintcat.backup.portable"},"ownerSchemas":{"mintcat.library":5,"mintcat.feature.agent":1,"mintcat.feature.proxy":1},"ownerEpochs":owner_epochs,"dataDirectory":state.layout.state_dir,"method":target.method,"sourceDigest":source_digest,"targetDigest":library_digest});
+    if replaces_library(target) {
+        bound_target["replaceExisting"] = Value::Bool(true);
+        bound_target["ownerSchemas"] = json!({"mintcat.library":mintcat_feature_backup::LIBRARY_SCHEMA_VERSION});
+    }
     let plan_hash = digest_json(&bound_target)?;
     let target_revision = state.library.write_epoch()?;
     Ok(ActionBinding { target: bound_target, target_revision, plan_hash, module_lock_digest: module_digest })
@@ -460,20 +513,28 @@ fn verify_binding(state: &DaemonState, target: &Target, current: &ActionBinding)
         || Some(current.module_lock_digest.as_str()) != target.module_lock_digest.as_deref() {
         return Err(BackupError::Invalid("approval source, target revision or signed module closure changed".into()));
     }
-    ensure_importable_library(&state.library.snapshot()?, target)?;
-    state.features.ensure_empty()?;
-    Ok(())
+    ensure_import_admission(state, &state.library.snapshot()?, target)
 }
 
-fn ensure_importable_library(snapshot: &LibrarySnapshot, target: &Target) -> Result<(), BackupError> {
-    let compatible = if legacy(target) {
-        snapshot.can_import_legacy()
-    } else {
-        snapshot == &LibrarySnapshot::default()
-    };
-    if !compatible {
-        return Err(mintcat_library_service::LibraryError::LibraryNotEmpty.into());
+fn import_owner_epochs(state: &DaemonState, target: &Target) -> Result<Value, BackupError> {
+    if replaces_library(target) { return Ok(json!({})); }
+    state.features.portable_epochs().map_err(|e| BackupError::Invalid(format!("{}: {}", e.code, e.message_key)))
+}
+
+fn ensure_import_admission(state: &DaemonState, snapshot: &LibrarySnapshot, target: &Target) -> Result<(), BackupError> {
+    if replaces_library(target) {
+        let connection = state.jobs.database().connection().map_err(|e| BackupError::Invalid(e.to_string()))?;
+        let deployed: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM install_receipts WHERE state = 'active')", [], |row| row.get(0),
+        ).map_err(|e| BackupError::Invalid(e.to_string()))?;
+        if deployed {
+            return Err(BackupError::Busy("uninstall active deployments before replacing the mod library".into()));
+        }
+        return Ok(());
     }
+    let compatible = if legacy(target) { snapshot.can_import_legacy() } else { snapshot == &LibrarySnapshot::default() };
+    if !compatible { return Err(mintcat_library_service::LibraryError::LibraryNotEmpty.into()); }
+    state.features.ensure_empty()?;
     Ok(())
 }
 
@@ -616,6 +677,7 @@ fn prerequisite(request_id: &str, reason: &str) -> Box<AppError> {
 }
 fn requires_approval(method: &str) -> bool { matches!(method, "backup.restore" | "library.import-legacy" | "library.config-import") }
 fn legacy(target: &Target) -> bool { target.method == "library.import-legacy" || (target.method == "library.config-import" && target.params["format"] == "legacy-sqlite") }
+fn replaces_library(target: &Target) -> bool { target.method == "library.import-legacy" && target.params["replaceExisting"] == Value::Bool(true) }
 fn required_path(params: &Value, field: &str, request_id: &str) -> Result<PathBuf, Box<AppError>> {
     let path = params.get(field).and_then(Value::as_str).filter(|path| !path.is_empty()).ok_or_else(|| error(request_id, BackupError::Invalid(format!("{field} required"))))?;
     let path = PathBuf::from(path);
@@ -661,9 +723,97 @@ fn error(request_id: &str, failure: BackupError) -> Box<AppError> {
         BackupError::Busy(_) => ("BUSY", "backup.busy", true), BackupError::RecoveryRequired => ("RECOVERY_REQUIRED", "backup.recovery_required", false),
         BackupError::Module(_) => ("INCOMPATIBLE_CONTRACT", "backup.owner_unavailable", false), BackupError::Invalid(_) | BackupError::Json(_) => ("INVALID_ARGUMENT", "backup.invalid", false),
         BackupError::Library(mintcat_library_service::LibraryError::LibraryNotEmpty) => ("CONFLICT", "library.not_empty", false),
+        BackupError::Library(mintcat_library_service::LibraryError::ResourceBusy { .. }) => ("BUSY", "backup.busy", true),
+        BackupError::Library(mintcat_library_service::LibraryError::UnsupportedBackup(_)
+            | mintcat_library_service::LibraryError::InvalidRecord(_)
+            | mintcat_library_service::LibraryError::MissingLegacyTable(_)
+            | mintcat_library_service::LibraryError::MissingLegacyReference { .. }
+            | mintcat_library_service::LibraryError::LegacyIntegrity(_)) => ("INVALID_ARGUMENT", "backup.invalid", false),
         BackupError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ("CONFLICT", "backup.target_exists", false),
         BackupError::Cloud(_) => ("CLOUD_FAILURE", "backup.cloud.failed", false), _ => ("INTERNAL", "backup.failed", false),
     };
     Box::new(AppError { code: code.into(), message_key: key.into(), details: json!({"reason":failure.to_string()}), request_id: request_id.into(), job_id: None, retryable, recovery_actions: vec![] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
+
+    #[tokio::test]
+    async fn replacement_recovery_distinguishes_prior_same_source_from_new_commit() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/baseline/legacy/mintcat-v0.6.sqlite");
+        for commit in [false, true] {
+            let sandbox = tempfile::tempdir().unwrap();
+            let paths = RuntimePaths::new(sandbox.path().join("data")).unwrap();
+            let daemon = crate::BoundDaemon::bind(&paths, RuntimeEnvironment::Test).unwrap();
+            let state = &daemon.state;
+            let source = sandbox.path().join("frozen.sqlite");
+            fs::copy(&fixture, &source).unwrap();
+            let source_digest = mintcat_library_service::LibraryStore::legacy_source_digest(&source).unwrap();
+            state.library.import_legacy_checked(&source, &source_digest, None).unwrap();
+            let before = state.library.backup_snapshot().unwrap();
+            let before_digest = digest_json(&before).unwrap();
+            let before_epoch = state.library.write_epoch().unwrap();
+            let operation_id = Uuid::new_v4().to_string();
+            let target = Target {
+                method: "library.import-legacy".into(),
+                params: json!({"sourcePath":source,"replaceExisting":true}),
+                operation_id: operation_id.clone(),
+                frozen_source: Some(source.clone()),
+                source_digest: Some(source_digest.clone()),
+                library_digest: Some(before_digest.clone()),
+                library_revision: Some(before_epoch),
+                owner_epochs: Some(json!({})),
+                module_lock_digest: None,
+                codec_digest: None,
+                lease_id: None,
+            };
+            let registration = state.jobs.register_job(RegisterJob {
+                command: target.method.clone(),
+                owner_scope: LOCAL_OWNER_SCOPE.into(),
+                idempotency_key: operation_id.clone(),
+                request_hash: request_hash(&target.params).unwrap(),
+                target: json!(target),
+                confirmation_policy: ConfirmationPolicy::None,
+            }).unwrap();
+            let job_id = &registration.job.job_id;
+            state.jobs.append_event(job_id, EventUpdate::state("replacement-preparing", JobState::Preparing)).unwrap();
+            state.jobs.append_event(job_id, EventUpdate::state("replacement-started", JobState::Running)).unwrap();
+            state.jobs.begin_commit(job_id).unwrap();
+            fs::create_dir_all(state.layout.state_dir.join("mintcat.feature-backup")).unwrap();
+            let gate = MaintenanceGate::exclusive(&state.layout, false).unwrap();
+            gate.mark(&MaintenanceMarker { format_version: 1, owner_id: "mintcat.library".into(), operation_id: Some(operation_id.clone()),
+                phase: MaintenancePhase::ReplacingLibrary, snapshot_digest: before_digest }).unwrap();
+            if commit {
+                state.library.replace_legacy_checked(&source, &source_digest, before_epoch, &operation_id, None).unwrap();
+            }
+            drop(gate);
+            state.jobs.mark_commit_unknown(job_id).unwrap();
+
+            let recovery = handle(state.clone(), "backup.recover", json!({}), Some("recover-replacement"), "recover").await.unwrap();
+            let recovery_id = recovery["jobId"].as_str().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let snapshot = state.jobs.get_job(LOCAL_OWNER_SCOPE, recovery_id).unwrap();
+                    match snapshot.state {
+                        JobState::Succeeded => break,
+                        JobState::Failed | JobState::RecoveryRequired | JobState::Cancelled => panic!("{:?}", snapshot.error),
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    }
+                }
+            }).await.unwrap();
+            let recovered = state.jobs.get_job(LOCAL_OWNER_SCOPE, job_id).unwrap();
+            assert!(MaintenanceGate::enter_mutation(&state.layout).is_ok());
+            let after = state.library.backup_snapshot().unwrap();
+            if commit {
+                assert_eq!(recovered.state, JobState::Succeeded);
+                assert_ne!(after.profiles[0].profile_id, before.profiles[0].profile_id);
+            } else {
+                assert_eq!(recovered.state, JobState::Failed);
+                assert_eq!(after, before);
+            }
+        }
+    }
 }
 

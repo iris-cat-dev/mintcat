@@ -1697,7 +1697,7 @@
         "CLOUD_PREREQUISITE",
         "CLOUD_FAILURE"
       ],
-      "summary": "Freeze an explicit read-only legacy SQLite snapshot including committed WAL and request approval.",
+      "summary": "Freeze an explicit read-only legacy source and request approval. SQLite snapshots include committed WAL; replaceExisting is SQLite-only and requires explicit replacement approval.",
       "cli": ["library", "import-legacy"],
       "agentExposed": false
     },

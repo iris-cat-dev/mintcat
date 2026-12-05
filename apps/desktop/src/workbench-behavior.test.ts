@@ -1008,25 +1008,32 @@ describe('bundled workbench pages', () => {
     expect(vi.mocked(requestApplication).mock.calls.some(([, method]) => method === 'jobs.cancel')).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
   });
-  it('keeps legacy import in Backup Settings and requires explicit credential consent before approving', async () => {
-    let approved = false;
+  it.each([
+    { name: 'ordinary legacy import with credential consent', replacement: false, cancel: false },
+    { name: 'legacy replacement without credential consent', replacement: true, cancel: false },
+    { name: 'canceled legacy replacement', replacement: true, cancel: true },
+  ])('requires explicit confirmation for $name in Backup Settings', async ({ replacement, cancel }) => {
+    let state = 'awaiting-approval';
+    const sourcePath = 'C:\\legacy\\mintcat.sqlite';
     const action = { actionId: 'legacy-approval', revision: 7, kind: 'backup-owner-import', state: 'pending',
-      target: { method: 'library.import-legacy', ownerId: 'mintcat.library' } };
+      target: { method: 'library.import-legacy', ownerId: 'mintcat.library', ...(replacement ? { replaceExisting: true } : {}) } };
     const job = { jobId: 'legacy-job', command: 'library.import-legacy', generationId: 'builtins',
       createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
     const calls = vi.mocked(requestApplication);
     calls.mockImplementation(async (_directory, method) => {
-      const snapshot = { ...job, state: approved ? 'succeeded' : 'awaiting-approval', lastSeq: approved ? 2 : 1 };
+      const waiting = state === 'awaiting-approval';
+      const snapshot = { ...job, state, lastSeq: waiting ? 1 : 2 };
       switch (method) {
         case 'modules.list': return { generationId: 'builtins', modules: [] };
         case 'games.list': return { items: [] };
         case 'backup.cloud.list': return [];
         case 'library.import-legacy': return { jobId: job.jobId };
         case 'jobs.get': return snapshot;
-        case 'jobs.watch': return { snapshot, events: approved ? [] : [{ seq: 1, details: { actionId: action.actionId } }],
+        case 'jobs.watch': return { snapshot, events: waiting ? [{ seq: 1, details: { actionId: action.actionId } }] : [],
           nextAfterSeq: snapshot.lastSeq, retentionStartSeq: 1, resetRequired: false };
         case 'actions.get': return action;
-        case 'actions.approve': approved = true; return {};
+        case 'actions.approve': state = 'succeeded'; return {};
+        case 'actions.reject': state = 'cancelled'; return {};
         default: throw new Error(`Unexpected request ${method}`);
       }
     });
@@ -1034,20 +1041,38 @@ describe('bundled workbench pages', () => {
     await React.act(async () => { await workbench!.navigate('/mintcat.feature.backup/backups'); });
     await React.act(async () => { root.querySelector<HTMLElement>('.mintcat-backup-advanced-label')!.click(); });
     const nativeConfirm = vi.spyOn(window, 'confirm');
-    await fillInput(root, '旧版数据路径', 'C:\\legacy\\mintcat.sqlite');
-    await clickButton(root, '导入旧版数据');
+    await fillInput(root, '旧版数据路径', sourcePath);
+    await clickButton(root, replacement ? '替换当前模组库' : '导入旧版数据');
+    expect(calls).toHaveBeenCalledWith('/isolated-test', 'library.import-legacy', {
+      sourcePath, ...(replacement ? { replaceExisting: true } : {}),
+    }, expect.any(String));
     expect(nativeConfirm).not.toHaveBeenCalled();
     const dialog = document.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain('确认导入旧版数据');
+    expect(dialog.textContent).toContain(replacement ? '确认替换当前模组库' : '确认导入旧版数据');
+    if (replacement) {
+      expect(root.textContent).toContain('旧版模组库替换待确认');
+      expect(dialog.textContent).toContain('配置、分组、模组记录及模组库设置将被替换');
+      expect(dialog.textContent).toContain('建议先导出便携备份');
+      expect(labeledButton(dialog, '确认替换')?.classList.contains('ant-btn-dangerous')).toBe(true);
+    }
     const credentials = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     expect(credentials.checked).toBe(false);
-    await React.act(async () => { credentials.click(); });
+    if (!replacement) await React.act(async () => { credentials.click(); });
     expect(calls.mock.calls.filter(([, method]) => method === 'actions.approve')).toHaveLength(0);
-    await clickButton(dialog, '确认导入');
+    if (cancel) {
+      await clickButton(dialog, '取消');
+      expect(calls).toHaveBeenCalledWith('/isolated-test', 'actions.reject', {
+        actionId: action.actionId, expectedRevision: action.revision, reason: '用户取消导入',
+      }, expect.any(String));
+      expect(calls.mock.calls.filter(([, method]) => method === 'actions.approve')).toHaveLength(0);
+      return;
+    }
+    await clickButton(dialog, replacement ? '确认替换' : '确认导入');
     expect(calls).toHaveBeenCalledWith('/isolated-test', 'actions.approve', {
-      actionId: action.actionId, expectedRevision: action.revision, response: { approved: true, importCredentials: true },
+      actionId: action.actionId, expectedRevision: action.revision,
+      response: { approved: true, importCredentials: !replacement, ...(replacement ? { replaceExisting: true } : {}) },
     }, expect.any(String));
-    expect(root.textContent).toContain('旧版数据导入完成');
+    expect(root.textContent).toContain(replacement ? '模组库替换完成' : '旧版数据导入完成');
   });
   it('manages remote source credentials from runtime settings without editing config files', async () => {
     let modioConfigured = false;

@@ -5,6 +5,7 @@ members = [
     "apps/cli",
     "packages/sdk-rust",
     "algorithms/unreal-pak",
+    "algorithms/repak-oodle-loader",
     "algorithms/mintcat-integrator-api",
     "algorithms/mintcat-integrator-core",
     "modules/library/service",
@@ -113,6 +114,10 @@ mintcat-feature-agent = { path = "modules/feature-agent" }
 mintcat-feature-proxy = { package = "mintcat-module-feature-proxy", path = "modules/feature-proxy" }
 mintcat-runtime-release = { path = "runtime/release" }
 mintcat-runtime-updates = { path = "runtime/updates" }
+
+[patch."https://github.com/trumank/repak"]
+# Avoid the upstream loader's runtime download of a native codec.
+oodle_loader = { path = "algorithms/repak-oodle-loader" }
 
 [profile.dev.package.sha2]
 opt-level = 3

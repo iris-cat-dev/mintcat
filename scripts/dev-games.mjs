@@ -16,6 +16,8 @@ const games = [
     sha256: '83b8409f1a79eeb36a690117c45f68fe53dc26658b043c5f2e81834044d558e3' },
 ];
 
+const cacheVersion = 2; // v1's signed workers used the runtime Oodle DLL loader.
+
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 // Public endpoints only. The daemon collects credentials separately in the OS vault.
@@ -74,14 +76,20 @@ async function readOnline(url, limit) {
   }
 }
 
-async function downloadPatches() {
+function isPinnedPatch(bytes, game) {
+  return bytes.length === game.size && createHash('sha256').update(bytes).digest('hex') === game.sha256;
+}
+
+async function downloadPatches(cached) {
+  if (cached.every(Boolean)) return cached;
   const failures = [];
   for (const origin of origins) {
     try {
-      return await Promise.all(games.map(async game => {
+      return await Promise.all(games.map(async (game, index) => {
+        if (cached[index]) return cached[index];
         const path = `/releases/${game.name}/windows/stable/${game.version}/${game.file}`;
         const bytes = await readOnline(`${origin}${path}`, game.size);
-        if (bytes.length !== game.size || createHash('sha256').update(bytes).digest('hex') !== game.sha256) {
+        if (!isPinnedPatch(bytes, game)) {
           throw new Error(`${game.file}: checksum or size mismatch`);
         }
         console.log(`Verified ${game.file} ${game.version} from ${origin}`);
@@ -95,13 +103,18 @@ async function downloadPatches() {
 }
 
 export async function provisionOnlineGames(root, directory) {
-  const destination = join(directory, 'online');
+  const destination = join(directory, `online-v${cacheVersion}`);
   const config = join(destination, 'runtime.json');
   if (existsSync(config)) {
     migrateCachedRuntime(config);
     return config;
   }
-  const patches = await downloadPatches();
+  const patches = await downloadPatches(games.map(game => {
+    const previous = join(directory, 'online', game.file);
+    if (!existsSync(previous)) return undefined;
+    const bytes = readFileSync(previous);
+    return isPinnedPatch(bytes, game) ? bytes : undefined;
+  }));
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const seed = join(directory, 'publisher.seed');
   try {
@@ -152,7 +165,7 @@ export async function provisionOnlineGames(root, directory) {
     let bundle;
     for (const [index, { game, record, path }] of packages.entries()) {
       const scopeId = record.manifest.contributes.scopeId;
-      const pin = { releaseId: `dev-${game.name}-${game.version}`, sequence: 1, channel: 'stable' };
+      const pin = { releaseId: `dev-${game.name}-${game.version}-worker-v${cacheVersion}`, sequence: cacheVersion, channel: 'stable' };
       scopes[scopeId] = pin;
       const plan = json(`${game.name}-plan.json`, {
         scopeId, ...pin, target, minHostApi: record.manifest.hostApi,
@@ -164,7 +177,7 @@ export async function provisionOnlineGames(root, directory) {
       });
       const next = join(stage, `${game.name}-bundle.json`);
       release('compose', '--root', pinned, '--policy', policy, '--plan', plan, '--package', path,
-        '--key', seed, '--metadata-version', String(index + 1), '--expires', String(expires),
+        '--key', seed, '--metadata-version', String((cacheVersion - 1) * games.length + index + 1), '--expires', String(expires),
         ...(bundle ? ['--previous', bundle] : []), '--output', next);
       bundle = next;
     }

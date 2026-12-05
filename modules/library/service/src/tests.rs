@@ -99,6 +99,180 @@ fn digest(path: &Path) -> String {
     format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
 }
 
+fn open_legacy_replacement_store(root: &Path) -> crate::LibraryStore {
+    let layout = RuntimePaths::new(root.join("data"))
+        .unwrap()
+        .initialize(RuntimeEnvironment::Test)
+        .unwrap();
+    crate::LibraryStore::open(&layout).unwrap()
+}
+
+#[test]
+fn legacy_replacement_reimports_same_source_with_fresh_identities_and_retained_enrollment() {
+    let sandbox = tempdir().unwrap();
+    let original = copy_fixture(sandbox.path(), "legacy.sqlite");
+    let source = sandbox.path().join("frozen.sqlite");
+    crate::LibraryStore::snapshot_legacy_database(&original, &source).unwrap();
+    let digest = crate::LibraryStore::legacy_source_digest(&source).unwrap();
+    let store = open_legacy_replacement_store(sandbox.path());
+    let authorization = full_authorization("local-user");
+    let root = sandbox.path().join("game");
+    fs::create_dir_all(root.join("Content")).unwrap();
+    fs::write(root.join("Content/main.pak"), b"fixture").unwrap();
+    let request = crate::GameEnrollmentRequest {
+        signed_descriptor: serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "gameId": "game:drg", "displayName": "Registered DRG",
+            "adapterVersion": "1", "settingsSchemaVersion": 1, "settingsSchema": {},
+            "variants": [{"variantId": "steam", "displayName": "Steam", "store": "steam",
+                "storeAppId": null, "target": "fixture-target", "mainPakRelativePath": "Content/main.pak",
+                "paksRelativePath": "Content", "binariesRelativePath": "Binaries",
+                "modPakRelativePath": "Content/mod.pak", "processNames": ["Fixture.exe"]}],
+            "inputFormats": ["pak"], "sourceBindings": [], "resources": [], "capabilities": []
+        })).unwrap(),
+        installation: Some(mintcat_game_api::ValidatedGameInstallation {
+            game_id: "game:drg".into(), variant_id: "steam".into(),
+            root_path: root.canonicalize().unwrap().to_str().unwrap().into(),
+            main_pak_relative_path: "Content/main.pak".into(), target: "fixture-target".into(),
+            fingerprint: format!("sha256:{}", "a".repeat(64)), main_pak_size: 7,
+        }),
+    };
+    let registration = store.register_game(&authorization, "register", &request).unwrap();
+    let installation = registration.installation.unwrap();
+    store.import_legacy_checked(&source, &digest, None).unwrap();
+    store.set_global_setting("obsolete-library-setting", "remove").unwrap();
+    let connection = Connection::open(store.database_path()).unwrap();
+    connection.execute_batch(
+        "INSERT INTO library_credentials VALUES
+           ('credential:legacy:preserved', 'local-user', 'modio', 'keychain://test/retained', 1, 1);
+         INSERT INTO library_profile_content_guards
+           VALUES ('released-resource', 'released-guard', 'profile:legacy:1', 'local-user',
+                   'retired-generation', 1, 1, 'incarnation:profile:legacy:1', 'released', 1, 1, 1);
+         INSERT INTO library_download_operations (
+           operation_id, owner_scope, idempotency_scope, idempotency_key, inputs_hash, profile_id,
+           mode, expected_content_revision, target_incarnation_id, owner_generation, fence_epoch,
+           state, created_at_ms, updated_at_ms
+         ) VALUES ('retired-download', 'local-user', 'download', 'retired', 'hash', 'profile:legacy:1',
+                   'cache-only', 1, 'incarnation:profile:legacy:1', 'retired-generation', 1, 'failed', 1, 1);"
+    ).unwrap();
+    let before = store.snapshot().unwrap();
+    let old_outbox_seq = before.outbox.last().unwrap().event_seq;
+    let vault = RecordingVault::default();
+    let epoch = store.write_epoch().unwrap();
+    connection.execute("UPDATE library_profile_content_guards SET state = 'active'", []).unwrap();
+    assert!(matches!(
+        store.replace_legacy_checked(&source, &digest, epoch, "blocked-replacement", Some(&vault)),
+        Err(LibraryError::ResourceBusy { .. })
+    ));
+    assert_eq!(store.snapshot().unwrap(), before);
+    assert_eq!(store.write_epoch().unwrap(), epoch);
+    connection.execute("UPDATE library_profile_content_guards SET state = 'released'", []).unwrap();
+    let mut previous = before.clone();
+    for operation_id in ["first-replacement", "second-replacement"] {
+        let epoch = store.write_epoch().unwrap();
+        let report = store.replace_legacy_checked(&source, &digest, epoch, operation_id, Some(&vault)).unwrap();
+        assert!(!report.already_imported);
+        assert_eq!(report.imported_credentials, 0);
+        let outcome = store.legacy_import_outcome(&digest).unwrap().unwrap();
+        assert_eq!(outcome.result, report);
+        assert_eq!(outcome.write_epoch, epoch + 1);
+        let after = store.snapshot().unwrap();
+        assert_eq!(outcome.snapshot_digest, crate::LibraryStore::snapshot_digest(&after).unwrap());
+        assert_eq!(after.games, before.games);
+        assert_eq!(after.installations.iter().find(|row| row.game_id == "game:drg"), Some(&installation));
+        assert_ne!(
+            after.installations.iter().find(|row| row.game_id == "game:rogue-core"),
+            previous.installations.iter().find(|row| row.game_id == "game:rogue-core"),
+        );
+        assert_eq!(
+            store.registered_installation(&authorization, &installation.installation_id).unwrap(),
+            request.installation.clone().unwrap(),
+        );
+        for setting in before.settings.iter().filter(|row| row.scope_id.starts_with("enrollment:")) {
+            assert!(after.settings.contains(setting));
+        }
+        assert!(after.credentials.contains(&before.credentials[0]));
+        assert!(!after.settings.iter().any(|row| row.name == "obsolete-library-setting"));
+        assert!(after.download_operations.is_empty());
+        assert!(after.outbox.is_empty());
+        assert_eq!(after.mutation_results.len(), 1);
+        for mapping in &previous.legacy_mappings {
+            if matches!(mapping.entity_kind.as_str(), "profile" | "mod" | "group" | "profile-mod") {
+                let replacement = after.legacy_mappings.iter().find(|row| {
+                    row.entity_kind == mapping.entity_kind && row.legacy_id == mapping.legacy_id
+                }).unwrap();
+                assert_ne!(replacement.new_id, mapping.new_id);
+            }
+        }
+        let old_membership = &previous.profile_mods[0];
+        let old_profile = previous.profiles.iter().find(|row| row.profile_id == old_membership.profile_id).unwrap();
+        assert!(matches!(store.set_profile_mod_enabled(&authorization, &SetProfileModEnabled {
+            idempotency_key: "retained-command".into(),
+            profile_id: old_profile.profile_id.clone(),
+            profile_mod_id: old_membership.profile_mod_id.clone(),
+            expected_content_revision: old_profile.content_revision,
+            enabled: !old_membership.enabled,
+        }), Err(LibraryError::NotFound(_))));
+        previous = after;
+    }
+    let guard_count: u64 = connection.query_row(
+        "SELECT COUNT(*) FROM library_profile_content_guards", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(guard_count, 0);
+    store.register_game(&authorization, "register", &request).unwrap();
+    assert!(store.snapshot().unwrap().outbox[0].event_seq > old_outbox_seq);
+}
+
+#[test]
+fn legacy_replacement_rolls_back_deleted_rows_and_rejects_a_stale_epoch() {
+    let sandbox = tempdir().unwrap();
+    let source = copy_fixture(sandbox.path(), "legacy.sqlite");
+    let digest = crate::LibraryStore::legacy_source_digest(&source).unwrap();
+    let store = open_legacy_replacement_store(sandbox.path());
+    store.import_legacy_checked(&source, &digest, None).unwrap();
+    let stale_epoch = store.write_epoch().unwrap();
+    store.set_global_setting("retain-on-error", "untouched").unwrap();
+    let before = store.snapshot().unwrap();
+    assert!(matches!(
+        store.replace_legacy_checked(&source, &digest, stale_epoch, "stale-approval", None),
+        Err(LibraryError::StaleOperation)
+    ));
+    assert_eq!(store.snapshot().unwrap(), before);
+
+    let connection = Connection::open(store.database_path()).unwrap();
+    connection.execute_batch(
+        "CREATE TRIGGER reject_replacement_outcome BEFORE INSERT ON library_mutation_results
+         WHEN NOT EXISTS (SELECT 1 FROM library_settings WHERE name = 'retain-on-error')
+         BEGIN SELECT RAISE(ABORT, 'fixture rejects replacement after owner deletion'); END;"
+    ).unwrap();
+    let epoch = store.write_epoch().unwrap();
+    let error = store.replace_legacy_checked(&source, &digest, epoch, "fails-after-delete", None).unwrap_err();
+    assert!(matches!(&error, LibraryError::Sqlite(_)));
+    assert!(error.to_string().contains("fixture rejects replacement after owner deletion"));
+    assert_eq!(store.snapshot().unwrap(), before);
+    assert_eq!(store.write_epoch().unwrap(), epoch);
+}
+
+#[test]
+fn legacy_replacement_requires_a_sqlite_source() {
+    let sandbox = tempdir().unwrap();
+    let original = copy_fixture(sandbox.path(), "legacy.sqlite");
+    let dump = crate::legacy::read_legacy_dump(&original).unwrap();
+    let source = sandbox.path().join("legacy.json");
+    fs::write(&source, crate::legacy_archive::serialize_frozen_envelope(&dump).unwrap()).unwrap();
+    let target = sandbox.path().join("frozen.sqlite");
+    assert!(matches!(
+        crate::LibraryStore::snapshot_legacy_database(&source, &target),
+        Err(LibraryError::UnsupportedBackup(_))
+    ));
+    assert!(!target.exists());
+    let digest = crate::LibraryStore::legacy_source_digest(&source).unwrap();
+    let store = open_legacy_replacement_store(sandbox.path());
+    assert!(matches!(
+        store.replace_legacy_checked(&source, &digest, store.write_epoch().unwrap(), "legacy-json", None),
+        Err(LibraryError::UnsupportedBackup(_))
+    ));
+}
+
 #[test]
 fn legacy_import_uses_profile_names_when_display_labels_are_copied() {
     let sandbox = tempdir().unwrap();

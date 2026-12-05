@@ -347,6 +347,16 @@ pub(crate) fn read_snapshot(transaction: &Transaction<'_>) -> Result<LibrarySnap
     })
 }
 
+pub(crate) fn read_legacy_replacement_base(transaction: &Transaction<'_>) -> Result<LibrarySnapshot, LibraryError> {
+    Ok(LibrarySnapshot {
+        games: query_games(transaction)?,
+        installations: query_installations(transaction)?,
+        settings: query_settings(transaction)?,
+        credentials: query_credentials(transaction)?,
+        ..LibrarySnapshot::default()
+    })
+}
+
 fn query_games(transaction: &Transaction<'_>) -> Result<Vec<GameDefinition>, LibraryError> {
     let mut statement = transaction.prepare(
         "SELECT game_id, game_key, display_name, icon, active, created_at_ms, updated_at_ms

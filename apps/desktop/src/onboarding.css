@@ -448,6 +448,11 @@
   font-size: 12px;
 }
 
+.mc-onboarding-game .mc-onboarding-path {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .mc-onboarding-label {
   display: inline-flex;
   align-items: center;
@@ -531,6 +536,7 @@
 }
 
 .mc-onboarding-status--error { border-inline-start: 3px solid var(--ant-color-error, #d84d4d); color: var(--mc-text); }
+.mc-onboarding-status.mc-error-box { align-items: stretch; gap: 4px; }
 
 @media (max-width: 640px) {
   .mc-onboarding { gap: 10px; padding-block-start: 12px; }

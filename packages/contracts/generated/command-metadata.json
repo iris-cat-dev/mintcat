@@ -4688,6 +4688,10 @@
           "sourcePath": {
             "type": "string",
             "minLength": 1
+          },
+          "replaceExisting": {
+            "type": "boolean",
+            "description": "Request replacement of the current mod library from a legacy SQLite database. Requires explicit replacement approval."
           }
         },
         "required": [

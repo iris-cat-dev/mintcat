@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync, statSync, lstatSync, readdirSync, readlinkSync, realpathSync, chmodSync, cpSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync, statSync, lstatSync, readdirSync, readlinkSync, realpathSync, chmodSync, cpSync, renameSync } from 'node:fs';
 import { dirname, resolve, join, relative, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -58,6 +58,19 @@ function notarizeArchive(archive) {
   if (submission.status !== 'Accepted' || typeof submission.id !== 'string') throw new Error('Apple did not accept the native CLI archive notarization');
   writeFileSync(`${archive}.notarization.json`, JSON.stringify({ id: submission.id, status: submission.status, sha256: digest(archive) }, null, 2));
 }
+function labelNsisInstaller(bundleDir) {
+  const nsis = join(bundleDir, 'nsis');
+  if (!existsSync(nsis)) return;
+  const { version, channel, 'sub-version': subVersion } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  if (channel === 'stable') return;
+  if (!/^\d+\.\d+\.\d+$/.test(version) || !/^[a-z][a-z0-9-]*$/i.test(channel ?? '') || !/^\d+$/.test(subVersion)) {
+    throw new Error('Invalid app version, channel or sub-version for the NSIS filename');
+  }
+  const original = join(nsis, `MintCat_${version}_x64-setup.exe`);
+  realFile(original);
+  renameSync(original, join(nsis, `MintCat_${version}-${channel}.${subVersion}_x64-setup.exe`));
+}
+
 function artifactPins(base, directory, pins = {}) {
   for (const entry of readdirSync(directory, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
     const path = join(directory, entry.name);
@@ -166,9 +179,10 @@ export function packageRelease(variant, args = process.argv.slice(2), bundleTarg
   const bundleArgs = [cli, 'bundle', '--target', manifest.target, '--config', configPath];
   if (bundleTargets.length) bundleArgs.push('--bundles', ...bundleTargets);
   run(process.execPath, bundleArgs, desktop, { ...process.env, CARGO_TARGET_DIR: cargoTargetDir });
-  // Tauri reports the genuine platform names; preserve them rather than pretending every target is a ZIP/EXE.
+  // Keep the native version numeric; only the distributed NSIS filename gets a channel suffix.
   const bundleDir = join(releaseDir, 'bundle');
   if (!existsSync(bundleDir) || !statSync(bundleDir).isDirectory()) throw new Error('Tauri produced no native bundle directory');
+  if (platform.os === 'windows') labelNsisInstaller(bundleDir);
   const pins = artifactPins(bundleDir, bundleDir);
   if (!Object.keys(pins).length) throw new Error('Tauri produced no native bundle artifacts');
   copyReleaseTree(bundleDir, join(output, 'bundles'), true);
@@ -177,6 +191,8 @@ export function packageRelease(variant, args = process.argv.slice(2), bundleTarg
   writeFileSync(join(output, 'assembly-manifest.json'), JSON.stringify({ ...manifest, stage: 'runtime', runtimeManifestSha256: manifest.stageManifestSha256, artifacts: pins, dataDirectory: staged.dataDirectory }, null, 2));
   console.log(`Verified ${manifest.target} ${variant} native bundles: ${join(output, 'bundles')}`);
   console.log('Windows runtime/installation smoke requires an actual target Windows host. Signed-stage and bundling success are not a validated clean-machine product matrix.');
+  const nsisInstaller = Object.keys(pins).find(name => name.startsWith('nsis/') && name.endsWith('-setup.exe'));
+  if (nsisInstaller) console.log(`Final Windows installer: ${join(output, 'bundles', nsisInstaller)}`);
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try { packageRelease('standard'); } catch (error) { console.error(error.message); process.exitCode = 1; }

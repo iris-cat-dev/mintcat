@@ -32,8 +32,11 @@ pub(crate) fn advance(path:&Path)->Result<(),LibraryError> {
 /// The evidence row is excluded from its base hash to avoid a self-referential digest.
 /// Lookup verifies this exact base, then hashes the complete snapshot including the row.
 pub(crate) fn record(transaction:&Transaction<'_>,path:&Path,result:&LegacyImportReport)->Result<(),LibraryError> {
+    record_at_epoch(transaction, result, epoch(path)?)
+}
+pub(crate) fn record_at_epoch(transaction:&Transaction<'_>,result:&LegacyImportReport,write_epoch:u64)->Result<(),LibraryError> {
     let base=read_snapshot(transaction)?;
-    let evidence=Evidence {base_snapshot_digest:digest(&base)?,result:result.clone(),write_epoch:epoch(path)?};
+    let evidence=Evidence {base_snapshot_digest:digest(&base)?,result:result.clone(),write_epoch};
     transaction.execute("INSERT INTO library_mutation_results(owner_scope,idempotency_scope,idempotency_key,inputs_hash,result_json,operation_id,created_at_ms) VALUES(?1,?2,?3,?3,?4,?5,?6)",rusqlite::params![OWNER_SCOPE,OUTCOME_SCOPE,result.source_digest,serde_json::to_string(&evidence)?,uuid::Uuid::new_v4().to_string(),base.import_runs.iter().find(|r|r.source_digest==result.source_digest).ok_or(LibraryError::StaleOperation)?.imported_at_ms])?;
     Ok(())
 }

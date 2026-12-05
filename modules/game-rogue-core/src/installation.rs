@@ -1,13 +1,12 @@
 use std::{
     fs::{self, File},
-    io::{Cursor, Read},
+    io::Read,
     path::{Path, PathBuf},
 };
 
 use mintcat_game_api::{
     DiscoveryConfidence, GameInstallationCandidate, RunningProcess, ValidatedGameInstallation,
 };
-use mintcat_integrator_core::uasset_utils::asset_registry::{AssetRegistry, Readable as _};
 use mintcat_unreal_pak::{normalize_entry_path, PakArchive};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -218,7 +217,7 @@ pub(crate) fn validate_supported_main_pak(path: &Path) -> Result<(), RogueCoreEr
                 "Rogue Core AssetRegistry could not be read: {error}"
             ))
         })?;
-    AssetRegistry::read(&mut Cursor::new(bytes)).map_err(|error| {
+    crate::asset_registry::validate(&bytes).map_err(|error| {
         RogueCoreError::UnsupportedVersion(format!(
             "Rogue Core AssetRegistry format is unsupported: {error:#}"
         ))

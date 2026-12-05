@@ -20,6 +20,7 @@ pub struct MaintenanceMarker {
 #[serde(rename_all = "kebab-case")]
 pub enum MaintenancePhase {
     ImportingEmptyOwner,
+    ReplacingLibrary,
     RestoreCommitted,
     PreparingMigration,
     MigratedReadOnly,

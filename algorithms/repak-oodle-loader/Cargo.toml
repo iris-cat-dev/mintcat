@@ -1,0 +1,10 @@
+[package]
+name = "oodle_loader"
+version = "0.2.3" # Match the loader API required by the pinned repak.
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+oozextract = "0.5.7"
+thiserror.workspace = true

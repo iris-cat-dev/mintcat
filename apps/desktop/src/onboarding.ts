@@ -1,6 +1,6 @@
 import type { GameInstallationCandidate, JobSnapshot } from '@mintcat/sdk-ts';
-import { getSharedRuntime, getUiLanguage, getUiTheme, mountReactView, pickLocalPath, presentUiError, saveUiLanguage, setUiTheme, tr } from '@mintcat/sdk-ui';
-import type { Disposable, UiContext } from '@mintcat/sdk-ui';
+import { getSharedRuntime, getUiLanguage, getUiTheme, mountReactView, pickLocalPath, presentUiError, renderUiError, saveUiLanguage, setUiTheme, tr } from '@mintcat/sdk-ui';
+import type { Disposable, UiContext, UiErrorPresentation } from '@mintcat/sdk-ui';
 import type { ChangeEvent, FormEvent, ReactNode } from 'react';
 import {
   createBackupController, formatBytes, formatDate, ImportPendingBar, ImportResultCard, isCompletedLegacyImport,
@@ -58,6 +58,11 @@ function localizeGameVariantName(variantId: string, displayName?: string): strin
     return tr('Steam 正式版', 'Steam release');
   }
   return raw || variantId;
+}
+
+function displayGamePath(path: string): string {
+  // Simplify drive and UNC paths for display only; keep the canonical path for registration.
+  return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
 }
 
 export function mountOnboarding(root: HTMLElement, backup: UiContext, library: UiContext, options: OnboardingOptions): Disposable {
@@ -317,11 +322,12 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
     const installations = configured(game);
     const target = selectedTarget(library, { ...game, installations });
     const ready = installations.find(item => item.installationId === target.installationId);
+    const readyPath = ready?.rootPath && displayGamePath(ready.rootPath);
     const [candidateList, setCandidateList] = React.useState<GameInstallationCandidate[]>();
     const [discovering, setDiscovering] = React.useState(false);
     const [discoverError, setDiscoverError] = React.useState('');
     const [busy, setBusy] = React.useState(false);
-    const [error, setError] = React.useState('');
+    const [error, setError] = React.useState<UiErrorPresentation>();
     const [path, setPath] = React.useState('');
     const [manualOpen, setManualOpen] = React.useState(false);
     const [variantId, setVariantId] = React.useState(target.variantId);
@@ -358,11 +364,14 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
     const perform = async (action: () => Promise<void>) => {
       if (locked.current || !active()) return;
       locked.current = true;
-      setBusy(true); setError('');
+      setBusy(true); setError(undefined);
       try { await action(); }
-      catch (cause) { if (active()) setError(displayError(cause)); }
+      catch (cause) { if (active()) setError(presentUiError(cause)); }
       finally { locked.current = false; if (active()) setBusy(false); }
     };
+    const renderFailure = React.useCallback((target: HTMLDivElement | null) => {
+      if (target && error) renderUiError(target, error);
+    }, [error]);
     const browse = () => { void perform(async () => {
       const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏安装目录', 'Choose a game installation folder') });
       if (picked && active()) setPath(picked);
@@ -388,6 +397,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
     const candidates = candidateList?.filter(item => game.variants.some(variant => variant.variantId === item.variantId)
       && !installations.some(installation => installation.rootPath === item.rootPath)) ?? [];
     const candidate = candidates[candidateIndex] ?? candidates[0];
+    const candidatePath = candidate && displayGamePath(candidate.rootPath);
     const chosenVariant = game.variants.some(item => item.variantId === variantId) ? variantId : target.variantId;
     const showManual = hasVariants && (manualOpen || !ready && !candidate && !discovering);
     const folderId = `mc-onboarding-game-folder-${gameId}`;
@@ -412,10 +422,10 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       ready ? h('div', { className: 'mc-onboarding-ready-strip mc-onboarding-ready' },
         h('span', { className: 'mc-onboarding-card-icon', 'aria-hidden': true }, h(Icons.CheckCircleOutlined)),
         h('div', { className: 'mc-onboarding-card-copy' }, h('strong', { className: 'mc-onboarding-ready-label' }, tr('已就绪', 'Ready')),
-          h('p', { className: 'mc-onboarding-path', title: ready.rootPath }, ready.rootPath)),
+          h('p', { className: 'mc-onboarding-path', title: readyPath }, readyPath)),
         hasVariants ? h(Antd.Button, { 'aria-expanded': showManual, onClick: () => setManualOpen(show => !show), disabled: busy },
           tr('添加或更换目录', 'Add or change folder')) : null) : null,
-      error ? status(error, false, true) : null,
+      error ? h('div', { className: 'mc-onboarding-status mc-onboarding-status--error', role: 'alert', ref: renderFailure }) : null,
       !hasVariants ? status(tr('此游戏尚未启用游戏支持插件，无法关联新目录。', 'This game has no enabled game support plugin. A new folder cannot be linked.')) : null,
       discovering ? status(tr('正在查找 Steam 游戏目录…', 'Looking for Steam game folders…'), true) : null,
       discoverError ? status(tr(`未能查找 Steam 游戏目录。\n${discoverError}`, `Could not search Steam game folders.\n${discoverError}`), false, true) : null,
@@ -424,11 +434,11 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       candidate && !discovering ? h('div', { className: 'mc-onboarding-detected-strip mc-onboarding-detected' },
         h('span', { className: 'mc-onboarding-card-icon', 'aria-hidden': true }, h(Icons.FolderOpenOutlined)),
         h('div', { className: 'mc-onboarding-card-copy' }, h('strong', null, tr('已发现 Steam 游戏目录', 'Steam game folder found')),
-          candidates.length > 1 ? field(tr('发现的游戏安装目录', 'Detected game installation folder'), h('select', { value: String(candidateIndex), disabled: busy,
+          candidates.length > 1 ? field(tr('发现的游戏安装目录', 'Detected game installation folder'), h('select', { value: String(candidateIndex), title: candidatePath, disabled: busy,
             onChange: (event: ChangeEvent<HTMLSelectElement>) => setCandidateIndex(Number(event.target.value)) },
-          ...candidates.map((item, index) => option(String(index), `${item.rootPath} · ${localizeGameVariantName(item.variantId, game.variants.find(variant => variant.variantId === item.variantId)?.displayName)}`))))
+          ...candidates.map((item, index) => option(String(index), `${displayGamePath(item.rootPath)} · ${localizeGameVariantName(item.variantId, game.variants.find(variant => variant.variantId === item.variantId)?.displayName)}`))))
             : h(React.Fragment, null,
-              h('p', { className: 'mc-onboarding-path', title: candidate.rootPath }, candidate.rootPath),
+              h('p', { className: 'mc-onboarding-path', title: candidatePath }, candidatePath),
               h('span', { className: 'mc-onboarding-label' }, localizeGameVariantName(candidate.variantId, game.variants.find(variant => variant.variantId === candidate.variantId)?.displayName)))),
         h('div', { className: 'mc-onboarding-actions' },
           h(Antd.Button, { type: 'primary', className: 'glass-primary-action', disabled: busy,

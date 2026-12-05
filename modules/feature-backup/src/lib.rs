@@ -149,22 +149,33 @@ impl BackupService {
         gate.clear()?;
         Ok(BackupResult { manifest, counts: snapshot.counts() })
     }
-    /// Explicit recovery: only clear if the owner is exactly empty before commit, or exactly
-    /// the imported snapshot after commit. Unknown/changed state remains blocked.
+    /// Explicit recovery: clear only a marker that matches the exact owner state, or
+    /// a portable import that has provably not written into the empty target.
     pub fn recover_maintenance(&self, inspect: impl FnOnce() -> Result<BackupRuntimeState, BackupError>) -> Result<bool, BackupError> {
         let gate = MaintenanceGate::exclusive(&self.layout, true)?;
         let Some(marker) = gate.read()? else { return Ok(false); };
-        if marker.format_version != 1 || !["mintcat.library","mintcat.backup.portable"].contains(&marker.owner_id.as_str()) || !matches!(marker.phase, MaintenancePhase::ImportingEmptyOwner | MaintenancePhase::RestoreCommitted) {
+        let library = marker.owner_id == "mintcat.library";
+        if marker.format_version != 1 || !matches!(
+            (marker.owner_id.as_str(), &marker.phase),
+            ("mintcat.library", MaintenancePhase::ImportingEmptyOwner | MaintenancePhase::ReplacingLibrary | MaintenancePhase::RestoreCommitted)
+                | ("mintcat.backup.portable", MaintenancePhase::ImportingEmptyOwner | MaintenancePhase::RestoreCommitted)
+        ) {
             return Err(BackupError::RecoveryRequired);
         }
         let state = inspect()?;
         state.blockers.ensure_quiescent(false)?;
-        let snapshot = self.snapshot()?;
-        let current_digest=if marker.owner_id=="mintcat.library" {digest(&serde_json::to_vec(&snapshot.library)?)} else {self.evidence_digest(&snapshot,false)?};
-        let matches = current_digest == marker.snapshot_digest;
-        let empty_before_commit = marker.phase == MaintenancePhase::ImportingEmptyOwner && snapshot.library == LibrarySnapshot::default()
-            && self.owners.as_ref().map(|owners|owners.ensure_empty().is_ok()).unwrap_or(true);
-        if !matches && !empty_before_commit { return Err(BackupError::RecoveryRequired); }
+        if library {
+            if digest(&serde_json::to_vec(&self.library.backup_snapshot()?)?) != marker.snapshot_digest {
+                return Err(BackupError::RecoveryRequired);
+            }
+        } else {
+            let snapshot = self.snapshot()?;
+            let matches = self.evidence_digest(&snapshot, false)? == marker.snapshot_digest;
+            let empty_before_commit = marker.phase == MaintenancePhase::ImportingEmptyOwner
+                && snapshot.library == LibrarySnapshot::default()
+                && self.owners.as_ref().map(|owners| owners.ensure_empty().is_ok()).unwrap_or(true);
+            if !matches && !empty_before_commit { return Err(BackupError::RecoveryRequired); }
+        }
         gate.clear()?;
         Ok(true)
     }

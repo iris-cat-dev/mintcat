@@ -52,6 +52,16 @@ impl LibraryStore {
         self.owner.ensure_writable()?;
         self.owner.import_legacy_checked(source, expected_source_digest, vault)
     }
+    /// Replace the Library from a frozen SQLite source under the daemon's exclusive maintenance gate.
+    /// Use the same operation ID for retries of one approval and a new ID for each new approval.
+    pub fn replace_legacy_checked(
+        &self, source: &Path, expected_source_digest: &str, expected_write_epoch: u64,
+        operation_id: &str, vault: Option<&dyn CredentialVault>,
+    ) -> Result<crate::LegacyImportReport, LibraryError> {
+        let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
+        self.owner.ensure_writable()?;
+        self.owner.replace_legacy_checked(source, expected_source_digest, expected_write_epoch, operation_id, vault)
+    }
     pub fn legacy_credential_refs(&self) -> Result<Vec<(String, String)>, LibraryError> {
         self.owner.legacy_credential_refs()
     }
@@ -100,15 +110,26 @@ impl LibraryStore {
     /// Freeze an approved legacy source (SQLite with committed WAL, or legacy v0.2/v0.3/v0.4 JSON/dir/ZIP) without writing the source.
     pub fn snapshot_legacy_source(source: &Path, target: &Path) -> Result<(), LibraryError> {
         if target.exists() { return Err(LibraryError::BackupExists(target.into())); }
-        if !crate::legacy_archive::is_sqlite_file(source) {
-            let dump = crate::legacy_archive::read_non_sqlite_legacy_dump(source)?;
-            let encoded = crate::legacy_archive::serialize_frozen_envelope(&dump)?;
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
-            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(std::fs::Permissions::from_mode(0o600))?; }
-            std::io::Write::write_all(&mut file, &encoded)?;
-            file.sync_all()?;
-            return Ok(());
+        if crate::legacy_archive::is_sqlite_file(source) {
+            return Self::snapshot_sqlite_database(source, target);
         }
+        let dump = crate::legacy_archive::read_non_sqlite_legacy_dump(source)?;
+        let encoded = crate::legacy_archive::serialize_frozen_envelope(&dump)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(std::fs::Permissions::from_mode(0o600))?; }
+        std::io::Write::write_all(&mut file, &encoded)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    /// Freeze committed SQLite pages (including WAL) without writing the source.
+    pub fn snapshot_legacy_database(source: &Path, target: &Path) -> Result<(), LibraryError> {
+        if target.exists() { return Err(LibraryError::BackupExists(target.into())); }
+        if !crate::legacy_archive::is_sqlite_file(source) {
+            return Err(LibraryError::UnsupportedBackup("replacement requires a legacy SQLite database".into()));
+        }
+        Self::snapshot_sqlite_database(source, target)
+    }
+    fn snapshot_sqlite_database(source: &Path, target: &Path) -> Result<(), LibraryError> {
         let input = rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         let reserve = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; reserve.set_permissions(std::fs::Permissions::from_mode(0o600))?; }

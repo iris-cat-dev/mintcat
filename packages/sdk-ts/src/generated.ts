@@ -1017,6 +1017,7 @@ export interface BackupCloudDownloadParams {
 
 export interface LibraryImportLegacyParams {
   "sourcePath": string;
+  "replaceExisting"?: boolean;
 }
 
 export interface LibraryConfigImportParams {
@@ -5327,6 +5328,10 @@ export const CORE_SCHEMA: Record<string, unknown> = {
         "sourcePath": {
           "type": "string",
           "minLength": 1
+        },
+        "replaceExisting": {
+          "type": "boolean",
+          "description": "Request replacement of the current mod library from a legacy SQLite database. Requires explicit replacement approval."
         }
       },
       "required": [
@@ -8118,7 +8123,7 @@ export const COMMAND_SPECS = [
       "CLOUD_PREREQUISITE",
       "CLOUD_FAILURE"
     ],
-    "summary": "Freeze an explicit read-only legacy SQLite snapshot including committed WAL and request approval.",
+    "summary": "Freeze an explicit read-only legacy source and request approval. SQLite snapshots include committed WAL; replaceExisting is SQLite-only and requires explicit replacement approval.",
     "cli": [
       "library",
       "import-legacy"

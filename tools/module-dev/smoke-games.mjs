@@ -49,9 +49,11 @@ function section(text, name) {
   if (!match) throw new Error(`Missing Cargo section [${name}]`);
   return match[1];
 }
-// Preserve the repository's versions/features, making only path dependencies absolute.
-const dependencies = section(workspaceText, 'workspace.dependencies').replace(/\bpath\s*=\s*"([^"]+)"/g,
+// Preserve repository dependencies and patches, resolving their paths from the real root.
+const absolutePaths = text => text.replace(/\bpath\s*=\s*"([^"]+)"/g,
   (_, path) => `path = ${JSON.stringify(resolve(repository, path))}`);
+const dependencies = absolutePaths(section(workspaceText, 'workspace.dependencies'));
+const repakPatch = 'patch."https://github.com/trumank/repak"';
 const games = ['drg', 'rogue-core'].map(game => {
   const source = join(repository, 'modules', `game-${game}`);
   const manifest = join(source, 'Cargo.toml');
@@ -77,7 +79,7 @@ const probeName = 'test-only-game-worker-smoke-host';
 const hostProject = join(workspace, 'host');
 mkdirSync(hostProject);
 writeFileSync(join(hostProject, 'Cargo.toml'), `[package]\nname = "${probeName}"\nversion.workspace = true\nedition.workspace = true\nlicense.workspace = true\nrust-version.workspace = true\npublish = false\n\n[[bin]]\nname = "${probeName}"\npath = ${JSON.stringify(join(here, 'host/game-worker-smoke.rs'))}\n\n[dependencies]\nanyhow.workspace = true\nmintcat-game-api.workspace = true\nmintcat-integrator-core.workspace = true\nmintcat-runtime-artifacts.workspace = true\nmintcat-runtime-kernel.workspace = true\nmintcat-runtime-release.workspace = true\nmintcat-runtime-supervisor.workspace = true\nmintcat-sdk.workspace = true\nmintcat-unreal-pak.workspace = true\nserde_json.workspace = true\ntokio.workspace = true\n`, { flag: 'wx' });
-writeFileSync(join(workspace, 'Cargo.toml'), `[workspace]\nresolver = "2"\nmembers = ["drg", "rogue-core", "host"]\n\n[workspace.package]\n${section(workspaceText, 'workspace.package')}\n[workspace.dependencies]\n${dependencies}`, { flag: 'wx' });
+writeFileSync(join(workspace, 'Cargo.toml'), `[workspace]\nresolver = "2"\nmembers = ["drg", "rogue-core", "host"]\n\n[workspace.package]\n${section(workspaceText, 'workspace.package')}\n[workspace.dependencies]\n${dependencies}\n[${repakPatch}]\n${absolutePaths(section(workspaceText, repakPatch))}`, { flag: 'wx' });
 copyFileSync(join(repository, 'Cargo.lock'), join(workspace, 'Cargo.lock'));
 process.env.CARGO_TARGET_DIR = metadata.target_directory;
 process.env.CARGO_NET_OFFLINE = 'true';

@@ -40,10 +40,6 @@ impl RcInstallation {
         PathBuf::from("RogueCore-Windows_Mods.pak")
     }
 
-    pub fn asset_registry_pak_path(&self) -> &'static str {
-        "RogueCore/AssetRegistry.bin"
-    }
-
     /// Content 前缀，用于 unpacked mod 路径：{prefix}/Content/...
     pub fn content_prefix(&self) -> &'static str {
         "RogueCore"

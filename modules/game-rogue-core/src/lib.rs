@@ -1,3 +1,4 @@
+mod asset_registry;
 mod builder;
 mod descriptor;
 mod installation;

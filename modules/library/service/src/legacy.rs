@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -15,7 +15,7 @@ use crate::{
         LibraryMod, LibrarySnapshot, ModContentVersion, ProfileModRecord, ProfileRecord,
         SettingRecord, GLOBAL_SETTING_SCOPE,
     },
-    store::{insert_snapshot, read_snapshot, OwnerStore},
+    store::{insert_snapshot, read_legacy_replacement_base, read_snapshot, validate_snapshot, OwnerStore},
     LibraryError,
 };
 
@@ -157,6 +157,11 @@ struct StagedCredential {
     updated_at_ms: i64,
 }
 
+struct Replacement<'a> {
+    expected_write_epoch: u64,
+    operation_id: &'a str,
+}
+
 impl OwnerStore {
 pub(crate) fn legacy_credential_refs(&self) -> Result<Vec<(String, String)>, LibraryError> {
     let connection = self.connection()?;
@@ -169,13 +174,35 @@ pub(crate) fn legacy_credential_refs(&self) -> Result<Vec<(String, String)>, Lib
     Ok(rows.collect::<Result<_, _>>()?)
 }
 pub fn import_legacy(&self, source: &Path, vault: &dyn CredentialVault) -> Result<LegacyImportReport, LibraryError> {
-    self.import_legacy_bound(source, None, Some(vault))
+    self.import_legacy_bound(source, None, Some(vault), None)
 }
 pub fn import_legacy_checked(&self, source: &Path, expected_source_digest: &str, vault: Option<&dyn CredentialVault>) -> Result<LegacyImportReport, LibraryError> {
-    self.import_legacy_bound(source, Some(expected_source_digest), vault)
+    self.import_legacy_bound(source, Some(expected_source_digest), vault, None)
 }
-fn import_legacy_bound(&self, source: &Path, expected_source_digest: Option<&str>, vault: Option<&dyn CredentialVault>) -> Result<LegacyImportReport, LibraryError> {
-    let dump = read_legacy_dump(source)?;
+pub(crate) fn replace_legacy_checked(
+    &self, source: &Path, expected_source_digest: &str, expected_write_epoch: u64,
+    operation_id: &str, vault: Option<&dyn CredentialVault>,
+) -> Result<LegacyImportReport, LibraryError> {
+    if operation_id.trim().is_empty() {
+        return Err(LibraryError::InvalidRecord("replacement operation id must not be empty".into()));
+    }
+    self.import_legacy_bound(source, Some(expected_source_digest), vault, Some(Replacement {
+        expected_write_epoch,
+        operation_id,
+    }))
+}
+fn import_legacy_bound(
+    &self, source: &Path, expected_source_digest: Option<&str>, vault: Option<&dyn CredentialVault>,
+    replacement: Option<Replacement<'_>>,
+) -> Result<LegacyImportReport, LibraryError> {
+    let dump = if replacement.is_some() {
+        if !crate::legacy_archive::is_sqlite_file(source) {
+            return Err(LibraryError::UnsupportedBackup("replacement requires a legacy SQLite database".into()));
+        }
+        read_legacy_database(source)?
+    } else {
+        read_legacy_dump(source)?
+    };
     let legacy_users: HashSet<i64> = dump.users.iter().map(|user| user.id).collect();
     for oauth in &dump.oauths {
         if !legacy_users.contains(&oauth.user_id) {
@@ -188,20 +215,18 @@ fn import_legacy_bound(&self, source: &Path, expected_source_digest: Option<&str
         return Err(LibraryError::StaleOperation);
     }
 
-    let existing: Option<String> = {
+    if replacement.is_none() {
         let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT row_counts_json FROM library_import_runs WHERE source_digest = ?1",
-                [&source_digest],
-                |row| row.get(0),
-            )
-            .optional()?
-    };
-    if existing.is_some() {
-        let mut outcome = self.legacy_import_outcome(&source_digest)?.ok_or(LibraryError::StaleOperation)?;
-        outcome.result.already_imported = true;
-        return Ok(outcome.result);
+        let existing: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM library_import_runs WHERE source_digest = ?1)",
+            [&source_digest],
+            |row| row.get(0),
+        )?;
+        if existing {
+            let mut outcome = self.legacy_import_outcome(&source_digest)?.ok_or(LibraryError::StaleOperation)?;
+            outcome.result.already_imported = true;
+            return Ok(outcome.result);
+        }
     }
 
     let staged_credentials = match vault {
@@ -216,8 +241,10 @@ fn import_legacy_bound(&self, source: &Path, expected_source_digest: Option<&str
         .iter()
         .filter_map(|credential| credential.credential_ref.clone())
         .collect();
+    let identity_scope = replacement.as_ref()
+        .map(|replacement| format!("{:x}", Sha256::digest(replacement.operation_id.as_bytes())));
     let (mut snapshot, mut warnings) =
-        match build_snapshot(&dump, &source_digest, staged_credentials) {
+        match build_snapshot(&dump, &source_digest, identity_scope.as_deref(), staged_credentials) {
             Ok(result) => result,
             Err(error) => {
                 if let Some(vault) = vault { cleanup_credentials(vault, &stored_refs)?; }
@@ -233,17 +260,28 @@ fn import_legacy_bound(&self, source: &Path, expected_source_digest: Option<&str
         let mut connection = self.connection()?;
         let transaction =
             connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = read_snapshot(&transaction)?;
-        // Content guards aren't part of the snapshot. Refuse even an orphaned guard.
-        let has_content_guards: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM library_profile_content_guards)",
-            [],
-            |row| row.get(0),
-        )?;
-        if !current.can_import_legacy() || has_content_guards {
-            return Err(LibraryError::LibraryNotEmpty);
+        if let Some(replacement) = &replacement {
+            crate::backup_boundary::ensure_quiescent(&transaction)?;
+            if crate::import_outcome::epoch(self.database_path())? != replacement.expected_write_epoch {
+                return Err(LibraryError::StaleOperation);
+            }
         }
-        retain_enrollments(&mut snapshot, &current, &mut warnings);
+        let current = if replacement.is_some() {
+            read_legacy_replacement_base(&transaction)?
+        } else {
+            let current = read_snapshot(&transaction)?;
+            // Content guards aren't part of the snapshot. Refuse even an orphaned guard.
+            let has_content_guards: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM library_profile_content_guards)",
+                [],
+                |row| row.get(0),
+            )?;
+            if !current.can_import_legacy() || has_content_guards {
+                return Err(LibraryError::LibraryNotEmpty);
+            }
+            current
+        };
+        retain_enrollments(&mut snapshot, current, replacement.is_some(), &mut warnings);
         let counts = snapshot.counts();
         snapshot.import_runs.push(ImportRunRecord {
             source_digest: source_digest.clone(),
@@ -252,9 +290,24 @@ fn import_legacy_bound(&self, source: &Path, expected_source_digest: Option<&str
             counts: counts.clone(),
         });
         let report = LegacyImportReport { source_digest, already_imported: false, counts, imported_credentials, warnings };
-        crate::import_outcome::advance(self.database_path())?;
-        insert_snapshot(&transaction, &snapshot)?;
-        crate::import_outcome::record(&transaction, self.database_path(), &report)?;
+        if let Some(replacement) = &replacement {
+            validate_snapshot(&snapshot)?;
+            clear_for_replacement(&transaction)?;
+            insert_snapshot(&transaction, &snapshot)?;
+            // Check deferred relationships before invalidating the external write fence.
+            let mut check = transaction.prepare("PRAGMA foreign_key_check")?;
+            if check.exists([])? {
+                return Err(LibraryError::InvalidRecord("replacement has invalid foreign key references".into()));
+            }
+            let next_epoch = replacement.expected_write_epoch.checked_add(1)
+                .ok_or_else(|| LibraryError::InvalidRecord("write fence exhausted".into()))?;
+            crate::import_outcome::record_at_epoch(&transaction, &report, next_epoch)?;
+            crate::import_outcome::advance(self.database_path())?;
+        } else {
+            crate::import_outcome::advance(self.database_path())?;
+            insert_snapshot(&transaction, &snapshot)?;
+            crate::import_outcome::record(&transaction, self.database_path(), &report)?;
+        }
         transaction.commit()?;
         Ok(report)
     })();
@@ -264,13 +317,41 @@ fn import_legacy_bound(&self, source: &Path, expected_source_digest: Option<&str
     result
 } }
 
+fn clear_for_replacement(transaction: &rusqlite::Transaction<'_>) -> Result<(), LibraryError> {
+    // The quiescence check holds under this same IMMEDIATE transaction. Keep
+    // library_schema and sqlite_sequence: old outbox cursors must not be reused.
+    transaction.execute_batch(
+        "DELETE FROM library_profile_content_guards;
+         DELETE FROM library_profile_content_bindings;
+         DELETE FROM library_outbox;
+         DELETE FROM library_operation_leases;
+         DELETE FROM library_download_operation_items;
+         DELETE FROM library_download_operations;
+         DELETE FROM library_content_refs;
+         DELETE FROM library_mutation_results;
+         DELETE FROM library_profile_mods;
+         DELETE FROM library_groups;
+         DELETE FROM library_profiles;
+         DELETE FROM library_mod_versions;
+         DELETE FROM library_mods;
+         DELETE FROM library_settings;
+         DELETE FROM library_credentials;
+         DELETE FROM library_legacy_install_hints;
+         DELETE FROM library_legacy_mappings;
+         DELETE FROM library_import_runs;
+         DELETE FROM library_installations;
+         DELETE FROM library_games;",
+    )?;
+    Ok(())
+}
+
 fn retain_enrollments(
     imported: &mut LibrarySnapshot,
-    current: &LibrarySnapshot,
+    mut current: LibrarySnapshot,
+    replace: bool,
     warnings: &mut Vec<String>,
 ) {
-    imported.games.retain(|incoming| !current.games.iter().any(|game| game.game_id == incoming.game_id));
-    let validated: Vec<_> = current.installations.iter().filter_map(|record| {
+    let validated: Vec<_> = current.installations.into_iter().filter_map(|record| {
         let root = record.root_path.as_deref()?;
         if record.state != "configured" {
             return None;
@@ -283,6 +364,16 @@ fn retain_enrollments(
         let metadata: mintcat_game_api::ValidatedGameInstallation = serde_json::from_str(&setting.value).ok()?;
         (metadata.game_id == record.game_id && metadata.root_path == root).then_some((record, metadata))
     }).collect();
+    if replace {
+        current.games.retain(|game| {
+            validated.iter().any(|(installation, _)| installation.game_id == game.game_id)
+                || current.settings.iter().any(|setting| {
+                    setting.name == "definition"
+                        && setting.scope_id.strip_prefix("enrollment:game:") == Some(game.game_id.as_str())
+                })
+        });
+    }
+    imported.games.retain(|incoming| !current.games.iter().any(|game| game.game_id == incoming.game_id));
     let mut replacements = HashMap::new();
     imported.installations.retain(|legacy| {
         let mut candidates = validated.iter().filter(|(record, _)| record.game_id == legacy.game_id).peekable();
@@ -328,6 +419,39 @@ fn retain_enrollments(
         }
         true
     });
+    if replace {
+        imported.settings.extend(current.settings.into_iter().filter(|setting| {
+            match setting.name.as_str() {
+                "definition" => setting.scope_id.strip_prefix("enrollment:game:")
+                    .is_some_and(|id| current.games.iter().any(|game| game.game_id == id)),
+                "validated" => setting.scope_id.strip_prefix("enrollment:installation:")
+                    .is_some_and(|id| validated.iter().any(|(installation, _)| installation.installation_id == id)),
+                _ => false,
+            }
+        }));
+        imported.games.extend(current.games);
+        imported.installations.extend(validated.into_iter().map(|(installation, _)| installation));
+        retain_credentials(imported, current.credentials);
+    }
+}
+
+fn retain_credentials(imported: &mut LibrarySnapshot, previous: Vec<CredentialRecord>) {
+    for credential in previous {
+        if let Some(index) = imported.credentials.iter().position(|incoming| {
+            incoming.owner_scope == credential.owner_scope && incoming.provider == credential.provider
+        }) {
+            if imported.credentials[index].credential_ref.is_some() {
+                continue;
+            }
+            let empty = imported.credentials.swap_remove(index);
+            for mapping in &mut imported.legacy_mappings {
+                if mapping.entity_kind == "credential" && mapping.new_id == empty.credential_id {
+                    mapping.new_id.clone_from(&credential.credential_id);
+                }
+            }
+        }
+        imported.credentials.push(credential);
+    }
 }
 
 pub(crate) fn legacy_source_digest(source: &Path) -> Result<String, LibraryError> {
@@ -339,6 +463,10 @@ pub(crate) fn read_legacy_dump(path: &Path) -> Result<LegacyDump, LibraryError> 
     if !crate::legacy_archive::is_sqlite_file(path) {
         return crate::legacy_archive::read_non_sqlite_legacy_dump(path);
     }
+    read_legacy_database(path)
+}
+
+fn read_legacy_database(path: &Path) -> Result<LegacyDump, LibraryError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut connection = Connection::open_with_flags(path, flags)?;
     connection.busy_timeout(Duration::from_secs(5))?;
@@ -700,6 +828,7 @@ fn cleanup_credentials(
 fn build_snapshot(
     dump: &LegacyDump,
     source_digest: &str,
+    identity_scope: Option<&str>,
     staged_credentials: Vec<StagedCredential>,
 ) -> Result<(LibrarySnapshot, Vec<String>), LibraryError> {
     let mut snapshot = LibrarySnapshot::default();
@@ -708,6 +837,11 @@ fn build_snapshot(
     let mut profile_ids = HashMap::new();
     let mut folder_ids = HashMap::new();
     let mut mod_ids = HashMap::new();
+
+    let entity_id = |kind: &str, id: i64| match identity_scope {
+        Some(scope) => format!("{kind}:legacy:{scope}:{id}"),
+        None => format!("{kind}:legacy:{id}"),
+    };
 
     for user in &dump.users {
         add_mapping(
@@ -723,7 +857,7 @@ fn build_snapshot(
         let game_key = if game.name.trim().eq_ignore_ascii_case("rc") { "rogue-core" } else { game.name.as_str() };
         let segment = stable_segment(game_key, game.id);
         let game_id = format!("game:{segment}");
-        let installation_id = format!("installation:legacy:{}", game.id);
+        let installation_id = entity_id("installation", game.id);
         game_ids.insert(game.id, game_id.clone());
         snapshot.games.push(GameDefinition {
             game_id: game_id.clone(),
@@ -747,7 +881,7 @@ fn build_snapshot(
             } else {
                 "configured".to_owned()
             },
-            incarnation_id: format!("incarnation:installation:legacy:{}", game.id),
+            incarnation_id: format!("incarnation:{installation_id}"),
             created_at_ms: legacy_ms(game.created_at),
             updated_at_ms: legacy_ms(game.updated_at),
         });
@@ -775,7 +909,7 @@ fn build_snapshot(
             return Err(missing("user", profile.user_id));
         }
         let game_id = mapped(&game_ids, "game", profile.game_id)?;
-        let profile_id = format!("profile:legacy:{}", profile.id);
+        let profile_id = entity_id("profile", profile.id);
         profile_ids.insert(profile.id, profile_id.clone());
         snapshot.profiles.push(ProfileRecord {
             profile_id: profile_id.clone(),
@@ -794,7 +928,7 @@ fn build_snapshot(
             revision: 1,
             content_revision: 1,
             lease_epoch: 0,
-            incarnation_id: format!("incarnation:profile:legacy:{}", profile.id),
+            incarnation_id: format!("incarnation:{profile_id}"),
             last_used_at_ms: legacy_ms(profile.last_used_at),
             created_at_ms: legacy_ms(profile.created_at),
             updated_at_ms: legacy_ms(profile.updated_at),
@@ -811,7 +945,7 @@ fn build_snapshot(
 
     for folder in &dump.folders {
         let profile_id = mapped(&profile_ids, "profile", folder.profile_id)?;
-        let group_id = format!("group:legacy:{}", folder.id);
+        let group_id = entity_id("group", folder.id);
         folder_ids.insert(folder.id, group_id.clone());
         snapshot.groups.push(GroupRecord {
             group_id: group_id.clone(),
@@ -841,7 +975,7 @@ fn build_snapshot(
             .find(|game| game.id == legacy_mod.game_id)
             .map(|game| game.name.clone())
             .ok_or_else(|| missing("game", legacy_mod.game_id))?;
-        let mod_id = format!("mod:legacy:{}", legacy_mod.id);
+        let mod_id = entity_id("mod", legacy_mod.id);
         mod_ids.insert(legacy_mod.id, mod_id.clone());
         snapshot.mods.push(LibraryMod {
             mod_id: mod_id.clone(),
@@ -858,7 +992,7 @@ fn build_snapshot(
                 format!("legacy-local:{}", legacy_mod.id)
             },
             revision: 1,
-            incarnation_id: format!("incarnation:mod:legacy:{}", legacy_mod.id),
+            incarnation_id: format!("incarnation:{mod_id}"),
             name_id: legacy_mod.name_id.clone(),
             display_name: legacy_mod.display_name.clone(),
             original_name: legacy_mod.original_name.clone(),
@@ -946,7 +1080,7 @@ fn build_snapshot(
     for membership in &dump.profile_mods {
         let profile_id = mapped(&profile_ids, "profile", membership.profile_id)?;
         let mod_id = mapped(&mod_ids, "mod", membership.mod_id)?;
-        let profile_mod_id = format!("profile-mod:legacy:{}", membership.id);
+        let profile_mod_id = entity_id("profile-mod", membership.id);
         snapshot.profile_mods.push(ProfileModRecord {
             profile_mod_id: profile_mod_id.clone(),
             profile_id,
@@ -955,7 +1089,7 @@ fn build_snapshot(
                 .folder_id
                 .map(|id| mapped(&folder_ids, "group", id))
                 .transpose()?,
-            incarnation_id: format!("incarnation:profile-mod:legacy:{}", membership.id),
+            incarnation_id: format!("incarnation:{profile_mod_id}"),
             sort_order: membership.sort_order,
             enabled: membership.enabled,
             used_version: nonempty(&membership.used_version),
