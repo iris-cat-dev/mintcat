@@ -1,7 +1,7 @@
 import type { ActionRequired, JobRef, JobSnapshot } from '@mintcat/sdk-ts';
 import { getSharedRuntime, mountReactView, openConfirmDialog, presentUiError, tr } from '@mintcat/sdk-ui';
 import type { Disposable, UiContext } from '@mintcat/sdk-ui';
-import { BackupView, isLegacyImportAction, isTerminalJob } from './view';
+import { BackupView, isLegacyImportAction, isTerminalJob, parseLegacyImportReport } from './view';
 import type { BackupModel, PendingRequest, TaskView, TrackedTask } from './view';
 
 export type { BackupModel, TrackedTask, TaskView, PendingRequest, LibraryCountSummary, LegacyImportSummary, PortableRestoreSummary } from './view';
@@ -300,6 +300,9 @@ export function createBackupController(context: UiContext, options?: { legacyPat
           if (!skipCloud && snapshot.state === 'succeeded' && previous?.state !== 'succeeded' && snapshot.command === 'backup.cloud.upload') {
             context.invalidate('cloud-history'); await refresh();
             if (!active() || generation !== pageGeneration) return;
+          } else if (!skipCloud && previous?.state !== 'succeeded' && (parseLegacyImportReport(snapshot)?.importedCredentials ?? 0) > 0) {
+            context.invalidate('cloud-history');
+            void refresh();
           }
           persistTasks(); changed();
         } catch (error) {

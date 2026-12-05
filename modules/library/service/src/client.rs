@@ -52,6 +52,9 @@ impl LibraryStore {
         self.owner.ensure_writable()?;
         self.owner.import_legacy_checked(source, expected_source_digest, vault)
     }
+    pub fn legacy_credential_refs(&self) -> Result<Vec<(String, String)>, LibraryError> {
+        self.owner.legacy_credential_refs()
+    }
     pub fn legacy_cache_candidates(
         &self,
         authorization: &LibraryAuthorization,

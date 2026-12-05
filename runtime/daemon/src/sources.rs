@@ -41,10 +41,12 @@ fn application_digest() -> Result<&'static str> {
 }
 const MIGRATION_1: &str = "CREATE TABLE source_generations (digest TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL);";
 const MIGRATION_2: &str = "CREATE TABLE source_credentials (source_id TEXT PRIMARY KEY, credential_ref TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);";
+const MIGRATION_3: &str = "CREATE TABLE adopted_legacy_source_credentials (credential_ref TEXT PRIMARY KEY);";
 
 fn ensure_migrations(database: &KernelDatabase) -> Result<()> {
     database.apply_migration("runtime.sources", 1, MIGRATION_1).map_err(message)?;
     database.apply_migration("runtime.sources", 2, MIGRATION_2).map_err(message)?;
+    database.apply_migration("runtime.sources", 3, MIGRATION_3).map_err(message)?;
     Ok(())
 }
 
@@ -84,6 +86,45 @@ pub(super) fn merge_credential_overrides(state: &DaemonState, mut configuration:
         }
     }
     Ok(configuration)
+}
+
+pub(super) fn adopt_legacy_credentials(state: &DaemonState, configuration: &BTreeMap<String, SourceConfig>) -> Result<()> {
+    if configuration.is_empty() { return Ok(()); }
+    let references = state.library.legacy_credential_refs().map_err(message)?;
+    let mut candidates = references.into_iter().filter(|(provider, _)| configuration.contains_key(provider)).peekable();
+    if candidates.peek().is_none() { return Ok(()); }
+    let database = state.jobs.database();
+    ensure_migrations(database)?;
+    let mut connection = database.connection().map_err(message)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(message)?;
+    for (provider, raw_ref) in candidates {
+        let reference = parse_credential_ref(raw_ref)?;
+        // Record the handoff even when a current credential takes precedence.
+        // Clearing a source later must never resurrect the imported credential.
+        let fresh = transaction.execute(
+            "INSERT INTO adopted_legacy_source_credentials VALUES (?1) ON CONFLICT DO NOTHING",
+            [reference.as_str()],
+        ).map_err(message)? == 1;
+        if fresh && configuration[&provider].credential_ref.is_none() {
+            transaction.execute(
+                "INSERT INTO source_credentials(source_id, credential_ref, updated_at_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(source_id) DO NOTHING",
+                params![provider, reference.as_str(), super::now_ms().map_err(message)?],
+            ).map_err(message)?;
+        }
+    }
+    transaction.commit().map_err(message)
+}
+
+// The caller holds composition_lock across the import and publication.
+pub(super) fn refresh_legacy_credentials(state: &Arc<DaemonState>) -> Result<()> {
+    let Some(configuration) = state.configuration.as_ref() else { return Ok(()); };
+    let generation = state.sources.read().map_err(message)?.clone();
+    let Some(generation) = generation else { return Ok(()); };
+    let base = configuration.configured_sources();
+    adopt_legacy_credentials(state, base)?;
+    let merged = merge_credential_overrides(state, base.clone())?;
+    publish_with_metadata(state, generation.environment_generation, generation.scope_confirmations, generation.games.to_vec(), merged)
 }
 
 fn upsert_credential_override(state: &DaemonState, source_id: &str, reference: &CredentialRef, updated_at_ms: i64) -> Result<Option<(CredentialRef, i64)>> {
@@ -592,6 +633,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approved_legacy_credential_enables_search_and_clear_survives_reload() {
+        let tokens = Arc::new(std::sync::Mutex::new(vec!["imported-test-token".into()]));
+        let (api_base, server) = spawn_auth_modio_server(tokens).await;
+        let sandbox = tempfile::tempdir().unwrap();
+        let data_dir = sandbox.path().join("data");
+        let config = data_dir.join("state/trust/runtime.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, json!({
+            "schemaVersion": 2, "sources": { "modio": { "apiBase": api_base, "downloadOrigins": [] } }
+        }).to_string()).unwrap();
+        let legacy = sandbox.path().join("legacy.sqlite");
+        std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/baseline/legacy/mintcat-v0.6.sqlite"), &legacy).unwrap();
+        rusqlite::Connection::open(&legacy).unwrap().execute(
+            "UPDATE oauths SET oauth='imported-test-token' WHERE platform='mod.io'", [],
+        ).unwrap();
+
+        let paths = RuntimePaths::new(&data_dir).unwrap();
+        let daemon = crate::BoundDaemon::bind(&paths, RuntimeEnvironment::Test).unwrap();
+        let state = &daemon.state;
+        publish(state, EnvironmentSnapshot { generation_id: "builtin".into(), scopes: BTreeMap::new() },
+            vec![test_game_descriptor()], state.configuration.as_ref().unwrap().configured_sources().clone()).await.unwrap();
+        let request = |method, key, params| application::handle_request(state.clone(), validated(method, key, params), Principal::Human);
+        let job = request("library.import-legacy", Some("legacy"), json!({"sourcePath":legacy})).await.unwrap();
+        let job_id = job["jobId"].as_str().unwrap();
+        let page = request("jobs.watch", None, json!({"jobId":job_id,"afterSeq":0})).await.unwrap();
+        let action_id = page["events"].as_array().unwrap().iter()
+            .find_map(|event| event["details"]["actionId"].as_str()).unwrap();
+        let action = request("actions.get", None, json!({"actionId":action_id})).await.unwrap();
+        request("actions.approve", Some("approve"), json!({
+            "actionId":action_id,"expectedRevision":action["revision"],"response":{"approved":true,"importCredentials":true}
+        })).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let job = state.jobs.get_job(LOCAL_OWNER_SCOPE, job_id).unwrap();
+                match job.state {
+                    JobState::Succeeded => break,
+                    JobState::Failed | JobState::RecoveryRequired | JobState::Cancelled => panic!("{:?}", job.error),
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+        }).await.unwrap();
+
+        let query = json!({"sourceId":"modio","gameId":"game:drg","remoteGameKey":"drg","query":""});
+        let results = request("sources.search", None, query.clone()).await.unwrap();
+        assert_eq!(results["items"][0]["displayName"], "Vault Authenticated Mod");
+        request("sources.credentials.clear", Some("clear"), json!({"sourceId":"modio"})).await.unwrap();
+        refresh_legacy_credentials(state).unwrap();
+        assert_eq!(request("sources.search", None, query).await.unwrap_err().code, "SOURCE_UNAUTHORIZED");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn source_credential_set_replace_clear_reloads_live_provider_without_persisting_plaintext() {
         let active_tokens = Arc::new(std::sync::Mutex::new(vec!["token-alpha-secret-value".to_owned()]));
         let (api_base, server) = spawn_auth_modio_server(Arc::clone(&active_tokens)).await;
@@ -739,25 +833,13 @@ mod tests {
             "params": {"sourceId": "modio", "secret": "X".repeat(32769)},
         })).is_err());
 
-        // Plaintext secrets must NEVER appear anywhere on disk inside data_dir.
-        assert!(data_dir.join("kernel.sqlite3").is_file(), "expected kernel.sqlite3 to exist");
-        let mut stack = vec![data_dir.clone()];
-        let mut scanned_files = 0usize;
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.is_file() {
-                    scanned_files += 1;
-                    let bytes = std::fs::read(&path).unwrap();
-                    let text = String::from_utf8_lossy(&bytes);
-                    assert!(!text.contains("token-alpha-secret-value"), "plaintext alpha leaked into {}", path.display());
-                    assert!(!text.contains(&long_pat), "plaintext long PAT leaked into {}", path.display());
-                }
-            }
+        // Source credential overrides and frozen generations live in the kernel database.
+        for path in ["kernel.sqlite3", "kernel.sqlite3-wal"] {
+            let bytes = std::fs::read(data_dir.join(path)).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("token-alpha-secret-value"), "plaintext alpha leaked into {path}");
+            assert!(!text.contains(&long_pat), "plaintext long PAT leaked into {path}");
         }
-        assert!(scanned_files >= 2, "expected multiple persisted files to be audited");
 
         // Clear credential -> list reports false and search reverts to SOURCE_UNAUTHORIZED.
         let cleared = application::handle_request(

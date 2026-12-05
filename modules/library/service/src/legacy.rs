@@ -158,6 +158,16 @@ struct StagedCredential {
 }
 
 impl OwnerStore {
+pub(crate) fn legacy_credential_refs(&self) -> Result<Vec<(String, String)>, LibraryError> {
+    let connection = self.connection()?;
+    let mut statement = connection.prepare(
+        "SELECT provider, credential_ref FROM library_credentials
+         WHERE owner_scope = ?1 AND credential_ref IS NOT NULL
+           AND credential_id LIKE 'credential:legacy:%' ORDER BY provider",
+    )?;
+    let rows = statement.query_map([OWNER_SCOPE], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
 pub fn import_legacy(&self, source: &Path, vault: &dyn CredentialVault) -> Result<LegacyImportReport, LibraryError> {
     self.import_legacy_bound(source, None, Some(vault))
 }
@@ -752,6 +762,14 @@ fn build_snapshot(
     }
 
     let user_ids: HashSet<i64> = dump.users.iter().map(|user| user.id).collect();
+    let mut profile_labels = HashSet::new();
+    let mut duplicate_profile_labels = HashSet::new();
+    for profile in &dump.profiles {
+        let label = (profile.game_id, profile.display_name.trim());
+        if !profile_labels.insert(label) {
+            duplicate_profile_labels.insert(label);
+        }
+    }
     for profile in &dump.profiles {
         if !user_ids.contains(&profile.user_id) {
             return Err(missing("user", profile.user_id));
@@ -764,7 +782,13 @@ fn build_snapshot(
             game_id,
             owner_scope: OWNER_SCOPE.to_owned(),
             name: profile.name.clone(),
-            display_name: profile.display_name.clone(),
+            display_name: if profile.display_name.trim().is_empty()
+                || duplicate_profile_labels.contains(&(profile.game_id, profile.display_name.trim()))
+            {
+                profile.name.clone()
+            } else {
+                profile.display_name.clone()
+            },
             active: profile.active,
             description: profile.description.clone(),
             revision: 1,

@@ -38,7 +38,7 @@ use mintcat_runtime_supervisor::{ModuleSupervisor, SupervisorError};
 use mintcat_runtime_transfers::{
     TransferConfig, TransferError, TransferManager, TransferState as RuntimeTransferState,
 };
-use mintcat_feature_backup::{CloudBackupTransport, CloudCredentialProvider, BackupCodec};
+use mintcat_feature_backup::{CloudBackupTransport, BackupCodec};
 use mintcat_install::{GameAdapterRegistry, GameCatalog, InstallCoordinator, InstallService};
 use mintcat_runtime_broker::{InteractionClient, InteractionHost};
 use mintcat_runtime_file_transactions::FileTransactionManager;
@@ -109,7 +109,7 @@ struct DaemonState {
     backup_codec: Arc<BackupCodec>,
     backup_running: Mutex<std::collections::HashSet<String>>,
     backup_cloud: Option<Arc<CloudBackupTransport>>,
-    backup_cloud_credentials: Option<Arc<dyn CloudCredentialProvider>>,
+    backup_cloud_credential: Option<mintcat_runtime_broker::CredentialRef>,
     bootstrap_error: parking_lot::Mutex<Option<String>>,
     backup_startup_blocked: std::sync::atomic::AtomicBool,
     recovered: Vec<mintcat_runtime_jobs::RecoveryRecord>,
@@ -226,8 +226,8 @@ impl BoundDaemon {
         let install = InstallCoordinator::new(service, jobs.clone(), catalog, layout.clone(), LOCAL_OWNER_SCOPE, updates.clone());
         let features = Arc::new(agent_proxy::FeatureRuntime::new(&layout, artifacts.clone(), jobs.clone(), network_broker.clone())
             .map_err(|error| DaemonError::Composition(format!("{}: {}", error.code, error.message_key)))?);
-        let (backup_cloud, backup_cloud_credentials) = match configuration.as_ref().map(|configuration| configuration.cloud(network_broker.clone())).transpose() {
-            Ok(cloud) => cloud.flatten().map(|(transport, credentials)| (Some(transport), Some(credentials))).unwrap_or_default(),
+        let (backup_cloud, backup_cloud_credential) = match configuration.as_ref().map(|configuration| configuration.cloud(network_broker.clone())).transpose() {
+            Ok(cloud) => cloud.flatten().map(|(transport, credential)| (Some(transport), credential)).unwrap_or_default(),
             Err(error) => {
                 configuration_error = Some(error);
                 (None, None)
@@ -242,7 +242,7 @@ impl BoundDaemon {
             updates, configuration, install, features,
             backup_codec: Arc::new(BackupCodec),
             backup_running: Mutex::new(std::collections::HashSet::new()),
-            backup_cloud, backup_cloud_credentials, bootstrap_error: parking_lot::Mutex::new(configuration_error),
+            backup_cloud, backup_cloud_credential, bootstrap_error: parking_lot::Mutex::new(configuration_error),
             backup_startup_blocked: std::sync::atomic::AtomicBool::new(false), recovered,
         });
         state.features.bind_state(&state).map_err(|error| DaemonError::Composition(format!("{}: {}", error.code, error.message_key)))?;

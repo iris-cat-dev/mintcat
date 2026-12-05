@@ -108,11 +108,15 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const [selectionPaths, setSelectionPaths] = React.useState<Record<string, string>>({});
   const [facets, setFacets] = React.useState<ModFacetFilters>(DEFAULT_FACETS);
   const [facetsOpen, setFacetsOpen] = React.useState(false);
-  const [groupBy, setGroupBy] = React.useState<'source' | 'profile'>(() => {
-    try { return localStorage.getItem('mintcat.library.groupBy') === 'profile' ? 'profile' : 'source'; } catch { return 'source'; }
+  const [groupByPreference, setGroupByPreference] = React.useState<'source' | 'profile' | undefined>(() => {
+    try {
+      const saved = localStorage.getItem('mintcat.library.groupBy');
+      return saved === 'source' || saved === 'profile' ? saved : undefined;
+    } catch { return undefined; }
   });
+  const groupBy = groupByPreference ?? (state.groups.length ? 'profile' : 'source');
   const setGroupByPersisted = (next: 'source' | 'profile'): void => {
-    setGroupBy(next);
+    setGroupByPreference(next);
     try { localStorage.setItem('mintcat.library.groupBy', next); } catch { /* ignore storage errors */ }
   };
   const [collapsedSources, setCollapsedSources] = React.useState<string[]>([]);

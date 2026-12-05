@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc};
 
-use mintcat_feature_backup::{BackupError, CloudBackupTransport, CloudCredentialProvider};
+use mintcat_feature_backup::CloudBackupTransport;
 use mintcat_install::{ModuleClosure, ModuleClosureEntry};
 use mintcat_runtime_artifacts::{ArtifactStore, TrustStore};
 use mintcat_runtime_broker::{CredentialRef, Origin};
@@ -38,12 +38,8 @@ pub(super) struct RuntimeConfiguration {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CloudConfiguration {
     origin: String,
-    credential_ref: CredentialRef,
+    credential_ref: Option<CredentialRef>,
     #[serde(default)] download_origins: Vec<String>,
-}
-struct CloudCredential(CredentialRef);
-impl CloudCredentialProvider for CloudCredential {
-    fn mintcat_credential_ref(&self) -> std::result::Result<CredentialRef, BackupError> { Ok(self.0.clone()) }
 }
 
 impl RuntimeConfiguration {
@@ -103,11 +99,11 @@ impl RuntimeConfiguration {
         };
         UpdatesCoordinator::open(layout.clone(), database, artifacts, verifier, policy, installation_id).map_err(message)
     }
-    pub fn cloud(&self, broker: mintcat_runtime_broker::NetworkBroker) -> Result<Option<(Arc<CloudBackupTransport>, Arc<dyn CloudCredentialProvider>)>> {
+    pub(super) fn cloud(&self, broker: mintcat_runtime_broker::NetworkBroker) -> Result<Option<(Arc<CloudBackupTransport>, Option<CredentialRef>)>> {
         self.cloud.as_ref().map(|cloud| {
             let origins = cloud.download_origins.iter().map(|origin| Origin::parse(origin).map_err(message)).collect::<Result<Vec<_>>>()?;
             let transport = CloudBackupTransport::new(&cloud.origin, broker, origins).map_err(message)?;
-            Ok((Arc::new(transport), Arc::new(CloudCredential(cloud.credential_ref.clone())) as Arc<dyn CloudCredentialProvider>))
+            Ok((Arc::new(transport), cloud.credential_ref.clone()))
         }).transpose()
     }
 }
@@ -216,6 +212,7 @@ pub(super) async fn refresh(state: &Arc<DaemonState>) -> Result<()> {
     }
     state.install.catalog().publish(adapters);
     let base = state.configuration.as_ref().map(|configuration| configuration.sources.clone()).unwrap_or_default();
+    super::sources::adopt_legacy_credentials(state, &base)?;
     let configuration = super::sources::merge_credential_overrides(state, base)?;
     super::sources::publish(state, environment, descriptors, configuration).await?;
     Ok(())

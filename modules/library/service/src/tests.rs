@@ -100,6 +100,24 @@ fn digest(path: &Path) -> String {
 }
 
 #[test]
+fn legacy_import_uses_profile_names_when_display_labels_are_copied() {
+    let sandbox = tempdir().unwrap();
+    let source = copy_fixture(sandbox.path(), "legacy.sqlite");
+    Connection::open(&source).unwrap().execute(
+        "INSERT INTO profiles (game_id, user_id, name, display_name)
+         SELECT game_id, user_id, 'second-drg', display_name FROM profiles WHERE id = 1",
+        [],
+    ).unwrap();
+    let store = open_store(sandbox.path());
+    store.import_legacy(&source, &RecordingVault::default()).unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let label = |name| snapshot.profiles.iter().find(|profile| profile.name == name).unwrap().display_name.as_str();
+    assert_eq!(label("baseline-drg"), "baseline-drg");
+    assert_eq!(label("second-drg"), "second-drg");
+    assert_eq!(label("baseline-rc"), "Baseline RC");
+}
+
+#[test]
 fn imports_real_legacy_copy_with_wal_order_identity_and_unverified_hints() {
     let sandbox = tempdir().unwrap();
     let legacy_path = copy_fixture(sandbox.path(), "legacy.sqlite");

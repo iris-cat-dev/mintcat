@@ -35,7 +35,7 @@ struct Target {
 pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value, key: Option<&str>, request_id: &str) -> Result<Value, Box<AppError>> {
     if method == "backup.cloud.list" {
         let (cloud, credentials) = cloud(&state, request_id)?;
-        return serde_json::to_value(cloud.list(credentials.as_ref()).await.map_err(|e| error(request_id, e))?)
+        return serde_json::to_value(cloud.list(&credentials).await.map_err(|e| error(request_id, e))?)
             .map_err(|e| error(request_id, BackupError::Json(e)));
     }
     let key = key.ok_or_else(|| error(request_id, BackupError::Invalid("idempotency key required".into())))?;
@@ -183,6 +183,7 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
     let request_id = job_id;
     let service = service(&state,request_id,admitted_codec.clone())?;
     if requires_approval(&target.method) {
+        let _composition = if legacy(target) { Some(state.composition_lock.lock().await) } else { None };
         let state2 = state.clone(); let target2 = target.clone(); let job2 = job_id.to_owned();
         let action = action.ok_or_else(|| error(request_id, BackupError::Invalid("independent approval required".into())))?.to_owned();
         let result = tokio::task::spawn_blocking(move || import(&state2, &job2, &target2, &action,admitted_codec)).await
@@ -205,6 +206,10 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
             state.jobs.begin_commit(job_id).map_err(|e| Box::new(super::job_error(request_id, e)))?;
             let recovered = tokio::task::spawn_blocking(move || recover(&state2, &job2)).await
                 .map_err(|e| Box::new(super::internal_error(request_id, e.to_string())))??;
+            {
+                let _composition = state.composition_lock.lock().await;
+                super::sources::refresh_legacy_credentials(&state).map_err(|message| Box::new(super::internal_error(request_id, message)))?;
+            }
             super::composition::resume_after_backup_recovery(&state).await.map_err(|message|Box::new(super::internal_error(request_id,message)))?;
             json!({"recovered": recovered})
         }
@@ -217,13 +222,13 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
                 .map_err(|e| error(request_id, e.into()))?;
             // Never retry an ambiguous POST: the server has no specified keyed upload API.
             state.jobs.begin_commit(job_id).map_err(|e| Box::new(super::job_error(request_id, e)))?;
-            json!(cloud.upload(bytes, metadata, credentials.as_ref()).await.map_err(|e| error(request_id, e))?)
+            json!(cloud.upload(bytes, metadata, &credentials).await.map_err(|e| error(request_id, e))?)
         }
         "backup.cloud.download" => {
             let (cloud, credentials) = cloud(&state, request_id)?;
             let id = target.params.get("backupId").and_then(Value::as_str).ok_or_else(|| error(request_id, BackupError::Invalid("backupId required".into())))?;
             let path = required_path(&target.params, "targetPath", request_id)?;
-            let bytes = cloud.download(id, credentials.as_ref()).await.map_err(|e| error(request_id, e))?;
+            let bytes = cloud.download(id, &credentials).await.map_err(|e| error(request_id, e))?;
             let state2=state.clone(); let job2=job_id.to_owned();
             tokio::task::spawn_blocking(move || {
                 let gate=MaintenanceGate::exclusive(&state2.layout,false).map_err(|e|error(&job2,e))?;
@@ -240,7 +245,7 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
     Ok(())
 }
 
-fn import(state: &DaemonState, job_id: &str, target: &Target, action_id: &str,admitted_codec:Arc<mintcat_feature_backup::BackupCodec>) -> Result<Value, Box<AppError>> {
+fn import(state: &Arc<DaemonState>, job_id: &str, target: &Target, action_id: &str,admitted_codec:Arc<mintcat_feature_backup::BackupCodec>) -> Result<Value, Box<AppError>> {
     if legacy(target) {
         let gate = MaintenanceGate::exclusive(&state.layout, false).map_err(|e| error(job_id, e))?;
         let runtime = inspect(state, Some(job_id)).map_err(|e| error(job_id, e))?;
@@ -262,6 +267,9 @@ fn import(state: &DaemonState, job_id: &str, target: &Target, action_id: &str,ad
         let report = state.library.import_legacy_checked(source,expected_digest,vault).map_err(|e| error(job_id, e.into()))?;
         let snapshot = state.library.backup_snapshot().map_err(|e| error(job_id, e.into()))?;
         save_committed_checkpoint(state, job_id, json!(report), &snapshot)?;
+        if report.imported_credentials > 0 {
+            super::sources::refresh_legacy_credentials(state).map_err(|message| Box::new(super::internal_error(job_id, message)))?;
+        }
         gate.mark(&MaintenanceMarker { format_version: 1, owner_id: "mintcat.library".into(), operation_id: Some(target.operation_id.clone()), phase: MaintenancePhase::RestoreCommitted, snapshot_digest: digest_json(&snapshot).map_err(|e| error(job_id, e))? }).map_err(|e| error(job_id, e))?;
         gate.clear().map_err(|e| error(job_id, e))?;
         Ok(json!(report))
@@ -586,11 +594,22 @@ fn ensure_quiescent(blockers: &BackupBlockers) -> Result<(), Box<AppError>> {
     }
     Ok(())
 }
-fn cloud(state: &DaemonState, request_id: &str) -> Result<(Arc<CloudBackupTransport>, Arc<dyn CloudCredentialProvider>), Box<AppError>> {
+struct CloudCredential(CredentialRef);
+impl CloudCredentialProvider for CloudCredential {
+    fn mintcat_credential_ref(&self) -> Result<CredentialRef, BackupError> { Ok(self.0.clone()) }
+}
+
+fn cloud(state: &DaemonState, request_id: &str) -> Result<(Arc<CloudBackupTransport>, CloudCredential), Box<AppError>> {
     let transport = state.backup_cloud.clone().ok_or_else(|| prerequisite(request_id, "A deployed HTTPS Mintcat /v1/backups endpoint and signed-download origin allowlist must be configured by the daemon operator."))?;
-    let credentials = state.backup_cloud_credentials.clone().ok_or_else(|| prerequisite(request_id, "Sign in to Mintcat OAuth; a daemon-owned credential vault reference is required. Application arguments cannot supply endpoint or bearer-token authority."))?;
-    credentials.mintcat_credential_ref().map_err(|e| error(request_id, e))?;
-    Ok((transport, credentials))
+    let reference = if let Some(reference) = &state.backup_cloud_credential {
+        Some(reference.clone())
+    } else {
+        state.library.legacy_credential_refs().map_err(|e| error(request_id, e.into()))?
+            .into_iter().find(|(provider, _)| provider == "mintcat")
+            .map(|(_, reference)| serde_json::from_value(Value::String(reference)))
+            .transpose().map_err(|e| error(request_id, BackupError::Json(e)))?
+    }.ok_or_else(|| prerequisite(request_id, "Sign in to Mintcat OAuth; a daemon-owned credential vault reference is required. Application arguments cannot supply endpoint or bearer-token authority."))?;
+    Ok((transport, CloudCredential(reference)))
 }
 fn prerequisite(request_id: &str, reason: &str) -> Box<AppError> {
     Box::new(AppError { code: "CLOUD_PREREQUISITE".into(), message_key: "backup.cloud.prerequisite".into(), details: json!({"reason":reason}), request_id: request_id.into(), job_id: None, retryable: false, recovery_actions: vec![] })
