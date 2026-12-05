@@ -390,8 +390,8 @@ async fn different_versions_of_one_mod_run_as_distinct_transfers() {
 }
 
 #[tokio::test]
-async fn interrupted_attempt_resumes_only_with_the_same_validator() {
-    let fixture = fixture(1);
+async fn interrupted_stream_resumes_in_the_same_run_before_the_first_progress_tick() {
+    let fixture = fixture(1024);
     let body = b"AAAABBBB";
     let (url, server) = scripted_server(vec![
         ResponseScript::interrupted(&body[..4], body.len(), "\"v1\""),
@@ -406,18 +406,16 @@ async fn interrupted_attempt_resumes_only_with_the_same_validator() {
         TransferSharing::StableFileIdentity,
     );
     let transfer = fixture.manager.attach("profile:a", &request).unwrap();
-    assert!(fixture
-        .manager
-        .run(&transfer.transfer_id, &request)
-        .await
-        .is_err());
-
+    // The prefix is smaller than the reporting interval but must still be resumable.
     let artifact = fixture
         .manager
         .run(&transfer.transfer_id, &request)
         .await
         .unwrap();
-    assert_eq!(artifact.size, body.len() as u64);
+    assert_eq!(
+        artifact.digest,
+        format!("sha256:{:x}", Sha256::digest(body))
+    );
     let requests = server.await.unwrap();
     assert_eq!(requests.len(), 2);
     let resumed = requests[1].to_ascii_lowercase();
@@ -443,12 +441,6 @@ async fn changed_remote_validator_restarts_instead_of_appending() {
         TransferSharing::StableFileIdentity,
     );
     let transfer = fixture.manager.attach("profile:a", &request).unwrap();
-    assert!(fixture
-        .manager
-        .run(&transfer.transfer_id, &request)
-        .await
-        .is_err());
-
     let artifact = fixture
         .manager
         .run(&transfer.transfer_id, &request)
@@ -461,6 +453,86 @@ async fn changed_remote_validator_restarts_instead_of_appending() {
     let requests = server.await.unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].to_ascii_lowercase().contains("range: bytes=4-"));
+}
+
+#[tokio::test]
+async fn exhausted_reconnects_keep_the_checkpoint_for_a_later_download() {
+    let fixture = fixture(1024);
+    let body = b"AAAABBBB";
+    let mut stalled = ResponseScript::partial(&body[4..], 4, body.len(), "\"v1\"");
+    stalled.first_chunk.clear();
+    let (url, server) = scripted_server(vec![
+        ResponseScript::interrupted(&body[..4], body.len(), "\"v1\""),
+        stalled.clone(),
+        stalled,
+        ResponseScript::partial(&body[4..], 4, body.len(), "\"v1\""),
+    ])
+    .await;
+    let request = request(
+        url,
+        "version-1",
+        "file-1",
+        body,
+        TransferSharing::StableFileIdentity,
+    );
+    let transfer = fixture.manager.attach("profile:a", &request).unwrap();
+    assert!(matches!(
+        fixture.manager.run(&transfer.transfer_id, &request).await,
+        Err(TransferError::Broker(BrokerError::Transport { .. }))
+    ));
+    fixture
+        .manager
+        .detach_consumer(&transfer.transfer_id, "profile:a")
+        .unwrap();
+    let retried = fixture.manager.attach("profile:b", &request).unwrap();
+    let artifact = fixture
+        .manager
+        .run(&retried.transfer_id, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        artifact.digest,
+        format!("sha256:{:x}", Sha256::digest(body))
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 4);
+    for resumed in &requests[1..] {
+        assert!(resumed.to_ascii_lowercase().contains("range: bytes=4-"));
+    }
+}
+
+#[tokio::test]
+async fn invalid_partial_response_is_replaced_by_a_full_download() {
+    let fixture = fixture(1024);
+    let body = b"AAAABBBB";
+    let mut wrong_range = ResponseScript::partial(&body[4..], 4, body.len(), "\"v1\"");
+    wrong_range.content_range = Some("bytes 4-7/9".to_owned());
+    let (url, server) = scripted_server(vec![
+        ResponseScript::interrupted(&body[..4], body.len(), "\"v1\""),
+        wrong_range,
+        ResponseScript::complete(body, "\"v1\""),
+    ])
+    .await;
+    let request = request(
+        url,
+        "version-1",
+        "file-1",
+        body,
+        TransferSharing::StableFileIdentity,
+    );
+    let transfer = fixture.manager.attach("profile:a", &request).unwrap();
+    let artifact = fixture
+        .manager
+        .run(&transfer.transfer_id, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        artifact.digest,
+        format!("sha256:{:x}", Sha256::digest(body))
+    );
+    let requests = server.await.unwrap();
+    assert!(requests[1].to_ascii_lowercase().contains("range: bytes=4-"));
+    assert!(!requests[2].to_ascii_lowercase().contains("\r\nrange:"));
 }
 
 #[tokio::test]

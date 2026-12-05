@@ -4,7 +4,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use md5::{Digest as _, Md5};
@@ -21,6 +21,8 @@ use sha2::Sha256;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
+
+const DOWNLOAD_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
 const MIGRATION: &str = r#"
 CREATE TABLE transfers (
@@ -751,126 +753,12 @@ impl TransferManager {
         request: &TransferRequest,
         cancellation: &CancellationToken,
     ) -> Result<ArtifactRef, TransferError> {
-        if request
-            .descriptor
-            .expires_at
-            .is_some_and(|expires| expires <= now_seconds().unwrap_or(i64::MAX))
-        {
-            return Err(TransferError::AuthorizationExpired);
-        }
-        let mut resume_offset = 0_u64;
-        let mut resume_validator = None;
-        if let Some(checkpoint) = &attempt.checkpoint {
-            if checkpoint.downloaded_bytes <= self.config.max_bytes
-                && checkpoint.part_path.is_file()
-                && checkpoint.part_path.metadata()?.len() >= checkpoint.downloaded_bytes
-            {
-                copy_prefix(
-                    &checkpoint.part_path,
-                    &attempt.part_path,
-                    checkpoint.downloaded_bytes,
-                )
-                .await?;
-                resume_offset = checkpoint.downloaded_bytes;
-                resume_validator = Some(ResponseValidator {
-                    kind: checkpoint.validator_kind.clone(),
-                    value: checkpoint.validator_value.clone(),
-                });
-            }
-        }
-        let mut stream = self
-            .open_download_stream(
-                request,
-                resume_offset,
-                resume_validator.as_ref(),
-                cancellation,
-            )
+        ensure_download_authorized(request)?;
+        let downloaded = self
+            .download_part(transfer_id, attempt, request, cancellation)
             .await?;
-        let resume_accepted = resume_offset > 0
-            && response_accepts_resume(&stream, resume_offset, resume_validator.as_ref());
-        if resume_offset > 0 && !resume_accepted {
-            resume_offset = 0;
-            tokio::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&attempt.part_path)
-                .await?;
-            if stream.status != 200 {
-                drop(stream);
-                stream = self
-                    .open_download_stream(request, 0, None, cancellation)
-                    .await?;
-            }
-        }
-        if (resume_offset == 0 && stream.status != 200)
-            || (resume_offset > 0 && stream.status != 206)
-        {
-            return Err(TransferError::HttpStatus(stream.status));
-        }
-        let validator = response_validator(&stream.headers);
-        self.update_attempt_checkpoint(
-            transfer_id,
-            &attempt.attempt_id,
-            resume_offset,
-            validator.as_ref(),
-        )?;
-        let mut output = tokio::fs::OpenOptions::new()
-            .write(true)
-            .append(resume_offset > 0)
-            .truncate(resume_offset == 0)
-            .create(resume_offset == 0)
-            .open(&attempt.part_path)
-            .await?;
-        let mut downloaded = resume_offset;
-        let mut next_progress = downloaded.saturating_add(self.config.progress_step_bytes);
-        while let Some(chunk) = stream.next_chunk(cancellation).await? {
-            if cancellation.is_cancelled() {
-                return Err(TransferError::Cancelled);
-            }
-            downloaded = downloaded.checked_add(chunk.len() as u64).ok_or_else(|| {
-                TransferError::SizeMismatch {
-                    expected: self.config.max_bytes,
-                    actual: u64::MAX,
-                }
-            })?;
-            let byte_limit = if request.descriptor.expected_size > 0 {
-                request.descriptor.expected_size
-            } else {
-                self.config.max_bytes
-            };
-            if downloaded > byte_limit {
-                return Err(TransferError::SizeMismatch {
-                    expected: byte_limit,
-                    actual: downloaded,
-                });
-            }
-            output.write_all(&chunk).await?;
-            if downloaded >= next_progress {
-                output.sync_data().await?;
-                self.update_attempt_checkpoint(
-                    transfer_id,
-                    &attempt.attempt_id,
-                    downloaded,
-                    validator.as_ref(),
-                )?;
-                next_progress = downloaded.saturating_add(self.config.progress_step_bytes);
-            }
-        }
-        output.sync_all().await?;
         if cancellation.is_cancelled() {
             return Err(TransferError::Cancelled);
-        }
-        self.update_attempt_checkpoint(
-            transfer_id,
-            &attempt.attempt_id,
-            downloaded,
-            validator.as_ref(),
-        )?;
-        if request.descriptor.expected_size > 0 && downloaded != request.descriptor.expected_size {
-            return Err(TransferError::SizeMismatch {
-                expected: request.descriptor.expected_size,
-                actual: downloaded,
-            });
         }
         self.mark_phase(
             transfer_id,
@@ -919,6 +807,199 @@ impl TransferManager {
         Ok(artifact)
     }
 
+    async fn download_part(
+        &self,
+        transfer_id: &str,
+        attempt: &ClaimedAttempt,
+        request: &TransferRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<u64, TransferError> {
+        let mut downloaded = 0;
+        let mut validator = None;
+        if let Some(checkpoint) = &attempt.checkpoint {
+            if checkpoint.downloaded_bytes <= self.config.max_bytes
+                && checkpoint.part_path.is_file()
+                && checkpoint.part_path.metadata()?.len() >= checkpoint.downloaded_bytes
+            {
+                copy_prefix(
+                    &checkpoint.part_path,
+                    &attempt.part_path,
+                    checkpoint.downloaded_bytes,
+                )
+                .await?;
+                downloaded = checkpoint.downloaded_bytes;
+                validator = Some(ResponseValidator {
+                    kind: checkpoint.validator_kind.clone(),
+                    value: checkpoint.validator_value.clone(),
+                });
+            }
+        }
+
+        // Keep the original claim and part file across reconnects; other
+        // consumers still see an active transfer, not a failed attempt.
+        let mut delays = DOWNLOAD_RETRY_DELAYS.into_iter();
+        loop {
+            match self
+                .receive_part(
+                    transfer_id,
+                    attempt,
+                    request,
+                    cancellation,
+                    &mut downloaded,
+                    &mut validator,
+                )
+                .await
+            {
+                Ok(()) => return Ok(downloaded),
+                Err(TransferError::Broker(error)) if is_network_interruption(&error) => {
+                    let Some(delay) = delays.next() else {
+                        return Err(error.into());
+                    };
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => return Err(TransferError::Cancelled),
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn receive_part(
+        &self,
+        transfer_id: &str,
+        attempt: &ClaimedAttempt,
+        request: &TransferRequest,
+        cancellation: &CancellationToken,
+        downloaded: &mut u64,
+        validator: &mut Option<ResponseValidator>,
+    ) -> Result<(), TransferError> {
+        let expected = request.descriptor.expected_size;
+        let mut offset = if validator.is_some() { *downloaded } else { 0 };
+        let mut stream = match self
+            .open_download_stream(request, offset, validator.as_ref(), cancellation)
+            .await
+        {
+            Err(TransferError::Broker(BrokerError::Http { status: 416, .. })) if offset > 0 => {
+                offset = 0;
+                self.open_download_stream(request, 0, None, cancellation)
+                    .await?
+            }
+            outcome => outcome?,
+        };
+        let resumed_size = if offset > 0 {
+            response_resume_size(&stream, offset, validator.as_ref()).filter(|size| {
+                *size <= self.config.max_bytes && (expected == 0 || *size == expected)
+            })
+        } else {
+            None
+        };
+        if offset > 0 && resumed_size.is_none() {
+            offset = 0;
+            if stream.status != 200 {
+                drop(stream);
+                stream = self
+                    .open_download_stream(request, 0, None, cancellation)
+                    .await?;
+            }
+        }
+        let expected_status = if offset == 0 { 200 } else { 206 };
+        if stream.status != expected_status {
+            return Err(TransferError::HttpStatus(stream.status));
+        }
+
+        *downloaded = offset;
+        *validator = response_validator(&stream.headers);
+        self.update_attempt_checkpoint(
+            transfer_id,
+            &attempt.attempt_id,
+            offset,
+            validator.as_ref(),
+        )?;
+        let mut output = tokio::fs::OpenOptions::new()
+            .write(true)
+            .append(offset > 0)
+            .truncate(offset == 0)
+            .create(offset == 0)
+            .open(&attempt.part_path)
+            .await?;
+        let size = resumed_size.unwrap_or(expected);
+        let byte_limit = if size == 0 {
+            self.config.max_bytes
+        } else {
+            size
+        };
+        let mut checkpoint_bytes = offset;
+        loop {
+            let chunk = match stream.next_chunk(cancellation).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => {
+                    // Keep bytes received since the last progress event, even if
+                    // they did not reach the normal checkpoint interval.
+                    if is_network_interruption(&error)
+                        && validator.is_some()
+                        && *downloaded > checkpoint_bytes
+                    {
+                        output.sync_data().await?;
+                        self.update_attempt_checkpoint(
+                            transfer_id,
+                            &attempt.attempt_id,
+                            *downloaded,
+                            validator.as_ref(),
+                        )?;
+                    }
+                    return Err(error.into());
+                }
+            };
+            if cancellation.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            let next =
+                downloaded
+                    .checked_add(chunk.len() as u64)
+                    .ok_or(TransferError::SizeMismatch {
+                        expected: byte_limit,
+                        actual: u64::MAX,
+                    })?;
+            if next > byte_limit {
+                return Err(TransferError::SizeMismatch {
+                    expected: byte_limit,
+                    actual: next,
+                });
+            }
+            output.write_all(&chunk).await?;
+            *downloaded = next;
+            if next - checkpoint_bytes >= self.config.progress_step_bytes {
+                output.sync_data().await?;
+                self.update_attempt_checkpoint(
+                    transfer_id,
+                    &attempt.attempt_id,
+                    next,
+                    validator.as_ref(),
+                )?;
+                checkpoint_bytes = next;
+            }
+        }
+        output.sync_all().await?;
+        if size != 0 && *downloaded != size {
+            return Err(TransferError::SizeMismatch {
+                expected: size,
+                actual: *downloaded,
+            });
+        }
+        if *downloaded != checkpoint_bytes {
+            self.update_attempt_checkpoint(
+                transfer_id,
+                &attempt.attempt_id,
+                *downloaded,
+                validator.as_ref(),
+            )?;
+        }
+        Ok(())
+    }
+
     async fn open_download_stream(
         &self,
         request: &TransferRequest,
@@ -926,6 +1007,7 @@ impl TransferManager {
         validator: Option<&ResponseValidator>,
         cancellation: &CancellationToken,
     ) -> Result<NetworkStreamResponse, TransferError> {
+        ensure_download_authorized(request)?;
         let mut network = NetworkRequest::get(
             "runtime.transfer",
             request.descriptor.url.clone(),
@@ -1342,28 +1424,47 @@ fn response_validator(headers: &BTreeMap<String, String>) -> Option<ResponseVali
         })
 }
 
-fn response_accepts_resume(
+fn response_resume_size(
     response: &NetworkStreamResponse,
     offset: u64,
     expected: Option<&ResponseValidator>,
-) -> bool {
-    if response.status != 206 || response_validator(&response.headers).as_ref() != expected {
-        return false;
+) -> Option<u64> {
+    if response.status != 206
+        || expected.is_none()
+        || response_validator(&response.headers).as_ref() != expected
+    {
+        return None;
     }
-    response
+    let range = response
         .headers
-        .get("content-range")
-        .and_then(|value| parse_content_range_start(value))
-        == Some(offset)
+        .get("content-range")?
+        .strip_prefix("bytes ")?;
+    let (range, total) = range.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end, total) = (
+        start.parse::<u64>().ok()?,
+        end.parse::<u64>().ok()?,
+        total.parse::<u64>().ok()?,
+    );
+    (start == offset && start <= end && end.checked_add(1) == Some(total)).then_some(total)
 }
 
-fn parse_content_range_start(value: &str) -> Option<u64> {
-    value
-        .strip_prefix("bytes ")?
-        .split_once('-')?
-        .0
-        .parse()
-        .ok()
+fn ensure_download_authorized(request: &TransferRequest) -> Result<(), TransferError> {
+    if request
+        .descriptor
+        .expires_at
+        .is_some_and(|expires| expires <= now_seconds().unwrap_or(i64::MAX))
+    {
+        return Err(TransferError::AuthorizationExpired);
+    }
+    Ok(())
+}
+
+fn is_network_interruption(error: &BrokerError) -> bool {
+    matches!(
+        error,
+        BrokerError::Timeout { .. } | BrokerError::Transport { .. }
+    )
 }
 
 fn verify_file(
