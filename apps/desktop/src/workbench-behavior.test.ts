@@ -34,7 +34,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 });
 afterEach(async () => {
-  await React.act(async () => { workbench?.dispose(); workbench = undefined; setUiTheme('Light'); });
+  await React.act(async () => { workbench?.dispose(); workbench = undefined; setUiTheme('Dark'); });
   vi.useRealTimers(); vi.restoreAllMocks(); document.body.replaceChildren();
 });
 
@@ -807,7 +807,7 @@ describe('bundled workbench pages', () => {
     expect(root.querySelector<HTMLInputElement>('.game-settings input')!.value).toBe('/rogue');
     await React.act(async () => { await workbench!.navigate('/mintcat.game.drg/settings'); });
     expect(root.querySelector<HTMLInputElement>('.game-settings input')!.value).toBe('/draft');
-    await React.act(async () => { setUiTheme('Dark'); }); expect(root.querySelector<HTMLInputElement>('.game-settings input')!.value).toBe('/draft');
+    await React.act(async () => { setUiTheme('Blue'); }); expect(root.querySelector<HTMLInputElement>('.game-settings input')!.value).toBe('/draft');
     await React.act(async () => { root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
     expect(settings['game:drg']).toEqual({ values: { rootPath: '/draft' }, revision: 5 });
     expect(settings['game:rogue-core']).toEqual({ values: { rootPath: '/rogue' }, revision: 9 });

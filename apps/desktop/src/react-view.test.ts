@@ -6,7 +6,7 @@ import type { Disposable } from '@mintcat/sdk-ui';
 
 const { React, flushSync } = getSharedRuntime();
 let view: Disposable | undefined;
-afterEach(() => { view?.dispose(); view = undefined; document.body.replaceChildren(); setUiTheme('Light'); });
+afterEach(() => { view?.dispose(); view = undefined; document.body.replaceChildren(); setUiTheme('Dark'); });
 
 describe('React page lifecycle', () => {
   it('reports a failed initial render before the Workbench presents the page', () => {
@@ -24,7 +24,7 @@ describe('React page lifecycle', () => {
     view = mountReactView(root, React.createElement(Draft));
     flushSync(() => root.querySelector('button')!.click());
     expect(root.querySelector('button')!.textContent).toBe('edited');
-    setUiTheme('Dark');
+    setUiTheme('Blue');
     expect(root.querySelector('button')!.textContent).toBe('edited');
   });
 });

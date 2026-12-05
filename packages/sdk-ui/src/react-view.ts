@@ -7,10 +7,10 @@ import { getSharedRuntime } from './index';
 import { nightCityConfig } from './night-city';
 import { getUiLanguage, tr } from './language';
 
-export type UiThemeName = 'Light' | 'Dark' | 'Pink' | 'Blue' | 'NightCity';
+export type UiThemeName = 'Dark' | 'Pink' | 'Blue' | 'NightCity';
 export type UiNavigationIcon = 'home' | 'search' | 'settings' | 'robot' | 'cloud' | 'install' | 'proxy' | 'local' | 'downloads';
 export interface UiSelection { gameId: string; gameName: string; profileId?: string }
-const themes: readonly UiThemeName[] = ['Light', 'Dark', 'Pink', 'Blue', 'NightCity'];
+const themes: readonly UiThemeName[] = ['Dark', 'Pink', 'Blue', 'NightCity'];
 
 export function isDarkUiTheme(name: UiThemeName): boolean {
   return name === 'Dark' || name === 'NightCity';
@@ -20,7 +20,7 @@ export function getUiTheme(): UiThemeName {
   const current = document.documentElement.dataset.uiTheme;
   if (themes.includes(current as UiThemeName)) return current as UiThemeName;
   try { const name = localStorage.getItem('theme'); if (themes.includes(name as UiThemeName)) return name as UiThemeName; } catch { /* UI preferences are optional, not business authority. */ }
-  return 'Light';
+  return 'Dark';
 }
 export function setUiTheme(name: UiThemeName): void {
   if (!themes.includes(name)) throw new Error('Unknown UI theme');
@@ -44,10 +44,10 @@ export function getUiThemeConfig(name: UiThemeName): ThemeConfig {
   const { Antd } = getSharedRuntime();
   if (name === 'NightCity') return { ...nightCityConfig, algorithm: Antd.theme.darkAlgorithm };
   const dark = name === 'Dark';
-  const accent = { Light: '#176b57', Dark: '#7ac8a9', Pink: '#ba376d', Blue: '#346883' }[name];
-  const text = { Light: '#192b29', Dark: '#e3ebe5', Pink: '#42263a', Blue: '#24333e' }[name];
-  const muted = { Light: '#52625c', Dark: '#b2bfb6', Pink: '#75566a', Blue: '#516573' }[name];
-  const surface = { Light: '#fcfdf9', Dark: '#202d28', Pink: '#fffbfd', Blue: '#fbfcfd' }[name];
+  const accent = { Dark: '#7ac8a9', Pink: '#ba376d', Blue: '#346883' }[name];
+  const text = { Dark: '#e3ebe5', Pink: '#42263a', Blue: '#24333e' }[name];
+  const muted = { Dark: '#b2bfb6', Pink: '#75566a', Blue: '#516573' }[name];
+  const surface = { Dark: '#202d28', Pink: '#fffbfd', Blue: '#fbfcfd' }[name];
   const accentSoft = `${accent}22`;
   const accentHover = `${accent}12`;
   return {

@@ -32,17 +32,6 @@ interface ThemeOption {
 
 export const THEME_OPTIONS: readonly ThemeOption[] = [
   {
-    id: 'Light',
-    name: tr('矿纸白', 'Mineral White'),
-    desc: tr('浅石灰底色，翡翠绿强调色', 'Pale limestone with emerald accents'),
-    windowBg: '#f4f6f2',
-    sidebarBg: '#ebeee7',
-    cardBg: '#fcfdf9',
-    accent: '#176b57',
-    swatchFg: '#ffffff',
-    text: '#192b29',
-  },
-  {
     id: 'Dark',
     name: tr('石墨黑', 'Graphite Black'),
     desc: tr('深石墨底色，浅玉绿强调色', 'Dark graphite with pale jade accents'),

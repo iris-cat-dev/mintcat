@@ -11,17 +11,7 @@
   --mc-radius-control: 8px;
   --mc-radius-pill: 999px;
   --mc-radius-hero: 18px;
-  --mc-accent: #176b57;
-  --mc-accent-strong: #104f41;
-  --mc-accent-secondary: #6366f1;
-  --mc-text: #192b29;
-  --mc-muted: #52625c;
   --mc-text-muted: var(--mc-muted);
-  --mc-subtle: #65756d;
-  --mc-window-bg: #f4f6f2;
-  --mc-sidebar-bg: #ebeee7;
-  --mc-card-bg: #fcfdf9;
-  --mc-control-bg: #fcfdf9;
   --mc-control-hover-bg: #fff;
   --mc-border: color-mix(in srgb, var(--mc-text) 15%, transparent);
   --mc-border-control: color-mix(in srgb, var(--mc-text) 23%, transparent);
@@ -41,24 +31,9 @@
   --mc-primary-bg: var(--mc-accent);
   --mc-primary-fg: #ffffff;
   --mc-primary-shadow: none;
-  --mc-danger: #dc2626;
-  --mc-danger-bg: rgba(220, 38, 38, .1);
-  --mc-danger-border: rgba(220, 38, 38, .28);
-  --mc-warning: #b45309;
-  --mc-warning-bg: rgba(217, 119, 6, .11);
-  --mc-warning-border: rgba(217, 119, 6, .3);
-  --mc-success: #047857;
-  --mc-success-bg: rgba(16, 185, 129, .12);
-  --mc-success-border: rgba(16, 185, 129, .28);
-  --mc-info: #1d4ed8;
-  --mc-info-bg: rgba(37, 99, 235, .1);
-  --mc-info-border: rgba(37, 99, 235, .26);
-  --mc-switch-checked-bg: var(--mc-accent);
-  --mc-switch-checked-fg: #ffffff;
   --mc-chip-active-bg: var(--mc-selected);
   --mc-chip-active-border: color-mix(in srgb, var(--mc-accent) 42%, var(--mc-border));
   --mc-chip-active-fg: var(--mc-accent-strong);
-  --mc-shadow: 0 8px 28px rgba(18, 36, 30, .16);
   --mc-header-bg: var(--mc-card-bg);
   --mc-code-bg: var(--mc-table-header-bg);
   --mc-scrollbar: color-mix(in srgb, var(--mc-text) 22%, transparent);
@@ -93,8 +68,9 @@
   --mc-chip-active-bg: color-mix(in srgb, var(--mc-accent) 14%, var(--mc-window-bg));
   --mc-chip-active-border: color-mix(in srgb, var(--mc-accent) 45%, var(--mc-border));
   --mc-chip-active-fg: #1d4459;
+  --mc-shadow: 0 8px 28px rgba(18, 36, 30, .16);
 }
-:root[data-ui-theme="Dark"] {
+:root:not([data-ui-theme]), :root[data-ui-theme="Dark"] {
   --mc-accent: #7ac8a9;
   --mc-accent-strong: #a6dfc6;
   --mc-accent-secondary: #6366f1;
