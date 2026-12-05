@@ -36,6 +36,7 @@ interface FileListProps extends HTMLAttributes<HTMLDivElement> {
   scrollKey: string;
   initialScrollTop?: number;
   onScrollTop?: (scrollKey: string, top: number) => void;
+  'data-deploy-activity'?: string;
 }
 
 export function FileListArea({

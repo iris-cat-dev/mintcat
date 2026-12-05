@@ -122,6 +122,19 @@
   .mc-profile-plate::after { filter: grayscale(1) sepia(.8) hue-rotate(227deg) saturate(2); }
   .library-unsaved-badge, .game-settings-badge--dirty { color: var(--mc-warning); background: var(--mc-warning-bg); }
   .game-settings-badge--clean { color: var(--mc-success); }
+  .library-atlas-energy-fill {
+    background: linear-gradient(90deg, var(--neon-yellow), var(--neon-cyan), var(--neon-pink));
+    box-shadow: 0 0 14px rgba(82, 229, 237, 0.72);
+  }
+  [data-module="mintcat.library"] .library-deploy-hud {
+    border-color: rgba(82, 229, 237, 0.42);
+    background: linear-gradient(125deg, #27183a, #1d152e);
+    box-shadow: 0 10px 28px -8px rgba(0, 0, 0, 0.6), 0 0 18px -6px rgba(82, 229, 237, 0.32);
+  }
+  [data-module="mintcat.library"] .library-deploy-hud-fill {
+    background: linear-gradient(90deg, var(--neon-yellow), var(--neon-cyan));
+    box-shadow: 0 0 14px rgba(82, 229, 237, 0.65);
+  }
   @media (prefers-reduced-motion: no-preference) {
     /* Entry uses ::after; pointer replays use ::before. Leaving hover never restarts entry. */
     header.library-atlas--drg {

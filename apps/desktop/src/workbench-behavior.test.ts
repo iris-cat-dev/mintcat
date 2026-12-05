@@ -963,7 +963,7 @@ describe('bundled workbench pages', () => {
     await React.act(async () => { await workbench!.navigate('/mintcat.feature.backup/backups'); });
     await React.act(async () => { root.querySelector<HTMLElement>('.mintcat-backup-advanced-label')!.click(); });
     const nativeConfirm = vi.spyOn(window, 'confirm');
-    await fillInput(root, '旧版 SQLite 数据库路径', 'C:\\legacy\\mintcat.sqlite');
+    await fillInput(root, '旧版数据路径', 'C:\\legacy\\mintcat.sqlite');
     await clickButton(root, '导入旧版数据');
     expect(nativeConfirm).not.toHaveBeenCalled();
     const dialog = document.querySelector('[role="dialog"]')!;

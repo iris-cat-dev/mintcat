@@ -6,6 +6,7 @@ import { getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocal
 import {
   canEditProfileContent,
   deploymentStatus,
+  describeDeployProgress,
   downloadPhaseLabel,
   sameDeployTarget,
   extractGameVersionTags,
@@ -31,7 +32,7 @@ import type { ModFacetFilters, ModSortMode, ModStatusFilter } from './library-mo
 import type { LibraryActions, LibraryState, LibraryTask, UrlBatchAddReport } from './library';
 import { ProfileManager } from './profile-manager';
 import { useLibraryFileDrop, FileListArea } from './library-file-drop';
-import { GameBanner, type GameChange } from './game-banner';
+import { GameBanner, type BannerActivity, type GameChange } from './game-banner';
 
 export type LibraryPage = 'mods' | 'downloads';
 type ImportTab = 'local' | 'url' | 'subscribed';
@@ -209,8 +210,21 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const visibleItems = items.filter(mod => matchesModFacets(mod, facets, pendingIds, updatableIds));
   const deployment = deploymentStatus(state);
   const progress = state.deploying && sameDeployTarget(state, state.deploying.target) ? state.deploying : undefined;
+  const deployHud = progress ? describeDeployProgress(progress) : undefined;
+  const deployFeedback = !progress && state.deployFeedback && sameDeployTarget(state, state.deployFeedback.target)
+    ? state.deployFeedback : undefined;
+  const isLaunching = deployFeedback?.kind === 'launching';
   const isApplied = !progress && deployment === 'applied';
   const needsApply = deployment === 'changed' || deployment === 'not-deployed';
+  const bannerActivity: BannerActivity | undefined = deployHud
+    ? (deployHud.kind === 'uninstall' ? 'uninstalling' : 'installing')
+    : deployFeedback?.kind === 'complete'
+      ? 'complete'
+      : deployFeedback?.kind === 'launching'
+        ? 'launching'
+        : undefined;
+  const bannerProgress = deployHud ? deployHud.visualPercent : deployFeedback ? 100 : undefined;
+  const enabledModCount = items.reduce((count, mod) => count + (mod.enabled ? 1 : 0), 0);
   const toggleSelected = (id: string): void => setSelected(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
   const openContextMenu = (event: React.MouseEvent, menu: { items: NonNullable<MenuProps['items']>; onClick: (info: { key: string }) => void }): void => {
     event.preventDefault();
@@ -1145,14 +1159,25 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       h(Antd.Button, { icon: icon('PlusOutlined'), className: 'library-add-button', 'aria-label': tr('导入 / 添加模组', 'Import or add mods'),
         disabled: !state.profileId || !writable, onClick: () => openImportModal(importSupported ? 'local' : 'url') }, tr('添加模组', 'Add mods')),
       h(Antd.Button, {
-        type: 'primary', className: `library-install-button glass-primary-action${isApplied && state.deploySweep ? ' library-deploy-sweep' : ''}`,
+        type: 'primary',
+        className: `library-install-button glass-primary-action${progress ? ' is-busy' : ''}${isLaunching ? ' is-launching' : ''}${isApplied && state.deploySweep ? ' library-deploy-sweep' : ''}`,
         'aria-live': 'polite', 'aria-atomic': true,
         title: state.deploying && !progress ? tr('另一配置正在安装', 'Another profile is being installed') : undefined,
-        icon: icon(isApplied ? 'CaretRightOutlined' : 'DeploymentUnitOutlined'),
+        icon: progress
+          ? h(Icons.LoadingOutlined, { spin: true })
+          : isLaunching
+            ? icon('RocketOutlined')
+            : icon(isApplied ? 'CaretRightOutlined' : 'DeploymentUnitOutlined'),
         disabled: !!state.deploying || (isApplied ? !canLaunchSteam || state.pending : !needsApply || !writable || !state.variantId),
         onClick: () => actions.run(isApplied ? actions.launchGame : actions.quickInstall),
-      }, progress ? `${progress.label}${progress.percent === undefined ? '' : ` ${progress.percent}%`}` : isApplied ? tr('启动游戏', 'Launch game') : tr('一键安装', 'Install mods'),
-      progress?.percent !== undefined ? h('i', { className: 'library-deploy-meter', 'aria-hidden': true, style: { width: `${progress.percent}%` } }) : null)));
+      }, progress
+        ? `${progress.label}${progress.percent === undefined ? '' : ` ${progress.percent}%`}`
+        : isLaunching
+          ? tr('正在启动…', 'Launching…')
+          : isApplied
+            ? tr('启动游戏', 'Launch game')
+            : tr('一键安装', 'Install mods'),
+      deployHud ? h('i', { className: `library-deploy-meter${deployHud.indeterminate ? ' is-indeterminate' : ''}`, 'aria-hidden': true, style: { width: `${deployHud.visualPercent}%` } }) : null)));
   const showBannerMessage = Boolean(state.message && state.games.length && (page !== 'mods' || state.profileId));
   const statusPills: Array<{ value: ModStatusFilter; label: string; count: number }> = [
     { value: 'all', label: tr('全部', 'All'), count: items.length },
@@ -1172,7 +1197,53 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   }, h('button', { type: 'button', ref: tasksButton, className: 'library-task-status-button',
     'aria-expanded': tasksOpen, 'aria-controls': tasksOpen ? tasksId : undefined, onKeyDown: closeTasksOnEscape },
     icon('CloudDownloadOutlined'), tr(`后台任务 ${state.tasks.length} · 下载操作 ${operations.length}`, `Background tasks ${state.tasks.length} · Downloads ${operations.length}`))) : null;
+  const deployHudNode = page === 'mods' && (deployHud || deployFeedback) ? h('section', {
+    className: 'library-deploy-hud',
+    'data-state': deployHud ? (deployHud.kind === 'uninstall' ? 'uninstalling' : 'installing') : deployFeedback?.kind,
+    role: 'status',
+    'aria-live': 'polite',
+  },
+    h('div', { className: 'library-deploy-hud-head' },
+      h('div', { className: 'library-deploy-hud-main' },
+        h('span', { className: 'library-deploy-hud-emblem', 'aria-hidden': true },
+          deployHud
+            ? h(Icons.LoadingOutlined, { spin: true })
+            : deployFeedback?.kind === 'launching'
+              ? icon('RocketOutlined')
+              : icon('CheckCircleFilled')),
+        h('div', { className: 'library-deploy-hud-copy' },
+          h('div', { className: 'library-deploy-hud-title-row' },
+            h('strong', { className: 'library-deploy-hud-title' }, deployHud ? deployHud.label : deployFeedback?.title),
+            deployHud ? h('span', { className: 'library-deploy-hud-step-pill' }, tr(`步骤 ${deployHud.stepIndex} / ${deployHud.totalSteps}`, `Step ${deployHud.stepIndex} / ${deployHud.totalSteps}`)) : null),
+          h('span', { className: 'library-deploy-hud-sub' }, deployHud
+            ? (deployHud.kind === 'uninstall'
+              ? tr(`${profile?.displayName ?? ''} · 正在清理已安装的模组文件并还原目录`, `${profile?.displayName ?? ''} · Cleaning installed mod files and restoring folder`)
+              : tr(`${profile?.displayName ?? ''} · ${enabledModCount} 个已启用模组`, `${profile?.displayName ?? ''} · ${enabledModCount} enabled ${enabledModCount === 1 ? 'mod' : 'mods'}`))
+            : deployFeedback?.subtitle))),
+      h('div', { className: 'library-deploy-hud-aside' },
+        deployHud ? h('span', { className: 'library-deploy-hud-percent' }, `${deployHud.visualPercent}%`) : null,
+        deployFeedback?.kind === 'complete' && canLaunchSteam && isApplied
+          ? h(Antd.Button, {
+            size: 'small',
+            type: 'primary',
+            className: 'glass-primary-action library-deploy-hud-launch',
+            icon: icon('CaretRightOutlined'),
+            onClick: () => actions.run(actions.launchGame),
+          }, tr('立即启动', 'Launch now'))
+          : deployFeedback?.kind === 'complete'
+            ? h('span', { className: 'library-deploy-hud-percent library-deploy-hud-percent--done' }, '100%')
+            : null)),
+    h('div', { className: 'library-deploy-hud-track', 'aria-hidden': true },
+      h('span', {
+        className: `library-deploy-hud-fill${deployHud?.indeterminate || deployFeedback?.kind === 'launching' ? ' is-flowing' : ''}`,
+        style: { width: `${deployHud ? deployHud.visualPercent : 100}%` },
+      })),
+    deployHud ? h('ol', { className: 'library-deploy-hud-steps' },
+      ...deployHud.steps.map(step => h('li', { key: step.key, className: `library-deploy-hud-step is-${step.status}` },
+        h('span', { className: 'library-deploy-hud-dot', 'aria-hidden': true }, step.status === 'done' ? icon('CheckOutlined') : null),
+        h('span', null, step.label)))) : null) : null;
   const listTools = state.games.length ? h(React.Fragment, null,
+    deployHudNode,
     h('div', { className: 'library-view-bar' },
         h('div', { className: 'library-filter-pills', role: 'group', 'aria-label': tr('模组筛选', 'Mod filters') },
           ...statusPills.map(item =>
@@ -1310,10 +1381,11 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       initialScrollTop: actions.getScrollTop(`${state.gameId}/${state.profileId}`),
       onScrollTop: actions.setScrollTop,
       className: `library-table-area${items.length > 0 && (multiSelect || selectedIds.length >= 2) ? ' library-table-area--dock-open' : ''}`,
+      'data-deploy-activity': bannerActivity || undefined,
       onContextMenu: (event: React.MouseEvent) => {
         if (state.profileId) openContextMenu(event, tableAreaMenu());
       },
-      banner: h(GameBanner, { game: currentGame, change: gameChange }),
+      banner: h(GameBanner, { game: currentGame, change: gameChange, activity: bannerActivity, progressPercent: bannerProgress }),
       tools: listTools,
     },
         (state.initializing || state.loading) && !tableRows.length ? h('div', { className: 'library-loading', role: 'status' }, h(Antd.Spin, { size: 'small' }), tr(' 加载中…', ' Loading…')) : null,

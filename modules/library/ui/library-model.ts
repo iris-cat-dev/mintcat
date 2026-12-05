@@ -76,8 +76,26 @@ export function deploymentStatus(state: Pick<LibraryState,
     && applied.contentRevision === content.contentRevision ? 'applied' : 'changed';
 }
 
-export interface DeployProgress { label: string; percent?: number }
+export type DeployOperationKind = 'install' | 'uninstall';
+export interface DeployProgress { label: string; percent?: number; kind?: DeployOperationKind; command?: string }
 export type DeployTarget = Pick<LibraryState, 'gameId' | 'profileId' | 'installationId' | 'variantId'>;
+
+export interface DeployHudStep {
+  key: string;
+  label: string;
+  status: 'done' | 'active' | 'pending';
+}
+
+export interface DeployHudModel {
+  kind: DeployOperationKind;
+  label: string;
+  stepIndex: number;
+  totalSteps: number;
+  visualPercent: number;
+  exactPercent?: number;
+  indeterminate: boolean;
+  steps: readonly DeployHudStep[];
+}
 
 export function sameDeployTarget(a: DeployTarget, b: DeployTarget): boolean {
   return a.gameId === b.gameId && a.profileId === b.profileId
@@ -86,6 +104,96 @@ export function sameDeployTarget(a: DeployTarget, b: DeployTarget): boolean {
 
 export function deployJobProgress(job: JobSnapshot, event?: JobEvent): DeployProgress {
   return formatInstallJobProgress(job, event);
+}
+
+function lerpPercent(start: number, end: number, exact?: number): number {
+  if (exact === undefined || !Number.isFinite(exact)) return start;
+  const clamped = Math.max(0, Math.min(100, exact));
+  return Math.round(start + ((end - start) * clamped) / 100);
+}
+
+export function describeDeployProgress(progress: DeployProgress): DeployHudModel {
+  const label = progress.label;
+  const isUninstall = progress.kind === 'uninstall'
+    || progress.command === 'install.uninstall'
+    || label.includes('卸载') || label.includes('恢复游戏目录')
+    || /uninstall|restoring game folder/i.test(label);
+
+  if (isUninstall) {
+    const isRestoring = label.includes('恢复游戏目录') || /restoring game folder/i.test(label);
+    const isDone = label.includes('完成') || /complete/i.test(label);
+    const stepIndex = isDone ? 2 : isRestoring ? 2 : 1;
+    const visualPercent = isDone
+      ? 100
+      : isRestoring
+        ? lerpPercent(68, 96, progress.percent)
+        : label.includes('准备') || /preparing/i.test(label)
+          ? 22
+          : lerpPercent(38, 66, progress.percent);
+    const defs = [
+      { key: 'remove', label: tr('移除模组文件', 'Remove mod files') },
+      { key: 'restore', label: tr('恢复游戏目录', 'Restore game folder') },
+    ];
+    return {
+      kind: 'uninstall',
+      label,
+      stepIndex,
+      totalSteps: 2,
+      visualPercent,
+      exactPercent: progress.percent,
+      indeterminate: progress.percent === undefined && !isDone,
+      steps: defs.map((step, i) => ({
+        ...step,
+        status: isDone || i + 1 < stepIndex ? 'done' : i + 1 === stepIndex ? 'active' : 'pending',
+      })),
+    };
+  }
+
+  let stepIndex = 1;
+  let visualPercent = 16;
+  if (label.includes('安装完成') || /installation complete/i.test(label)) {
+    stepIndex = 4;
+    visualPercent = 100;
+  } else if (progress.command === 'install.apply' || label.includes('写入游戏目录') || label.includes('安装中') || /writing to the game folder|^installing$/i.test(label)) {
+    stepIndex = 3;
+    visualPercent = label.includes('写入游戏目录') || /writing to the game folder/i.test(label)
+      ? lerpPercent(80, 97, progress.percent)
+      : lerpPercent(70, 94, progress.percent);
+  } else if (progress.command === 'install.plan' || label.includes('打包') || label.includes('生成安装包') || label.includes('准备写入') || /packag|finalizing|preparing installation/i.test(label)) {
+    stepIndex = 2;
+    visualPercent = label.includes('准备写入') || label.includes('生成安装包') || /finalizing|preparing installation/i.test(label)
+      ? 68
+      : lerpPercent(46, 66, progress.percent);
+  } else if (progress.command === 'library.download.apply' || label.includes('下载') || /download/i.test(label)) {
+    stepIndex = 1;
+    visualPercent = lerpPercent(22, 44, progress.percent);
+  } else if (label.includes('恢复旧版') || label.includes('校验') || /restoring legacy|verifying/i.test(label)) {
+    stepIndex = 1;
+    visualPercent = 28;
+  } else if (label.includes('读取') || /checking/i.test(label)) {
+    stepIndex = 3;
+    visualPercent = 76;
+  }
+
+  const defs = [
+    { key: 'prepare', label: tr('校验模组', 'Verify mods') },
+    { key: 'pack', label: tr('打包整合', 'Package') },
+    { key: 'write', label: tr('写入目录', 'Write files') },
+    { key: 'done', label: tr('安装完成', 'Ready') },
+  ];
+  return {
+    kind: 'install',
+    label,
+    stepIndex,
+    totalSteps: 4,
+    visualPercent,
+    exactPercent: progress.percent,
+    indeterminate: progress.percent === undefined && stepIndex < 4,
+    steps: defs.map((step, i) => ({
+      ...step,
+      status: stepIndex === 4 || i + 1 < stepIndex ? 'done' : i + 1 === stepIndex ? 'active' : 'pending',
+    })),
+  };
 }
 
 export function shouldRefreshLibrary(

@@ -136,3 +136,95 @@
 @media (prefers-reduced-motion: reduce) {
   .atlas-stage .atlas-leaving { display: none; }
 }
+
+/* Live installation, completion, and game-launch feedback on the game banner */
+.library-atlas-energy {
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+  z-index: 3;
+  pointer-events: none;
+}
+.library-atlas-energy-fill {
+  position: relative;
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--mc-accent, #176b57), var(--mc-accent-secondary, #6366f1), color-mix(in srgb, var(--mc-accent-secondary, #6366f1) 45%, #ffffff));
+  box-shadow: 0 0 12px color-mix(in srgb, var(--mc-accent, #176b57) 70%, #ffffff);
+  transition: width 260ms cubic-bezier(.22, 1, .36, 1);
+}
+.atlas-stage[data-activity="complete"] .library-atlas-energy-fill {
+  background: linear-gradient(90deg, var(--mc-success, #047857), color-mix(in srgb, var(--mc-success, #047857) 58%, #ffffff));
+  box-shadow: 0 0 14px color-mix(in srgb, var(--mc-success, #047857) 75%, #ffffff);
+}
+.atlas-stage[data-activity="launching"] .library-atlas-energy-fill {
+  background: linear-gradient(90deg, var(--mc-accent-secondary, #6366f1), var(--mc-accent, #176b57), color-mix(in srgb, var(--mc-accent-secondary, #6366f1) 40%, #ffffff));
+  box-shadow: 0 0 16px color-mix(in srgb, var(--mc-accent-secondary, #6366f1) 75%, #ffffff);
+}
+.atlas-stage[data-activity] {
+  transition: box-shadow 260ms ease;
+}
+.atlas-stage[data-activity="installing"],
+.atlas-stage[data-activity="uninstalling"] {
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--mc-accent, #176b57) 65%, transparent),
+    0 8px 28px -8px color-mix(in srgb, var(--mc-accent, #176b57) 38%, transparent);
+}
+.atlas-stage[data-activity="complete"] {
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--mc-success, #047857) 70%, transparent),
+    0 10px 30px -6px color-mix(in srgb, var(--mc-success, #047857) 40%, transparent);
+}
+.atlas-stage[data-activity="launching"] {
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--mc-accent-secondary, #6366f1) 70%, transparent),
+    0 10px 32px -6px color-mix(in srgb, var(--mc-accent-secondary, #6366f1) 42%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .atlas-stage[data-activity="installing"]::after,
+  .atlas-stage[data-activity="uninstalling"]::after,
+  .atlas-stage[data-activity="complete"]::after,
+  .atlas-stage[data-activity="launching"]::after {
+    content: '';
+    position: absolute;
+    inset: -20% auto -20% 0;
+    width: 38%;
+    z-index: 4;
+    pointer-events: none;
+    transform: translateX(-180%) skewX(-22deg);
+  }
+  .atlas-stage[data-activity="installing"]::after,
+  .atlas-stage[data-activity="uninstalling"]::after {
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.14) 36%, rgba(255, 255, 255, 0.34) 52%, transparent);
+    animation: atlas-deploy-scan 1.45s cubic-bezier(.4, 0, .2, 1) infinite;
+  }
+  .atlas-stage[data-activity="complete"]::after {
+    width: 48%;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--mc-success, #047857) 20%, rgba(255, 255, 255, 0.24)) 35%, rgba(255, 255, 255, 0.54) 52%, transparent);
+    animation: atlas-deploy-celebrate 900ms cubic-bezier(.2, .85, .28, 1) 1 forwards;
+  }
+  .atlas-stage[data-activity="launching"]::after {
+    width: 44%;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--mc-accent-secondary, #6366f1) 22%, rgba(255, 255, 255, 0.24)) 34%, rgba(255, 255, 255, 0.56) 52%, transparent);
+    animation: atlas-deploy-scan 950ms cubic-bezier(.22, 1, .36, 1) 2 forwards;
+  }
+  .library-atlas-energy-fill::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.65) 50%, transparent 100%);
+    transform: translateX(-100%);
+    animation: atlas-energy-shimmer 1.15s ease-in-out infinite;
+  }
+  @keyframes atlas-deploy-scan {
+    from { transform: translateX(-180%) skewX(-22deg); }
+    to { transform: translateX(380%) skewX(-22deg); }
+  }
+  @keyframes atlas-deploy-celebrate {
+    from { transform: translateX(-140%) skewX(-22deg); }
+    to { transform: translateX(340%) skewX(-22deg); }
+  }
+  @keyframes atlas-energy-shimmer {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(220%); }
+  }
+}

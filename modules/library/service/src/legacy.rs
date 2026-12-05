@@ -5,7 +5,7 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
@@ -34,121 +34,120 @@ const REQUIRED_TABLES: &[&str] = &[
     "settings",
 ];
 
-#[derive(Debug, Serialize)]
-struct LegacyDump {
-    games: Vec<LegacyGame>,
-    users: Vec<LegacyUser>,
-    oauths: Vec<LegacyOauth>,
-    profiles: Vec<LegacyProfile>,
-    folders: Vec<LegacyFolder>,
-    mods: Vec<LegacyMod>,
-    profile_mods: Vec<LegacyProfileMod>,
-    settings: Vec<LegacySetting>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacyDump {
+    pub(crate) games: Vec<LegacyGame>,
+    pub(crate) users: Vec<LegacyUser>,
+    pub(crate) oauths: Vec<LegacyOauth>,
+    pub(crate) profiles: Vec<LegacyProfile>,
+    pub(crate) folders: Vec<LegacyFolder>,
+    pub(crate) mods: Vec<LegacyMod>,
+    pub(crate) profile_mods: Vec<LegacyProfileMod>,
+    pub(crate) settings: Vec<LegacySetting>,
 }
 
-#[derive(Debug, Serialize)]
-struct LegacyGame {
-    id: i64,
-    name: String,
-    display_name: String,
-    icon: String,
-    install_path: String,
-    active: bool,
-    created_at: i64,
-    updated_at: i64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacyGame {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) display_name: String,
+    pub(crate) icon: String,
+    pub(crate) install_path: String,
+    pub(crate) active: bool,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
-#[derive(Debug, Serialize)]
-struct LegacyUser {
-    id: i64,
-    username: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacyUser {
+    pub(crate) id: i64,
+    pub(crate) username: String,
 }
 
-#[derive(Debug, Serialize)]
-struct LegacyOauth {
-    id: i64,
-    user_id: i64,
-    token: String,
-    platform: String,
-    created_at: i64,
-    updated_at: i64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacyOauth {
+    pub(crate) id: i64,
+    pub(crate) user_id: i64,
+    pub(crate) token: String,
+    pub(crate) platform: String,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
-#[derive(Debug, Serialize)]
-struct LegacyProfile {
-    id: i64,
-    game_id: i64,
-    user_id: i64,
-    name: String,
-    display_name: String,
-    active: bool,
-    description: String,
-    last_used_at: i64,
-    created_at: i64,
-    updated_at: i64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacyProfile {
+    pub(crate) id: i64,
+    pub(crate) game_id: i64,
+    pub(crate) user_id: i64,
+    pub(crate) name: String,
+    pub(crate) display_name: String,
+    pub(crate) active: bool,
+    pub(crate) description: String,
+    pub(crate) last_used_at: i64,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
-#[derive(Debug, Serialize)]
-struct LegacyFolder {
-    id: i64,
-    profile_id: i64,
-    parent_id: Option<i64>,
-    name: String,
-    folder_type: String,
-    sort_order: u64,
-    expanded: bool,
-    created_at: i64,
-    updated_at: i64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacyFolder {
+    pub(crate) id: i64,
+    pub(crate) profile_id: i64,
+    pub(crate) parent_id: Option<i64>,
+    pub(crate) name: String,
+    pub(crate) folder_type: String,
+    pub(crate) sort_order: u64,
+    pub(crate) expanded: bool,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
-#[derive(Debug, Serialize)]
-struct LegacyMod {
-    id: i64,
-    platform_id: i64,
-    game_id: i64,
-    name_id: String,
-    display_name: String,
-    original_name: String,
-    url: String,
-    source_type: String,
-    tags: Vec<String>,
-    approval_status: String,
-    dependency_id: i64,
-    current_version: String,
-    available_versions: Vec<String>,
-    download_url: String,
-    cache_path: String,
-    file_size: u64,
-    download_status: String,
-    last_update_at: i64,
-    online_update_at: i64,
-    online_available: bool,
-    local_missing: bool,
-    created_at: i64,
-    updated_at: i64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacyMod {
+    pub(crate) id: i64,
+    pub(crate) platform_id: i64,
+    pub(crate) game_id: i64,
+    pub(crate) name_id: String,
+    pub(crate) display_name: String,
+    pub(crate) original_name: String,
+    pub(crate) url: String,
+    pub(crate) source_type: String,
+    pub(crate) tags: Vec<String>,
+    pub(crate) approval_status: String,
+    pub(crate) dependency_id: i64,
+    pub(crate) current_version: String,
+    pub(crate) available_versions: Vec<String>,
+    pub(crate) download_url: String,
+    pub(crate) cache_path: String,
+    pub(crate) file_size: u64,
+    pub(crate) download_status: String,
+    pub(crate) last_update_at: i64,
+    pub(crate) online_update_at: i64,
+    pub(crate) online_available: bool,
+    pub(crate) local_missing: bool,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
-#[derive(Debug, Serialize)]
-struct LegacyProfileMod {
-    id: i64,
-    profile_id: i64,
-    mod_id: i64,
-    folder_id: Option<i64>,
-    sort_order: u64,
-    enabled: bool,
-    used_version: String,
-    created_at: i64,
-    updated_at: i64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacyProfileMod {
+    pub(crate) id: i64,
+    pub(crate) profile_id: i64,
+    pub(crate) mod_id: i64,
+    pub(crate) folder_id: Option<i64>,
+    pub(crate) sort_order: u64,
+    pub(crate) enabled: bool,
+    pub(crate) used_version: String,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
-#[derive(Debug, Serialize)]
-struct LegacySetting {
-    name: String,
-    value: String,
-    created_at: i64,
-    updated_at: i64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacySetting {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
-
 #[derive(Debug)]
 struct StagedCredential {
     legacy_ids: Vec<i64>,
@@ -326,7 +325,10 @@ pub(crate) fn legacy_source_digest(source: &Path) -> Result<String, LibraryError
     Ok(format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&dump)?)))
 }
 
-fn read_legacy_dump(path: &Path) -> Result<LegacyDump, LibraryError> {
+pub(crate) fn read_legacy_dump(path: &Path) -> Result<LegacyDump, LibraryError> {
+    if !crate::legacy_archive::is_sqlite_file(path) {
+        return crate::legacy_archive::read_non_sqlite_legacy_dump(path);
+    }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut connection = Connection::open_with_flags(path, flags)?;
     connection.busy_timeout(Duration::from_secs(5))?;
@@ -824,6 +826,10 @@ fn build_snapshot(
             remote_game_key: game_key,
             remote_mod_id: if legacy_mod.platform_id > 0 {
                 legacy_mod.platform_id.to_string()
+            } else if normalize_provider(&legacy_mod.source_type) == "modio"
+                && !legacy_mod.name_id.trim().is_empty()
+            {
+                legacy_mod.name_id.trim().to_owned()
             } else {
                 format!("legacy-local:{}", legacy_mod.id)
             },

@@ -194,7 +194,21 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       model.perform('prepare-import', model.importLegacy);
     };
     const browseAndImportLegacy = () => model.perform('browse-legacy', async () => {
-      const picked = await pickLocalPath({ kind: 'file', title: tr('选择旧版 MintCat 数据库（.sqlite）', 'Select legacy MintCat database (.sqlite)'), extensions: ['sqlite', 'sqlite3', 'db'] });
+      const picked = await pickLocalPath({
+        kind: 'file',
+        title: tr('选择旧版 MintCat 存档（.sqlite / .zip / .json）', 'Select a legacy MintCat archive (.sqlite / .zip / .json)'),
+        extensions: ['sqlite', 'sqlite3', 'db', 'zip', 'json'],
+      });
+      if (!picked) return;
+      model.clearStatus();
+      model.updateField('legacySource', picked);
+      await model.importLegacy();
+    });
+    const browseAndImportLegacyDir = () => model.perform('browse-legacy-dir', async () => {
+      const picked = await pickLocalPath({
+        kind: 'directory',
+        title: tr('选择旧版 MintCat 配置目录（0.2 / 0.3 / 0.4）', 'Select a legacy MintCat configuration folder (0.2 / 0.3 / 0.4)'),
+      });
       if (!picked) return;
       model.clearStatus();
       model.updateField('legacySource', picked);
@@ -210,7 +224,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
 
     return h(React.Fragment, null,
       h('div', { className: 'mc-onboarding-body' },
-        heading(tr('导入数据', 'Import data'), tr('可直接从本机旧版数据目录一键导入，或选择其他旧版数据库与便携备份文件。', 'Import directly from a detected legacy data folder, or choose another legacy database or portable backup file.')),
+        heading(tr('导入数据', 'Import data'), tr('可直接从本机旧版数据目录一键导入，或选择旧版存档（.sqlite / .zip / 配置目录）与便携备份文件。', 'Import directly from a detected legacy data folder, or choose a legacy archive (.sqlite / .zip / folder) or portable backup file.')),
         scanning ? status(tr('正在扫描旧版数据目录…', 'Scanning legacy data folders…'), true) : null,
         model.statusLibraryNotEmpty ? h('section', { className: 'mc-onboarding-card mc-onboarding-refusal' },
           h('div', { role: 'alert' }, h('strong', null, tr('现有模组库已保留', 'Your existing library is safe')), h('p', null, model.status)),
@@ -249,11 +263,17 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
                 ? tr(`已发现 ${directories.length} 处`, `${directories.length} found`)
                 : tr('未发现默认目录', 'None found'))),
             h('div', { className: 'mc-onboarding-actions' },
-              h(Antd.Button, { size: 'small', icon: h(Icons.DatabaseOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-legacy', onClick: browseAndImportLegacy }, tr('选择其他数据库', 'Choose database')),
+              h(Antd.Button, { size: 'small', icon: h(Icons.DatabaseOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-legacy', onClick: browseAndImportLegacy }, tr('选择旧版存档', 'Choose legacy file')),
+              h(Antd.Button, { size: 'small', icon: h(Icons.FolderOpenOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-legacy-dir', onClick: browseAndImportLegacyDir }, tr('选择旧版目录', 'Choose legacy folder')),
               h(Antd.Button, { size: 'small', icon: h(Icons.InboxOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-archive', onClick: browseAndRestoreArchive }, tr('恢复便携备份（.json）', 'Restore portable backup (.json)')))),
           directories.length ? h('ul', { className: 'mc-onboarding-history-list' },
             ...directories.map(entry => {
-              const importable = entry.format === 'legacy-sqlite' && !!entry.importPath;
+              const importTarget = entry.format === 'legacy-sqlite'
+                ? entry.importPath
+                : entry.format === 'legacy-json'
+                  ? (entry.importPath ?? entry.directoryPath)
+                  : undefined;
+              const importable = Boolean(importTarget);
               const meta = [
                 entry.sizeBytes !== undefined ? formatBytes(entry.sizeBytes) : '',
                 entry.modifiedAtMs !== undefined ? formatDate(entry.modifiedAtMs) : '',
@@ -276,8 +296,8 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
                     type: 'primary',
                     className: 'glass-primary-action',
                     disabled: unresolved || !!model.busy || ongoing.length > 0,
-                    loading: model.busy === 'prepare-import' && model.fields.legacySource === entry.importPath,
-                    onClick: () => startLegacyImport(entry.importPath!),
+                    loading: model.busy === 'prepare-import' && model.fields.legacySource === importTarget,
+                    onClick: () => startLegacyImport(importTarget!),
                   }, tr('导入', 'Import')) : null,
                   options.openLegacyDirectory ? h(Antd.Button, {
                     size: 'small',
@@ -287,7 +307,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
                     onClick: () => { void options.openLegacyDirectory!(entry.directoryPath).catch(() => {}); },
                   }, tr('打开目录', 'Open')) : null));
             }))
-            : h('p', { className: 'mc-onboarding-hint' }, tr('未在默认位置检测到旧版数据目录，请点击右上角选择旧版数据库或便携备份文件。', 'No legacy data folders were detected in default locations. Use the buttons above to choose a database or portable backup.'))) : null),
+            : h('p', { className: 'mc-onboarding-hint' }, tr('未在默认位置检测到旧版数据目录，请点击右上角选择旧版存档、配置目录或便携备份文件。', 'No legacy data folders were detected in default locations. Use the buttons above to choose a legacy archive, folder, or portable backup.'))) : null),
       h('div', { className: 'mc-onboarding-actions mc-onboarding-step-footer' },
         h(Antd.Button, { onClick: () => go('welcome') }, tr('返回', 'Back')),
         !hasResult ? h(Antd.Button, { onClick: next }, tr('暂不导入，下一步', 'Skip import and continue')) : null));

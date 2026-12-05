@@ -94,9 +94,18 @@ impl LibraryStore {
         let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
         self.owner.restore_legacy_cache(authorization, profile_id, revision, inputs, &self.artifacts_dir, Some(key))
     }
-    /// Freeze an approved legacy source, including committed WAL, without writing the source.
+    /// Freeze an approved legacy source (SQLite with committed WAL, or legacy v0.2/v0.3/v0.4 JSON/dir/ZIP) without writing the source.
     pub fn snapshot_legacy_source(source: &Path, target: &Path) -> Result<(), LibraryError> {
         if target.exists() { return Err(LibraryError::BackupExists(target.into())); }
+        if !crate::legacy_archive::is_sqlite_file(source) {
+            let dump = crate::legacy_archive::read_non_sqlite_legacy_dump(source)?;
+            let encoded = crate::legacy_archive::serialize_frozen_envelope(&dump)?;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(std::fs::Permissions::from_mode(0o600))?; }
+            std::io::Write::write_all(&mut file, &encoded)?;
+            file.sync_all()?;
+            return Ok(());
+        }
         let input = rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         let reserve = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; reserve.set_permissions(std::fs::Permissions::from_mode(0o600))?; }

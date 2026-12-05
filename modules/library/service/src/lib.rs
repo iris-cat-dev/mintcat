@@ -1,6 +1,7 @@
 mod guard_recovery;
 mod backup_boundary;
 mod legacy;
+mod legacy_archive;
 mod library_api;
 mod model;
 mod operation_gate;

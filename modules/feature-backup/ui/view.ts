@@ -262,6 +262,10 @@ export function BackupView({ model }: { model: BackupModel }) {
     const picked = await pickLocalPath({ kind: 'file', title, extensions });
     if (picked) model.updateField(key, picked);
   };
+  const browseOpenDir = async (key: 'legacySource' | 'configSource', title: string): Promise<void> => {
+    const picked = await pickLocalPath({ kind: 'directory', title });
+    if (picked) model.updateField(key, picked);
+  };
   const hasTerminalJobs = model.tasks.jobs.some(task => isTerminalJob(model.views.get(task.jobId)?.snapshot));
   const error = (message: string) => message ? h(Alert, { type: 'error', showIcon: true, message, role: 'alert', className: 'mintcat-backup-feedback' }) : null;
 
@@ -315,14 +319,14 @@ export function BackupView({ model }: { model: BackupModel }) {
         actionButton('restore', tr('恢复备份', 'Restore backup'), model.restoreArchive, { icon: icon('RollbackOutlined') }))));
   const legacyRow = h('div', { className: 'mintcat-backup-row' },
     h('div', { className: 'mintcat-backup-row-info' },
-      h('div', { className: 'mintcat-backup-row-title' }, tr('导入旧版数据库（SQLite）', 'Import legacy database (SQLite)')),
-      h('div', { className: 'mintcat-backup-row-desc' }, tr('从旧版 MintCat 数据库以只读方式导入模组列表与配置，可在确认弹窗中按需勾选账号凭据。', 'Import the mod list and profiles from an older MintCat database in read-only mode. Opt into account credentials in the confirmation dialog if needed.'))),
+      h('div', { className: 'mintcat-backup-row-title' }, tr('导入旧版数据（SQLite / ZIP / 配置目录）', 'Import legacy data (SQLite / ZIP / folder)')),
+      h('div', { className: 'mintcat-backup-row-desc' }, tr('以只读方式导入 0.2–0.6 旧版 MintCat 数据库（.sqlite）、配置压缩包（.zip）或配置目录，可在确认弹窗中按需勾选账号凭据。', 'Import mods and profiles in read-only mode from MintCat 0.2–0.6 databases (.sqlite), archive zips (.zip), or configuration folders. Opt into credentials in the dialog if needed.'))),
     h('div', { className: 'mintcat-backup-row-control' },
-      pathInput('legacySource', tr('旧版 SQLite 数据库路径', 'Legacy SQLite database path'), tr('输入旧版 SQLite 数据库完整路径', 'Enter the full path to the legacy SQLite database')),
+      pathInput('legacySource', tr('旧版数据路径', 'Legacy data path'), tr('输入旧版 .sqlite、.zip 或配置目录完整路径', 'Enter the full path to a legacy .sqlite, .zip, or configuration folder')),
       h('div', { className: 'mintcat-backup-control-actions' },
-        h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseOpen('legacySource', tr('选择旧版 MintCat 数据库（SQLite）', 'Select a legacy MintCat database (SQLite)'), ['sqlite', 'db', 'sqlite3']) }, tr('浏览', 'Browse')),
+        h(Button, { icon: icon('FileOutlined'), disabled: !!model.busy, onClick: () => void browseOpen('legacySource', tr('选择旧版 MintCat 存档（.sqlite / .zip / .json）', 'Select a legacy MintCat archive (.sqlite / .zip / .json)'), ['sqlite', 'db', 'sqlite3', 'zip', 'json']) }, tr('选文件', 'File')),
+        h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseOpenDir('legacySource', tr('选择旧版 MintCat 配置目录', 'Select a legacy MintCat configuration folder')) }, tr('选目录', 'Folder')),
         actionButton('legacy-import', tr('导入旧版数据', 'Import legacy data'), model.importLegacy))));
-
   return h('section', { className: 'mintcat-backup-page', 'aria-label': tr('备份与恢复', 'Backup & restore') },
     h('div', { className: 'mintcat-backup-header' },
       h('div', { className: 'mintcat-backup-heading' },
@@ -419,7 +423,7 @@ export function BackupView({ model }: { model: BackupModel }) {
         key: 'advanced',
         label: h('div', { className: 'mintcat-backup-advanced-label' },
           h('span', { className: 'mintcat-backup-advanced-title' }, tr('高级数据导入与维护工具', 'Advanced import & maintenance tools')),
-          h('span', { className: 'mintcat-backup-advanced-sub' }, tr('导入旧版数据库（SQLite） · 配置快照导入 · 维护状态自检 · 跟踪后台任务', 'Import legacy database (SQLite) · Import configuration snapshot · Maintenance check · Track background job'))),
+          h('span', { className: 'mintcat-backup-advanced-sub' }, tr('导入旧版数据（0.2–0.6） · 配置快照导入 · 维护状态自检 · 跟踪后台任务', 'Import legacy data (0.2–0.6) · Import configuration snapshot · Maintenance check · Track background job'))),
         children: h('div', { className: 'mintcat-backup-rows mintcat-backup-rows--flush' },
           legacyRow,
 
@@ -434,14 +438,14 @@ export function BackupView({ model }: { model: BackupModel }) {
                 'aria-label': tr('配置导入格式', 'Configuration import format'),
                 options: [
                   { value: 'backup', label: tr('便携备份（.json）', 'Portable backup (.json)') },
-                  { value: 'legacy-sqlite', label: tr('旧版数据库（SQLite）', 'Legacy database (SQLite)') },
+                  { value: 'legacy-sqlite', label: tr('旧版存档（SQLite / ZIP / 目录）', 'Legacy archive (SQLite / ZIP / folder)') },
                 ],
                 onChange: (value: string) => model.updateField('configFormat', value),
               }),
               h('div', { className: 'mintcat-backup-control-input-group' },
                 pathInput('configSource', tr('配置快照路径', 'Configuration snapshot path'), tr('输入配置快照完整路径', 'Enter the full path to the configuration snapshot')),
                 h('div', { className: 'mintcat-backup-control-actions' },
-                  h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseOpen('configSource', tr('选择配置快照文件', 'Select a configuration snapshot'), model.fields.configFormat === 'legacy-sqlite' ? ['sqlite', 'db', 'sqlite3'] : ['json']) }, tr('浏览', 'Browse')),
+                  h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseOpen('configSource', tr('选择配置快照文件', 'Select a configuration snapshot'), model.fields.configFormat === 'legacy-sqlite' ? ['sqlite', 'db', 'sqlite3', 'zip', 'json'] : ['json']) }, tr('浏览', 'Browse')),
                   actionButton('config-import', tr('导入快照', 'Import snapshot'), model.importConfig))))),
 
           h('div', { className: 'mintcat-backup-row' },
