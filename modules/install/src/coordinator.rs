@@ -119,6 +119,11 @@ enum InstallJobTarget {
     Uninstall { request: UninstallRequest },
 }
 
+struct RunningJob {
+    cancellation: FileCancellation,
+    pending_resume_action: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct InstallCoordinator {
     service: Arc<InstallService>,
@@ -127,9 +132,8 @@ pub struct InstallCoordinator {
     layout: RuntimeLayout,
     owner: String,
     updates: Option<UpdatesCoordinator>,
-    running: Arc<Mutex<BTreeMap<String, FileCancellation>>>,
+    running: Arc<Mutex<BTreeMap<String, RunningJob>>>,
 }
-
 impl InstallCoordinator {
     pub fn new(service: InstallService, jobs: JobStore, catalog: GameCatalog, layout: RuntimeLayout, owner: impl Into<String>, updates: Option<UpdatesCoordinator>) -> Self {
         Self { service: Arc::new(service), jobs, catalog, layout, owner: owner.into(), updates, running: Arc::default() }
@@ -177,8 +181,8 @@ impl InstallCoordinator {
     }
 
     pub fn cancel(&self, job_id: &str) -> Result<(), InstallError> {
-        if let Some(cancellation) = self.running.lock().expect("install running map poisoned").get(job_id) {
-            cancellation.request();
+        if let Some(entry) = self.running.lock().expect("install running map poisoned").get(job_id) {
+            entry.cancellation.request();
         } else {
             self.jobs.cancel_at_safe_point(job_id)?;
         }
@@ -324,15 +328,45 @@ impl InstallCoordinator {
     fn spawn(&self, job_id: String, action_id: Option<String>) {
         let cancellation = FileCancellation::default();
         let mut running = self.running.lock().expect("install running map poisoned");
-        if running.contains_key(&job_id) { return; }
-        running.insert(job_id.clone(), cancellation.clone());
+        if let Some(entry) = running.get_mut(&job_id) {
+            if let Some(resume_action) = action_id {
+                entry.pending_resume_action = Some(resume_action);
+            }
+            return;
+        }
+        running.insert(job_id.clone(), RunningJob {
+            cancellation: cancellation.clone(),
+            pending_resume_action: None,
+        });
         drop(running);
         let coordinator = self.clone();
         tokio::task::spawn_blocking(move || {
-            let result = coordinator.execute(&job_id, action_id.as_deref(), &cancellation);
-            if let Err(error) = result { coordinator.record_failure(&job_id, &error); }
-            if let Err(error) = coordinator.park_job_lease(&job_id) { coordinator.record_failure(&job_id, &error); }
-            coordinator.running.lock().expect("install running map poisoned").remove(&job_id);
+            let mut current_action = action_id;
+            loop {
+                let result = coordinator.execute(&job_id, current_action.as_deref(), &cancellation);
+                if let Err(error) = result { coordinator.record_failure(&job_id, &error); }
+                let pending_before_park = coordinator
+                    .running
+                    .lock()
+                    .expect("install running map poisoned")
+                    .get_mut(&job_id)
+                    .and_then(|entry| entry.pending_resume_action.take());
+                if let Some(next_action) = pending_before_park {
+                    current_action = Some(next_action);
+                    continue;
+                }
+                if let Err(error) = coordinator.park_job_lease(&job_id) {
+                    coordinator.record_failure(&job_id, &error);
+                }
+                let mut running = coordinator.running.lock().expect("install running map poisoned");
+                if let Some(next_action) = running.get_mut(&job_id).and_then(|entry| entry.pending_resume_action.take()) {
+                    drop(running);
+                    current_action = Some(next_action);
+                    continue;
+                }
+                running.remove(&job_id);
+                break;
+            }
         });
     }
 

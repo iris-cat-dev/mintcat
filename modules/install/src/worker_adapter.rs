@@ -141,17 +141,21 @@ impl WorkerGameAdapter {
         revision: u64,
         mut options: Value,
     ) -> Result<mintcat_game_api::GameSettingsSnapshot, String> {
-        // Migrated and newly registered games may not have persisted this
-        // section yet. These two v1 contracts require both fields on the wire.
-        if self.descriptor.settings_schema_version == 1
-            && matches!(self.descriptor.game_id.as_str(), "game:drg" | "game:rogue-core")
-        {
-            if let Some(values) = options.as_object_mut() {
-                values.entry("compression").or_insert_with(|| json!("none"));
-                values.entry("ue4ssEnabled").or_insert_with(|| json!(true));
-            }
-        }
+        fill_default_game_settings(
+            &self.descriptor.game_id,
+            self.descriptor.settings_schema_version,
+            self.has_resource("resource.ue4ss"),
+            &mut options,
+        );
         self.invoke("settings.snapshot", json!({"revision":revision,"options":options}), &[])
+    }
+
+    fn has_resource(&self, resource_id: &str) -> bool {
+        self.modules.iter().any(|package| {
+            package.module().manifest.id == resource_id
+                || mintcat_game_api::bundled_resources(&package.module().manifest)
+                    .is_ok_and(|resources| resources.iter().any(|resource| resource.resource_id == resource_id))
+        })
     }
 
     fn invoke<T: DeserializeOwned>(&self, method: &str, params: Value, grants: &[ArtifactGrant]) -> Result<T, String> {
@@ -322,5 +326,43 @@ impl GameInstallAdapter for WorkerGameAdapter {
             }).map_err(|error| error.to_string())?, &[])? )
         } else { None };
         Ok(AdapterBuildProduct { build_plan, outputs, deploy_plan, conflicts, companion_manifests })
+    }
+}
+
+fn fill_default_game_settings(
+    game_id: &str,
+    settings_schema_version: u32,
+    has_ue4ss_resource: bool,
+    options: &mut Value,
+) {
+    // Migrated and newly registered games may not have persisted this
+    // section yet. These two v1 contracts require both fields on the wire.
+    if settings_schema_version == 1 && matches!(game_id, "game:drg" | "game:rogue-core") {
+        if let Some(values) = options.as_object_mut() {
+            values.entry("compression").or_insert_with(|| json!("none"));
+            values.entry("ue4ssEnabled").or_insert_with(|| json!(has_ue4ss_resource));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::fill_default_game_settings;
+
+    #[test]
+    fn unsaved_game_settings_enable_ue4ss_only_when_resource_is_bundled() {
+        let mut without_ue4ss = json!({});
+        fill_default_game_settings("game:drg", 1, false, &mut without_ue4ss);
+        assert_eq!(without_ue4ss, json!({"compression": "none", "ue4ssEnabled": false}));
+
+        let mut with_ue4ss = json!({});
+        fill_default_game_settings("game:rogue-core", 1, true, &mut with_ue4ss);
+        assert_eq!(with_ue4ss, json!({"compression": "none", "ue4ssEnabled": true}));
+
+        let mut explicit = json!({"compression": "zlib", "ue4ssEnabled": true});
+        fill_default_game_settings("game:drg", 1, false, &mut explicit);
+        assert_eq!(explicit, json!({"compression": "zlib", "ue4ssEnabled": true}));
     }
 }

@@ -4,6 +4,17 @@ export { getLastUiSelection, getUiTheme, isDarkUiTheme, mountReactView, navigate
 export type { UiNavigationIcon, UiSelection, UiThemeName } from './react-view';
 export { openConfirmDialog } from './confirm-dialog';
 export type { ConfirmDialogCheckbox, ConfirmDialogDetail, ConfirmDialogOptions, ConfirmDialogResult } from './confirm-dialog';
+export { formatInstallJobProgress, prepareInstallInputs, runOneClickInstall, runOneClickUninstall, waitForInstallJob } from './install-flow';
+export type {
+  InstallFlowProgress,
+  InstallInputMetadataOverride,
+  OneClickInstallOptions,
+  OneClickInstallResult,
+  OneClickUninstallOptions,
+  OneClickUninstallResult,
+  PrepareInstallInputsOptions,
+  PreparedInstallInputs,
+} from './install-flow';
 export { presentUiError, renderUiError } from './error-presentation';
 export type { UiErrorContext, UiErrorKind, UiErrorPresentation } from './error-presentation';
 export { getUiLanguage, saveUiLanguage, tr } from './language';

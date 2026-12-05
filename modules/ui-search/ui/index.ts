@@ -41,10 +41,11 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
   let profiles: ProfileSummary[] = [], items: SourceSearchItem[] = [];
   let targetGroups: GroupSummary[] = [], targetGroupsLoading = false, targetGroupId: string | undefined;
   let groupsGeneration = 0;
-  let cursor: string | undefined, requestGeneration = 0, bindingGeneration = 0;
-  let loading = false, bindingsLoading = false, adding = false, searched = false, error: UiErrorPresentation | undefined, errorContext: UiErrorContext = 'search';
+  let cursor: string | undefined, requestGeneration = 0, bindingGeneration = 0, existingModsGeneration = 0;
+  let loading = false, bindingsLoading = false, adding = false, addingKey = '', searched = false, error: UiErrorPresentation | undefined, errorContext: UiErrorContext = 'search';
   let profileHint = '', status = '', filter = '', selected: SourceSearchItem | undefined;
   let hasSubmittedAdd = false;
+  let existingModKeys = new Set<string>();
   let copiedUrl = '', copyResetTimer: ReturnType<typeof setTimeout> | undefined;
   let credentialInput = '', credentialError = '', credentialSaving = false, credentialClearing = false;
   let credentialModalSource: RemoteSourceId | undefined;
@@ -166,7 +167,8 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
     try {
       const games = await context.call('games.list', { gameId: currentGame, pageSize: 100 });
       if (!active() || generation !== bindingGeneration || currentGame !== gameId) return;
-      const enrolled = games.items.some(item => item.gameId === currentGame);
+      const game = games.items.find(item => item.gameId === currentGame);
+      const enrolled = Boolean(game);
       let profileCursor: string | undefined;
       const loaded: ProfileSummary[] = [];
       // Signed game support allows browsing before an installation is enrolled.
@@ -177,12 +179,32 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
           if (!active() || generation !== bindingGeneration || currentGame !== gameId) return;
           loaded.push(...result.items); profileCursor = result.nextCursor;
         } while (profileCursor);
+        if (loaded.length === 0 && game && game.installations.length > 0) {
+          try {
+            const created = await context.call('profiles.create', {
+              gameId: currentGame,
+              name: 'Default',
+              displayName: tr('默认配置', 'Default'),
+              active: true,
+            }, crypto.randomUUID());
+            if (!active() || generation !== bindingGeneration || currentGame !== gameId) return;
+            loaded.push(created);
+          } catch {
+            try {
+              const retry = await context.call('profiles.list', { gameId: currentGame, pageSize: 100 });
+              if (!active() || generation !== bindingGeneration || currentGame !== gameId) return;
+              loaded.push(...retry.items);
+            } catch { /* Keep browsing available if profile provisioning fails. */ }
+          }
+        }
       }
       profiles = loaded; profileId = (profiles.find(item => item.profileId === desiredProfile) ?? profiles.find(item => item.active) ?? profiles[0])?.profileId ?? '';
       profileHint = profileId ? '' : enrolled
-        ? tr('可浏览模组；请先在模组管理中创建配置，才能添加模组。', 'You can browse mods now. To add them, first create a profile in the Mod Library.')
-        : tr('可浏览模组；请先在游戏设置中注册真实安装目录，再创建配置以添加模组。', 'You can browse mods now. To add them, register your game installation folder in Game Settings, then create a profile.');
+        ? tr('可浏览模组；当前暂无可用配置，请在模组管理中检查配置后再添加。', 'You can browse mods now. Open the Mod Library to check your profile before adding mods.')
+        : tr('可浏览模组；请先在游戏设置中注册真实安装目录，即可自动创建默认配置并添加模组。', 'You can browse mods now. Register your game installation folder in Game Settings to create a default profile and add mods.');
       persist(); selection(); update();
+      if (profileId) void loadProfileMods(profileId);
+      else { existingModKeys = new Set(); }
       if (gameId && sourceId) {
         bindingsLoading = false;
         update();
@@ -237,6 +259,32 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
     } finally { if (active() && generation === requestGeneration) { loading = false; update(); } }
   };
   const ROOT_GROUP_VALUE = '__root__';
+  const modRefKey = (reference: ModRef): string => `${reference.sourceId}:${reference.remoteModId}`;
+  const loadProfileMods = async (forProfileId: string): Promise<void> => {
+    const gen = ++existingModsGeneration;
+    if (!forProfileId) {
+      existingModKeys = new Set();
+      update();
+      return;
+    }
+    try {
+      let pageCursor: string | undefined;
+      const keys = new Set<string>();
+      do {
+        const result = await context.call('mods.list', { profileId: forProfileId, pageSize: 100, ...(pageCursor ? { cursor: pageCursor } : {}) });
+        if (!active() || gen !== existingModsGeneration || profileId !== forProfileId) return;
+        for (const mod of result.items) keys.add(modRefKey(mod.mod));
+        pageCursor = result.nextCursor;
+      } while (pageCursor);
+      existingModKeys = keys;
+      update();
+    } catch {
+      if (active() && gen === existingModsGeneration && profileId === forProfileId) {
+        existingModKeys = new Set();
+        update();
+      }
+    }
+  };
   const loadTargetGroups = async (forProfileId: string): Promise<void> => {
     const gen = ++groupsGeneration;
     targetGroupId = undefined;
@@ -288,11 +336,19 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
       children: walk(undefined),
     }];
   };
-  const add = async (reference: ModRef): Promise<void> => {
+  const add = async (
+    reference: ModRef,
+    options?: { groupId?: string; includeDependencies?: boolean },
+  ): Promise<void> => {
     if (adding) return;
     const target = profiles.find(item => item.profileId === profileId);
     if (!target) throw new Error(tr('请选择目标配置。', 'Select a target profile.'));
-    adding = true; update();
+    const key = modRefKey(reference);
+    const resolvedIncludeDependencies = options?.includeDependencies ?? includeDependencies;
+    const resolvedGroupId = options ? options.groupId : targetGroupId;
+    adding = true;
+    addingKey = key;
+    update();
     const generation = bindingGeneration, searchGeneration = requestGeneration;
     error = undefined;
     try {
@@ -303,19 +359,29 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
         profileId: target.profileId,
         reference,
         expectedContentRevision: content.contentRevision,
-        includeDependencies,
-        ...(targetGroupId ? { groupId: targetGroupId } : {}),
+        includeDependencies: resolvedIncludeDependencies,
+        ...(resolvedGroupId ? { groupId: resolvedGroupId } : {}),
       }, crypto.randomUUID());
       // Accepted jobs are still returned if the user navigates away while submitting.
       context.onlineModJobs.track(job.jobId, target.profileId);
       if (!active()) return;
+      existingModKeys.add(key);
       selected = undefined;
       hasSubmittedAdd = true;
-      status = tr(`已提交模组添加任务（${job.jobId.slice(0, 8)}），可在下载管理查看进度。`, `Mod add job (${job.jobId.slice(0, 8)}) submitted. Check its progress in Downloads.`);
+      status = tr(
+        `已添加到「${target.displayName}」并开始下载，可在模组管理一键安装到游戏。`,
+        `Added to “${target.displayName}” and started downloading. Open Mod Library to install in one click.`,
+      );
       context.notify(status, tr('已提交模组添加任务', 'Mod add job submitted'));
     } catch (cause) {
       if (active() && generation === bindingGeneration && searchGeneration === requestGeneration) fail(cause, 'add');
-    } finally { if (active()) { adding = false; update(); } }
+    } finally {
+      if (active()) {
+        adding = false;
+        addingKey = '';
+        update();
+      }
+    }
   };
   function View() {
     const [, setTick] = React.useState(0); redraw = () => setTick(value => value + 1);
@@ -482,7 +548,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
           query ? h('button', { type: 'button', className: 'mintcat-search-box-clear', 'aria-label': tr('清除关键词', 'Clear search'), onClick: () => { query = ''; clearResults(); persist(); run(() => search()); } }, '×') : h('kbd', { 'aria-hidden': true }, '↵')),
         h('div', { className: `mintcat-search-profile-control${bindingsLoading || !profiles.length ? ' mintcat-search-profile-control--disabled' : ''}` },
           h('span', { className: 'mintcat-search-profile-label' }, h(Icons.ProfileOutlined), tr('配置', 'Profile')),
-          h(Antd.Select<string>, { variant: 'borderless', value: profileId || undefined, placeholder: tr('选择目标配置', 'Select a target profile'), 'aria-label': tr('目标配置', 'Target profile'), popupMatchSelectWidth: false, loading: bindingsLoading, disabled: bindingsLoading || !profiles.length, options: profiles.map(item => ({ value: item.profileId, label: item.displayName })), className: 'mintcat-search-profile-select', onChange: (value: string) => { profileId = value; persist(); selection(); update(); } })),
+          h(Antd.Select<string>, { variant: 'borderless', value: profileId || undefined, placeholder: tr('选择目标配置', 'Select a target profile'), 'aria-label': tr('目标配置', 'Target profile'), popupMatchSelectWidth: false, loading: bindingsLoading, disabled: bindingsLoading || !profiles.length, options: profiles.map(item => ({ value: item.profileId, label: item.displayName })), className: 'mintcat-search-profile-select', onChange: (value: string) => { profileId = value; persist(); selection(); void loadProfileMods(value); update(); } })),
         h('div', { className: 'mintcat-search-toolbar-group' },
           h(Antd.Button, { type: 'text', icon: h(Icons.HomeOutlined), title: tr('浏览首页', 'Browse home'), 'aria-label': tr('浏览首页', 'Browse home'), disabled: loading || !sourceId, onClick: () => { query = ''; clearResults(); run(() => search()); } }),
           h(Antd.Button, { type: 'text', icon: h(Icons.ReloadOutlined, { spin: loading }), title: tr('刷新搜索', 'Refresh search'), 'aria-label': tr('刷新搜索', 'Refresh search'), disabled: loading || !sourceId, onClick: () => { context.invalidate(''); run(() => search()); } }),
@@ -521,7 +587,7 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
             icon: h(Icons.KeyOutlined),
             onClick: () => openCredentialModal(activeRemoteSource),
           }, hasSavedCredential ? tr('已配置凭据', 'Credential configured') : tr('配置凭据', 'Configure credential')) : null)) : null,
-      errorContext !== 'add' && !showAuthGuideCard ? errorAlert : null,
+      (!selected || errorContext !== 'add') && !showAuthGuideCard ? errorAlert : null,
       profileHint ? h(Antd.Alert, { type: 'info', showIcon: true, className: 'mintcat-search-alert', title: profileHint }) : null,
       authGuideCard,
       !sourceId && !bindingsLoading ? h('div', { className: 'mc-empty-hero' },
@@ -579,12 +645,45 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
             typeof item.rating === 'number' && item.rating > 0 ? h('span', { className: 'mintcat-search-meta-chip', title: tr(`评分 ${item.rating}`, `Rating: ${item.rating}`) }, `${tr('评分', 'Rating')} ${item.rating <= 1 ? `${Math.round(item.rating * 100)}%` : item.rating.toFixed(1)}`) : null,
             typeof item.updatedAt === 'number' && formatUnixDate(item.updatedAt) ? h('span', { className: 'mintcat-search-meta-chip' }, formatUnixDate(item.updatedAt)) : null,
             h('span', { className: 'mintcat-search-meta-chip' }, `#${item.reference.remoteModId}`))),
-        h('div', { className: 'mintcat-search-card-actions' },
-          h(Antd.Button, { size: 'small', className: 'mintcat-search-add-btn', icon: h(Icons.PlusOutlined), disabled: !profileId || adding, title: tr('添加到配置', 'Add to profile'), onClick: () => { error = undefined; selected = item; void loadTargetGroups(profileId); update(); } }, tr('添加', 'Add')))))) : null,
+        h('div', { className: 'mintcat-search-card-actions' }, (() => {
+          const key = modRefKey(item.reference);
+          const alreadyAdded = existingModKeys.has(key);
+          const isAddingThis = adding && addingKey === key;
+          if (alreadyAdded) {
+            return h(Antd.Button, {
+              size: 'small',
+              className: 'mintcat-search-added-btn',
+              icon: h(Icons.CheckOutlined),
+              disabled: true,
+            }, tr('已添加', 'Added'));
+          }
+          return h(React.Fragment, null,
+            h(Antd.Button, {
+              size: 'small',
+              className: 'mintcat-search-add-btn',
+              icon: h(Icons.PlusOutlined),
+              loading: isAddingThis,
+              disabled: !profileId || adding,
+              title: tr('一键添加到当前配置并下载', 'Add to current profile and download'),
+              onClick: () => { error = undefined; run(() => add(item.reference, { includeDependencies: true }), 'add'); },
+            }, tr('添加', 'Add')),
+            h(Antd.Tooltip, { title: tr('选择分组或依赖选项', 'Choose group or dependency options') },
+              h(Antd.Button, {
+                size: 'small',
+                type: 'text',
+                className: 'mintcat-search-options-btn',
+                icon: h(Icons.FolderAddOutlined),
+                'aria-label': tr(`自定义添加 ${item.displayName}`, `Add options for ${item.displayName}`),
+                disabled: !profileId || adding,
+                onClick: () => { error = undefined; selected = item; void loadTargetGroups(profileId); update(); },
+              })));
+        })())))) : null,
       cursor ? h(Antd.Button, { block: true, className: 'mintcat-search-more-btn', loading, onClick: () => run(() => search(true)) }, tr('加载更多结果', 'Load more results')) : null,
       showFooterStatus ? h('div', { className: 'mintcat-search-footer-status' },
         h(Antd.Typography.Text, { type: 'secondary', role: 'status' }, bindingsLoading ? tr('正在读取配置…', 'Loading configuration…') : status),
-        hasSubmittedAdd && !bindingsLoading ? h(Antd.Button, { size: 'small', type: 'link', onClick: () => navigateUi('downloads') }, tr('查看下载管理', 'View Downloads')) : null) : null,
+        hasSubmittedAdd && !bindingsLoading ? h(Antd.Space, { size: 4 },
+          h(Antd.Button, { size: 'small', type: 'link', onClick: () => navigateUi('home') }, tr('前往模组管理一键安装', 'Go to Mod Library to install')),
+          h(Antd.Button, { size: 'small', type: 'link', onClick: () => navigateUi('downloads') }, tr('查看下载管理', 'View Downloads'))) : null) : null,
       h(Antd.Modal, { open: Boolean(selected), title: tr('添加模组到配置', 'Add mod to profile'), okText: tr('添加并下载', 'Add and download'), cancelText: tr('取消', 'Cancel'), confirmLoading: adding, okButtonProps: { disabled: !profileId || adding, className: 'glass-primary-action' }, onCancel: () => { if (!adding) { selected = undefined; if (errorContext === 'add') error = undefined; resetCredentialDraft(); update(); } }, onOk: () => { if (selected) run(() => add(selected!.reference), 'add'); } },
         h('div', { className: 'mintcat-add-modal-body' },
           h('div', { className: 'mintcat-add-modal-name' }, selected?.displayName),

@@ -108,11 +108,6 @@
               "providerGameId": "2475"
             },
             {
-              "sourceId": "nexusmods",
-              "remoteGameKey": "drg",
-              "providerGameId": "deeprockgalactic"
-            },
-            {
               "sourceId": "modcat",
               "remoteGameKey": "drg",
               "providerGameId": "drg"

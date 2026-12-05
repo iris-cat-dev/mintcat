@@ -76,11 +76,6 @@ pub fn descriptor() -> GameDescriptor {
                 provider_game_id: "2475".to_owned(),
             },
             GameSourceBinding {
-                source_id: "nexusmods".to_owned(),
-                remote_game_key: "drg".to_owned(),
-                provider_game_id: "deeprockgalactic".to_owned(),
-            },
-            GameSourceBinding {
                 source_id: "modcat".to_owned(),
                 remote_game_key: "drg".to_owned(),
                 provider_game_id: "drg".to_owned(),

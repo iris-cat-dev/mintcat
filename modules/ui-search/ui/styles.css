@@ -707,7 +707,28 @@
   color: var(--mc-muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
-.mintcat-search-card-actions { flex-shrink: 0; }
+.mintcat-search-card-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mintcat-search-options-btn.ant-btn {
+  width: 28px;
+  height: 32px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--mc-muted, #5b6478);
+}
+.mintcat-search-added-btn.ant-btn {
+  height: 32px;
+  padding-inline: 12px;
+  border-radius: 8px;
+  font-weight: 600;
+  color: #16a34a !important;
+  border-color: color-mix(in srgb, #16a34a 32%, var(--mc-border)) !important;
+  background: color-mix(in srgb, #16a34a 10%, var(--mc-control-bg)) !important;
+}
 .mintcat-search-add-btn.ant-btn {
   height: 32px;
   padding-inline: 12px;
@@ -734,7 +755,16 @@
   .mintcat-search-card { animation: none !important; }
 }
 .mintcat-search-more-btn { margin-bottom: 10px; border-radius: 10px; height: 36px; flex-shrink: 0; }
-.mintcat-search-footer-status { padding: 4px 2px; font-size: 12px; flex-shrink: 0; }
+.mintcat-search-footer-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
 .mintcat-add-modal-body {
   display: flex;
   flex-direction: column;

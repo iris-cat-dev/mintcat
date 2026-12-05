@@ -3,7 +3,7 @@ import './ui-runtime';
 import { presentUiError, renderUiError, tr } from '@mintcat/sdk-ui';
 import { mountChrome } from './chrome';
 import { callDaemon, hasNativeDaemonConnector, readDaemonStatus, requestApplication, runDaemonDoctor } from './daemon';
-import type { DetectedLegacyDatabase } from './onboarding';
+import type { LegacyDataDirectory } from './onboarding';
 import type { Workbench } from './workbench';
 import { initializeWindowSurface } from './window-surface';
 
@@ -86,7 +86,9 @@ if (!native || !configuredDataDir) {
         if (epoch !== shellGeneration) return;
         surface.replaceChildren();
         workbench = new framework.Workbench(surface, dataDir, showError, modules, navigation, header.querySelector<HTMLElement>('#mc-page-toolbar') ?? undefined, {
-          firstRunSetup: true, detectLegacyDatabase: () => invoke<DetectedLegacyDatabase | null>('detect_legacy_setup_database').catch(() => null),
+          firstRunSetup: true,
+          detectLegacyDirectories: () => invoke<LegacyDataDirectory[]>('detect_legacy_data_directories').catch(() => []),
+          openLegacyDirectory: directoryPath => invoke<void>('open_legacy_data_dir', { directoryPath }),
         });
       }
       await workbench.refresh();

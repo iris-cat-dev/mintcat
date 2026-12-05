@@ -175,9 +175,9 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const fileDrop = useLibraryFileDrop(page === 'mods' && writable && importSupported, importModalOpen, (paths, target) => {
     const groupId = target === 'modal' ? importTargetGroupId : undefined;
     actions.run(async () => {
-      if (paths.length !== 1) throw new Error(tr('请每次拖入一个本地模组文件。', 'Drop one local mod file at a time.'));
+      if (!paths.length) return;
       setImportModalOpen(false);
-      await actions.importLocal('file', paths[0], groupId);
+      await actions.importLocalFiles(paths, groupId);
       if (groupId) setGroupByPersisted('profile');
     });
   });
@@ -963,8 +963,9 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       'mods.updateBatch': { label: tr('批量更新模组', 'Update mods'), iconName: 'CloudSyncOutlined' },
       'mods.setVersion': { label: tr('切换模组版本', 'Change mod version'), iconName: 'SwapOutlined' },
       'mods.refreshVersions': { label: tr('刷新远端版本', 'Refresh online versions'), iconName: 'ReloadOutlined' },
-      'install.apply': { label: tr('应用配置到游戏', 'Apply profile to game'), iconName: 'DeploymentUnitOutlined' },
-      'install.uninstall': { label: tr('卸载已部署模组', 'Uninstall deployed mods'), iconName: 'DeleteOutlined' },
+      'install.plan': { label: tr('准备安装包', 'Prepare mod package'), iconName: 'InboxOutlined' },
+      'install.apply': { label: tr('安装模组到游戏', 'Install mods to game'), iconName: 'DeploymentUnitOutlined' },
+      'install.uninstall': { label: tr('卸载已安装模组', 'Uninstall deployed mods'), iconName: 'DeleteOutlined' },
     };
     return map[command] ?? { label: tr(`后台任务（${command}）`, `Background task (${command})`), iconName: 'ThunderboltOutlined' };
   };
@@ -1146,11 +1147,11 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       h(Antd.Button, {
         type: 'primary', className: `library-install-button glass-primary-action${isApplied && state.deploySweep ? ' library-deploy-sweep' : ''}`,
         'aria-live': 'polite', 'aria-atomic': true,
-        title: state.deploying && !progress ? tr('另一配置正在部署', 'Another profile is being deployed') : undefined,
+        title: state.deploying && !progress ? tr('另一配置正在安装', 'Another profile is being installed') : undefined,
         icon: icon(isApplied ? 'CaretRightOutlined' : 'DeploymentUnitOutlined'),
         disabled: !!state.deploying || (isApplied ? !canLaunchSteam || state.pending : !needsApply || !writable || !state.variantId),
         onClick: () => actions.run(isApplied ? actions.launchGame : actions.quickInstall),
-      }, progress ? `${progress.label}${progress.percent === undefined ? '' : ` ${progress.percent}%`}` : isApplied ? tr('启动游戏', 'Launch game') : tr('应用配置', 'Apply profile'),
+      }, progress ? `${progress.label}${progress.percent === undefined ? '' : ` ${progress.percent}%`}` : isApplied ? tr('启动游戏', 'Launch game') : tr('一键安装', 'Install mods'),
       progress?.percent !== undefined ? h('i', { className: 'library-deploy-meter', 'aria-hidden': true, style: { width: `${progress.percent}%` } }) : null)));
   const showBannerMessage = Boolean(state.message && state.games.length && (page !== 'mods' || state.profileId));
   const statusPills: Array<{ value: ModStatusFilter; label: string; count: number }> = [
@@ -1227,6 +1228,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               { key: 'new-group', label: tr('新建配置分组', 'New profile group'), icon: icon('FolderAddOutlined'), disabled: !writable },
               { key: 'copy-list', label: tr('复制当前列表链接', 'Copy links in this list'), icon: icon('CopyOutlined'), disabled: !visibleItems.length },
               { key: 'cleanup', label: tr('清理缺失的本地模组', 'Remove missing local mods'), icon: icon('ClearOutlined'), disabled: !writable },
+              ...((state.receipts?.items.length ?? 0) > 0 ? [
+                { type: 'divider' as const },
+                { key: 'uninstall', label: tr('卸载已安装模组', 'Uninstall deployed mods'), icon: icon('DeleteOutlined'), danger: true, disabled: !!state.deploying || !state.installationId },
+              ] : []),
             ],
             onClick: ({ key }: { key: string }) => {
               if (key === 'update') actions.run(() => actions.checkUpdates());
@@ -1237,6 +1242,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               else if (key === 'new-group') { setGroupByPersisted('profile'); ask(tr('新建分组', 'New group'), '', value => actions.createGroup(value)); }
               else if (key === 'copy-list') actions.run(() => actions.copyModLinks(visibleItems));
               else if (key === 'cleanup') confirm(tr('清理缺失的本地 Mod', 'Remove missing local mods'), tr('检查并清理当前配置中已丢失的本地 Mod（不会影响在线 Mod）。', 'Remove missing local mods from this profile. Online mods are not affected.'), actions.cleanupMissing);
+              else if (key === 'uninstall') actions.run(actions.quickUninstall);
             },
           } }, h(Antd.Button, { type: 'text', size: 'small', className: 'library-tool-icon', icon: icon('ToolOutlined'),
             title: tr('模组维护', 'Mod maintenance'), 'aria-label': tr('模组维护', 'Mod maintenance'), 'aria-haspopup': 'menu' })))),
@@ -1292,7 +1298,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         }, tr('收起', 'Collapse'))) : null) : null;
   return h('div', { className: `mod-list-page-card library-page-${page}` },
     toolbar ? createPortal(toolbarNode, toolbar, `library-toolbar:${state.generation}`) : toolbarNode,
-    needsApply && statusHost ? createPortal(h('span', { className: 'library-unsaved-badge', role: 'status' }, tr('有未应用变更', 'Unapplied changes')), statusHost) : null,
+    needsApply && statusHost ? createPortal(h('span', { className: 'library-unsaved-badge', role: 'status' }, tr('有未安装变更', 'Uninstalled changes')), statusHost) : null,
     taskStatusNode && statusHost ? createPortal(taskStatusNode, statusHost) : null,
     showBannerMessage ? h(Antd.Alert, { type: 'info', message: state.message, showIcon: true, closable: true, className: 'library-status' }) : null,
     state.content && !canEditProfileContent(state.content) ? h(Antd.Alert, { type: 'warning', showIcon: true, className: 'library-status',

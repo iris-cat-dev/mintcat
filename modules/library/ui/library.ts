@@ -1,21 +1,23 @@
 import type {
-  ActionRequired, DetectedInstallInput, DownloadOverlay, GameSummary, GroupSummary,
+  ActionRequired, DownloadOverlay, GameSummary, GroupSummary,
   InstallReceiptsResult, JobEvent, JobSnapshot, ModConflictItem, ModDetails, ModSummary,
   ModUpdateCheckItem, ModsListResult, ProfileSummary, ProfilesContentStateResult,
   SourceSearchItem,
 } from '@mintcat/sdk-ts';
-import type { Disposable, Json, UiContext } from '@mintcat/sdk-ui';
+import type { Disposable, UiContext } from '@mintcat/sdk-ui';
 import {
   copyTextToClipboard,
   getSharedRuntime,
   launchSteamGame,
   mountReactView,
-  openConfirmDialog,
   openExternalUrl,
   pickLocalPath,
   pickSavePath,
   publishUiSelection,
+  runOneClickInstall,
+  runOneClickUninstall,
   tr,
+  waitForInstallJob,
 } from '@mintcat/sdk-ui';
 import {
   canEditProfileContent,
@@ -90,6 +92,7 @@ export interface LibraryActions {
   loadVersions(mod: ModSummary, refreshRemote?: boolean): Promise<void>;
   setVersion(mod: ModSummary, value: string): Promise<void>;
   importLocal(kind: 'file' | 'directory', preselectedPath?: string, groupId?: string): Promise<void>;
+  importLocalFiles(paths: string[], groupId?: string): Promise<void>;
   cleanupMissing(): Promise<void>;
   cancelDownload(operation: DownloadOverlay): Promise<void>;
   cancelTask(task: LibraryTask): Promise<void>; rejectSelection(task: LibraryTask): Promise<void>;
@@ -152,6 +155,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   let importJobs = new Set<string>(), importMarkTimer: number | undefined;
   const listeners = new Set<() => void>();
   const cache = new Map<string, { mods: ModsListResult; groups: GroupSummary[] }>();
+  const defaultProfileCreation = new Map<string, Promise<ProfileSummary | undefined>>();
   const tracked = new Map<string, TrackedTask>();
   for (const task of saved.jobs ?? []) {
     tracked.set(task.jobId, { ...task, afterSeq: 0 });
@@ -295,6 +299,34 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       } while (cursor);
     }
     const installations = game?.installations ?? [];
+    if (game && installations.length > 0 && profiles.length === 0) {
+      let creating = defaultProfileCreation.get(gameId);
+      if (!creating) {
+        creating = (async (): Promise<ProfileSummary | undefined> => {
+          try {
+            return await context.call('profiles.create', {
+              gameId,
+              name: 'Default',
+              displayName: tr('默认配置', 'Default'),
+              active: true,
+            }, crypto.randomUUID());
+          } catch {
+            try {
+              const retry = await context.call('profiles.list', { gameId, pageSize: 100 });
+              return retry.items.find(item => item.active) ?? retry.items[0];
+            } catch {
+              return undefined;
+            }
+          }
+        })().finally(() => {
+          if (defaultProfileCreation.get(gameId) === creating) defaultProfileCreation.delete(gameId);
+        });
+        defaultProfileCreation.set(gameId, creating);
+      }
+      const ensured = await creating;
+      if (!alive() || session !== epoch || generation !== profileGeneration || gameId !== state.gameId) return;
+      if (ensured) profiles.push(ensured);
+    }
     const nextInstallationId = installations.some(item => item.installationId === state.installationId)
       ? state.installationId : installations[0]?.installationId ?? '';
     update({ profiles, installations, installationId: nextInstallationId });
@@ -303,7 +335,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     if (!alive() || session !== epoch || generation !== profileGeneration || gameId !== state.gameId) return;
     const support = state.games.find(item => item.gameId === gameId);
     if (!support?.variants.length && alive()) update({ message: tr('此游戏的支持插件不可用；已有配置和模组元数据仍可浏览、编辑。发现安装目录、安装与本地导入需先安装游戏支持。', 'The support plugin for this game is unavailable. You can still view and edit existing profiles and mod metadata. Install game support to find installations, install mods, or import local files.') });
-    else if (!selectedProfile && alive()) update({ message: installations.length ? tr('请选择或新建配置。', 'Select or create a profile.') : tr('请先在「设置 → 游戏安装目录」注册目录，再创建配置。', 'Register an installation in Settings → Game Installations before creating a profile.') });
+    else if (!selectedProfile && alive()) update({ message: installations.length ? tr('请选择或新建配置。', 'Select or create a profile.') : tr('请先在「设置 → 游戏安装目录」注册目录，再开始管理模组。', 'Register an installation in Settings → Game Installations to start managing mods.') });
   };
   const loadInventory = async (): Promise<void> => {
     const generation = ++inventoryGeneration, session = epoch;
@@ -381,46 +413,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     progress?: (value: DeployProgress) => void;
     maxAttempts?: number;
     isSelected?: () => boolean;
-  } = {}): Promise<{ snapshot: JobSnapshot; action?: ActionRequired }> => {
-    const checkSelection = (): void => {
-      if (!alive()) throw new Error(tr('页面已关闭', 'The page has been closed.'));
-      if (options.isSelected?.() === false) throw new Error(tr('应用目标已切换', 'The deployment target has changed.'));
-    };
-    let afterSeq = 0;
-    let actionId: string | undefined;
-    let lastEvent: JobEvent | undefined;
-    for (let attempt = 0; attempt < (options.maxAttempts ?? 240); attempt++) {
-      checkSelection();
-      let pageResult = await context.call('jobs.watch', { jobId, afterSeq, limit: 200 });
-      for (;;) {
-        checkSelection();
-        for (const event of pageResult.events) {
-          lastEvent = event;
-          if (typeof event.details?.actionId === 'string') actionId = event.details.actionId;
-        }
-        const previous = afterSeq;
-        afterSeq = pageResult.nextAfterSeq;
-        if (pageResult.nextAfterSeq >= pageResult.snapshot.lastSeq || pageResult.nextAfterSeq <= previous) break;
-        pageResult = await context.call('jobs.watch', { jobId, afterSeq, limit: 200 });
-      }
-      options.progress?.(deployJobProgress(pageResult.snapshot, lastEvent));
-      // Provider action is handled explicitly in Downloads, not by Apply Configuration.
-      if (pageResult.snapshot.command === 'library.download.apply' && pageResult.snapshot.state === 'awaiting-approval') {
-        return { snapshot: pageResult.snapshot };
-      }
-      // install.plan publishes the pending action before appending its verified plan result.
-      if (pageResult.snapshot.state === 'awaiting-approval' && actionId
-        && (pageResult.snapshot.command !== 'install.plan' || pageResult.snapshot.result != null)) {
-        const action = await context.call('actions.get', { actionId });
-        return { snapshot: pageResult.snapshot, action };
-      }
-      if (TERMINAL_JOB_STATES.has(pageResult.snapshot.state)) {
-        return { snapshot: pageResult.snapshot };
-      }
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
-    throw new Error(tr('等待后台任务响应超时，请在任务栏继续查看。', 'The background task did not respond in time. Check the task list for updates.'));
-  };
+  } = {}): Promise<{ snapshot: JobSnapshot; action?: ActionRequired }> =>
+    waitForInstallJob(context, jobId, {
+      ...options,
+      isSelected: () => alive() && (options.isSelected ? options.isSelected() : true),
+    });
   const pollTasks = async (): Promise<void> => {
     syncOnlineModJobs();
     const session = epoch, tasks: LibraryTask[] = [];
@@ -677,6 +674,62 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       }
       if (session === epoch && alive()) await poll();
     },
+    async importLocalFiles(paths, groupId) {
+      if (!paths.length) return;
+      if (paths.length === 1) {
+        await actions.importLocal('file', paths[0], groupId);
+        return;
+      }
+      const { profileId } = writable(), session = epoch;
+      const originJobs = importJobs;
+      const remoteGameKey = state.games.find(game => game.gameId === state.gameId)?.localRemoteGameKey;
+      if (!remoteGameKey) throw new Error(tr('当前游戏暂不支持本地导入', 'This game does not support local imports.'));
+      let imported = 0;
+      const failed: string[] = [];
+      for (const filePath of paths) {
+        if (!alive() || session !== epoch || originJobs !== importJobs || state.profileId !== profileId) break;
+        try {
+          const currentState = await context.call('profiles.contentState', { profileId });
+          if (!canEditProfileContent(currentState)) throw new Error(tr('配置正在处理中，请稍后重试', 'Another task is modifying this profile. Try again later.'));
+          const job = await context.call('mods.importLocal', {
+            profileId,
+            remoteGameKey,
+            inputKind: 'file',
+            expectedContentRevision: currentState.contentRevision,
+            ...(groupId ? { groupId } : {}),
+          }, crypto.randomUUID());
+          originJobs.add(job.jobId);
+          track(job.jobId, profileId);
+          const { action, snapshot } = await waitForJobActionOrTerminal(job.jobId);
+          if (action && action.state === 'pending' && ['select-file', 'select-directory'].includes(action.kind)) {
+            await context.call('actions.approve', {
+              actionId: action.actionId,
+              expectedRevision: action.revision,
+              response: { selectedPath: filePath },
+            }, crypto.randomUUID());
+            const settled = await waitForInstallJob(context, job.jobId, { stopOnAwaitingApproval: false });
+            if (settled.snapshot.state === 'succeeded') imported++;
+            else failed.push(filePath.split(/[\\/]/).pop() || filePath);
+          } else if (snapshot.state === 'succeeded') {
+            imported++;
+          } else {
+            failed.push(filePath.split(/[\\/]/).pop() || filePath);
+          }
+        } catch {
+          failed.push(filePath.split(/[\\/]/).pop() || filePath);
+        }
+      }
+      invalidate(profileId);
+      if (session === epoch && alive() && state.profileId === profileId) {
+        await Promise.all([loadMods(profileId, true), poll()]);
+        update({
+          message: failed.length
+            ? tr(`已导入 ${imported} 个本地模组，${failed.length} 个失败（${failed.slice(0, 3).join('、')}）。`,
+              `Imported ${imported} local mods; ${failed.length} failed (${failed.slice(0, 3).join(', ')}).`)
+            : tr(`已一键导入 ${imported} 个本地模组。`, `Imported ${imported} local mods.`),
+        });
+      }
+    },
     cleanupMissing: () => mutate((profileId, revision) => context.call('mods.cleanupMissing', {
       gameId: state.gameId, profileId, expectedContentRevision: revision,
     }, crypto.randomUUID())),
@@ -925,166 +978,53 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       if (state.deploying || state.pending || (status !== 'changed' && status !== 'not-deployed')) return;
       const selected = profile();
       const { profileId, revision } = writable();
-      let contentRevision = revision;
       const { gameId, installationId, variantId } = state;
-      if (contentRevision !== state.content?.contentRevision) throw new Error(tr('配置内容已变化，请刷新后重新应用', 'The profile contents have changed. Refresh and apply the profile again.'));
+      if (revision !== state.content?.contentRevision) {
+        throw new Error(tr('配置内容已变化，请刷新后重试', 'The profile contents have changed. Refresh and try again.'));
+      }
       if (!installationId || !variantId) {
         throw new Error(tr('请先在「设置 → 游戏安装目录」注册安装目录并选择游戏变体', 'Register an installation and select a game variant in Settings → Game Installations first.'));
       }
       const target = { gameId, installationId, variantId, profileId };
       const selection = selectionEpoch;
       const isSelected = (): boolean => alive() && selection === selectionEpoch;
-      const matchesContent = (content: ProfilesContentStateResult | undefined): boolean =>
-        canEditProfileContent(content) && content?.profileId === profileId && content.contentRevision === contentRevision;
-      // Background list renders can lag a successful cache commit.
-      // Fence the install against a fresh owner read, not the displayed list.
-      const refreshCurrentContent = async (): Promise<boolean> => {
-        if (!isSelected()) return false;
-        const live = await context.call('profiles.contentState', { profileId });
-        if (!isSelected()) return false;
-        if (!matchesContent(live)) throw new Error(tr('配置内容或锁定状态已变化，请刷新后重新应用', 'The profile contents or lock status have changed. Refresh and apply the profile again.'));
-        return true;
-      };
       const progress = (value: DeployProgress): void => {
         if (isSelected()) update({ deploying: { target, ...value } });
       };
       let handedOff = false;
-      update({ deploying: { target, label: tr('校验模组', 'Verifying mods') }, deploySweep: undefined, message: '' });
+      update({ deploying: { target, label: tr('准备模组', 'Preparing mods') }, deploySweep: undefined, message: '' });
       try {
-        const detectAtRevision = async (refresh = false) => {
-          if (refresh) {
-            progress({ label: tr('重新校验模组', 'Verifying mods again') });
-            if (!await refreshCurrentContent()) return;
-          }
-          const result = await context.call('install.detectInputs', { profileId });
-          if (!await refreshCurrentContent()) return;
-          return result;
-        };
-        let detected = await detectAtRevision();
-        if (!detected) return;
-        if (detected.items.some(item => !item.verified && item.legacyCacheAvailable)) {
-          progress({ label: tr('恢复旧版模组缓存', 'Restoring legacy mod cache') });
-          const restored = await context.call('install.restoreLegacyCache', {
-            profileId, expectedContentRevision: contentRevision,
-          }, crypto.randomUUID());
-          if (!isSelected()) return;
-          if (restored.restoredCount > 0) {
-            contentRevision = restored.contentRevision;
-            detected = await detectAtRevision(true);
-            if (!detected) return;
-          } else if (restored.contentRevision !== contentRevision) {
-            throw new Error(tr('配置内容已变化，请刷新后重新应用', 'The profile contents have changed. Refresh and apply the profile again.'));
-          }
-        }
-        const sourceOf = (item: DetectedInstallInput): string | undefined =>
-          item.sourceId ?? state.mods?.items.find(mod => mod.profileModId === item.profileModId)?.mod.sourceId;
-        const downloadIds = detected.items.filter(item => {
-          const source = sourceOf(item);
-          return !item.verified && (source === 'modio' || source === 'modcat' || source === 'nexusmods');
-        }).map(item => item.profileModId);
-        if (downloadIds.length) {
-          progress({ label: tr('准备下载缺失模组', 'Preparing to download missing mods') });
-          const job = await context.call('mods.updateBatch', {
-            profileId, expectedContentRevision: contentRevision, profileModIds: downloadIds,
-            mode: 'prepare-and-apply', versionPolicy: 'selected',
-          }, crypto.randomUUID());
-          track(job.jobId, profileId, undefined, isSelected());
-          if (!isSelected()) return;
-          const { snapshot } = await waitForJobActionOrTerminal(job.jobId, {
-            progress, maxAttempts: Infinity, isSelected,
-          });
-          if (!isSelected()) return;
-          if (snapshot.state === 'awaiting-approval') {
-            throw new Error(tr('下载需要手动操作。请在下载管理完成操作，下载完成后重新应用配置。', 'The download requires your input. Complete it in Downloads, then apply the profile again.'));
-          }
-          if (snapshot.state === 'cancelled') throw new Error(tr('下载已取消，未应用配置。', 'The download was canceled. The profile was not applied.'));
-          if (snapshot.state !== 'succeeded') throw new Error(tr('下载失败，未应用配置。请在下载管理查看详情。', 'The download failed and the profile was not applied. Check Downloads for details.'));
-          const result = snapshot.result;
-          if (snapshot.command !== 'library.download.apply' || !result || typeof result !== 'object'
-            || !('applied' in result) || result.applied !== true || !('contentRevision' in result)
-            || typeof result.contentRevision !== 'number' || !Number.isSafeInteger(result.contentRevision)
-            || result.contentRevision < contentRevision) {
-            throw new Error(tr('无法确认下载已写入当前配置，请在下载管理查看详情。', 'Could not confirm that the download was saved to the current profile. Check Downloads for details.'));
-          }
-          // Only the download's committed result may advance the revision for this Apply.
-          contentRevision = result.contentRevision;
-          detected = await detectAtRevision(true);
-          if (!detected) return;
-        }
-        const blockers = [
-          { items: detected.items.filter(item => item.verified && !item.format),
-            issue: tr('格式无法识别', 'unrecognized file format'), fix: tr('请改用受支持的模组文件或禁用这些模组', 'Use supported mod files or disable the affected mods') },
-          { items: detected.items.filter(item => !item.verified && sourceOf(item) === 'local'),
-            issue: tr('本地文件缺失或无法验证', 'local files missing or unverifiable'), fix: tr('请重新导入本地文件或禁用这些模组', 'Reimport the local files or disable the affected mods') },
-          { items: detected.items.filter(item => !item.verified && sourceOf(item) !== 'local'),
-            issue: tr('仍缺少可用的下载缓存', 'no usable cached download'), fix: tr('请在下载管理检查下载，或禁用无法下载的模组', 'Check Downloads or disable the mods that cannot be downloaded') },
-        ];
-        const problems = blockers.filter(({ items }) => items.length).map(({ items, issue, fix }) => {
-          const names = items.slice(0, 3).map(item =>
-            state.mods?.items.find(mod => mod.profileModId === item.profileModId)?.displayName ?? item.profileModId).join(tr('、', ', '));
-          return tr(`${items.length} 个已启用模组${issue}（如 ${names}），${fix}。`,
-            `${items.length} enabled ${items.length === 1 ? 'mod' : 'mods'}: ${issue} (e.g., ${names}). ${fix}.`);
-        });
-        if (problems.length) throw new Error(problems.join(tr('', ' ')));
-        progress({ label: tr('读取游戏设置', 'Reading game settings') });
-        const settings = await context.request<{ values: Record<string, Json>; revision: number }>('settings.get', {
-          scope: { kind: 'game', gameId }, section: 'game',
-        });
-        if (!isSelected() || !await refreshCurrentContent()) return;
-        progress({ label: tr('提交安装计划', 'Submitting installation plan') });
-        const planJob = await context.call('install.plan', {
-          profileId, revision: selected.revision, contentRevision, gameId, installationId,
-          options: { variantId, settingsRevision: settings.revision, settings: settings.values,
-            inputMetadata: detected.items.map(item => ({
-              profileModId: item.profileModId, format: item.format!, audioOnlyHint: item.audioOnlyHint,
-            })),
+        const outcome = await runOneClickInstall(context, {
+          gameId,
+          installationId,
+          variantId,
+          profileId,
+          profileRevision: selected.revision,
+          profileDisplayName: selected.displayName,
+          contentRevision: revision,
+          isSelected,
+          onProgress: progress,
+          onTrackDownload: jobId => track(jobId, profileId, undefined, isSelected()),
+          onTrackPlan: jobId => track(jobId, profileId, undefined, isSelected()),
+          onPlanFinished: jobId => {
+            if (tracked.delete(jobId)) persist();
           },
-        }, crypto.randomUUID());
-        track(planJob.jobId, profileId, undefined, isSelected());
-        const { snapshot, action } = await waitForJobActionOrTerminal(planJob.jobId, { progress });
-        if (!action || action.kind !== 'install-approval' || action.state !== 'pending') {
-          throw new Error(tr(`安装计划未进入待批准状态：${snapshot.error?.messageKey ?? snapshot.state}`,
-            `The installation plan did not reach the approval stage: ${snapshot.error?.messageKey ?? snapshot.state}`));
+          resolveSourceId: item => state.mods?.items.find(mod => mod.profileModId === item.profileModId)?.mod.sourceId,
+          resolveModName: profileModId => state.mods?.items.find(mod => mod.profileModId === profileModId)?.displayName,
+          onApplySubmitted: (applyJob, details) => {
+            localApply = { jobId: applyJob.jobId, planHash: details.planHash, selection, contentRevision: details.contentRevision };
+            handedOff = true;
+            update({ deploying: { target, jobId: applyJob.jobId, label: tr('安装中', 'Installing') } });
+            track(applyJob.jobId, profileId, target, isSelected());
+          },
+        });
+        if (outcome.outcome === 'applied') {
+          await poll();
+        } else if (outcome.outcome === 'cancelled') {
+          if (isSelected()) update({ message: tr('已取消安装。', 'Installation was canceled.') });
+        } else if (outcome.reason === 'content-changed' && isSelected()) {
+          update({ message: tr('配置内容或锁定状态已变化，请刷新后重试。', 'The profile contents or lock status have changed. Refresh and try again.') });
         }
-        const plan = snapshot.result as { planId?: string; planHash?: string } | undefined;
-        if (!plan?.planId || plan.planHash !== action.planHash || action.operationId !== plan.planId) {
-          throw new Error(tr('安装计划与审批目标不匹配，已拒绝部署', 'The installation plan does not match the approval target. Deployment was rejected.'));
-        }
-        const liveContent = isSelected() ? await context.call('profiles.contentState', { profileId }).catch(() => undefined) : undefined;
-        const canApprove = isSelected() && matchesContent(liveContent);
-        const dialogResult = canApprove ? await openConfirmDialog({
-          title: tr('确认应用配置', 'Apply profile to game folder?'),
-          description: tr(`将把配置「${selected.displayName}」中的已启用模组写入游戏目录。`, `Enabled mods from “${selected.displayName}” will be deployed to your game folder.`),
-          details: [
-            { label: tr('配置方案', 'Profile'), value: selected.displayName },
-            { label: tr('启用模组', 'Enabled mods'), value: tr(`${detected.items.length} 个`, String(detected.items.length)) },
-          ],
-          confirmText: tr('确认应用', 'Apply'),
-          cancelText: tr('取消', 'Cancel'),
-          signal: context.signal,
-        }) : { confirmed: false, checked: false };
-        const stillValid = dialogResult.confirmed && isSelected() && matchesContent(await context.call('profiles.contentState', { profileId }).catch(() => undefined));
-        if (!canApprove || !stillValid) {
-          await context.call('actions.reject', {
-            actionId: action.actionId, expectedRevision: action.revision, reason: '应用已取消或目标已切换',
-          }, crypto.randomUUID());
-          if (isSelected()) update({ message: canApprove && !dialogResult.confirmed ? tr('已取消应用配置。', 'Applying the profile was canceled.')
-            : tr('配置内容或锁定状态已变化，请刷新后重新应用。', 'The profile contents or lock status have changed. Refresh and apply the profile again.') });
-          return;
-        }
-        progress({ label: tr('确认部署中', 'Confirming deployment') });
-        await context.call('actions.approve', {
-          actionId: action.actionId, expectedRevision: action.revision, response: { approved: true },
-        }, crypto.randomUUID());
-        progress({ label: tr('提交部署', 'Submitting deployment') });
-        const applyJob = await context.call('install.apply', {
-          planId: plan.planId, planHash: plan.planHash, approvalRef: action.actionId,
-        }, crypto.randomUUID());
-        localApply = { jobId: applyJob.jobId, planHash: plan.planHash, selection, contentRevision };
-        handedOff = true;
-        update({ deploying: { target, jobId: applyJob.jobId, label: tr('读取部署状态', 'Checking deployment status') } });
-        track(applyJob.jobId, profileId, target, isSelected());
-        await poll();
       } catch (error) {
         if (isSelected()) throw error;
       } finally {
@@ -1094,45 +1034,34 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     async quickUninstall() {
       const latestReceipt = state.receipts?.items[0];
       if (!latestReceipt || latestReceipt.installationId !== state.installationId) {
-        throw new Error(tr('当前游戏安装目录没有可卸载的活动收据', 'This game installation has no active deployment receipt to uninstall.'));
+        throw new Error(tr('当前游戏安装目录尚未安装任何模组', 'No deployed mods were found in this game installation.'));
       }
-      const job = await context.call('install.uninstall', {
-        installationId: state.installationId,
-        receiptId: latestReceipt.receiptId,
-        revision: latestReceipt.profileRevision,
-      }, crypto.randomUUID());
-      track(job.jobId, state.profileId);
-      const { snapshot, action } = await waitForJobActionOrTerminal(job.jobId);
-      if (!action || action.kind !== 'uninstall-approval') {
-        throw new Error(tr(`卸载任务未进入待批准状态：${snapshot.error?.messageKey ?? snapshot.state}`,
-          `The uninstall task did not reach the approval stage: ${snapshot.error?.messageKey ?? snapshot.state}`));
+      const target = { gameId: state.gameId, installationId: state.installationId, variantId: state.variantId, profileId: state.profileId };
+      const selection = selectionEpoch;
+      const isSelected = (): boolean => alive() && selection === selectionEpoch;
+      try {
+        const outcome = await runOneClickUninstall(context, {
+          installationId: state.installationId,
+          receiptId: latestReceipt.receiptId,
+          profileRevision: latestReceipt.profileRevision,
+          fileCount: latestReceipt.fileCount,
+          onProgress: value => {
+            if (isSelected()) update({ deploying: { target, ...value } });
+          },
+          onTrackJob: jobId => track(jobId, state.profileId),
+          waitForCompletion: true,
+        });
+        if (outcome.outcome === 'cancelled') return;
+        await Promise.all([loadReceipts(), poll()]);
+        if (!isSelected()) return;
+        if (outcome.finalSnapshot?.state === 'succeeded') {
+          update({ message: tr('已卸载模组并恢复游戏目录。', 'Mods were uninstalled and the game folder was restored.') });
+        } else if (outcome.finalSnapshot) {
+          update({ message: deployJobProgress(outcome.finalSnapshot).label });
+        }
+      } finally {
+        if (isSelected()) update({ deploying: undefined });
       }
-      const { confirmed } = await openConfirmDialog({
-        title: tr('确认卸载模组', 'Uninstall deployed mods?'),
-        description: tr('将移除当前游戏目录中由 MintCat 部署的模组文件，并恢复原有文件状态。', 'Mod files deployed by MintCat will be removed and original game files restored.'),
-        details: [
-          { label: tr('涉及文件', 'Files'), value: tr(`${latestReceipt.fileCount} 个文件`, `${latestReceipt.fileCount} ${latestReceipt.fileCount === 1 ? 'file' : 'files'}`) },
-        ],
-        confirmText: tr('确认卸载', 'Uninstall'),
-        cancelText: tr('取消', 'Cancel'),
-        danger: true,
-        signal: context.signal,
-      });
-      if (!confirmed) {
-        await context.call('actions.reject', {
-          actionId: action.actionId,
-          expectedRevision: action.revision,
-          reason: '用户取消卸载',
-        }, crypto.randomUUID());
-        await poll();
-        return;
-      }
-      await context.call('actions.approve', {
-        actionId: action.actionId,
-        expectedRevision: action.revision,
-        response: { approved: true },
-      }, crypto.randomUUID());
-      await poll();
     },
   };
   const { React } = getSharedRuntime();

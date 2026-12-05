@@ -15,7 +15,7 @@ import '../../../modules/feature-agent/ui/styles.css';
 import { requestApplication } from './daemon';
 import { publishNotification } from './chrome-notifications';
 import { mountAppearanceSettings, mountRuntimeSettings } from './settings-overview';
-import { mountOnboarding, type DetectedLegacyDatabase, type OnboardingOptions } from './onboarding';
+import { mountOnboarding, type LegacyDataDirectory, type OnboardingOptions } from './onboarding';
 
 interface Page {
   moduleId: string; route: string; title: string; subtitle?: string; icon: UiNavigationIcon;
@@ -25,7 +25,8 @@ interface MountedPage { page: Page | typeof onboardingPage; disposable?: Disposa
 type MountedAgent = MountedPage & { disposable?: AgentPanel };
 export interface WorkbenchOptions {
   firstRunSetup?: boolean;
-  detectLegacyDatabase?: () => Promise<DetectedLegacyDatabase | null>;
+  detectLegacyDirectories?: () => Promise<LegacyDataDirectory[]>;
+  openLegacyDirectory?: (directoryPath: string) => Promise<void>;
 }
 type SetupEntry = Pick<OnboardingOptions, 'initialStep' | 'initialImportMode'>;
 
@@ -447,7 +448,8 @@ export class Workbench implements Disposable {
       const disposable = await (page.placement === 'onboarding'
         ? mountOnboarding(pageRoot, this.context(mounted, 'mintcat.feature.backup'), this.context(mounted, 'mintcat.library'), {
           ...setupEntry,
-          detectLegacyDatabase: this.options.detectLegacyDatabase,
+          detectLegacyDirectories: this.options.detectLegacyDirectories,
+          openLegacyDirectory: this.options.openLegacyDirectory,
           onComplete: this.finishSetup,
           onDataChanged: () => this.queries.invalidate('mintcat.library/'),
         })

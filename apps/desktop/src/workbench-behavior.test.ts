@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import './ui-runtime';
 import { Webview, type DragDropEvent } from '@tauri-apps/api/webview';
 import { PhysicalPosition } from '@tauri-apps/api/dpi';
-import { mockWindows, clearMocks } from '@tauri-apps/api/mocks';
+import { mockIPC, mockWindows, clearMocks } from '@tauri-apps/api/mocks';
 import { getSharedRuntime, mountReactView, navigateUi, SessionStore, setUiTheme } from '@mintcat/sdk-ui';
 import type { Disposable } from '@mintcat/sdk-ui';
 import { requestApplication } from './daemon';
@@ -110,7 +110,7 @@ describe('bundled workbench pages', () => {
     for (const [route, label] of [
       ['/mintcat.library/game-directories', '尚未安装游戏支持插件'],
       ['/mintcat.library/downloads', '下载管理'],
-      ['/mintcat.install/tasks', 'daemon 持久任务'], ['/mintcat.feature.backup/backups', '离线便携归档'],
+      ['/mintcat.install/tasks', '一键安装到游戏'], ['/mintcat.feature.backup/backups', '离线便携归档'],
       ['/mintcat.ui.search/search', '尚未安装游戏支持插件'],
     ]) {
       await React.act(async () => { await workbench!.navigate(route); }); expect(root.textContent).toContain(label);
@@ -136,7 +136,7 @@ describe('bundled workbench pages', () => {
     try {
       await React.act(async () => {
         workbench = new Workbench(root, '/isolated-test', rescue, undefined, navHost, header.querySelector<HTMLElement>('#mc-page-toolbar')!,
-          { firstRunSetup: true, detectLegacyDatabase: async () => null });
+          { firstRunSetup: true, detectLegacyDirectories: async () => [] });
         await workbench.refresh();
       });
       const navigation = navHost.querySelector<HTMLElement>('[aria-label="工作台导航"]')!;
@@ -173,6 +173,7 @@ describe('bundled workbench pages', () => {
     expect(second.root.querySelector<HTMLElement>('[aria-label="工作台导航"]')?.hidden).toBe(false);
   });
   it('bypasses automatic setup if a configured installation is found on a later game page', async () => {
+    let createdProfile: Record<string, unknown> | undefined;
     vi.mocked(requestApplication).mockImplementation(async (_directory, method, params) => {
       switch (method) {
         case 'modules.list': return { generationId: 'builtins', modules: [] };
@@ -182,7 +183,16 @@ describe('bundled workbench pages', () => {
           if ('gameId' in params || 'cursor' in params) return { items: [existing] };
           return { items: [], nextCursor: 'configured-game' };
         }
-        case 'profiles.list':
+        case 'profiles.list': return { items: createdProfile ? [createdProfile] : [] };
+        case 'profiles.create': {
+          const p = params as { gameId: string; name: string; displayName?: string; active?: boolean };
+          createdProfile = { profileId: 'profile:default', gameId: p.gameId, name: p.name, displayName: p.displayName ?? p.name,
+            active: Boolean(p.active), revision: 1, contentRevision: 1, incarnationId: 'inc:default', description: '' };
+          return createdProfile;
+        }
+        case 'mods.list': return { profileId: 'profile:default', contentRevision: 1, total: 0, items: [] };
+        case 'groups.list': return { profileId: 'profile:default', contentRevision: 1, items: [] };
+        case 'profiles.contentState': return { profileId: 'profile:default', contentRevision: 1, writable: true, recoveryRequired: false, operations: [] };
         case 'install.receipts': return { items: [] };
         default: throw new Error(`Unexpected setup request ${method}`);
       }
@@ -190,6 +200,7 @@ describe('bundled workbench pages', () => {
     const { toolbar } = await open({ firstRunSetup: true });
     expect(location.hash).toBe('#/mintcat.library/library');
     expect(toolbar.textContent).toContain('DRG');
+    expect(toolbar.textContent).toContain('默认配置');
   });
   it('probes a legacy source without starting work, refuses a non-empty Library, and checks the reviewed revision again before import', async () => {
     const path = '/previous-install/mintcat.sqlite';
@@ -221,15 +232,29 @@ describe('bundled workbench pages', () => {
         default: throw new Error(`Unexpected setup request ${method}`);
       }
     });
-    const { root } = await open({ firstRunSetup: true, detectLegacyDatabase: async () => ({ path, sizeBytes: 2048 }) });
-    expect(root.textContent).toContain(path);
+    const openedDirs: string[] = [];
+    const { root } = await open({
+      firstRunSetup: true,
+      detectLegacyDirectories: async () => [
+        { id: 'mintcat-0.5-sqlite', version: '0.5 / 0.6', format: 'legacy-sqlite', directoryPath: '/previous-install', importPath: path, sizeBytes: 2048 },
+        { id: 'mint-0.2-json', version: '0.2', format: 'legacy-json', directoryPath: '/previous-mint/config', sizeBytes: 512 },
+      ],
+      openLegacyDirectory: async dir => { openedDirs.push(dir); },
+    });
+    expect(root.textContent).toContain('已发现旧版数据');
     expect(requests(command)).toHaveLength(0);
     expect(requests('backup.cloud.list')).toHaveLength(0);
-    await clickButton(root, '立即导入旧版数据');
-    expect(root.querySelector<HTMLInputElement>('input[aria-label="旧版 SQLite 路径"]')?.value).toBe(path);
+    await React.act(async () => {
+      [...root.querySelectorAll<HTMLButtonElement>('button.mc-onboarding-choice')].find(button => button.textContent?.includes('导入数据'))!.click();
+    });
+    expect(root.textContent).toContain('历史版本数据目录');
+    expect(root.textContent).toContain('0.5 / 0.6');
+    expect(root.textContent).toContain('/previous-mint/config');
+    await clickButton(root, '打开 0.2 目录');
+    expect(openedDirs).toEqual(['/previous-mint/config']);
     expect(requests(command)).toHaveLength(0);
 
-    await clickButton(root, '导入旧版数据');
+    await clickButton(root, '导入');
     expect(root.querySelector('[role="alert"]')?.textContent).toContain('不会覆盖已有配置档案');
     expect(requests('jobs.get')).toHaveLength(0);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
@@ -237,7 +262,7 @@ describe('bundled workbench pages', () => {
     expect(requests(command)[0]?.slice(2)).toEqual([{ sourcePath: path }, expect.any(String)]);
 
     refuse = false;
-    await clickButton(root, '导入旧版数据');
+    await clickButton(root, '导入');
     const dialog = () => document.querySelector('[role="dialog"]')!;
     expect(dialog().textContent).toContain('确认导入旧版数据');
     expect(dialog().textContent).toContain(path);
@@ -287,25 +312,32 @@ describe('bundled workbench pages', () => {
         default: throw new Error(`Unexpected setup request ${method}`);
       }
     });
-    history.replaceState(null, '', '#/mintcat.desktop/setup');
-    const { root } = await open();
-    const restoreChoice = [...root.querySelectorAll('button')].find(button => button.textContent?.startsWith('从便携备份恢复'))!;
-    await React.act(async () => { restoreChoice.click(); });
-    await fillInput(root, '待恢复归档路径', archive);
-    await clickButton(root, '恢复便携归档');
-    expect(calls).toHaveBeenCalledWith('/isolated-test', command, { sourcePath: archive }, expect.any(String));
-    const dialog = document.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain('便携归档不包含账号凭据');
-    expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
-    expect(calls.mock.calls.some(([, method]) => method === 'actions.approve')).toBe(false);
-    await clickButton(dialog, '取消');
-    expect(calls).toHaveBeenCalledWith('/isolated-test', 'actions.reject', {
-      actionId, expectedRevision: revision, reason: expect.any(String),
-    }, expect.any(String));
-    expect(calls.mock.calls.some(([, method]) => method === 'actions.approve')).toBe(false);
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(root.textContent).toContain('导入已取消');
-    expect(root.textContent).not.toContain('便携归档恢复完成');
+    mockIPC(cmd => cmd === 'pick_local_path' ? archive : null);
+    vi.stubGlobal('isTauri', true);
+    try {
+      history.replaceState(null, '', '#/mintcat.desktop/setup');
+      const { root } = await open();
+      await React.act(async () => {
+        [...root.querySelectorAll<HTMLButtonElement>('button.mc-onboarding-choice')].find(button => button.textContent?.includes('导入数据'))!.click();
+      });
+      await clickButton(root, '恢复便携归档 (.json)');
+      expect(calls).toHaveBeenCalledWith('/isolated-test', command, { sourcePath: archive }, expect.any(String));
+      const dialog = document.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain('便携归档不包含账号凭据');
+      expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
+      expect(calls.mock.calls.some(([, method]) => method === 'actions.approve')).toBe(false);
+      await clickButton(dialog, '取消');
+      expect(calls).toHaveBeenCalledWith('/isolated-test', 'actions.reject', {
+        actionId, expectedRevision: revision, reason: expect.any(String),
+      }, expect.any(String));
+      expect(calls.mock.calls.some(([, method]) => method === 'actions.approve')).toBe(false);
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(root.textContent).toContain('导入已取消');
+      expect(root.textContent).not.toContain('便携归档恢复完成');
+    } finally {
+      vi.stubGlobal('isTauri', false);
+      clearMocks();
+    }
   });
   it('opens game setup from the empty Library and registers a discovered installation only on confirmation', async () => {
     const gameId = 'game:drg', variantId = 'steam', rootPath = '/steam/DRG', installationId = 'registered-drg';
@@ -315,6 +347,7 @@ describe('bundled workbench pages', () => {
     const otherDiscovery = new Promise<{ items: [] }>(resolve => { finishOtherDiscovery = resolve; });
     const installation = { installationId, variantId, rootPath, state: 'configured', incarnationId: 'registered-revision' };
     let registered = false;
+    let createdProfile: Record<string, unknown> | undefined;
     const calls = vi.mocked(requestApplication);
     calls.mockImplementation(async (_directory, method, params) => {
       switch (method) {
@@ -333,7 +366,16 @@ describe('bundled workbench pages', () => {
           return { items: [{ gameId, variantId, rootPath, mainPakPath: `${rootPath}/game.pak`,
             confidence: 'store-manifest', evidence: ['found regular file game.pak'] }] };
         case 'games.register': registered = true; return { gameId, definitionRevision: 1, installation };
-        case 'profiles.list':
+        case 'profiles.list': return { items: createdProfile ? [createdProfile] : [] };
+        case 'profiles.create': {
+          const p = params as { gameId: string; name: string; displayName?: string; active?: boolean };
+          createdProfile = { profileId: 'profile:default', gameId: p.gameId, name: p.name, displayName: p.displayName ?? p.name,
+            active: Boolean(p.active), revision: 1, contentRevision: 1, incarnationId: 'inc:default', description: '' };
+          return createdProfile;
+        }
+        case 'mods.list': return { profileId: 'profile:default', contentRevision: 1, total: 0, items: [] };
+        case 'groups.list': return { profileId: 'profile:default', contentRevision: 1, items: [] };
+        case 'profiles.contentState': return { profileId: 'profile:default', contentRevision: 1, writable: true, recoveryRequired: false, operations: [] };
         case 'install.receipts': return { items: [] };
         default: throw new Error(`Unexpected setup request ${method}`);
       }
@@ -342,21 +384,37 @@ describe('bundled workbench pages', () => {
     expect(location.hash).toBe('#/mintcat.library/library');
     await clickButton(root, '打开快速设置向导');
     expect(location.hash).toBe('#/mintcat.desktop/setup');
+    // Only the selected game's panel is displayed first; switching tabs discovers the other game on demand.
+    expect(root.querySelectorAll('.mc-onboarding-game')).toHaveLength(1);
+    expect(root.querySelectorAll('.mc-onboarding-game-tab')).toHaveLength(2);
     expect(calls).toHaveBeenCalledWith('/isolated-test', 'games.discover', { gameId, roots: [], includeSteam: true }, undefined);
-    expect(calls).toHaveBeenCalledWith('/isolated-test', 'games.discover', { gameId: otherGameId, roots: [], includeSteam: true }, undefined);
+    expect(calls).not.toHaveBeenCalledWith('/isolated-test', 'games.discover', { gameId: otherGameId, roots: [], includeSteam: true }, undefined);
     expect(root.textContent).toContain(rootPath);
     expect(calls.mock.calls.some(([, method]) => method === 'games.register')).toBe(false);
     await clickButton(root, '一键确认并注册');
     expect(calls).toHaveBeenCalledWith('/isolated-test', 'games.register', { gameId, variantId, rootPath }, expect.any(String));
     expect(root.querySelector('.mc-onboarding-ready')?.textContent).toContain('已就绪');
     expect(root.querySelector('.mc-onboarding-rail')?.textContent).toContain('1/2 已就绪');
+    await React.act(async () => {
+      [...root.querySelectorAll<HTMLButtonElement>('.mc-onboarding-game-tab')].find(button => button.textContent?.includes('Other Game'))!.click();
+    });
+    expect(calls).toHaveBeenCalledWith('/isolated-test', 'games.discover', { gameId: otherGameId, roots: [], includeSteam: true }, undefined);
     await React.act(async () => { finishOtherDiscovery({ items: [] }); });
+    await React.act(async () => {
+      [...root.querySelectorAll<HTMLButtonElement>('.mc-onboarding-game-tab')].find(button => button.textContent?.includes('DRG'))!.click();
+    });
     await clickButton(root, '完成引导，进入模组管理');
     expect(location.hash).toBe('#/mintcat.library/library');
     expect(toolbar.textContent).toContain('DRG');
+    expect(toolbar.textContent).toContain('默认配置');
+    expect(calls).toHaveBeenCalledWith('/isolated-test', 'profiles.create', {
+      gameId, name: 'Default', displayName: '默认配置', active: true,
+    }, expect.any(String));
     expect(calls).toHaveBeenCalledWith('/isolated-test', 'install.receipts', { installationId }, undefined);
     expect(calls.mock.calls.filter(([, method]) => method === 'games.register')).toHaveLength(1);
     expect(labeledButton(root, '打开快速设置向导')).toBeUndefined();
+    expect(root.textContent).toContain('当前配置暂无模组');
+    expect(root.textContent).not.toContain('点击配置选择器旁的编辑按钮');
   });
   it.each(['reply', 'failed', 'cancelled'])('tracks a real Agent turn across drawer close and navigation: %s', async outcome => {
     const storage = new SessionStore(localStorage, `mintcat.workbench.session.v1/${encodeURIComponent('/isolated-test')}`);
@@ -463,10 +521,11 @@ describe('bundled workbench pages', () => {
     expect(calls.mock.calls.filter(([, method]) => method === 'install.receipts').at(-1)?.[2]).toEqual({ installationId: 'original' });
     expect(toolbar.textContent).toContain('pinned');
   });
-  it.each(['committed', 'failed', 'cancelled', 'denied', 'switched', 'other-receipt'])('binds deployment feedback to the approved job and the live target: %s', async outcome => {
+  it.each(['committed', 'failed', 'cancelled', 'legacy-takeover-denied', 'legacy-takeover-approved', 'switched', 'other-receipt'])('installs in one click without extra confirmation unless taking over legacy files: %s', async outcome => {
     const gameId = 'game:drg', installationId = 'i', variantId = 'steam', planHash = 'sha256:plan';
     const profiles = ['p', 'q'].map(profileId => ({ profileId, gameId, displayName: profileId, name: profileId,
       active: profileId === 'p', revision: 1, contentRevision: 1, incarnationId: profileId, description: '' }));
+    const requiresTakeover = outcome.startsWith('legacy-takeover-');
     let approved = false, finished = false;
     const unsuccessful = outcome === 'failed' || outcome === 'cancelled';
     const calls = vi.mocked(requestApplication);
@@ -496,7 +555,7 @@ describe('bundled workbench pages', () => {
           const seq = (planning ? approved : finished) ? 2 : 1;
           const jobId = planning ? 'plan-job' : 'apply-job';
           return { snapshot: { jobId, command: planning ? 'install.plan' : 'install.apply', state, generationId: 'g', lastSeq: seq,
-            result: planning ? { planId: 'plan', planHash } : finished ? { disposition: 'committed', planHash } : undefined },
+            result: planning ? { planId: 'plan', planHash, ...(requiresTakeover ? { requiredApprovals: ['legacy-install-takeover'] } : {}) } : finished ? { disposition: 'committed', planHash } : undefined },
             events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state,
               ...(planning ? { details: { actionId: 'human' } } : { completedUnits: 2, totalUnits: 5 }) }],
             nextAfterSeq: seq };
@@ -507,21 +566,25 @@ describe('bundled workbench pages', () => {
     const nativeConfirm = vi.spyOn(window, 'confirm');
     const { toolbar } = await open();
     const button = () => toolbar.querySelector<HTMLButtonElement>('.library-install-button')!;
-    expect(button().textContent).toContain('应用配置');
+    expect(button().textContent).toContain('一键安装');
     await React.act(async () => { button().click(); button().click(); });
     expect(calls.mock.calls.filter(([, method]) => method === 'install.plan')).toHaveLength(1);
     expect(nativeConfirm).not.toHaveBeenCalled();
-    const dialog = document.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain('确认应用配置');
-    await clickButton(dialog, outcome === 'denied' ? '取消' : '确认应用');
-    if (outcome === 'denied') {
-      expect(calls.mock.calls.some(([, method]) => method === 'actions.reject')).toBe(true);
-      expect(calls.mock.calls.some(([, method]) => method === 'install.apply')).toBe(false);
-      expect(button().classList.contains('library-deploy-sweep')).toBe(false);
-      return;
+    if (requiresTakeover) {
+      const dialog = document.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain('检测到现有模组文件');
+      await clickButton(dialog, outcome === 'legacy-takeover-denied' ? '取消' : '接管并安装');
+      if (outcome === 'legacy-takeover-denied') {
+        expect(calls.mock.calls.some(([, method]) => method === 'actions.reject')).toBe(true);
+        expect(calls.mock.calls.some(([, method]) => method === 'install.apply')).toBe(false);
+        expect(button().classList.contains('library-deploy-sweep')).toBe(false);
+        return;
+      }
+    } else {
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
     }
     expect(button().disabled).toBe(true);
-    expect(button().textContent).toContain('部署中 40%');
+    expect(button().textContent).toContain('安装中 40%');
     if (outcome === 'switched') {
       for (const name of ['q', 'p']) {
         await React.act(async () => { toolbar.querySelector('.library-profile-select input')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
@@ -531,8 +594,8 @@ describe('bundled workbench pages', () => {
     }
     finished = true;
     await React.act(async () => { await vi.advanceTimersByTimeAsync(750); });
-    expect(button().textContent).toContain(unsuccessful ? '应用配置' : '启动游戏');
-    expect(button().classList.contains('library-deploy-sweep')).toBe(outcome === 'committed');
+    expect(button().textContent).toContain(unsuccessful ? '一键安装' : '启动游戏');
+    expect(button().classList.contains('library-deploy-sweep')).toBe(outcome === 'committed' || outcome === 'legacy-takeover-approved');
     if (outcome === 'committed') {
       await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); await workbench!.navigate('/mintcat.library/library'); });
       expect(button().textContent).toContain('启动游戏');
@@ -682,9 +745,7 @@ describe('bundled workbench pages', () => {
     if (outcome === 'downloaded' || outcome === 'legacy-reuse' || outcome === 'legacy-partial') {
       expect(detectedRevisions).toEqual(outcome === 'legacy-partial' ? [3, 4, 5] : [3, 4]);
       expect(nativeConfirm).not.toHaveBeenCalled();
-      const dialog = document.querySelector('[role="dialog"]')!;
-      expect(dialog.textContent).toContain('将把配置「p」中的已启用模组写入游戏目录');
-      await clickButton(dialog, '确认应用');
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
       expect(installed).toBe(true);
       expect(button().textContent).toContain('启动游戏');
       return;
@@ -703,7 +764,7 @@ describe('bundled workbench pages', () => {
     if (outcome === 'cancelled') expect(root.textContent).toContain('下载已取消');
     if (outcome === 'switched') expect(button().disabled).toBe(false);
     if (outcome === 'failed' || outcome === 'manual-action') {
-      expect(root.textContent).toContain(outcome === 'failed' ? '下载失败，未应用配置' : '下载需要手动操作');
+      expect(root.textContent).toContain(outcome === 'failed' ? '下载失败，未安装模组' : '下载需要手动操作');
       await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
       expect(root.querySelector('.library-task-list')?.textContent).toContain('下载模组到本地缓存');
       expect(root.querySelector('.library-task-list')?.textContent).toContain(outcome === 'failed' ? '失败' : '打开来源下载页面');
@@ -986,17 +1047,14 @@ describe('bundled workbench pages', () => {
     expect(root.textContent).toContain('热门 DRG 模组');
     expect(root.textContent).not.toContain('探索在线模组库');
 
-    // Adding a mod displays the info notice banner.
+    // One-click add submits immediately without opening a configuration modal.
     await React.act(async () => {
       [...root.querySelectorAll('button')].find(button => button.textContent === '添加')!.click();
     });
-    await React.act(async () => {
-      expect(document.body.textContent).toContain('不会自动部署到游戏');
-      [...document.querySelectorAll('.ant-modal')].find(modal => modal.textContent?.includes('添加模组到配置'))!
-        .querySelector<HTMLButtonElement>('.ant-btn-primary')!.click();
-    });
-    expect(root.querySelector('.module-notice')?.textContent).toContain('已提交模组添加任务');
-
+    expect(document.querySelector('.ant-modal')).toBeNull();
+    expect(root.textContent).toContain('已添加');
+    expect(root.textContent).toContain('前往模组管理一键安装');
+    expect(root.querySelector('.module-notice')?.textContent).toContain('已添加到「new」并开始下载');
     // Navigating away and back clears the stale banner and immediately restores cached catalog items.
     await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
     expect(root.querySelector('.module-notice')?.textContent).toBe('');
@@ -1133,5 +1191,155 @@ describe('bundled workbench pages', () => {
     });
     expect(root.textContent).toContain('当前没有进行中的下载或后台任务');
     expect(rescue).not.toHaveBeenCalled();
+  });
+  it('runs one-click install and one-click uninstall from the Install & Package page without exposing plan/receipt steps', async () => {
+    const gameId = 'game:drg', installationId = 'inst-1', variantId = 'steam', planHash = 'sha256:plan-oneclick';
+    const profile: ProfileSummary = { profileId: 'prof-1', gameId, name: 'Default', displayName: '默认配置', active: true, description: '', revision: 2, contentRevision: 3, incarnationId: 'p:1' };
+    let installed = false, planApproved = false, uninstallApproved = false;
+    const calls = vi.mocked(requestApplication);
+    calls.mockImplementation(async (_dir, method, params) => {
+      switch (method) {
+        case 'modules.list': return { generationId: 'g', modules: [{ moduleId: 'mintcat.game.drg', enabled: true,
+          game: { gameId, displayName: 'DRG', descriptor: { gameId, displayName: 'DRG', settingsSchemaVersion: 1, settingsSchema: { type: 'object', properties: {} }, variants: [{ variantId, displayName: 'Steam' }], sourceBindings: [] } } }] };
+        case 'games.list': return { items: [{ gameId, displayName: 'DRG', gameKey: 'drg', active: true,
+          installations: [{ installationId, incarnationId: 'i:1', state: 'configured', rootPath: '/mock/DRG' }] }] };
+        case 'profiles.list': return { items: [profile] };
+        case 'mods.list': return { profileId: profile.profileId, contentRevision: 3, total: 1, items: [{
+          profileModId: 'pm-1', modId: 'm-1', incarnationId: 'inc-1', displayName: '照明增强', enabled: true, sortOrder: 0,
+          mod: { sourceId: 'local', remoteGameKey: 'drg', remoteModId: 'm-1' }, tags: [], approvalStatus: '', entityRevision: 1, versionSelection: { kind: 'auto' },
+        }] };
+        case 'groups.list': return { profileId: profile.profileId, contentRevision: 3, items: [] };
+        case 'profiles.contentState': return { profileId: profile.profileId, contentRevision: 3, writable: true, recoveryRequired: false, operations: [] };
+        case 'install.detectInputs': return { profileId: profile.profileId, items: [{ profileModId: 'pm-1', sourceId: 'local', verified: true, format: 'pak', audioOnlyHint: false }] };
+        case 'install.receipts': return installed
+          ? { installationId, items: [{ receiptId: 'rec-1', installationId, planHash, fileCount: 2, profileRevision: 2, committedAtMs: 1_700_000_000_000 }] }
+          : { installationId, items: [] };
+        case 'settings.get': return { values: {}, revision: 1 };
+        case 'install.plan': return { jobId: 'plan-1' };
+        case 'install.apply': installed = true; return { jobId: 'apply-1' };
+        case 'install.uninstall': return { jobId: 'uninstall-1' };
+        case 'actions.get':
+          if ('actionId' in params && params.actionId === 'act-uninstall') {
+            return { actionId: 'act-uninstall', revision: 1, kind: 'uninstall-approval', state: 'pending', operationId: 'rec-1', planHash };
+          }
+          return { actionId: 'act-plan', revision: 1, kind: 'install-approval', state: 'pending', operationId: 'plan-id-1', planHash };
+        case 'actions.approve':
+          if ('actionId' in params && params.actionId === 'act-plan') planApproved = true;
+          if ('actionId' in params && params.actionId === 'act-uninstall') { uninstallApproved = true; installed = false; }
+          return {};
+        case 'jobs.watch': {
+          const jobId = 'jobId' in params ? String(params.jobId) : '';
+          if (jobId === 'plan-1') {
+            return {
+              snapshot: { jobId, command: 'install.plan', state: planApproved ? 'succeeded' : 'awaiting-approval', generationId: 'g', lastSeq: planApproved ? 2 : 1, result: { planId: 'plan-id-1', planHash } },
+              events: [{ jobId, seq: 1, generationId: 'g', state: 'awaiting-approval', details: { actionId: 'act-plan' } }],
+              nextAfterSeq: planApproved ? 2 : 1,
+            };
+          }
+          if (jobId === 'apply-1') {
+            return {
+              snapshot: { jobId, command: 'install.apply', state: 'succeeded', generationId: 'g', lastSeq: 1, result: { disposition: 'committed', planHash } },
+              events: [], nextAfterSeq: 1,
+            };
+          }
+          return {
+            snapshot: { jobId, command: 'install.uninstall', state: uninstallApproved ? 'succeeded' : 'awaiting-approval', generationId: 'g', lastSeq: uninstallApproved ? 2 : 1 },
+            events: [{ jobId, seq: 1, generationId: 'g', state: 'awaiting-approval', details: { actionId: 'act-uninstall' } }],
+            nextAfterSeq: uninstallApproved ? 2 : 1,
+          };
+        }
+        default: throw new Error(`Unexpected install page request ${method}`);
+      }
+    });
+    const { root } = await open();
+    await React.act(async () => { await workbench!.navigate('/mintcat.install/tasks'); });
+    expect(root.textContent).toContain('一键安装到游戏');
+    expect(root.textContent).toContain('照明增强');
+    expect(root.textContent).toContain('已就绪 · PAK');
+    expect(root.textContent).not.toContain('生成不可变安装计划');
+    expect(root.textContent).not.toContain('凭安装收据卸载');
+    expect(root.textContent).toContain('当前游戏目录未安装模组');
+
+    // Click one-click install: zero extra modal, straight through plan -> approve -> apply.
+    await clickButton(root, '一键安装到游戏');
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(installed).toBe(true);
+    expect(root.textContent).toContain('已将「默认配置」成功安装到游戏目录');
+    expect(root.textContent).toContain('共 2 个文件');
+
+    // Cancel uninstall dialog: does not send install.uninstall RPC.
+    await clickButton(root, '一键卸载');
+    const cancelDialog = document.querySelector('[role="dialog"]')!;
+    expect(cancelDialog.textContent).toContain('卸载已安装模组');
+    await clickButton(cancelDialog, '取消');
+    expect(calls.mock.calls.some(([, method]) => method === 'install.uninstall')).toBe(false);
+
+    // Confirm uninstall dialog: runs install.uninstall -> actions.approve -> restores clean state.
+    await clickButton(root, '一键卸载');
+    const confirmDialog = document.querySelector('[role="dialog"]')!;
+    await clickButton(confirmDialog, '确认卸载');
+    expect(installed).toBe(false);
+    expect(root.textContent).toContain('已卸载模组并恢复游戏目录');
+    expect(root.textContent).toContain('当前游戏目录未安装模组');
+  });
+  it('imports multiple dropped local mod files sequentially in one drop', async () => {
+    const paths = ['/fixture/a.pak', '/fixture/b.zip'], profileId = 'profile', gameId = 'game:drg';
+    const game = { gameId, gameKey: 'drg', displayName: 'DRG', installations: [] };
+    let rev = 1, nextJob = 0;
+    const approvedPaths: string[] = [];
+    const settled = new Set<string>();
+    vi.mocked(requestApplication).mockImplementation(async (_dir, method, params) => {
+      switch (method) {
+        case 'modules.list': return { generationId: 'drg', modules: [{ moduleId: 'mintcat.game.drg', enabled: true,
+          game: { ...game, descriptor: { variants: [], sourceBindings: [{ sourceId: 'local', remoteGameKey: 'drg' }] } } }] };
+        case 'games.list': return { items: [game] };
+        case 'profiles.list': return { items: [{ profileId, gameId, displayName: '默认配置', active: true }] };
+        case 'groups.list': return { profileId, contentRevision: rev, items: [] };
+        case 'profiles.contentState': return { profileId, contentRevision: rev, writable: true, recoveryRequired: false, operations: [] };
+        case 'mods.list': return { profileId, contentRevision: rev, total: approvedPaths.length, items: approvedPaths.map((p, idx) => ({
+          profileModId: `pm-${idx}`, modId: `m-${idx}`, incarnationId: `inc-${idx}`, displayName: p, enabled: true, sortOrder: idx,
+          mod: { sourceId: 'local', remoteGameKey: 'drg', remoteModId: `m-${idx}` }, tags: [], approvalStatus: '', entityRevision: 1, versionSelection: { kind: 'auto' },
+        })) };
+        case 'mods.importLocal': return { jobId: `local-${++nextJob}` };
+        case 'jobs.watch': {
+          const jobId = 'jobId' in params ? String(params.jobId) : '';
+          const done = settled.has(jobId);
+          return {
+            events: [{ details: { actionId: `act-${jobId}` } }],
+            nextAfterSeq: done ? 2 : 1,
+            snapshot: { command: 'mods.importLocal', jobId, lastSeq: done ? 2 : 1, state: done ? 'succeeded' : 'awaiting-approval', result: done ? { profileId, profileModId: jobId, changed: true, profileModCreated: true } : undefined },
+          };
+        }
+        case 'actions.get': return { kind: 'select-file', actionId: 'actionId' in params ? String(params.actionId) : 'act', revision: 1, state: 'pending' };
+        case 'actions.approve': {
+          const actionId = 'actionId' in params ? String(params.actionId) : '';
+          const selectedPath = 'response' in params && params.response && typeof params.response === 'object' && 'selectedPath' in params.response
+            ? String(params.response.selectedPath) : '';
+          approvedPaths.push(selectedPath);
+          settled.add(actionId.replace(/^act-/, ''));
+          rev++;
+          return {};
+        }
+        default: throw new Error(`Unexpected multi-drop request ${method}`);
+      }
+    });
+    mockWindows('main'); vi.stubGlobal('isTauri', true);
+    let send!: (payload: DragDropEvent) => void;
+    vi.spyOn(Webview.prototype, 'onDragDropEvent').mockImplementation(async handler => {
+      send = payload => handler({ event: 'fixture', id: 1, payload });
+      return () => {};
+    });
+    const position = new PhysicalPosition(40, 72);
+    try {
+      history.replaceState(null, '', '#/mintcat.library/library');
+      const { root } = await open();
+      const area = root.querySelector('.library-table-area')!;
+      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => area });
+      await React.act(async () => { send({ type: 'drop', paths, position }); });
+      expect(approvedPaths).toEqual(paths);
+      expect(root.textContent).toContain('已一键导入 2 个本地模组');
+    } finally {
+      Reflect.deleteProperty(document, 'elementFromPoint'); vi.stubGlobal('isTauri', false); clearMocks();
+    }
   });
 });

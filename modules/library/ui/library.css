@@ -55,7 +55,7 @@
   background: var(--mc-control-bg);
   transition: background-color 140ms ease, border-color 140ms ease;
 }
-.library-profile-switcher { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 112px; max-width: 205px; padding: 2px; background: var(--mc-control-bg); border-radius: 7px; box-shadow: inset 0 0 0 1px var(--mc-border); }
+.library-profile-switcher { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 156px; max-width: 240px; padding: 2px; background: var(--mc-control-bg); border-radius: 7px; box-shadow: inset 0 0 0 1px var(--mc-border); }
 .library-toolbar .library-picker.ant-select { display: inline-flex; align-items: center; height: 34px; min-width: 0; padding: 0 8px; gap: 6px; border: 0; border-radius: 5px; color: var(--mc-text); background: transparent; box-shadow: none; font-size: 13px; font-weight: 600; }
 .library-toolbar .library-game-select.ant-select { max-width: 275px; padding-inline: 0 6px; gap: 8px; font-size: 14px; letter-spacing: -.015em; }
 .library-toolbar .library-game-select.ant-select:has(.library-game-emblem--drg) { gap: 3px; }
@@ -1678,7 +1678,7 @@
 @media (max-width: 1120px) {
   .library-toolbar { gap: 6px; }
   .library-game-select { max-width: 184px; }
-  .library-profile-switcher { max-width: 143px; min-width: 100px; }
+  .library-profile-switcher { max-width: 196px; min-width: 152px; }
   .library-search { width: 144px; }
   .library-toolbar .library-install-button { padding-inline: 11px; }
   .library-search kbd { display: none; }

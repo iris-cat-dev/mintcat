@@ -7,7 +7,7 @@ import type {
   DownloadOverlayItem,
   ProfilesContentStateResult,
 } from '@mintcat/sdk-ts';
-import { tr } from '@mintcat/sdk-ui';
+import { formatInstallJobProgress, tr } from '@mintcat/sdk-ui';
 import type { LibraryState } from './library';
 
 export interface ModDownloadOverlay {
@@ -85,38 +85,7 @@ export function sameDeployTarget(a: DeployTarget, b: DeployTarget): boolean {
 }
 
 export function deployJobProgress(job: JobSnapshot, event?: JobEvent): DeployProgress {
-  const planning = job.command === 'install.plan';
-  const labels: Record<JobSnapshot['state'], string> = job.command === 'library.download.apply' ? {
-    queued: tr('下载排队中', 'Download queued'),
-    preparing: tr('准备下载缺失模组', 'Preparing to download missing mods'),
-    running: tr('下载缺失模组', 'Downloading missing mods'),
-    'awaiting-approval': tr('下载等待手动操作', 'Download needs your attention'),
-    committing: tr('写入模组缓存', 'Writing to the mod cache'),
-    cancelling: tr('正在取消下载', 'Cancelling download'),
-    succeeded: tr('模组下载完成', 'Mod download complete'),
-    cancelled: tr('下载已取消', 'Download cancelled'),
-    failed: tr('下载失败', 'Download failed'),
-    'recovery-required': tr('下载需要恢复', 'Download needs recovery'),
-  } : {
-    queued: planning ? tr('计划排队中', 'Plan queued') : tr('部署排队中', 'Deployment queued'),
-    preparing: planning ? tr('准备安装计划', 'Preparing the install plan') : tr('准备部署', 'Preparing deployment'),
-    running: planning ? tr('生成安装计划', 'Creating the install plan') : tr('部署中', 'Deploying'),
-    'awaiting-approval': tr('等待确认', 'Waiting for confirmation'),
-    committing: tr('写入游戏目录', 'Writing to the game folder'),
-    cancelling: tr('正在取消', 'Cancelling'),
-    succeeded: planning ? tr('计划已确认', 'Plan confirmed') : tr('核对部署收据', 'Checking deployment receipts'),
-    cancelled: tr('部署已取消', 'Deployment cancelled'),
-    failed: tr('部署失败', 'Deployment failed'),
-    'recovery-required': tr('需要恢复', 'Recovery required'),
-  };
-  const label = labels[job.state];
-  // Units belong to one event, not to the whole deployment or a previous stage.
-  if (!event || event.jobId !== job.jobId || event.generationId !== job.generationId
-    || event.state !== job.state || event.seq !== job.lastSeq) return { label };
-  const { completedUnits: done, totalUnits: total } = event;
-  if (done === undefined || total === undefined || !Number.isSafeInteger(done)
-    || !Number.isSafeInteger(total) || total <= 0 || done < 0 || done > total) return { label };
-  return { label, percent: Math.floor(100 * done / total) };
+  return formatInstallJobProgress(job, event);
 }
 
 export function shouldRefreshLibrary(

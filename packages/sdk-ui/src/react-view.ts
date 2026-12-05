@@ -150,6 +150,7 @@ export function mountReactView(root: HTMLElement, node: ReactNode): Disposable {
   const render = (): void => {
     if (!closed) renderer.render(React.createElement(Antd.ConfigProvider, {
       theme: getUiThemeConfig(getUiTheme()), locale: getUiLanguage() === 'en-US' ? enUS : zhCN,
+      button: { autoInsertSpace: false },
     }, React.createElement(Antd.App, { className: 'mintcat-ui-view' }, React.createElement(ViewBoundary, null, node))));
   };
   // Distinct palette keys prevent another root's cached light variables from

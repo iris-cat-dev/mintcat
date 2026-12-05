@@ -75,10 +75,22 @@ pub enum SupervisorError {
     },
     #[error("worker response id {actual} does not match request id {expected}")]
     ResponseMismatch { expected: String, actual: String },
-    #[error("worker returned {code}: {message_key}")]
+    #[error("{}", format_worker_application_error(.code, .message_key, .details))]
     WorkerApplication { code: String, message_key: String, details: Value },
     #[error("worker instance {instance_id} exited unexpectedly{status}")]
     WorkerExited { instance_id: String, status: String },
+}
+
+fn format_worker_application_error(code: &str, message_key: &str, details: &Value) -> String {
+    let detail = ["message", "reason", "detail"]
+        .into_iter()
+        .find_map(|key| details.get(key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match detail {
+        Some(detail) => format!("worker returned {code}: {message_key} ({detail})"),
+        None => format!("worker returned {code}: {message_key}"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1057,7 +1069,7 @@ async fn terminate(child: &mut Child) {
 mod tests {
     use mintcat_sdk::{ProvidedContract, WorkerHello, WORKER_PROTOCOL_VERSION};
 
-    use super::{handshake_mismatch, version_matches};
+    use super::{format_worker_application_error, handshake_mismatch, version_matches};
 
     #[test]
     fn contract_version_ranges_are_explicit() {
@@ -1106,6 +1118,26 @@ mod tests {
             )
             .as_deref(),
             Some("module digest differs")
+        );
+    }
+
+    #[test]
+    fn worker_application_error_preserves_detail_message() {
+        assert_eq!(
+            format_worker_application_error(
+                "GAME_ADAPTER_FAILED",
+                "game.drg.request_failed",
+                &serde_json::json!({"message": "UE4SS data is absent"}),
+            ),
+            "worker returned GAME_ADAPTER_FAILED: game.drg.request_failed (UE4SS data is absent)"
+        );
+        assert_eq!(
+            format_worker_application_error(
+                "INVALID_ARGUMENT",
+                "worker.failed",
+                &serde_json::json!({"field": "values"}),
+            ),
+            "worker returned INVALID_ARGUMENT: worker.failed"
         );
     }
 }

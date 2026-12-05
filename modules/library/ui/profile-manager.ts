@@ -64,7 +64,7 @@ export function ProfileManager({ state, actions, writable, onClose, onDelete }: 
           h(Antd.Button, { type: 'text', icon: h(Icons.EditOutlined), onClick: () => openForm('edit') }, titles.edit),
           h(Antd.Dropdown, { trigger: ['click'], placement: 'bottomRight', menu: { items: [
             { key: 'clone', label: titles.clone, icon: h(Icons.CopyOutlined), disabled: !writable }, { type: 'divider' },
-            { key: 'delete', label: tr('删除配置', 'Delete profile'), icon: h(Icons.DeleteOutlined), danger: true },
+            { key: 'delete', label: tr('删除配置', 'Delete profile'), icon: h(Icons.DeleteOutlined), danger: true, disabled: state.profiles.length <= 1 },
           ], onClick: ({ key }: { key: string }) => key === 'clone' ? openForm('clone') : onDelete() } },
           h(Antd.Button, { type: 'text', 'aria-label': tr('更多配置操作', 'More profile actions'), title: tr('更多配置操作', 'More profile actions'), icon: h(Icons.EllipsisOutlined) })))))
     : h('form', { className: 'mc-profiles-form', onSubmit: submit },

@@ -87,7 +87,7 @@ bindSharedRuntime({
   kit,
   openExternalUrl,
   openDataDir,
-  pickLocalPath: isTauri() ? pickLocalPath : undefined,
+  pickLocalPath,
   pickSavePath,
   launchSteamGame,
   onFileDrag,

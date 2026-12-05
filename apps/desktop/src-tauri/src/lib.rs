@@ -232,66 +232,190 @@ fn desktop_environment(app: tauri::AppHandle) -> Result<Value, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DetectedLegacyDatabase {
-    path: PathBuf,
-    size_bytes: u64,
+struct LegacyDataDirectory {
+    id: String,
+    version: String,
+    format: &'static str,
+    directory_path: PathBuf,
+    import_path: Option<PathBuf>,
+    size_bytes: Option<u64>,
     modified_at_ms: Option<u64>,
 }
 
-impl DetectedLegacyDatabase {
+impl LegacyDataDirectory {
     fn to_json(&self) -> Value {
-        if let Some(ms) = self.modified_at_ms {
-            json!({ "path": self.path, "sizeBytes": self.size_bytes, "modifiedAtMs": ms })
-        } else {
-            json!({ "path": self.path, "sizeBytes": self.size_bytes })
+        let mut map = serde_json::Map::new();
+        map.insert("id".into(), json!(self.id));
+        map.insert("version".into(), json!(self.version));
+        map.insert("format".into(), json!(self.format));
+        map.insert("directoryPath".into(), json!(self.directory_path));
+        if let Some(import_path) = &self.import_path {
+            map.insert("importPath".into(), json!(import_path));
         }
+        if let Some(size_bytes) = self.size_bytes {
+            map.insert("sizeBytes".into(), json!(size_bytes));
+        }
+        if let Some(ms) = self.modified_at_ms {
+            map.insert("modifiedAtMs".into(), json!(ms));
+        }
+        Value::Object(map)
     }
 }
 
-fn inspect_legacy_database_candidates(candidates: &[PathBuf]) -> Option<DetectedLegacyDatabase> {
-    for path in candidates {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let modified_at_ms = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|d| u64::try_from(d.as_millis()).ok());
-        return Some(DetectedLegacyDatabase {
-            path: path.clone(),
-            size_bytes: metadata.len(),
-            modified_at_ms,
-        });
+fn metadata_modified_ms(metadata: &std::fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+fn regular_file_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    metadata.is_file().then_some(metadata)
+}
+
+fn real_directory_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    (metadata.is_dir() && !metadata.file_type().is_symlink()).then_some(metadata)
+}
+
+fn newest_marker_file(directory: &Path, markers: &[&str]) -> Option<(u64, Option<u64>)> {
+    if real_directory_metadata(directory).is_none() {
+        return None;
     }
-    None
+    let mut found = false;
+    let mut total_bytes = 0u64;
+    let mut latest_ms: Option<u64> = None;
+    for marker in markers {
+        if let Some(meta) = regular_file_metadata(&directory.join(marker)) {
+            found = true;
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if let Some(ms) = metadata_modified_ms(&meta) {
+                latest_ms = Some(latest_ms.map_or(ms, |prev| prev.max(ms)));
+            }
+        }
+    }
+    found.then_some((total_bytes, latest_ms))
+}
+
+/// Read-only metadata discovery of historical MintCat / MINT data directories.
+/// Never follows symlinks and never opens or modifies legacy databases or files.
+fn discover_legacy_data_directories(base_dirs: &[PathBuf]) -> Vec<LegacyDataDirectory> {
+    let mut results = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push_unique = |entry: LegacyDataDirectory| {
+        if seen.insert((entry.format, entry.directory_path.clone(), entry.import_path.clone())) {
+            results.push(entry);
+        }
+    };
+
+    for base in base_dirs {
+        let v5_dir = base.join("com.mint.cat");
+        let sqlite_path = v5_dir.join("mintcat.sqlite");
+        if real_directory_metadata(&v5_dir).is_some() {
+            if let Some(meta) = regular_file_metadata(&sqlite_path) {
+                push_unique(LegacyDataDirectory {
+                    id: "mintcat-0.5-sqlite".into(),
+                    version: "0.5 / 0.6".into(),
+                    format: "legacy-sqlite",
+                    directory_path: v5_dir.clone(),
+                    import_path: Some(sqlite_path),
+                    size_bytes: Some(meta.len()),
+                    modified_at_ms: metadata_modified_ms(&meta),
+                });
+            }
+            if let Some((size_bytes, modified_at_ms)) = newest_marker_file(
+                &v5_dir,
+                &["settings.json", "mods.json", "profile.json", "profile_default.json"],
+            ) {
+                push_unique(LegacyDataDirectory {
+                    id: "mintcat-0.4-json".into(),
+                    version: "0.4".into(),
+                    format: "legacy-json",
+                    directory_path: v5_dir,
+                    import_path: None,
+                    size_bytes: Some(size_bytes),
+                    modified_at_ms,
+                });
+            }
+        }
+
+        let v3_dir = base.join("mint").join("config");
+        if let Some((size_bytes, modified_at_ms)) =
+            newest_marker_file(&v3_dir, &["config.json", "mod_data.json", "profile_data.json"])
+        {
+            push_unique(LegacyDataDirectory {
+                id: "mintcat-0.3-json".into(),
+                version: "0.3".into(),
+                format: "legacy-json",
+                directory_path: v3_dir,
+                import_path: None,
+                size_bytes: Some(size_bytes),
+                modified_at_ms,
+            });
+        }
+
+        let v2_dir = base.join("drg-mod-integration").join("config");
+        if let Some((size_bytes, modified_at_ms)) =
+            newest_marker_file(&v2_dir, &["config.json", "mod_data.json", "profile_data.json"])
+        {
+            push_unique(LegacyDataDirectory {
+                id: "mint-0.2-json".into(),
+                version: "0.2".into(),
+                format: "legacy-json",
+                directory_path: v2_dir,
+                import_path: None,
+                size_bytes: Some(size_bytes),
+                modified_at_ms,
+            });
+        }
+
+        for (folder, id, label) in [
+            ("com.mint.cat.vnext.local", "vnext-local", "vNext (local)"),
+            ("com.mint.cat.vnext.dev", "vnext-dev", "vNext (dev)"),
+        ] {
+            let vnext_dir = base.join(folder).join("vnext");
+            if let Some((size_bytes, modified_at_ms)) =
+                newest_marker_file(&vnext_dir, &[".mintcat-vnext.json"])
+            {
+                push_unique(LegacyDataDirectory {
+                    id: id.into(),
+                    version: label.into(),
+                    format: "vnext-dir",
+                    directory_path: vnext_dir,
+                    import_path: None,
+                    size_bytes: Some(size_bytes),
+                    modified_at_ms,
+                });
+            }
+        }
+    }
+    results
+}
+
+fn legacy_base_directories(window: &tauri::WebviewWindow) -> Result<Vec<PathBuf>, String> {
+    let paths = window.app_handle().path();
+    let config_dir = paths.config_dir().map_err(|error| error.to_string())?;
+    let mut bases = vec![config_dir];
+    if let Ok(data_dir) = paths.data_dir() {
+        if data_dir != bases[0] {
+            bases.push(data_dir);
+        }
+    }
+    Ok(bases)
 }
 
 #[tauri::command]
-fn detect_legacy_setup_database(window: tauri::WebviewWindow) -> Result<Option<Value>, String> {
+fn detect_legacy_data_directories(window: tauri::WebviewWindow) -> Result<Vec<Value>, String> {
     if window.label() != "main" {
-        return Err("Only the main window can detect legacy configuration".into());
+        return Err("Only the main window can detect legacy directories".into());
     }
-    let paths = window.app_handle().path();
-    let config_candidate = paths
-        .config_dir()
-        .map_err(|error| error.to_string())?
-        .join("com.mint.cat")
-        .join("mintcat.sqlite");
-    let mut candidates = vec![config_candidate];
-    if let Some(data_candidate) = paths
-        .data_dir()
-        .ok()
-        .map(|d| d.join("com.mint.cat").join("mintcat.sqlite"))
-    {
-        if data_candidate != candidates[0] {
-            candidates.push(data_candidate);
-        }
-    }
-    Ok(inspect_legacy_database_candidates(&candidates).map(|database| database.to_json()))
+    let bases = legacy_base_directories(&window)?;
+    Ok(discover_legacy_data_directories(&bases)
+        .into_iter()
+        .map(|entry| entry.to_json())
+        .collect())
 }
 
 #[tauri::command]
@@ -645,19 +769,14 @@ fn pick_save_path_native(
     Err("Native save picker is not supported on this platform".to_owned())
 }
 
-#[tauri::command]
-async fn open_data_dir(window: tauri::WebviewWindow, data_dir: String) -> Result<(), String> {
-    let path = RuntimePaths::new(data_dir)
-        .map_err(|error| error.to_string())?
-        .layout()
-        .data_dir;
-    let metadata = std::fs::symlink_metadata(&path)
-        .map_err(|error| format!("Data directory is not available: {error}"))?;
+async fn open_directory_native(window: &tauri::WebviewWindow, path: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Directory is not available: {error}"))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err("Data directory must be a real directory".to_owned());
+        return Err("Target path must be a real directory".to_owned());
     }
-    let file_url = tauri::Url::from_directory_path(&path)
-        .map_err(|_| "Unable to format data directory path".to_owned())?;
+    let file_url = tauri::Url::from_directory_path(path)
+        .map_err(|_| "Unable to format directory path".to_owned())?;
     #[cfg(target_os = "macos")]
     {
         let (sender, mut receiver) = tauri::async_runtime::channel(1);
@@ -669,13 +788,39 @@ async fn open_data_dir(window: tauri::WebviewWindow, data_dir: String) -> Result
         receiver
             .recv()
             .await
-            .ok_or_else(|| "Data directory opener callback was released".to_owned())?
+            .ok_or_else(|| "Directory opener callback was released".to_owned())?
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = window;
         launch_external_url(&file_url)
     }
+}
+
+#[tauri::command]
+async fn open_data_dir(window: tauri::WebviewWindow, data_dir: String) -> Result<(), String> {
+    let path = RuntimePaths::new(data_dir)
+        .map_err(|error| error.to_string())?
+        .layout()
+        .data_dir;
+    open_directory_native(&window, &path).await
+}
+
+#[tauri::command]
+async fn open_legacy_data_dir(
+    window: tauri::WebviewWindow,
+    directory_path: String,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can open legacy directories".into());
+    }
+    let requested = PathBuf::from(&directory_path);
+    let bases = legacy_base_directories(&window)?;
+    let matched = discover_legacy_data_directories(&bases)
+        .into_iter()
+        .find(|entry| entry.directory_path == requested)
+        .ok_or_else(|| "Requested path is not a recognized legacy data directory".to_owned())?;
+    open_directory_native(&window, &matched.directory_path).await
 }
 
 #[tauri::command]
@@ -791,7 +936,8 @@ pub fn run() {
             daemon_doctor,
             daemon_call,
             desktop_environment,
-            detect_legacy_setup_database,
+            detect_legacy_data_directories,
+            open_legacy_data_dir,
             rescue_log,
             open_external_url,
             open_data_dir,
@@ -820,77 +966,105 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        inspect_legacy_database_candidates, request_running_daemon, validate_external_https_url,
-        validate_steam_app_id, DetectedLegacyDatabase,
+        discover_legacy_data_directories, request_running_daemon, validate_external_https_url,
+        validate_steam_app_id, LegacyDataDirectory,
     };
 
     #[test]
-    fn legacy_database_json_uses_camel_case_and_omits_missing_timestamp() {
-        let mut database = DetectedLegacyDatabase {
-            path: "mintcat.sqlite".into(),
-            size_bytes: 6,
+    fn legacy_directory_json_uses_camel_case_and_omits_absent_fields() {
+        let mut entry = LegacyDataDirectory {
+            id: "mintcat-0.5-sqlite".into(),
+            version: "0.5 / 0.6".into(),
+            format: "legacy-sqlite",
+            directory_path: "/tmp/com.mint.cat".into(),
+            import_path: Some("/tmp/com.mint.cat/mintcat.sqlite".into()),
+            size_bytes: Some(6),
             modified_at_ms: Some(123),
         };
         assert_eq!(
-            database.to_json(),
-            serde_json::json!({ "path": "mintcat.sqlite", "sizeBytes": 6, "modifiedAtMs": 123 })
+            entry.to_json(),
+            serde_json::json!({
+                "id": "mintcat-0.5-sqlite",
+                "version": "0.5 / 0.6",
+                "format": "legacy-sqlite",
+                "directoryPath": "/tmp/com.mint.cat",
+                "importPath": "/tmp/com.mint.cat/mintcat.sqlite",
+                "sizeBytes": 6,
+                "modifiedAtMs": 123
+            })
         );
 
-        database.modified_at_ms = None;
+        entry.import_path = None;
+        entry.size_bytes = None;
+        entry.modified_at_ms = None;
         assert_eq!(
-            database.to_json(),
-            serde_json::json!({ "path": "mintcat.sqlite", "sizeBytes": 6 })
+            entry.to_json(),
+            serde_json::json!({
+                "id": "mintcat-0.5-sqlite",
+                "version": "0.5 / 0.6",
+                "format": "legacy-sqlite",
+                "directoryPath": "/tmp/com.mint.cat"
+            })
         );
     }
 
     #[test]
-    fn legacy_database_candidates_ignore_missing_files() {
+    fn legacy_directory_discovery_handles_empty_and_multiple_versions() {
         let dir = tempdir().unwrap();
+        assert!(discover_legacy_data_directories(&[dir.path().to_path_buf()]).is_empty());
+
+        let v5 = dir.path().join("com.mint.cat");
+        std::fs::create_dir_all(&v5).unwrap();
+        std::fs::write(v5.join("mintcat.sqlite"), b"sqlite").unwrap();
+        std::fs::write(v5.join("mods.json"), b"{}").unwrap();
+
+        let v3 = dir.path().join("mint").join("config");
+        std::fs::create_dir_all(&v3).unwrap();
+        std::fs::write(v3.join("config.json"), b"{}").unwrap();
+
+        let v2 = dir.path().join("drg-mod-integration").join("config");
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(v2.join("mod_data.json"), b"{}").unwrap();
+
+        let vnext = dir.path().join("com.mint.cat.vnext.local").join("vnext");
+        std::fs::create_dir_all(&vnext).unwrap();
+        std::fs::write(vnext.join(".mintcat-vnext.json"), b"{}").unwrap();
+
+        let found = discover_legacy_data_directories(&[dir.path().to_path_buf(), dir.path().to_path_buf()]);
+        let ids: Vec<&str> = found.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(
-            inspect_legacy_database_candidates(&[dir.path().join("missing.sqlite")]),
-            None
+            ids,
+            vec![
+                "mintcat-0.5-sqlite",
+                "mintcat-0.4-json",
+                "mintcat-0.3-json",
+                "mint-0.2-json",
+                "vnext-local"
+            ]
         );
-    }
-
-    #[test]
-    fn legacy_database_candidates_report_regular_file_metadata() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("mintcat.sqlite");
-        std::fs::write(&path, b"legacy").unwrap();
-
-        let detected = inspect_legacy_database_candidates(std::slice::from_ref(&path)).unwrap();
-        assert_eq!(detected.path, path);
-        assert_eq!(detected.size_bytes, 6);
-    }
-
-    #[test]
-    fn legacy_database_candidates_choose_first_regular_file() {
-        let dir = tempdir().unwrap();
-        let config = dir.path().join("config.sqlite");
-        let data = dir.path().join("data.sqlite");
-        std::fs::write(&config, b"config").unwrap();
-        std::fs::write(&data, b"data").unwrap();
-
-        let detected = inspect_legacy_database_candidates(&[
-            dir.path().join("missing.sqlite"),
-            dir.path().to_path_buf(),
-            config.clone(),
-            data,
-        ])
-        .unwrap();
-        assert_eq!(detected.path, config);
+        assert_eq!(found[0].import_path, Some(v5.join("mintcat.sqlite")));
+        assert_eq!(found[0].size_bytes, Some(6));
+        assert_eq!(found[1].import_path, None);
     }
 
     #[cfg(unix)]
     #[test]
-    fn legacy_database_candidates_reject_symlinks() {
+    fn legacy_directory_discovery_rejects_symlinks() {
         let dir = tempdir().unwrap();
-        let target = dir.path().join("target.sqlite");
-        let link = dir.path().join("mintcat.sqlite");
-        std::fs::write(&target, b"legacy").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let real_target = dir.path().join("real.sqlite");
+        std::fs::write(&real_target, b"legacy").unwrap();
 
-        assert_eq!(inspect_legacy_database_candidates(&[link]), None);
+        let v5 = dir.path().join("com.mint.cat");
+        std::fs::create_dir_all(&v5).unwrap();
+        std::os::unix::fs::symlink(&real_target, v5.join("mintcat.sqlite")).unwrap();
+
+        let real_v2 = dir.path().join("real-v2");
+        std::fs::create_dir_all(&real_v2).unwrap();
+        std::fs::write(real_v2.join("config.json"), b"{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("drg-mod-integration")).unwrap();
+        std::os::unix::fs::symlink(&real_v2, dir.path().join("drg-mod-integration").join("config")).unwrap();
+
+        assert!(discover_legacy_data_directories(&[dir.path().to_path_buf()]).is_empty());
     }
 
     #[test]
