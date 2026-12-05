@@ -64,8 +64,13 @@ const BYTE_FORMATS = [0, 1, 2].map(digits => new Intl.NumberFormat(getUiLanguage
   useGrouping: false, minimumFractionDigits: digits, maximumFractionDigits: digits,
 }));
 const TASK_TIME_FORMAT = new Intl.DateTimeFormat(getUiLanguage(), {
-  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
+
+function parseTaskTime(value: string): number {
+  const timestamp = value.startsWith('unix-ms:') ? Number(value.slice('unix-ms:'.length)) : Date.parse(value);
+  return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY;
+}
 
 function SourceMarker({ source, label, enabled }: { source: string; label: string; enabled: boolean }): ReactElement {
   const { React, Antd } = getSharedRuntime();
@@ -963,11 +968,11 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     if (bytes < 1024 * 1024 * 1024) return `${BYTE_FORMATS[1].format(bytes / (1024 * 1024))} MB`;
     return `${BYTE_FORMATS[2].format(bytes / (1024 * 1024 * 1024))} GB`;
   };
-  const formatTaskTime = (iso?: string): string => {
-    if (!iso) return '';
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return '';
-    return TASK_TIME_FORMAT.format(date);
+  const renderTaskTime = (timestamp: number): ReactElement | null => {
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) return null;
+    const text = TASK_TIME_FORMAT.format(date);
+    return h('time', { className: 'library-task-time', dateTime: date.toISOString() }, tr(`创建于 ${text}`, `Created ${text}`));
   };
   const describeCommand = (command: string): { label: string; iconName: keyof typeof Icons } => {
     const map: Record<string, { label: string; iconName: keyof typeof Icons }> = {
@@ -1019,7 +1024,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               item.resolvedVersion ? ` · ${item.resolvedVersion}` : ''));
         })) : null);
   };
-  const renderTask = (task: LibraryTask, operation?: DownloadOverlay): ReactElement => {
+  const renderTask = (task: LibraryTask, createdAtMs: number, operation?: DownloadOverlay): ReactElement => {
     const cmd = describeCommand(task.job.command);
     const st = describeJobState(task.job.state);
     const isTerminal = terminalStates.includes(task.job.state);
@@ -1027,7 +1032,6 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const isDownload = task.job.command === 'library.download.apply';
     const authorizationUrl = isDownload && task.action?.kind === 'browser-download' && task.action.state === 'pending'
       && typeof task.action.target.authorizationUrl === 'string' ? task.action.target.authorizationUrl : undefined;
-    const timeText = formatTaskTime(task.job.updatedAt ?? task.job.createdAt);
     const techLines = [
       tr(`任务命令：${task.job.command}`, `Command: ${task.job.command}`),
       tr(`任务编号：${task.job.jobId}`, `Task ID: ${task.job.jobId}`),
@@ -1046,7 +1050,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               h(Antd.Tag, { color: st.color, className: 'library-task-tag' }, st.label)),
             h('div', { className: 'library-task-sub' },
               h('span', null, tr(`目标配置：${profileLabelOf(task.profileId)}`, `Target profile: ${profileLabelOf(task.profileId)}`)),
-              timeText ? h('span', { className: 'library-task-time' }, `· ${timeText}`) : null))),
+              renderTaskTime(createdAtMs)))),
         h('div', { className: 'library-task-actions' },
           !isTerminal
             ? h(React.Fragment, null,
@@ -1093,13 +1097,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         h('summary', null, tr('查看技术详情（排障用）', 'Technical details (for troubleshooting)')),
         h('pre', null, techLines.join('\n'))));
   };
-  const operations = state.content?.operations ?? [];
-  const operationByJobId = new Map<string, DownloadOverlay>();
-  for (const operation of operations) if (operation.jobId) operationByJobId.set(operation.jobId, operation);
-  const taskIds = new Set(state.tasks.map(task => task.job.jobId));
-  const untrackedOperations = operations.filter(operation => !operation.jobId || !taskIds.has(operation.jobId));
-  const hasTerminalTasks = state.tasks.some(task => terminalStates.includes(task.job.state));
-  const taskContent = h('div', { className: 'library-task-list' }, ...untrackedOperations.map(operation => {
+  const renderUntrackedOperation = (operation: DownloadOverlay): ReactElement => {
     const st = describeJobState(operation.state);
     return h('article', { key: `operation:${operation.operationId}`, className: `library-task-card library-task-card--${st.tone}` },
       h('div', { className: 'library-task-head' },
@@ -1109,11 +1107,25 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
             h('div', { className: 'library-task-title-row' },
               h('span', { className: 'library-task-title' }, downloadPhaseLabel(operation.phase, operation.state)),
               h(Antd.Tag, { color: st.color, className: 'library-task-tag' }, st.label)),
-            h('div', { className: 'library-task-sub' }, tr(`进度：${operation.completedUnits} / ${operation.totalUnits} 个模组`, `Progress: ${operation.completedUnits} / ${operation.totalUnits} ${operation.totalUnits === 1 ? 'mod' : 'mods'}`)))),
+            h('div', { className: 'library-task-sub' },
+              h('span', null, tr(`进度：${operation.completedUnits} / ${operation.totalUnits} 个模组`, `Progress: ${operation.completedUnits} / ${operation.totalUnits} ${operation.totalUnits === 1 ? 'mod' : 'mods'}`)),
+              renderTaskTime(operation.createdAtMs)))),
         operation.jobId && !terminalStates.includes(operation.state)
           ? h(Antd.Button, { size: 'small', onClick: () => actions.run(() => actions.cancelDownload(operation)) }, tr('取消下载', 'Cancel download')) : null),
       renderDownloadProgress(operation));
-  }), ...state.tasks.map(task => renderTask(task, operationByJobId.get(task.job.jobId))));
+  };
+  const operations = state.content?.operations ?? [];
+  const operationByJobId = new Map<string, DownloadOverlay>();
+  for (const operation of operations) if (operation.jobId) operationByJobId.set(operation.jobId, operation);
+  const taskIds = new Set(state.tasks.map(task => task.job.jobId));
+  const untrackedOperations = operations.filter(operation => !operation.jobId || !taskIds.has(operation.jobId));
+  const hasTerminalTasks = state.tasks.some(task => terminalStates.includes(task.job.state));
+  const taskRows = [
+    ...state.tasks.map(task => ({ createdAtMs: parseTaskTime(task.job.createdAt), task })),
+    ...untrackedOperations.map(operation => ({ createdAtMs: operation.createdAtMs, operation })),
+  ].sort((a, b) => b.createdAtMs - a.createdAtMs);
+  const taskContent = h('div', { className: 'library-task-list' }, taskRows.map(row =>
+    'task' in row ? renderTask(row.task, row.createdAtMs, operationByJobId.get(row.task.job.jobId)) : renderUntrackedOperation(row.operation)));
   const hasTasks = state.tasks.length > 0 || operations.length > 0;
   React.useEffect(() => {
     if (!hasTasks) setTasksOpen(false);

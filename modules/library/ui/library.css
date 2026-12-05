@@ -1359,7 +1359,7 @@
 }
 [data-module="mintcat.library"] .library-task-time {
   font-variant-numeric: tabular-nums;
-  color: var(--mc-subtle, #8590a6);
+  white-space: nowrap;
 }
 [data-module="mintcat.library"] .library-task-actions {
   display: inline-flex;

@@ -1017,6 +1017,7 @@ fn profile_content_state_value(
         }
         operations.push(DownloadOverlay {
             operation_id,
+            created_at_ms: plan.operation.created_at_ms,
             job_id,
             mode: plan.operation.mode,
             state: job_state,

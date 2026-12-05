@@ -401,6 +401,7 @@ export interface DownloadOverlayItem {
 
 export interface DownloadOverlay {
   "operationId": Identifier;
+  "createdAtMs": number;
   "jobId"?: Identifier;
   "mode": DownloadMode;
   "state": JobState;
@@ -3013,6 +3014,7 @@ export const CORE_SCHEMA: Record<string, unknown> = {
       "additionalProperties": false,
       "required": [
         "operationId",
+        "createdAtMs",
         "mode",
         "state",
         "phase",
@@ -3023,6 +3025,9 @@ export const CORE_SCHEMA: Record<string, unknown> = {
       "properties": {
         "operationId": {
           "$ref": "#/$defs/Identifier"
+        },
+        "createdAtMs": {
+          "type": "integer"
         },
         "jobId": {
           "$ref": "#/$defs/Identifier"

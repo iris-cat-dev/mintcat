@@ -1549,6 +1549,7 @@
       "additionalProperties": false,
       "required": [
         "operationId",
+        "createdAtMs",
         "mode",
         "state",
         "phase",
@@ -1559,6 +1560,9 @@
       "properties": {
         "operationId": {
           "$ref": "#/$defs/Identifier"
+        },
+        "createdAtMs": {
+          "type": "integer"
         },
         "jobId": {
           "$ref": "#/$defs/Identifier"

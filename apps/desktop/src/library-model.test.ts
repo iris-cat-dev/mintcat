@@ -30,6 +30,7 @@ const busyState: ProfilesContentStateResult = {
   recoveryRequired: false,
   operations: [{
     operationId: 'operation-a',
+    createdAtMs: 1_700_000_000_000,
     jobId: 'job-a',
     mode: 'prepare-and-apply',
     state: 'running',
