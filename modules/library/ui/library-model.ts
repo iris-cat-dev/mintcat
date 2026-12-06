@@ -38,6 +38,7 @@ type MultiplayerRequirement = typeof MULTIPLAYER_TAGS[number];
 const MULTIPLAYER_TAG_SET = new Set<string>(MULTIPLAYER_TAGS);
 const APPROVAL_TAGS = new Set(['Verified', 'Auto-Verified', 'Approved', 'Sandbox']);
 const VERSION_TAG_PATTERN = /^v?\d+\.\d+(\.\d+)*$/i;
+const VERSION_TAG_COLLATOR = new Intl.Collator('en', { numeric: true });
 const TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled']);
 
 export function indexDownloadOverlays(
@@ -267,7 +268,8 @@ export function pendingVersionLabel(overlay: ModDownloadOverlay | undefined): st
 export function extractGameVersionTags(tags: readonly string[]): string[] {
   return tags
     .map(tag => tag.trim())
-    .filter(tag => VERSION_TAG_PATTERN.test(tag));
+    .filter(tag => VERSION_TAG_PATTERN.test(tag))
+    .sort((a, b) => VERSION_TAG_COLLATOR.compare(b.replace(/^v/i, ''), a.replace(/^v/i, '')));
 }
 
 export function modCategoryTags(tags: readonly string[]): string[] {

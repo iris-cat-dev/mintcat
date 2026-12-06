@@ -179,6 +179,11 @@ describe('parity helpers for metadata, facets, sorting, URLs and progress', () =
     expect(extractGameVersionTags(['1.40', 'QoL', 'v1.39.2', 'RequiredByAll'])).toEqual(['1.40', 'v1.39.2']);
   });
 
+  it('orders compatible game versions by descending numeric segments regardless of prefix', () => {
+    expect(extractGameVersionTags(['1.9', '  V1.10  ', '1.10.11', 'v1.10.2']))
+      .toEqual(['1.10.11', 'v1.10.2', 'V1.10', '1.9']);
+  });
+
   it('prefers display versions and derives canonical source URLs', () => {
     expect(modDisplayVersion({
       appliedVersionId: 'file:123', appliedDisplayVersion: '2.1.0',
