@@ -88,13 +88,13 @@ impl Fixture {
     }
 }
 
-fn base_pak() -> Vec<u8> {
+pub(super) fn base_pak() -> Vec<u8> {
     let mut registry = Vec::new();
     AssetRegistry::empty().write(&mut registry).unwrap();
     pak(&[("FSD/AssetRegistry.bin", &registry)])
 }
 
-fn pak(files: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn pak(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer =
         PakBundleWriter::new(Cursor::new(Vec::new()), &[], &PakBuildTarget::default()).unwrap();
     for (path, content) in files {
@@ -156,7 +156,7 @@ fn read_pak_file(store: &ArtifactStore, artifact: &ArtifactRef, normalized_path:
     bytes
 }
 
-fn zip(path: &Path, files: &[(&str, &[u8])]) {
+pub(super) fn zip(path: &Path, files: &[(&str, &[u8])]) {
     let file = File::create(path).unwrap();
     let mut writer = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);

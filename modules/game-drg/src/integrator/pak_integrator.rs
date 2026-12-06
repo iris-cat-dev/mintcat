@@ -23,6 +23,7 @@ use mintcat_integrator_core::uasset_utils::paths::PakPath;
 use mintcat_integrator_core::{ModInfo, ReadSeek};
 use anyhow::{Context, Result};
 use serde_json::json;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek};
@@ -39,6 +40,7 @@ pub struct PakIntegrator {
     bundle: ModBundleWriter<BufWriter<fs::File>>,
     deferred_assets: HashMap<&'static str, RawAsset>, // 延迟加载并且等待被 Patch 的资产
     added_paths: HashSet<String>,                     // 防止重复写入
+    patch_paths: Vec<String>,
     init_space_rig_assets: HashSet<String>,
     init_cave_assets: HashSet<String>,
 }
@@ -108,6 +110,7 @@ impl PakIntegrator {
             deferred_assets,
             bundle,
             added_paths: HashSet::new(),
+            patch_paths: Vec::new(),
             init_space_rig_assets: HashSet::new(),
             init_cave_assets: HashSet::new(),
         })
@@ -153,6 +156,9 @@ impl PakIntegrator {
         let total_percent = 70.0;
         let mods_size = mods.len();
         let ue4ss_enabled = !skip_ue4ss;
+        let patch = drg_zip_path
+            .map(|path| self.load_patch_files(path).map(|files| (path, files)))
+            .transpose()?;
 
         // Install UE4SS once before processing mods (unless skipped)
         if ue4ss_enabled {
@@ -182,15 +188,13 @@ impl PakIntegrator {
             }
         }
 
-        if drg_zip_path.is_some() {
+        if let Some((drg_zip, mut mint_files)) = patch {
             progress.emit(InstallEvent::StatusLog(text("backend.install.patch_pak")))?;
             progress.emit(InstallEvent::Percent(80.0))?;
 
-            let drg_zip = drg_zip_path
-                .ok_or_else(|| anyhow::anyhow!("DRG asset zip path is required (DRG.zip)"))?;
-            let mut mint_files = HashMap::new();
-            Self::collect_mint_files_from_drg_zip(drg_zip, &mut mint_files)?;
-            self.process_loose_asset_files(&mint_files)?;
+            for (path, asset) in &mint_files {
+                self.process_loose_asset_file(&mint_files, path, asset)?;
+            }
             Self::write_hook_dll_from_drg_zip(drg_zip, &self.installation.binaries_directory())?;
 
             self.apply_mint_patch(&mut mint_files)?;
@@ -445,10 +449,12 @@ impl PakIntegrator {
             .with_context(|| format!("Failed to load unpacked mod files: {:?}", mod_path))?;
 
         let files = unpacked_mod.files();
-        self.process_loose_asset_files(files)?;
 
-        // Write all files to the bundle
-        for (pak_path, data) in unpacked_mod.iter() {
+        for (pak_path, data) in files {
+            if self.is_patch_path(pak_path) {
+                continue;
+            }
+            self.process_loose_asset_file(files, pak_path, data)?;
             let lowercase = pak_path.to_lowercase();
             if self.added_paths.contains(&lowercase) {
                 continue;
@@ -508,27 +514,22 @@ impl PakIntegrator {
         let mount = PakPath::new(pak.mount_point());
         let pak_files = self.normalize_pak_paths(&pak, mount)?;
 
-        self.process_init_asset(&pak_files)?;
+        for path in pak_files.keys() {
+            self.collect_init_asset(path);
+        }
         self.process_asset_registry(&pak, &pak_files, pak_buf)?;
         self.write_mod_assets(pak, pak_files, pak_buf)?;
         Ok(())
     }
 
-    fn process_init_asset(&mut self, pak_files: &HashMap<PathBuf, String>) -> Result<()> {
-        for pak_file in pak_files {
-            if let Some(filename) = pak_file.0.file_name() {
-                let lower = filename.to_string_lossy().to_lowercase();
-                if lower == "initspacerig.uasset" {
-                    self.init_space_rig_assets
-                        .insert(self.format_soft_class(pak_file.0));
-                }
-                if lower == "initcave.uasset" {
-                    self.init_cave_assets
-                        .insert(self.format_soft_class(pak_file.0));
-                }
+    fn collect_init_asset(&mut self, path: &Path) {
+        if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
+            if filename.eq_ignore_ascii_case("initspacerig.uasset") {
+                self.init_space_rig_assets.insert(self.format_soft_class(path));
+            } else if filename.eq_ignore_ascii_case("initcave.uasset") {
+                self.init_cave_assets.insert(self.format_soft_class(path));
             }
         }
-        Ok(())
     }
 
     fn process_dll_files(
@@ -549,17 +550,17 @@ impl PakIntegrator {
         pak: &repak::PakReader,
         mount: &PakPath,
     ) -> Result<HashMap<PathBuf, String>> {
-        pak.files()
-            .into_iter()
-            .map(|p| {
-                let full_path = mount.join(&p);
-                let normalized = full_path
-                    .strip_prefix("../../../")
-                    .with_context(|| format!("Invalid pak path: {}", p))?;
-                let std_path = PathBuf::from(normalized.as_str());
-                Ok((std_path, p))
-            })
-            .collect()
+        let mut files = HashMap::new();
+        for path in pak.files() {
+            let full_path = mount.join(&path);
+            let normalized = full_path
+                .strip_prefix("../../../")
+                .with_context(|| format!("Invalid pak path: {path}"))?;
+            if !self.is_patch_path(normalized.as_str()) {
+                files.insert(PathBuf::from(normalized.as_str()), path);
+            }
+        }
+        Ok(files)
     }
 
     fn process_asset_registry(
@@ -595,43 +596,27 @@ impl PakIntegrator {
         Ok(())
     }
 
-    fn process_asset_registry_from_files(
+    fn process_loose_asset_file(
         &mut self,
         files: &HashMap<String, Vec<u8>>,
+        path: &str,
+        uasset: &[u8],
     ) -> Result<()> {
-        for (path, uasset) in files {
-            let normalized = PathBuf::from(path);
-            if let Some("uasset" | "umap") = normalized.extension().and_then(|e| e.to_str()) {
-                let uexp_path = normalized.with_extension("uexp");
-                let Some(uexp) = files.get(uexp_path.to_str().unwrap()) else {
-                    continue;
-                };
-
-                let asset =
-                    AssetBuilder::new(Cursor::new(uasset.as_slice()), EngineVersion::VER_UE4_27)
-                        .bulk(Cursor::new(uexp.as_slice()))
-                        .skip_data(true)
-                        .build()
-                        .with_context(|| format!("Failed to build asset: {}", path))?;
-
+        let normalized = Path::new(path);
+        self.collect_init_asset(normalized);
+        if let Some("uasset" | "umap") = normalized.extension().and_then(|e| e.to_str()) {
+            let uexp_path = normalized.with_extension("uexp");
+            if let Some(uexp) = files.get(uexp_path.to_str().unwrap()) {
+                let asset = AssetBuilder::new(Cursor::new(uasset), EngineVersion::VER_UE4_27)
+                    .bulk(Cursor::new(uexp.as_slice()))
+                    .skip_data(true)
+                    .build()
+                    .with_context(|| format!("Failed to build asset: {path}"))?;
                 self.asset_registry
                     .populate(normalized.with_extension("").to_str().unwrap(), &asset)
-                    .with_context(|| {
-                        format!("Failed to populate asset registry for: {:?}", normalized)
-                    })?;
+                    .with_context(|| format!("Failed to populate asset registry for: {normalized:?}"))?;
             }
         }
-        Ok(())
-    }
-
-    fn process_loose_asset_files(&mut self, files: &HashMap<String, Vec<u8>>) -> Result<()> {
-        let pak_files: HashMap<PathBuf, String> = files
-            .keys()
-            .map(|path| (PathBuf::from(path), path.clone()))
-            .collect();
-
-        self.process_init_asset(&pak_files)?;
-        self.process_asset_registry_from_files(files)?;
         Ok(())
     }
 
@@ -778,6 +763,26 @@ impl PakIntegrator {
         Ok(())
     }
 
+    fn load_patch_files(&mut self, archive: &Path) -> Result<HashMap<String, Vec<u8>>> {
+        let mut files = HashMap::new();
+        Self::collect_mint_files_from_drg_zip(archive, &mut files)?;
+        // Signed resources and patched game blueprints own their output paths. Exclude
+        // mod copies before reading their assets or writing any part of the pair.
+        self.patch_paths.extend(files.keys().cloned());
+        for path in std::iter::once(PCB_PATH).chain(PATCH_PATHS) {
+            self.patch_paths.push(format!("{path}.uasset"));
+            self.patch_paths.push(format!("{path}.uexp"));
+        }
+        self.patch_paths.sort_unstable_by(|left, right| pak_path_cmp(left, right));
+        Ok(files)
+    }
+
+    fn is_patch_path(&self, path: &str) -> bool {
+        self.patch_paths
+            .binary_search_by(|reserved| pak_path_cmp(reserved, path))
+            .is_ok()
+    }
+
     /// 从 DRG.zip 读取 Paks/ 目录下全部文件，映射为 FSD/Content/ 下的 pak 路径。
     fn collect_mint_files_from_drg_zip(
         zip_path: &Path,
@@ -835,5 +840,74 @@ impl PakIntegrator {
             .context("Failed to write asset registry to mod pak")?;
         Ok(())
     }
+}
 
+fn pak_path_cmp(left: &str, right: &str) -> Ordering {
+    // The PAK writer compares output paths without ASCII case.
+    let lowercase = |byte: u8| byte.to_ascii_lowercase();
+    left.bytes().map(lowercase).cmp(right.bytes().map(lowercase))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::{STEAM_MAIN_PAK, STEAM_MOD_PAK};
+    use crate::tests::{base_pak, pak, zip};
+
+    #[test]
+    fn the_drg_patch_owns_conflicting_paths_without_dropping_other_mod_files() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let base = sandbox.path().join(STEAM_MAIN_PAK);
+        let output = sandbox.path().join(STEAM_MOD_PAK);
+        fs::create_dir_all(base.parent().unwrap()).unwrap();
+        fs::write(&base, base_pak()).unwrap();
+
+        let archive = sandbox.path().join("patch.zip");
+        zip(
+            &archive,
+            &[("Paks/_AssemblyStorm/ModIntegration/MI_SpawnMods.uexp", b"signed export")],
+        );
+        let packed_mod = pak(&[
+            ("fsd/content/_assemblystorm/modintegration/mi_spawnmods.uexp", b"old export"),
+            ("FSD/Content/Mods/Packed.bin", b"packed content"),
+        ]);
+        let directory = sandbox.path().join("loose-mod");
+        let content = directory.join("Content");
+        fs::create_dir_all(content.join("Game")).unwrap();
+        fs::write(content.join("Game/bp_playercontrollerbase.uasset"), b"old blueprint").unwrap();
+        fs::write(content.join("Game/bp_playercontrollerbase.uexp"), b"old blueprint export").unwrap();
+        fs::write(content.join("Loose.bin"), b"loose content").unwrap();
+
+        let read_output = |path| {
+            let mut file = fs::File::open(&output).unwrap();
+            let pak = repak::PakBuilder::new().reader(&mut file).unwrap();
+            let stored = pak.files().into_iter().find(|entry| entry.eq_ignore_ascii_case(path)).unwrap();
+            pak.get(&stored, &mut file).unwrap()
+        };
+
+        // Pack-only builds have no signed patch and preserve the mod's export.
+        let mut pack_only = PakIntegrator::new(&base, false).unwrap();
+        let mut input: Box<dyn ReadSeek> = Box::new(Cursor::new(packed_mod));
+        pack_only.process_pak_files(&mut input).unwrap();
+        pack_only.bundle.finish().unwrap();
+        assert_eq!(read_output("fsd/content/_assemblystorm/modintegration/mi_spawnmods.uexp"), b"old export");
+
+        let mut install = PakIntegrator::new(&base, false).unwrap();
+        let mut patch = install.load_patch_files(&archive).unwrap();
+        input.rewind().unwrap();
+        install.process_pak_files(&mut input).unwrap();
+        install.process_unpacked_mod(&directory).unwrap();
+        // These two outputs are generated from the signed asset and base blueprint,
+        // respectively; placeholders let this test focus on path precedence.
+        let spawn = "FSD/Content/_AssemblyStorm/ModIntegration/MI_SpawnMods.uexp";
+        let pcb = format!("{PCB_PATH}.uasset");
+        install.bundle.write_file(&patch.remove(spawn).unwrap(), spawn).unwrap();
+        install.bundle.write_file(b"patched blueprint", &pcb).unwrap();
+        install.bundle.finish().unwrap();
+
+        assert_eq!(read_output(spawn), b"signed export");
+        assert_eq!(read_output(&pcb), b"patched blueprint");
+        assert_eq!(read_output("FSD/Content/Mods/Packed.bin"), b"packed content");
+        assert_eq!(read_output("FSD/Content/Loose.bin"), b"loose content");
+    }
 }

@@ -18,7 +18,7 @@ enum Command {
         #[arg(long)] output: PathBuf,
         /// Supply the project's declared patch ZIP without modifying its payload directory.
         #[arg(long)] patch_archive: Option<PathBuf>,
-        /// Embed the pinned Windows DRG UE4SSL ZIP as signed deployment resources.
+        /// Embed the pinned Windows UE4SSL ZIP as signed DRG or Rogue Core deployment resources.
         #[arg(long)] ue4ss_archive: Option<PathBuf>,
     },
     #[command(subcommand)]

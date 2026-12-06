@@ -1,7 +1,7 @@
 import type {
   ActionRequired, DownloadOverlay, GameSummary, GroupSummary,
   InstallReceiptsResult, JobEvent, JobSnapshot, ModConflictItem, ModDetails, ModSummary,
-  ModUpdateCheckItem, ModsListResult, ProfileSummary, ProfilesContentStateResult,
+  ModUpdateCheckItem, ModsImportLocalParams, ModsListResult, ProfileSummary, ProfilesContentStateResult,
   SourceSearchItem,
 } from '@mintcat/sdk-ts';
 import type { Disposable, UiContext, UiErrorPresentation, UiOnlineModJobs } from '@mintcat/sdk-ui';
@@ -14,6 +14,7 @@ import {
   mountReactView,
   openExternalUrl,
   pickLocalPath,
+  pickLocalFiles,
   pickSavePath,
   presentUiError,
   publishUiSelection,
@@ -110,7 +111,7 @@ export interface LibraryActions {
   sortMods(mode: ModSortMode): Promise<void>;
   loadVersions(mod: ModSummary, refreshRemote?: boolean): Promise<void>;
   setVersion(mod: ModSummary, value: string): Promise<void>;
-  importLocal(kind: 'file' | 'directory', preselectedPath?: string, groupId?: string): Promise<void>;
+  importLocal(kind: 'file' | 'directory', groupId?: string): Promise<void>;
   importLocalFiles(paths: string[], groupId?: string): Promise<void>;
   cleanupMissing(): Promise<void>;
   cancelDownload(operation: DownloadOverlay): Promise<void>;
@@ -744,6 +745,26 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     try { await action(); }
     catch (error) { update({ message: formatUserError(error, 'host') }); }
   });
+  const localImportGameKey = () => {
+    const remoteGameKey = state.games.find(game => game.gameId === state.gameId)?.localRemoteGameKey;
+    if (!remoteGameKey) throw new UserFacingError(tr('当前游戏暂不支持本地导入。', 'This game does not support local imports.'));
+    return remoteGameKey;
+  };
+  const startLocalImport = async (params: ModsImportLocalParams, path?: string) => {
+    const originJobs = importJobs;
+    const { jobId } = await context.call('mods.importLocal', params, crypto.randomUUID());
+    originJobs.add(jobId);
+    track(jobId, params.profileId);
+    if (!path) return { jobId };
+    const { action, snapshot } = await waitForJobActionOrTerminal(jobId);
+    if (!action || action.state !== 'pending' || !['select-file', 'select-directory'].includes(action.kind)) {
+      return { jobId, snapshot };
+    }
+    await context.call('actions.approve', {
+      actionId: action.actionId, expectedRevision: action.revision, response: { selectedPath: path },
+    }, crypto.randomUUID());
+    return { jobId };
+  };
   const actions: LibraryActions = {
     run,
     async selectGame(gameId) {
@@ -898,94 +919,62 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       track(job.jobId, profileId);
       if (session === epoch && profileId === state.profileId && alive()) await poll();
     },
-    async importLocal(inputKind, preselectedPath, groupId) {
+    async importLocal(inputKind, groupId) {
       const { profileId, revision } = writable(), session = epoch;
       const originJobs = importJobs;
-      const remoteGameKey = state.games.find(game => game.gameId === state.gameId)?.localRemoteGameKey;
-      if (!remoteGameKey) throw new UserFacingError(tr('当前游戏暂不支持本地导入。', 'This game does not support local imports.'));
-      let chosenPath = preselectedPath ?? null;
-      if (!chosenPath) {
-        const picked = await pickLocalPath({
-          kind: inputKind,
-          title: inputKind === 'file' ? tr('选择本地模组文件（.zip / .pak）', 'Select a local mod file (.zip / .pak)') : tr('选择本地模组目录', 'Select a local mod folder'),
-          extensions: inputKind === 'file' ? ['zip', 'pak'] : undefined,
+      const remoteGameKey = localImportGameKey();
+      const runtime = getSharedRuntime();
+      if (inputKind === 'file' && runtime.pickLocalFiles) {
+        const paths = await pickLocalFiles({
+          title: tr('选择本地模组文件（可多选 .zip / .pak）', 'Select local mod files (.zip / .pak)'),
+          extensions: ['zip', 'pak'],
         });
-        if (!picked) {
-          if (getSharedRuntime().pickLocalPath) return;
-        } else {
-          chosenPath = picked;
-        }
+        if (paths?.length && alive() && originJobs === importJobs) await actions.importLocalFiles(paths, groupId);
+        return;
       }
-      if (!alive() || originJobs !== importJobs) return;
-      const job = await context.call('mods.importLocal', {
-        profileId,
-        remoteGameKey,
-        inputKind,
-        expectedContentRevision: revision,
-        ...(groupId ? { groupId } : {}),
-      }, crypto.randomUUID());
-      originJobs.add(job.jobId);
-      track(job.jobId, profileId);
-      if (chosenPath) {
-        const { action } = await waitForJobActionOrTerminal(job.jobId);
-        if (action && action.state === 'pending' && ['select-file', 'select-directory'].includes(action.kind)) {
-          await context.call('actions.approve', {
-            actionId: action.actionId,
-            expectedRevision: action.revision,
-            response: { selectedPath: chosenPath },
-          }, crypto.randomUUID());
-        }
-      }
+      const path = await pickLocalPath({
+        kind: inputKind,
+        title: inputKind === 'file' ? tr('选择本地模组文件（.zip / .pak）', 'Select a local mod file (.zip / .pak)') : tr('选择本地模组目录', 'Select a local mod folder'),
+        extensions: inputKind === 'file' ? ['zip', 'pak'] : undefined,
+      });
+      if (!alive() || originJobs !== importJobs || (!path && runtime.pickLocalPath)) return;
+      await startLocalImport({
+        profileId, remoteGameKey, inputKind, expectedContentRevision: revision, ...(groupId ? { groupId } : {}),
+      }, path ?? undefined);
       if (session === epoch && alive()) await poll();
     },
     async importLocalFiles(paths, groupId) {
       if (!paths.length) return;
+      const { profileId, revision } = writable(), session = epoch;
+      const originJobs = importJobs;
+      const remoteGameKey = localImportGameKey();
+      const isCurrent = () => alive() && session === epoch && originJobs === importJobs && state.profileId === profileId;
+      const params = { profileId, remoteGameKey, inputKind: 'file' as const, ...(groupId ? { groupId } : {}) };
       if (paths.length === 1) {
-        await actions.importLocal('file', paths[0], groupId);
+        await startLocalImport({ ...params, expectedContentRevision: revision }, paths[0]);
+        if (isCurrent()) await poll();
         return;
       }
-      const { profileId } = writable(), session = epoch;
-      const originJobs = importJobs;
-      const remoteGameKey = state.games.find(game => game.gameId === state.gameId)?.localRemoteGameKey;
-      if (!remoteGameKey) throw new UserFacingError(tr('当前游戏暂不支持本地导入。', 'This game does not support local imports.'));
       let imported = 0;
       const failed: string[] = [];
       for (const filePath of paths) {
-        if (!alive() || session !== epoch || originJobs !== importJobs || state.profileId !== profileId) break;
+        if (!isCurrent()) break;
         try {
           const currentState = await context.call('profiles.contentState', { profileId });
+          if (!isCurrent()) break;
           if (!canEditProfileContent(currentState)) throw new UserFacingError(tr('配置正在处理中，请稍后重试。', 'Another task is modifying this profile. Try again later.'));
-          const job = await context.call('mods.importLocal', {
-            profileId,
-            remoteGameKey,
-            inputKind: 'file',
-            expectedContentRevision: currentState.contentRevision,
-            ...(groupId ? { groupId } : {}),
-          }, crypto.randomUUID());
-          originJobs.add(job.jobId);
-          track(job.jobId, profileId);
-          const { action, snapshot } = await waitForJobActionOrTerminal(job.jobId);
-          if (action && action.state === 'pending' && ['select-file', 'select-directory'].includes(action.kind)) {
-            await context.call('actions.approve', {
-              actionId: action.actionId,
-              expectedRevision: action.revision,
-              response: { selectedPath: filePath },
-            }, crypto.randomUUID());
-            const settled = await waitForInstallJob(context, job.jobId, { stopOnAwaitingApproval: false });
-            if (settled.snapshot.state === 'succeeded') imported++;
-            else failed.push(filePath.split(/[\\/]/).pop() || filePath);
-          } else if (snapshot.state === 'succeeded') {
-            imported++;
-          } else {
-            failed.push(filePath.split(/[\\/]/).pop() || filePath);
-          }
+          const { jobId, snapshot } = await startLocalImport({ ...params, expectedContentRevision: currentState.contentRevision }, filePath);
+          const settled = snapshot ?? (await waitForInstallJob(context, jobId, { stopOnAwaitingApproval: false })).snapshot;
+          if (settled.state === 'succeeded') imported++;
+          else failed.push(filePath.split(/[\\/]/).pop() || filePath);
         } catch {
           failed.push(filePath.split(/[\\/]/).pop() || filePath);
         }
       }
       invalidate(profileId);
-      if (session === epoch && alive() && state.profileId === profileId) {
+      if (isCurrent()) {
         await Promise.all([loadMods(profileId, true), poll()]);
+        if (!isCurrent()) return;
         update({
           message: failed.length
             ? tr(`已导入 ${imported} 个本地模组，${failed.length} 个失败（${failed.slice(0, 3).join('、')}）。`,

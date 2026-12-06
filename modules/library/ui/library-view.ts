@@ -245,6 +245,15 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       if (groupId) setGroupByPersisted('profile');
     });
   });
+  const browseLocalImport = (kind: 'file' | 'directory') => {
+    if (!writable || !importSupported) return;
+    const groupId = importTargetGroupId;
+    setImportModalOpen(false);
+    actions.run(async () => {
+      await actions.importLocal(kind, groupId);
+      if (groupId) setGroupByPersisted('profile');
+    });
+  };
   const modioSupported = !!currentGame?.sourceIds.includes('modio');
   const canLaunchSteam = Boolean(currentVariant?.storeAppId);
   const overlays = React.useMemo(() => state.content ? indexDownloadOverlays(state.content) : undefined, [state.content]);
@@ -520,7 +529,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       items: [
         ...(isLocal
           ? [
-            { key: 'import-file', label: tr('导入本地文件', 'Import local file'), icon: icon('FileAddOutlined'), disabled: !writable || !importSupported },
+            { key: 'import-file', label: tr('导入本地文件', 'Import local files'), icon: icon('FileAddOutlined'), disabled: !writable || !importSupported },
             { key: 'import-dir', label: tr('导入本地目录', 'Import local folder'), icon: icon('FolderOpenOutlined'), disabled: !writable || !importSupported },
           ]
           : [{ key: 'add-url', label: tr('通过链接批量添加模组', 'Add mods from links'), icon: icon('LinkOutlined'), disabled: !writable }]),
@@ -557,7 +566,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const tableAreaMenu = () => ({
     items: [
       { key: 'add-url', label: tr('通过链接批量添加模组', 'Add mods from links'), icon: icon('LinkOutlined'), disabled: !writable },
-      { key: 'import-file', label: tr('导入本地文件', 'Import local file'), icon: icon('FileAddOutlined'), disabled: !writable || !importSupported },
+      { key: 'import-file', label: tr('导入本地文件', 'Import local files'), icon: icon('FileAddOutlined'), disabled: !writable || !importSupported },
       { key: 'import-dir', label: tr('导入本地目录', 'Import local folder'), icon: icon('FolderOpenOutlined'), disabled: !writable || !importSupported },
       { type: 'divider' as const },
       { key: 'new-group', label: tr('新建配置分组', 'New profile group'), icon: icon('FolderAddOutlined'), disabled: !writable },
@@ -1803,54 +1812,27 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
             ref: fileDrop.modalRef, 'data-file-scan': fileDrop.hover === 'modal' || undefined,
             role: 'button',
             tabIndex: writable && importSupported ? 0 : -1,
-            onClick: () => {
-              if (!writable || !importSupported) return;
-              const targetGroup = importTargetGroupId;
-              setImportModalOpen(false);
-              actions.run(async () => {
-                await actions.importLocal('file', undefined, targetGroup);
-                if (targetGroup) setGroupByPersisted('profile');
-              });
-            },
+            onClick: () => browseLocalImport('file'),
             onKeyDown: (event: React.KeyboardEvent) => {
               if ((event.key === 'Enter' || event.key === ' ') && writable && importSupported) {
                 event.preventDefault();
-                const targetGroup = importTargetGroupId;
-                setImportModalOpen(false);
-                actions.run(async () => {
-                  await actions.importLocal('file', undefined, targetGroup);
-                  if (targetGroup) setGroupByPersisted('profile');
-                });
+                browseLocalImport('file');
               }
             },
           },
           h('div', { className: 'library-dropzone-orb', 'aria-hidden': true }, icon('InboxOutlined')),
           h('div', { className: 'library-dropzone-title' }, tr('拖入 .zip 或 .pak 文件到这里', 'Drop .zip or .pak files here')),
-          h('div', { className: 'library-dropzone-desc' }, tr('支持一次拖入多个文件，或直接从本机选取', 'Drop multiple files at once or browse from your computer')),
+          h('div', { className: 'library-dropzone-desc' }, tr('可一次拖入或选择多个文件', 'Drop or select multiple files at once')),
           h('div', { className: 'library-dropzone-actions', onClick: (event: React.MouseEvent) => event.stopPropagation() },
             h(Antd.Button, {
               type: 'primary', className: 'glass-primary-action', icon: icon('FileAddOutlined'),
               disabled: !writable || !importSupported,
-              onClick: () => {
-                const targetGroup = importTargetGroupId;
-                setImportModalOpen(false);
-                actions.run(async () => {
-                  await actions.importLocal('file', undefined, targetGroup);
-                  if (targetGroup) setGroupByPersisted('profile');
-                });
-              },
-            }, tr('选择文件', 'Choose file')),
+              onClick: () => browseLocalImport('file'),
+            }, tr('选择文件', 'Choose files')),
             h(Antd.Button, {
               icon: icon('FolderOpenOutlined'),
               disabled: !writable || !importSupported,
-              onClick: () => {
-                const targetGroup = importTargetGroupId;
-                setImportModalOpen(false);
-                actions.run(async () => {
-                  await actions.importLocal('directory', undefined, targetGroup);
-                  if (targetGroup) setGroupByPersisted('profile');
-                });
-              },
+              onClick: () => browseLocalImport('directory'),
             }, tr('选择目录', 'Choose folder')))),
           !importSupported && state.gameId ? h(Antd.Typography.Text, { type: 'secondary', className: 'library-import-hint' }, tr('当前游戏暂不支持本地导入。', 'This game does not support local imports.')) : null) : null,
         importTab === 'url' ? h('div', { className: 'library-import-tab-body' },

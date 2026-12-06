@@ -587,12 +587,21 @@ async fn launch_steam_game(window: tauri::WebviewWindow, app_id: String) -> Resu
     }
 }
 
+#[derive(serde::Serialize)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[serde(untagged)]
+enum PickedLocalPaths {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
 #[cfg(target_os = "macos")]
 fn pick_local_path_native(
     kind: &str,
     title: Option<String>,
     extensions: Option<Vec<String>>,
-) -> Result<Option<String>, String> {
+    multiple: bool,
+) -> Result<Option<PickedLocalPaths>, String> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
     use objc2_foundation::{NSArray, NSString};
@@ -603,7 +612,7 @@ fn pick_local_path_native(
     let choose_directory = kind == "directory";
     panel.setCanChooseFiles(!choose_directory);
     panel.setCanChooseDirectories(choose_directory);
-    panel.setAllowsMultipleSelection(false);
+    panel.setAllowsMultipleSelection(multiple);
     panel.setResolvesAliases(true);
     if let Some(title) = title.filter(|value| !value.trim().is_empty()) {
         panel.setTitle(Some(&NSString::from_str(&title)));
@@ -623,10 +632,23 @@ fn pick_local_path_native(
     if response != NSModalResponseOK {
         return Ok(None);
     }
-    let Some(url) = panel.URL() else {
-        return Ok(None);
-    };
-    Ok(url.path().map(|path| path.to_string()))
+    if multiple {
+        let urls = panel.URLs();
+        let count = urls.count();
+        let mut paths = Vec::with_capacity(count);
+        for index in 0..count {
+            let path = urls
+                .objectAtIndex(index)
+                .path()
+                .ok_or_else(|| "Selected URL has no local path".to_owned())?;
+            paths.push(path.to_string());
+        }
+        return Ok(Some(PickedLocalPaths::Multiple(paths)));
+    }
+    Ok(panel
+        .URL()
+        .and_then(|url| url.path())
+        .map(|path| PickedLocalPaths::Single(path.to_string())))
 }
 
 #[cfg(target_os = "macos")]
@@ -672,27 +694,51 @@ fn pick_save_path_native(
 fn pick_local_path_native(
     kind: &str,
     title: Option<String>,
-    _extensions: Option<Vec<String>>,
-) -> Result<Option<String>, String> {
-    use windows::core::HSTRING;
+    extensions: Option<Vec<String>>,
+    multiple: bool,
+) -> Result<Option<PickedLocalPaths>, String> {
+    use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, IShellItem, FOS_ALLOWMULTISELECT,
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
     };
 
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let result = (|| -> Result<Option<String>, String> {
+        let result = (|| -> Result<Option<PickedLocalPaths>, String> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
             let mut options = dialog.GetOptions().map_err(|e| e.to_string())?;
             options |= FOS_FORCEFILESYSTEM;
             if kind == "directory" {
                 options |= FOS_PICKFOLDERS;
+            } else if multiple {
+                options |= FOS_ALLOWMULTISELECT;
             }
             dialog.SetOptions(options).map_err(|e| e.to_string())?;
+            if kind == "file" {
+                if let Some(exts) = extensions.filter(|items| !items.is_empty()) {
+                    let mut pattern = String::new();
+                    for ext in exts {
+                        if !pattern.is_empty() {
+                            pattern.push(';');
+                        }
+                        pattern.push_str("*.");
+                        pattern.push_str(ext.trim_start_matches('.'));
+                    }
+                    let pattern = HSTRING::from(pattern);
+                    let filter = PCWSTR(pattern.as_ptr());
+                    dialog
+                        .SetFileTypes(&[COMDLG_FILTERSPEC {
+                            pszName: filter,
+                            pszSpec: filter,
+                        }])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             if let Some(title) = title.filter(|value| !value.trim().is_empty()) {
                 let htitle = HSTRING::from(title);
                 dialog.SetTitle(&htitle).map_err(|e| e.to_string())?;
@@ -700,13 +746,23 @@ fn pick_local_path_native(
             if dialog.Show(None).is_err() {
                 return Ok(None);
             }
+            let display_path = |item: IShellItem| {
+                let path = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| e.to_string())?;
+                let text = path.to_string().map_err(|e| e.to_string());
+                windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as _));
+                text
+            };
+            if multiple {
+                let items = dialog.GetResults().map_err(|e| e.to_string())?;
+                let count = items.GetCount().map_err(|e| e.to_string())?;
+                let mut paths = Vec::with_capacity(count as usize);
+                for index in 0..count {
+                    paths.push(display_path(items.GetItemAt(index).map_err(|e| e.to_string())?)?);
+                }
+                return Ok(Some(PickedLocalPaths::Multiple(paths)));
+            }
             let item = dialog.GetResult().map_err(|e| e.to_string())?;
-            let path = item
-                .GetDisplayName(SIGDN_FILESYSPATH)
-                .map_err(|e| e.to_string())?;
-            let text = path.to_string().map_err(|e| e.to_string())?;
-            windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as _));
-            Ok(Some(text))
+            Ok(Some(PickedLocalPaths::Single(display_path(item)?)))
         })();
         if initialized {
             CoUninitialize();
@@ -769,7 +825,8 @@ fn pick_local_path_native(
     _kind: &str,
     _title: Option<String>,
     _extensions: Option<Vec<String>>,
-) -> Result<Option<String>, String> {
+    _multiple: bool,
+) -> Result<Option<PickedLocalPaths>, String> {
     Err("Native path picker is not supported on this platform".to_owned())
 }
 
@@ -940,16 +997,21 @@ async fn pick_local_path(
     kind: String,
     title: Option<String>,
     extensions: Option<Vec<String>>,
-) -> Result<Option<String>, String> {
+    multiple: Option<bool>,
+) -> Result<Option<PickedLocalPaths>, String> {
     if !matches!(kind.as_str(), "file" | "directory") {
         return Err("Picker kind must be 'file' or 'directory'".to_owned());
+    }
+    let multiple = multiple.unwrap_or(false);
+    if multiple && kind != "file" {
+        return Err("Multiple selection is only supported for files".to_owned());
     }
     #[cfg(target_os = "macos")]
     {
         let (sender, mut receiver) = tauri::async_runtime::channel(1);
         window
             .run_on_main_thread(move || {
-                let _ = sender.try_send(pick_local_path_native(&kind, title, extensions));
+                let _ = sender.try_send(pick_local_path_native(&kind, title, extensions, multiple));
             })
             .map_err(|error| error.to_string())?;
         receiver
@@ -961,7 +1023,7 @@ async fn pick_local_path(
     {
         let _ = window;
         tauri::async_runtime::spawn_blocking(move || {
-            pick_local_path_native(&kind, title, extensions)
+            pick_local_path_native(&kind, title, extensions, multiple)
         })
         .await
         .map_err(|error| error.to_string())?

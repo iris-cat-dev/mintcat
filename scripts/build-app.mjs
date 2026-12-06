@@ -100,17 +100,17 @@ async function buildApp() {
     : values['game-config'];
   const games = gameInputs(config, target);
   if (defaultWindowsGames) {
-    if (['game:drg', 'game:rogue-core'].some(scope => !Object.hasOwn(games.scopes, scope))) {
-      throw new Error(`${config} must pin both game:drg and game:rogue-core for the default Windows package.`);
+    const targets = Object.values(readJson(games.bundle).targets);
+    for (const [scopeId, moduleId] of [['game:drg', 'mintcat.game.drg'], ['game:rogue-core', 'mintcat.game.rogue-core']]) {
+      const pin = games.scopes[scopeId];
+      if (!pin) throw new Error(`${config} must pin ${scopeId} for the default Windows package.`);
+      const game = targets.find(({ signed: { release } }) => release.scopeId === scopeId
+        && release.releaseId === pin.releaseId && release.sequence === pin.sequence && release.channel === pin.channel);
+      const includesUe4ss = Object.values(game?.signed.packages ?? {}).some(({ manifest }) =>
+        manifest.id === moduleId
+        && manifest.contributes?.bundledResources?.some(resource => resource.resourceId === 'resource.ue4ss'));
+      if (!includesUe4ss) throw new Error(`${config} must pin ${scopeId} with bundled UE4SS for the default Windows package.`);
     }
-    const pin = games.scopes['game:drg'];
-    const drg = Object.values(readJson(games.bundle).targets).find(({ signed: { release } }) =>
-      release.scopeId === 'game:drg' && release.releaseId === pin.releaseId
-      && release.sequence === pin.sequence && release.channel === pin.channel);
-    const includesUe4ss = Object.values(drg?.signed.packages ?? {}).some(({ manifest }) =>
-      manifest.id === 'mintcat.game.drg'
-      && manifest.contributes?.bundledResources?.some(resource => resource.resourceId === 'resource.ue4ss'));
-    if (!includesUe4ss) throw new Error(`${config} must pin a DRG plugin with bundled UE4SS for the default Windows package.`);
   }
   if (config) {
     const configRoot = dirname(realpathSync(resolve(config)));

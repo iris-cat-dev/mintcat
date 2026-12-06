@@ -21,7 +21,7 @@ use zip::ZipArchive;
 pub use archive::decode_zip_entry_name;
 pub use settings::Ue4ssSettings;
 
-const UE4SS_SETTINGS_TARGET: &str = "ue4ss/ue4ss-settings.ini";
+const UE4SS_SETTINGS_TARGET: &str = "ue4ss/UE4SS-settings.ini";
 const PAK_MEDIA_TYPE: &str = "application/vnd.unreal.pak";
 const PE_MEDIA_TYPE: &str = "application/vnd.microsoft.portable-executable";
 const JAVASCRIPT_MEDIA_TYPE: &str = "text/javascript";
@@ -286,7 +286,7 @@ impl Ue4ssLoader {
             }
         }
         let mut bound_sources = BTreeSet::new();
-        let mut files = Vec::with_capacity(request.files.len());
+        let mut files = Vec::with_capacity(request.files.len() + usize::from(!request.settings.is_empty()));
         let mut approvals = Vec::new();
         let mut patched_settings = false;
         for binding in request.files {
@@ -393,10 +393,20 @@ impl Ue4ssLoader {
             )));
         }
         if !request.settings.is_empty() && !patched_settings {
-            return Err(LoaderError::ResourceVerification(
-                "game-specific UE4SS settings require a ue4ss/UE4SS-settings.ini binding"
-                    .to_owned(),
-            ));
+            // UE4SSL can supply only the loader binaries/scripts. The signed game worker
+            // then supplies the required INI values without taking unsigned input.
+            let target = checked_deployment_target(UE4SS_SETTINGS_TARGET, self.limits)?;
+            let artifact = self.artifacts.publish_blob_reader(
+                &mut Cursor::new(request.settings.apply(b"")?),
+                Some("text/plain; charset=utf-8".to_owned()),
+            )?;
+            files.push(DeploymentFile {
+                target_relative_path: target,
+                artifact,
+                owner: request.owner.clone(),
+                content_kind: DeploymentContentKind::GeneratedSettings,
+                executable: false,
+            });
         }
         finish_manifest(DeploymentManifest {
             schema_version: 1,

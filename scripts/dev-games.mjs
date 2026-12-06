@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Sign only the reviewed sizes and SHA-256 pins below and in the UE4SS package input.
@@ -16,11 +16,11 @@ const games = [
     sha256: '83b8409f1a79eeb36a690117c45f68fe53dc26658b043c5f2e81834044d558e3' },
 ];
 
-const { archive: ue4ssArchive } = JSON.parse(readFileSync(new URL('../modules/game-drg/ue4ss-package.json', import.meta.url), 'utf8'));
+const { archive: ue4ssArchive } = JSON.parse(readFileSync(new URL('../modules/loader-ue4ss/ue4ss-package.json', import.meta.url), 'utf8'));
 const bundleUe4ss = process.platform === 'win32';
 const archives = bundleUe4ss ? [...games, ue4ssArchive] : games;
-// Re-sign both workers so default builds do not reuse packages with the old UTF-8-only ZIP reader.
-const cacheVersion = 7;
+// Re-sign default packages so they include the DRG compatibility PAK path fix.
+const cacheVersion = 8;
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -120,7 +120,7 @@ export async function provisionOnlineGames(root, directory) {
     return config;
   }
   const assets = await downloadArchives(archives.map(archive => {
-    for (const cache of ['', 'online-v6', 'online-v5', 'online-v4', 'online-v2', 'online']) {
+    for (const cache of ['', 'online-v7', 'online-v6', 'online-v5', 'online-v4', 'online-v2', 'online']) {
       const path = join(directory, cache, archive.file);
       if (existsSync(path)) {
         const bytes = readFileSync(path);
@@ -157,22 +157,29 @@ export async function provisionOnlineGames(root, directory) {
       const project = join(root, 'modules', game.project);
       const path = join(stage, game.project);
       const args = ['pack', project, '--target', target, '--key', seed, '--output', path, '--patch-archive', join(stage, game.file)];
-      if (bundleUe4ss && game.name === 'drg') args.push('--ue4ss-archive', join(stage, ue4ssArchive.file));
+      if (bundleUe4ss) args.push('--ue4ss-archive', join(stage, ue4ssArchive.file));
       const record = JSON.parse(run(binary, args));
       const { policy } = JSON.parse(readFileSync(join(project, 'module-project.json'), 'utf8'));
       return { game, record, path, policy };
     });
-    const { keyId, publicKey } = release('key-info', '--key', seed);
-    const expires = Math.floor(Date.now() / 1000) + 365 * 24 * 3600;
-    const role = { keyIds: [keyId], threshold: 1 };
-    const spec = json('root-spec.json', {
-      header: { kind: 'root', schemaVersion: 1, version: 1, expires },
-      keys: { [keyId]: publicKey },
-      roles: { root: role, targets: role, snapshot: role, timestamp: role },
-      publishers: Object.fromEntries(packages.map(({ record }) => [record.manifest.publisher, { [keyId]: publicKey }])),
-    });
     const pinned = join(stage, 'root.json');
-    release('sign-root', '--spec', spec, '--key', seed, '--output', pinned);
+    // Keep the original local trust pin while advancing release sequence numbers.
+    const previousRoot = ['online', 'online-v2', 'online-v4', 'online-v5', 'online-v6', 'online-v7']
+      .map(cache => join(directory, cache, 'root.json')).find(path => existsSync(path));
+    const expires = Math.floor(Date.now() / 1000) + 365 * 24 * 3600;
+    if (previousRoot) {
+      copyFileSync(previousRoot, pinned);
+    } else {
+      const { keyId, publicKey } = release('key-info', '--key', seed);
+      const role = { keyIds: [keyId], threshold: 1 };
+      const spec = json('root-spec.json', {
+        header: { kind: 'root', schemaVersion: 1, version: 1, expires },
+        keys: { [keyId]: publicKey },
+        roles: { root: role, targets: role, snapshot: role, timestamp: role },
+        publishers: Object.fromEntries(packages.map(({ record }) => [record.manifest.publisher, { [keyId]: publicKey }])),
+      });
+      release('sign-root', '--spec', spec, '--key', seed, '--output', pinned);
+    }
     const policies = packages.map(entry => entry.policy);
     const policy = json('policy.json', {
       ...policies[0], target,

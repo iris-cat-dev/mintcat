@@ -6,7 +6,7 @@ import * as Icons from '@ant-design/icons';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { bindDiagnosticExporter, bindSharedRuntime, kit, setUiTheme, getUiTheme, getUiLanguage, tr } from '@mintcat/sdk-ui';
-import type { FileDragEvent, PickLocalPathOptions, PickSavePathOptions } from '@mintcat/sdk-ui';
+import type { FileDragEvent, PickLocalFilesOptions, PickLocalPathOptions, PickSavePathOptions } from '@mintcat/sdk-ui';
 
 async function openExternalUrl(url: string): Promise<void> {
   if (isTauri()) {
@@ -27,6 +27,16 @@ async function pickLocalPath(options: PickLocalPathOptions): Promise<string | nu
     kind: options.kind,
     title: options.title ?? null,
     extensions: options.extensions ?? null,
+  });
+}
+
+async function pickLocalFiles(options: PickLocalFilesOptions): Promise<string[] | null> {
+  if (!isTauri()) return null;
+  return await invoke<string[] | null>('pick_local_path', {
+    kind: 'file',
+    title: options.title ?? null,
+    extensions: options.extensions ?? null,
+    multiple: true,
   });
 }
 
@@ -88,6 +98,7 @@ bindSharedRuntime({
   openExternalUrl,
   openDataDir,
   pickLocalPath,
+  pickLocalFiles,
   pickSavePath,
   launchSteamGame,
   onFileDrag,

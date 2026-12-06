@@ -204,6 +204,7 @@ export interface PickLocalPathOptions {
   title?: string;
   extensions?: string[];
 }
+export type PickLocalFilesOptions = Omit<PickLocalPathOptions, 'kind'>;
 export interface PickSavePathOptions {
   title?: string;
   defaultName?: string;
@@ -225,6 +226,7 @@ export interface SharedRuntime {
   openExternalUrl?: (url: string) => Promise<void>;
   openDataDir?: (dataDir: string) => Promise<void>;
   pickLocalPath?: (options: PickLocalPathOptions) => Promise<string | null>;
+  pickLocalFiles?: (options: PickLocalFilesOptions) => Promise<string[] | null>;
   pickSavePath?: (options: PickSavePathOptions) => Promise<string | null>;
   launchSteamGame?: (appId: string) => Promise<void>;
   onFileDrag?: (handler: (event: FileDragEvent) => void) => () => void;
@@ -260,6 +262,11 @@ export async function openDataDir(dataDir: string): Promise<void> {
 }
 export async function pickLocalPath(options: PickLocalPathOptions): Promise<string | null> {
   const picker = runtimeRealm[runtimeSlot]?.pickLocalPath;
+  if (!picker) return null;
+  return picker(options);
+}
+export async function pickLocalFiles(options: PickLocalFilesOptions): Promise<string[] | null> {
+  const picker = runtimeRealm[runtimeSlot]?.pickLocalFiles;
   if (!picker) return null;
   return picker(options);
 }

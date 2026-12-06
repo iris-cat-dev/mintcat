@@ -105,16 +105,17 @@ struct Ue4ssArchive {
     sha256: String,
 }
 
-fn add_drg_ue4ss(path: &Path, payload: &Path, manifest: &mut ModuleManifest) -> Result<()> {
-    if manifest.contributes["scopeId"] != "game:drg" || manifest.target != "x86_64-pc-windows-msvc" {
-        return Err("the pinned UE4SS archive is for Windows x64 Deep Rock Galactic".into());
+fn add_ue4ss(path: &Path, payload: &Path, manifest: &mut ModuleManifest) -> Result<()> {
+    if !matches!(manifest.contributes["scopeId"].as_str(), Some("game:drg" | "game:rogue-core"))
+        || manifest.target != "x86_64-pc-windows-msvc" {
+        return Err("the pinned UE4SS archive is for Windows x64 Deep Rock Galactic and Rogue Core".into());
     }
     let resources = manifest.contributes["bundledResources"].as_array_mut()
-        .ok_or("DRG project has no bundled resource list")?;
+        .ok_or("game project has no bundled resource list")?;
     if resources.iter().any(|resource| resource["resourceId"] == "resource.ue4ss") {
-        return Err("DRG project already declares a bundled UE4SS resource".into());
+        return Err("game project already declares a bundled UE4SS resource".into());
     }
-    let spec: Ue4ssPackage = serde_json::from_str(include_str!("../../../modules/game-drg/ue4ss-package.json"))?;
+    let spec: Ue4ssPackage = serde_json::from_str(include_str!("../../../modules/loader-ue4ss/ue4ss-package.json"))?;
     // Hash and extract the same bounded snapshot before it can enter the signed payload.
     let mut bytes = Vec::with_capacity(spec.archive.size as usize);
     fs::File::open(path)?.take(spec.archive.size + 1).read_to_end(&mut bytes)?;
@@ -197,7 +198,7 @@ fn build(directory: &Path, target: Option<&str>, patch_archive: Option<&Path>, u
         fs::copy(archive, destination)?;
     }
     if let Some(archive) = ue4ss_archive {
-        add_drg_ue4ss(archive, payload.path(), &mut project.manifest)?;
+        add_ue4ss(archive, payload.path(), &mut project.manifest)?;
         executables = executable_paths(&mut project.manifest, &worker)?;
     }
     let executable = format!("{}{}", project.worker_binary, if windows { ".exe" } else { "" });
