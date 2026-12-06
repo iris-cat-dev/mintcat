@@ -2,7 +2,7 @@
   "manifest": {
     "schemaVersion": 1,
     "id": "mintcat.game.drg",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "publisher": "mintcat.official",
     "target": "host",
     "hostApi": "1",
@@ -42,7 +42,7 @@
           "schemaVersion": 1,
           "gameId": "game:drg",
           "displayName": "Deep Rock Galactic",
-          "adapterVersion": "0.1.0",
+          "adapterVersion": "0.1.1",
           "settingsSchemaVersion": 1,
           "settingsSchema": {
             "type": "object",

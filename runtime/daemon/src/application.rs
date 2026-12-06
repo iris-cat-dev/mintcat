@@ -114,6 +114,17 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
         return update_command(state, &request).await;
     }
     match &request.command {
+        Command::SystemSetCacheDirectory(input) => {
+            let directory = input.directory.clone().map(PathBuf::from);
+            let id2 = id.clone();
+            tokio::task::spawn_blocking(move || {
+                let _admission = MaintenanceGate::enter_mutation(&state.layout)
+                    .map_err(|error| failure(&id2, "RESOURCE_BUSY", "runtime.maintenance", json!({"message":error.to_string()})))?;
+                let cache_dir = state.artifacts.set_blob_directory(directory.as_deref())
+                    .map_err(|error| failure(&id2, "INVALID_ARGUMENT", "settings.cache_directory", json!({"message":error.to_string()})))?;
+                value(&id2, json!({"cacheDir":cache_dir,"cacheIsDefault":directory.is_none()}))
+            }).await.map_err(|error| Box::new(internal_error(&id, error.to_string())))?
+        }
         Command::ModulesList(_) => {
             let id2 = id.clone();
             // Signed inventory hashes package bytes. Keep it off IPC workers so

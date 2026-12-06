@@ -214,7 +214,7 @@ impl GameInstallAdapter for DrgTestAdapter {
                 base_game_artifact: &base_grant,
                 inputs: grants,
                 patch_package: None,
-            })
+            }, &|stage| (request.report)(stage, &request.profile.ordered_inputs))
             .map_err(|error| error.to_string())?;
         let conflicts = inspect_conflicts(&self.engine, &inputs, request.input_grants)?;
         if request.purpose == BuildPurpose::Pack {
@@ -364,7 +364,7 @@ impl GameInstallAdapter for RogueCoreTestAdapter {
                 base_game_artifact: &base_grant,
                 inputs: grants,
                 patch_package: None,
-            })
+            }, &|stage| (request.report)(stage, &request.profile.ordered_inputs))
             .map_err(|error| error.to_string())?;
         let conflicts = inspect_conflicts(&self.engine, &inputs, request.input_grants)?;
         if request.purpose == BuildPurpose::Pack {
@@ -605,6 +605,7 @@ impl GameFixture {
                     expires_in_ms: 60_000,
                 },
                 &FileCancellation::default(),
+                &|_, _| {},
             )
             .unwrap()
     }
@@ -907,7 +908,7 @@ fn drg_pack_install_and_uninstall_run_without_a_gui_and_report_first_wins() {
     let before_pack = game_files(&fixture.root);
     let pack = fixture
         .service
-        .pack(fixture.request(0), &FileCancellation::default())
+        .pack(fixture.request(0), &FileCancellation::default(), &|_, _| {})
         .unwrap();
     assert_eq!(game_files(&fixture.root), before_pack);
     assert_eq!(pack.summary.winners.len(), 1);
@@ -951,7 +952,7 @@ fn drg_pack_install_and_uninstall_run_without_a_gui_and_report_first_wins() {
         build.expected_content_revision += 1;
     }
     let replacement_plan = fixture.service.plan_install(PlanInstallRequest { build, expires_in_ms: 60_000 },
-        &FileCancellation::default()).unwrap();
+        &FileCancellation::default(), &|_, _| {}).unwrap();
     assert!(replacement_plan.profile.ordered_inputs.is_empty());
     assert_eq!(summary().deployed_profile.unwrap().content_revision, CONTENT_REVISION);
     let replacement_receipt = fixture
@@ -999,7 +1000,7 @@ fn rogue_core_pack_install_and_uninstall_run_without_a_gui() {
     let before_pack = game_files(&fixture.root);
     let pack = fixture
         .service
-        .pack(fixture.request(0), &FileCancellation::default())
+        .pack(fixture.request(0), &FileCancellation::default(), &|_, _| {})
         .unwrap();
     assert_eq!(game_files(&fixture.root), before_pack);
     assert_eq!(pack.build_plan.game_id, ROGUE_CORE_GAME_ID);
@@ -1160,7 +1161,8 @@ fn cancellation_profile_change_target_change_and_build_failure_preserve_old_inst
                 build: failed_fixture.request(0),
                 expires_in_ms: 60_000,
             },
-            &FileCancellation::default()
+            &FileCancellation::default(),
+            &|_, _| {},
         ),
         Err(InstallError::Adapter { .. })
     ));
@@ -1328,7 +1330,7 @@ fn cloned_profile_can_be_packed_and_installed_immediately() {
 
     let packed = fixture
         .service
-        .pack(request.clone(), &FileCancellation::default())
+        .pack(request.clone(), &FileCancellation::default(), &|_, _| {})
         .unwrap();
     assert_eq!(packed.profile.profile_id, cloned.profile_id);
     assert_eq!(packed.profile.ordered_inputs.len(), 2);
@@ -1341,6 +1343,7 @@ fn cloned_profile_can_be_packed_and_installed_immediately() {
                 expires_in_ms: 60_000,
             },
             &FileCancellation::default(),
+            &|_, _| {},
         )
         .unwrap();
     let applied = fixture

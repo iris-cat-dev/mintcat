@@ -1,26 +1,21 @@
 use crate::uasset_utils::paths::PakPathBuf;
 use anyhow::{Context, Result};
-use mintcat_unreal_pak::{PakBuildCodec, PakBuildTarget, PakBundleWriter};
+use mintcat_unreal_pak::{PakBuildTarget, PakBundleWriter, PakFileDigest};
+use sha2::{Digest as _, Sha256};
 use std::io::{Cursor, Read, Seek, Write};
 use unreal_asset::Asset;
 
 pub struct ModBundleWriter<W: Write + Seek> {
     inner: PakBundleWriter<W>,
+    files: Vec<PakFileDigest>,
 }
 
 impl<W: Write + Seek> ModBundleWriter<W> {
-    pub fn new(writer: W, reference_paths: &[String], compress: bool) -> Result<Self> {
-        let target = PakBuildTarget {
-            codec: if compress {
-                PakBuildCodec::Zlib
-            } else {
-                PakBuildCodec::None
-            },
-            ..PakBuildTarget::default()
-        };
+    pub fn new(writer: W, reference_paths: &[String], target: &PakBuildTarget) -> Result<Self> {
         Ok(Self {
-            inner: PakBundleWriter::new(writer, reference_paths, &target)
+            inner: PakBundleWriter::new(writer, reference_paths, target)
                 .context("Failed to initialize Unreal PAK writer")?,
+            files: Vec::new(),
         })
     }
 
@@ -31,9 +26,15 @@ impl<W: Write + Seek> ModBundleWriter<W> {
     }
 
     pub fn write_file(&mut self, data: &[u8], path: &str) -> Result<()> {
-        self.inner
-            .write_file(path, data)
+        let relative_path = self
+            .inner
+            .write_file_with_directory_case(path, data)
             .with_context(|| format!("Failed to write file to pak: {path}"))?;
+        self.files.push(PakFileDigest {
+            relative_path,
+            size: data.len() as u64,
+            digest: format!("sha256:{:x}", Sha256::digest(data)),
+        });
         Ok(())
     }
 
@@ -47,8 +48,12 @@ impl<W: Write + Seek> ModBundleWriter<W> {
         Ok(())
     }
 
-    pub fn finish(self) -> Result<()> {
-        self.inner.finish().context("Failed to write PAK index")?;
-        Ok(())
+    pub fn finish(self) -> Result<Vec<PakFileDigest>> {
+        self.inner
+            .finish()
+            .context("Failed to write PAK index")?
+            .flush()
+            .context("Failed to flush PAK output")?;
+        Ok(self.files)
     }
 }

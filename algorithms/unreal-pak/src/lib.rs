@@ -91,6 +91,10 @@ impl PakArchive {
         &self.metadata
     }
 
+    pub fn into_metadata(self) -> PakMetadata {
+        self.metadata
+    }
+
     pub fn read_file_to(
         &self,
         stored_path: &str,
@@ -126,6 +130,13 @@ impl Default for PakBuildTarget {
             codec: PakBuildCodec::None,
         }
     }
+}
+
+/// Expected contents recorded before a generated PAK entry is written.
+pub struct PakFileDigest {
+    pub relative_path: String,
+    pub size: u64,
+    pub digest: String,
 }
 
 #[derive(Debug, Default)]
@@ -221,6 +232,41 @@ impl<W: Write + Seek> PakBundleWriter<W> {
 
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<String, PakAlgorithmError> {
         let path = self.normalize_case(path)?;
+        self.write_normalized(path, data)
+    }
+
+    /// Keep reference casing and give each new directory the casing of its first entry.
+    pub fn write_file_with_directory_case(
+        &mut self,
+        path: &str,
+        data: &[u8],
+    ) -> Result<String, PakAlgorithmError> {
+        let validated = validate_output_path(path)?;
+        let mut components = PakPath::new(&validated).components().peekable();
+        let mut directory = &mut self.reference_directories;
+        let mut normalized = PakPathBuf::new();
+        while let Some(component) = components.next() {
+            let name = component.as_str();
+            let key = name.to_ascii_lowercase();
+            if components.peek().is_none() {
+                normalized.push(directory.get(&key).map_or(name, |entry| &entry.name));
+                break;
+            }
+            let entry = directory.entry(key).or_insert_with(|| DirectoryCase {
+                name: name.to_owned(),
+                children: BTreeMap::new(),
+            });
+            normalized.push(&entry.name);
+            directory = &mut entry.children;
+        }
+        self.write_normalized(normalized, data)
+    }
+
+    fn write_normalized(
+        &mut self,
+        path: PakPathBuf,
+        data: &[u8],
+    ) -> Result<String, PakAlgorithmError> {
         let key = path.as_str().to_ascii_lowercase();
         if !self.written_paths.insert(key) {
             return Err(PakAlgorithmError::DuplicatePath(path.into_string()));

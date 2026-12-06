@@ -411,7 +411,7 @@ fn seed_snapshot(
             revision: 1,
             incarnation_id: format!("incarnation:{mod_id}"),
             name_id: mod_id.to_owned(),
-            display_name: mod_id.to_owned(),
+            display_name: format!("Fixture title for {mod_id}"),
             original_name: mod_id.to_owned(),
             url: String::new(),
             tags: Vec::new(),
@@ -937,6 +937,24 @@ async fn batch_failure_caches_verified_items_but_preserves_old_profile_bindings(
         fixture.jobs.get_job(OWNER, &job_id).unwrap().state,
         JobState::Failed
     );
+    let page = fixture.jobs.events_after(OWNER, &job_id, 0, 100).unwrap();
+    let progress = page.events.iter().filter_map(|event| {
+        let key = event.message_key.as_deref()?;
+        key.starts_with("download.").then(|| (
+            key,
+            event.completed_units,
+            event.total_units,
+            event.details.as_ref().and_then(|details| details["profileModId"].as_str()),
+            event.details.as_ref().and_then(|details| details["displayName"].as_str()),
+        ))
+    }).collect::<Vec<_>>();
+    assert_eq!(progress, [
+        ("download.resolving", Some(0), Some(2), Some("pm-a-1"), Some("Fixture title for mod-1")),
+        ("download.transferring", Some(0), Some(2), Some("pm-a-1"), Some("Fixture title for mod-1")),
+        ("download.progress", Some(1), Some(2), None, None),
+        ("download.resolving", Some(1), Some(2), Some("pm-a-2"), Some("Fixture title for mod-2")),
+        ("download.transferring", Some(1), Some(2), Some("pm-a-2"), Some("Fixture title for mod-2")),
+    ]);
     let snapshot = fixture.library.snapshot().unwrap();
     let profile = snapshot
         .profiles
@@ -1067,10 +1085,8 @@ async fn approved_interaction_resumes_the_same_fixed_plan() {
     let DownloadExecutionResult::AwaitingAction { action } = first else {
         panic!("expected an interaction action");
     };
-    assert_eq!(
-        fixture.jobs.get_job(OWNER, &job_id).unwrap().state,
-        JobState::AwaitingApproval
-    );
+    let awaiting = fixture.jobs.get_job(OWNER, &job_id).unwrap();
+    assert_eq!(awaiting.state, JobState::AwaitingApproval);
     fixture
         .jobs
         .approve_action(
@@ -1089,6 +1105,18 @@ async fn approved_interaction_resumes_the_same_fixed_plan() {
         .await
         .unwrap();
     assert!(matches!(resumed, DownloadExecutionResult::Succeeded { .. }));
+    let page = fixture.jobs.events_after(OWNER, &job_id, awaiting.last_seq, 100).unwrap();
+    let stages = page.events.iter().filter_map(|event| match event.message_key.as_deref()? {
+        key @ ("download.resolving" | "job.action.consumed" | "download.transferring") => {
+            Some((key, &event.state))
+        }
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(stages, [
+        ("download.resolving", &JobState::AwaitingApproval),
+        ("job.action.consumed", &JobState::Running),
+        ("download.transferring", &JobState::Running),
+    ]);
     assert_eq!(server.await.unwrap().len(), 1);
 }
 
@@ -1222,6 +1250,11 @@ async fn cancellation_revokes_the_fence_before_a_late_transfer_can_apply() {
     assert!(transfer_event.attempt_id.is_some());
     assert_eq!(transfer_event.total_bytes, Some(body.len() as u64));
     let job = fixture.jobs.get_job(OWNER, &job_id).unwrap();
+    let page = fixture.jobs.events_after(OWNER, &job_id, job.last_seq - 1, 1).unwrap();
+    let [latest] = page.events.as_slice() else { panic!("missing live job event"); };
+    assert_eq!(latest.message_key.as_deref(), Some("download.transferring"));
+    assert_eq!(latest.completed_units, Some(0));
+    assert_eq!(latest.total_units, Some(1));
     fixture
         .jobs
         .request_cancel(

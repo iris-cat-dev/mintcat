@@ -159,6 +159,7 @@ pub struct DownloadExecutionItem {
     pub profile_mod_id: String,
     pub profile_mod_incarnation_id: String,
     pub mod_id: String,
+    pub display_name: Option<String>,
     pub source_id: String,
     pub remote_game_key: String,
     pub source_mod_id: String,
@@ -318,6 +319,7 @@ struct StoredItem {
     profile_mod_id: String,
     profile_mod_incarnation_id: String,
     mod_id: String,
+    display_name: Option<String>,
     source_id: String,
     source_mod_id: String,
     remote_game_key: String,
@@ -731,7 +733,7 @@ pub fn start_version_download(
         .optional()?;
     if let Some(operation_id) = existing_id {
         let operation = load_operation(&transaction, &operation_id)?;
-        let items = load_operation_items(&transaction, &operation_id)?;
+        let items = load_operation_items(&transaction, &operation_id, false)?;
         let stored_selection = items.first().map(stored_selection).transpose()?.flatten();
         let same_request = items.first().is_some_and(|item| {
             items.len() == 1
@@ -1410,7 +1412,7 @@ pub fn record_download_artifact(
         ));
     }
     validate_active_lease(&transaction, operation_id, fence_epoch, owner_generation)?;
-    let items = load_operation_items(&transaction, operation_id)?;
+    let items = load_operation_items(&transaction, operation_id, false)?;
     let item = items
         .iter()
         .find(|item| item.item_id == item_id)
@@ -1519,7 +1521,7 @@ pub fn apply_download_operation(
     } else {
         None
     };
-    let items = load_operation_items(&transaction, operation_id)?;
+    let items = load_operation_items(&transaction, operation_id, false)?;
     let mut grants = HashMap::with_capacity(artifacts.len());
     for artifact in artifacts {
         if grants.insert(artifact.item_id, artifact.grant).is_some() {
@@ -2369,18 +2371,20 @@ fn query_operation(
 fn load_operation_items(
     transaction: &Transaction<'_>,
     operation_id: &str,
+    include_display_name: bool,
 ) -> Result<Vec<StoredItem>, LibraryError> {
     let mut statement = transaction.prepare(
         "SELECT i.item_id, i.profile_mod_id, i.profile_mod_incarnation_id, i.mod_id,
                 i.source_id, i.source_mod_id, i.remote_game_key, i.source_file_id,
                 i.resolved_version, i.expected_digest, i.validator,
                 i.apply_selection_kind, i.apply_selected_version_id,
-                i.artifact_digest, c.size
+                i.artifact_digest, c.size,
+                CASE WHEN ?2 THEN (SELECT display_name FROM library_mods WHERE mod_id = i.mod_id) END
          FROM library_download_operation_items i
          LEFT JOIN library_content_refs c ON c.digest = i.artifact_digest
          WHERE i.operation_id = ?1 ORDER BY i.item_id",
     )?;
-    let rows = statement.query_map(params![operation_id], |row| {
+    let rows = statement.query_map(params![operation_id, include_display_name], |row| {
         let digest = row.get::<_, Option<String>>(13)?;
         let size = row.get::<_, Option<u64>>(14)?;
         let artifact = match (digest, size) {
@@ -2397,6 +2401,7 @@ fn load_operation_items(
             profile_mod_id: row.get(1)?,
             profile_mod_incarnation_id: row.get(2)?,
             mod_id: row.get(3)?,
+            display_name: row.get(15)?,
             source_id: row.get(4)?,
             source_mod_id: row.get(5)?,
             remote_game_key: row.get(6)?,
@@ -2417,7 +2422,7 @@ fn load_execution_plan(
     operation_id: &str,
 ) -> Result<DownloadExecutionPlan, LibraryError> {
     let operation = load_operation(transaction, operation_id)?;
-    let items = load_operation_items(transaction, operation_id)?
+    let items = load_operation_items(transaction, operation_id, true)?
         .into_iter()
         .map(|item| {
             let selection = stored_selection(&item)?;
@@ -2426,6 +2431,7 @@ fn load_execution_plan(
                 profile_mod_id: item.profile_mod_id,
                 profile_mod_incarnation_id: item.profile_mod_incarnation_id,
                 mod_id: item.mod_id,
+                display_name: item.display_name,
                 source_id: item.source_id,
                 remote_game_key: item.remote_game_key,
                 source_mod_id: item.source_mod_id,

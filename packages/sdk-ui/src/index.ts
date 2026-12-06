@@ -4,7 +4,7 @@ export { getLastUiSelection, getUiTheme, isDarkUiTheme, mountReactView, navigate
 export type { UiNavigationIcon, UiSelection, UiThemeName } from './react-view';
 export { openConfirmDialog } from './confirm-dialog';
 export type { ConfirmDialogCheckbox, ConfirmDialogDetail, ConfirmDialogOptions, ConfirmDialogResult } from './confirm-dialog';
-export { formatInstallJobProgress, prepareInstallInputs, runOneClickInstall, runOneClickUninstall, waitForInstallJob } from './install-flow';
+export { foldInstallJobProgressEvent, formatInstallJobProgress, formatInstallProgressDetail, prepareInstallInputs, runOneClickInstall, runOneClickUninstall, waitForInstallJob } from './install-flow';
 export type {
   InstallFlowProgress,
   InstallInputMetadataOverride,

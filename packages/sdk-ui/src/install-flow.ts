@@ -15,6 +15,13 @@ type InstallCommandContext = Pick<UiContext, 'call' | 'request' | 'signal'>;
 
 export interface InstallFlowProgress {
   label: string;
+  command?: JobSnapshot['command'];
+  jobId?: string;
+  messageKey?: string;
+  displayName?: string;
+  profileModId?: string;
+  completedUnits?: number;
+  totalUnits?: number;
   percent?: number;
 }
 
@@ -119,14 +126,65 @@ function formatSnapshotFailure(snapshot: JobSnapshot): string {
   return tr('请稍后重试，或在下载管理与诊断日志中查看详情。', 'Try again later, or check Downloads and diagnostic logs for details.');
 }
 
+function installStageLabel(command: string, key: string | undefined): string | undefined {
+  if (command === 'library.download.apply') {
+    switch (key) {
+      case 'download.resolving':
+      case 'job.action.consumed': return tr('查询模组版本与下载地址', 'Checking mod versions and download links');
+      case 'download.transferring': return tr('下载模组文件', 'Downloading mod files');
+      case 'download.progress': return tr('处理模组下载', 'Processing mod downloads');
+      default: return undefined;
+    }
+  }
+  if (command !== 'mods.pack' && command !== 'install.plan') return undefined;
+  switch (key) {
+    case 'install.pack.game': return tr('读取游戏文件', 'Reading base game files');
+    case 'install.pack.prepare': return tr('准备打包输入', 'Preparing package inputs');
+    case 'install.pack.loader': return tr('准备 UE4SS', 'Preparing UE4SS');
+    case 'install.pack.conflicts': return tr('检查模组冲突', 'Checking mod conflicts');
+    case 'install.pack.scan': return tr('扫描模组', 'Scanning mods');
+    case 'install.pack.materialize': return tr('准备模组文件', 'Preparing mod files');
+    case 'install.pack.merge': return tr('合并模组', 'Merging mods');
+    case 'install.pack.patch': return tr('应用游戏补丁', 'Applying game patches');
+    case 'install.pack.write': return tr('写入 PAK', 'Writing PAK');
+    case 'install.pack.verify': return tr('校验打包产物', 'Verifying package output');
+    case 'install.pack.publish': return tr('发布打包产物', 'Publishing package output');
+    case 'install.pack.plan': return tr('准备安装计划', 'Preparing deployment plan');
+    default: return undefined;
+  }
+}
+
+// Resuming a provider action can begin link resolution before the next download event.
+// Carry the current mod through that one transition, never through a new wait or phase.
+export function foldInstallJobProgressEvent(previous: JobEvent | undefined, event: JobEvent): JobEvent {
+  if (event.messageKey !== 'job.action.consumed' || previous?.messageKey !== 'download.resolving'
+    || event.jobId !== previous.jobId || event.generationId !== previous.generationId
+    || event.seq !== previous.seq + 1) return event;
+  return {
+    ...event,
+    completedUnits: previous.completedUnits,
+    totalUnits: previous.totalUnits,
+    details: { ...previous.details, ...event.details },
+  };
+}
+
+export function formatInstallProgressDetail({ displayName, completedUnits, totalUnits }: InstallFlowProgress): string {
+  const current = displayName ? tr(`当前模组：${displayName}`, `Current mod: ${displayName}`) : '';
+  const count = completedUnits !== undefined && totalUnits !== undefined
+    ? tr(`已完成 ${completedUnits} / ${totalUnits} 个模组`, `${completedUnits} / ${totalUnits} ${totalUnits === 1 ? 'mod' : 'mods'} complete`)
+    : '';
+  return [current, count].filter(Boolean).join(' · ');
+}
+
 export function formatInstallJobProgress(job: JobSnapshot, event?: JobEvent): InstallFlowProgress {
+  const identity = { command: job.command, jobId: job.jobId };
   if (job.state === 'failed' && (job.error?.code === 'GAME_RUNNING' || job.error?.messageKey === 'game.installation.invalid_directory')) {
-    return { label: formatSnapshotFailure(job) };
+    return { ...identity, label: formatSnapshotFailure(job) };
   }
   const labels: Record<JobSnapshot['state'], string> = job.command === 'library.download.apply' ? {
     queued: tr('下载排队中', 'Download queued'),
     preparing: tr('准备下载缺失模组', 'Preparing to download missing mods'),
-    running: tr('下载缺失模组', 'Downloading missing mods'),
+    running: tr('处理模组下载', 'Processing mod downloads'),
     'awaiting-approval': tr('下载等待手动操作', 'Download needs your attention'),
     committing: tr('写入模组缓存', 'Writing to the mod cache'),
     cancelling: tr('正在取消下载', 'Canceling download'),
@@ -179,14 +237,34 @@ export function formatInstallJobProgress(job: JobSnapshot, event?: JobEvent): In
     failed: tr('安装失败', 'Installation failed'),
     'recovery-required': tr('需要恢复', 'Recovery required'),
   };
-  const label = labels[job.state];
+  const fallback = { ...identity, label: labels[job.state] };
   // Units belong to one event, not to the whole deployment or a previous stage.
   if (!event || event.jobId !== job.jobId || event.generationId !== job.generationId
-    || event.state !== job.state || event.seq !== job.lastSeq) return { label };
+    || event.state !== job.state || event.seq !== job.lastSeq) return fallback;
+  const active = job.state === 'preparing' || job.state === 'running' || job.state === 'committing'
+    || (job.state === 'awaiting-approval' && event.messageKey === 'download.resolving');
+  if (!active) return fallback;
+  const stage = installStageLabel(job.command, event.messageKey);
+  const progress: InstallFlowProgress = stage ? { ...identity, label: stage, messageKey: event.messageKey } : fallback;
+  const activeMod = stage && (event.messageKey === 'download.resolving' || event.messageKey === 'download.transferring'
+    || event.messageKey === 'job.action.consumed' || event.messageKey === 'install.pack.scan'
+    || event.messageKey === 'install.pack.materialize' || event.messageKey === 'install.pack.merge');
+  if (activeMod) {
+    const { displayName, profileModId } = event.details ?? {};
+    if (typeof displayName === 'string' && displayName.trim()) progress.displayName = displayName;
+    if (typeof profileModId === 'string' && profileModId) progress.profileModId = profileModId;
+  }
   const { completedUnits: done, totalUnits: total } = event;
   if (done === undefined || total === undefined || !Number.isSafeInteger(done)
-    || !Number.isSafeInteger(total) || total <= 0 || done < 0 || done > total) return { label };
-  return { label, percent: Math.floor(100 * done / total) };
+    || !Number.isSafeInteger(total) || total <= 0 || done < 0 || done > total) return progress;
+  if (activeMod || (stage && event.messageKey === 'download.progress')) {
+    progress.completedUnits = done;
+    progress.totalUnits = total;
+  } else if (stage) {
+    return progress;
+  }
+  progress.percent = Math.floor(100 * done / total);
+  return progress;
 }
 
 export async function waitForInstallJob(
@@ -215,7 +293,7 @@ export async function waitForInstallJob(
     for (;;) {
       checkSelection();
       for (const event of pageResult.events) {
-        lastEvent = event;
+        lastEvent = foldInstallJobProgressEvent(lastEvent, event);
         if (typeof event.details?.actionId === 'string') actionId = event.details.actionId;
       }
       const previous = afterSeq;
@@ -398,7 +476,7 @@ export async function runOneClickInstall(
   const matchesContent = (content: ProfilesContentStateResult | undefined): boolean =>
     content?.writable === true && content.profileId === profileId && content.contentRevision === contentRevision;
 
-  onProgress?.({ label: tr('打包模组', 'Packaging mods') });
+  onProgress?.({ command: 'install.plan', label: tr('准备打包模组', 'Preparing to package mods') });
   const settings = await context.request<{ values: Record<string, Json>; revision: number }>('settings.get', {
     scope: { kind: 'game', gameId },
     section: 'game',

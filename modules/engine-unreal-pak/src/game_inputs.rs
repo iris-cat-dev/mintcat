@@ -2,8 +2,8 @@
 use std::collections::BTreeMap;
 
 use mintcat_game_api::{
-    GameContractError, GameDescriptor, GameInputFormat, WorkerGameBuildRequest, WorkerGameConflict,
-    WorkerGamePreparationResponse,
+    GameBuildProgress, GameContractError, GameDescriptor, GameInputFormat, WorkerGameBuildRequest,
+    WorkerGameConflict, WorkerGamePreparationResponse,
 };
 use mintcat_loader_ue4ss::{
     JsDeploymentRequest, JsInputFormat, LoaderLimits, ResourceDeploymentRequest,
@@ -23,6 +23,7 @@ pub fn prepare<E: UnrealEngineBackend>(
     settings: Ue4ssSettings,
     engine: &E,
     artifacts: &ArtifactStore,
+    report: &dyn Fn(GameBuildProgress),
 ) -> Result<WorkerGamePreparationResponse, GameContractError> {
     let invalid = |error: &dyn std::fmt::Display| GameContractError::Invalid(error.to_string());
     let loader_enabled = params
@@ -47,10 +48,11 @@ pub fn prepare<E: UnrealEngineBackend>(
         .collect::<Result<BTreeMap<_, _>, GameContractError>>()?;
     let mut paks = Vec::new();
     let mut companion_manifests = Vec::new();
-    for input in &params.plan.ordered_inputs {
+    for (index, input) in params.plan.ordered_inputs.iter().enumerate() {
         if input.audio_only_hint {
             continue;
         }
+        report(GameBuildProgress::Scan(index));
         let (binding, grant) = inputs.get(input.input_id.as_str()).ok_or_else(|| {
             GameContractError::Invalid(format!("input {} has no authorized grant", input.input_id))
         })?;
@@ -115,6 +117,7 @@ pub fn prepare<E: UnrealEngineBackend>(
         }
     }
     if loader_enabled {
+        report(GameBuildProgress::Loader);
         let grant = params
             .resources
             .into_iter()
@@ -194,6 +197,7 @@ pub fn prepare<E: UnrealEngineBackend>(
             );
         }
     }
+    report(GameBuildProgress::Conflicts);
     let conflicts = engine
         .conflicts(paks)
         .map_err(|error| invalid(&error))?

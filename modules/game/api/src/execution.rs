@@ -7,6 +7,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BuiltGameOutput, DeployPrecondition, GameBuildPlan};
 
+/// Invocation-local progress. Input indices refer to the frozen build order;
+/// the host resolves them to mod names rather than accepting worker text.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "stage", content = "index", rename_all = "kebab-case")]
+pub enum GameBuildProgress {
+    Game,
+    Prepare,
+    Loader,
+    Conflicts,
+    Scan(usize),
+    Materialize(usize),
+    Merge(usize),
+    Patch,
+    Write,
+    Verify,
+    Publish,
+    Plan,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkerInputGrant {

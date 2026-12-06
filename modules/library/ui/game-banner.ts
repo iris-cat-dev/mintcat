@@ -27,10 +27,10 @@ export function GameBanner({ game, change, activity, progressPercent }: {
       h('span', { className: 'library-atlas-kicker', 'aria-hidden': true }, drg ? 'HOXXES IV' : tr('矿物图鉴', 'MINERAL ATLAS')),
       h('h2', { title: item?.displayName }, item?.displayName ?? tr('选择游戏', 'Select a game')),
       drg ? null : h('span', { className: 'library-atlas-caption', 'aria-hidden': true }, tr('图 01 / 石英', 'FIG. 01  /  QUARTZ')),
-      !leaving && activity ? h('div', { className: 'library-atlas-energy', 'aria-hidden': true },
+      !leaving && activity && progressPercent !== undefined ? h('div', { className: 'library-atlas-energy', 'aria-hidden': true },
         h('span', {
           className: 'library-atlas-energy-fill',
-          style: { width: `${Math.max(0, Math.min(100, progressPercent ?? 100))}%` },
+          style: { width: `${Math.max(0, Math.min(100, progressPercent))}%` },
         })) : null);
   }
   return h('div', {

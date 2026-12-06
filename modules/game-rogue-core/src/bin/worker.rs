@@ -43,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn handle(
     request: WorkerRequest,
-    _broker: WorkerBroker,
+    broker: WorkerBroker,
     staging: PathBuf,
     store: ArtifactStore,
 ) -> Result<Value, Box<AppError>> {
@@ -75,17 +75,18 @@ async fn handle(
             let params: WorkerGameBuildRequest =
                 serde_json::from_value(std::mem::take(&mut request.params))?;
             let engine = UnrealPakEngine::open(store.clone(), staging.join("unreal"), UnrealEngineLimits::default())?;
+            let report = |progress| broker.blocking_report_progress(progress);
             if request.method.as_deref() == Some("build.prepare") {
                 return game_inputs::prepare(
                     &request, params, &descriptor(),
-                    mintcat_loader_ue4ss::Ue4ssSettings::rogue_core(), &engine, &store,
+                    mintcat_loader_ue4ss::Ue4ssSettings::rogue_core(), &engine, &store, &report,
                 ).and_then(|result| serde_json::to_value(result).map_err(Into::into))
                     .map_err(RogueCoreError::from);
             }
             let builder = RogueCoreBuilder::open_with_engine(
                 store.clone(), staging, RogueCoreBuildLimits::default(), engine,
             )?;
-            let result = mintcat_game_rogue_core::worker_execution::execute(&request, params, &builder, &store)?;
+            let result = mintcat_game_rogue_core::worker_execution::execute(&request, params, &builder, &store, &report)?;
             serde_json::to_value(result).map_err(RogueCoreError::from)
         }).await.map_err(|error| worker_app_error(
             &request_id, "BUILD_WORKER_FAILED", "game.build.worker_failed",

@@ -192,6 +192,32 @@ fn build_is_deterministic_first_wins_and_verifies_compressed_output() {
 }
 
 #[test]
+fn generated_pak_with_changed_payload_is_rejected_before_publication() {
+    let fixture = Fixture::new();
+    let source = fixture._sandbox.path().join("generated.pak");
+    let path = "FSD/Content/payload.bin";
+    let bytes = pak(&[(path, b"actual")], PakBuildCodec::None);
+    fs::write(&source, &bytes).unwrap();
+    let expected = PakFileDigest {
+        relative_path: path.to_owned(),
+        size: 6,
+        digest: format!("sha256:{:x}", Sha256::digest(b"wanted")),
+    };
+
+    assert!(matches!(
+        fixture.engine.publish_generated_pak(&source, &PakBuildTarget::default(), &[expected]),
+        Err(UnrealEngineError::Verification(message)) if message.contains(path)
+    ));
+    let rejected = ArtifactRef {
+        digest: format!("sha256:{:x}", Sha256::digest(&bytes)),
+        size: bytes.len() as u64,
+        verified: true,
+        media_type: None,
+    };
+    assert!(fixture.artifacts.grant_blob(&rejected).is_err());
+}
+
+#[test]
 fn zip_and_directory_artifacts_are_inspected_without_raw_paths() {
     let fixture = Fixture::new();
     let embedded = pak(

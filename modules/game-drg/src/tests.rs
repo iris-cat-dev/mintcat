@@ -231,6 +231,7 @@ fn native_only_zip_requires_ue4ss_instead_of_a_pak() {
         Ue4ssSettings::deep_rock_galactic(),
         &engine,
         &fixture.store,
+        &|_| {},
     )
     .unwrap_err();
     assert!(
@@ -324,12 +325,15 @@ fn builds_a_legacy_compatible_mod_pak_from_a_gbk_zip() {
                 artifact: &mod_grant,
             }],
             patch_package: None,
-        })
+        }, &|_| {})
         .unwrap();
 
     assert_eq!(result.outputs.len(), 1);
     assert_eq!(result.outputs[0].target_relative_path, STEAM_MOD_PAK);
     assert_eq!(result.manifest.plan_hash, plan.plan_hash);
+    let metadata = &result.manifest.pak_metadata[STEAM_MOD_PAK];
+    assert_eq!(metadata.codecs, [mintcat_unreal_pak::PakCodec::Zlib]);
+    assert_eq!(metadata.mount_point, "../../../");
     assert_eq!(
         read_pak_file(
             &fixture.store,
@@ -377,7 +381,7 @@ fn compatibility_build_error_identifies_the_mod_and_its_invalid_asset() {
                 artifact: &mod_grant,
             }],
             patch_package: None,
-        })
+        }, &|_| {})
         .unwrap_err();
     let message = error.to_string();
     assert!(message.contains("Mod mod-a") && message.contains(asset), "{message}");

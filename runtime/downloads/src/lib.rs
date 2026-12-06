@@ -284,6 +284,12 @@ pub struct ActiveTransferProgress {
     pub event: Option<TransferEvent>,
 }
 
+enum DownloadProgress<'a> {
+    Resolving(&'a DownloadExecutionItem, JobState),
+    Transferring(&'a DownloadExecutionItem),
+    Verified,
+}
+
 impl DownloadCoordinator {
     pub fn new(
         library: LibraryStore,
@@ -447,13 +453,20 @@ impl DownloadCoordinator {
                 "interaction action belongs to another operation".to_owned(),
             ));
         }
-        if continuation.is_none() {
+        let mut resolving_state = if continuation.is_some() {
+            // Keep an outstanding action in its current state until the provider consumes it.
+            self.jobs
+                .get_job(self.authorization.owner_scope(), job_id)?
+                .state
+        } else {
             let prepared = self.jobs.append_event(
                 job_id,
                 EventUpdate::state("download-preparing", JobState::Preparing),
             )?;
+            // The operation ID is the checkpoint; verified items are journaled by the library.
             self.save_checkpoint(job_id, operation_id, prepared.last_seq)?;
-        }
+            JobState::Preparing
+        };
         self.library.mark_download_running(
             operation_id,
             plan.operation.fence.fence_epoch,
@@ -461,7 +474,6 @@ impl DownloadCoordinator {
         )?;
 
         let mut continuation = continuation;
-        let mut job_running = false;
         let mut grants: Vec<(String, ArtifactGrant)> = Vec::with_capacity(plan.items.len());
         let total_units = plan.items.len() as u64;
         for item in &plan.items {
@@ -476,28 +488,29 @@ impl DownloadCoordinator {
                 Some(Err(error)) => return Err(error.into()),
             };
             if let Some(grant) = cached_grant {
-                if continuation.is_none() && !job_running {
-                    self.append_progress(
-                        job_id,
-                        operation_id,
-                        grants.len() as u64,
-                        total_units,
-                        None,
-                    )?;
-                    job_running = true;
-                }
                 grants.push((item.item_id.clone(), grant));
                 if continuation.is_none() {
-                    self.append_progress(job_id, operation_id, grants.len() as u64, total_units, Some(item))?;
+                    self.append_progress(
+                        job_id,
+                        grants.len() as u64,
+                        total_units,
+                        DownloadProgress::Verified,
+                    )?;
+                    resolving_state = JobState::Running;
                 }
                 continue;
             }
+            self.append_progress(
+                job_id,
+                grants.len() as u64,
+                total_units,
+                DownloadProgress::Resolving(item, resolving_state),
+            )?;
             let (provider, game) = self
                 .catalog
                 .resolve(&item.source_id, &item.remote_game_key)?;
             let mod_ref = resolve_item_version(item, &provider, &game).await?;
             let action = continuation.take();
-            let resumed_action = action.is_some();
             let descriptor = if let Some(action) = action.filter(|action| action.kind != DOWNLOAD_RISK_ACTION) {
                 match provider.provider.resume_download_action(action, &game, &mod_ref, &CancellationToken::default()).await {
                     Ok(descriptor) => Some(descriptor),
@@ -549,11 +562,14 @@ impl DownloadCoordinator {
                     }
                 }
             };
-            if resumed_action || !job_running {
-                self.append_progress(job_id, operation_id, grants.len() as u64, total_units, None)?;
-                job_running = true;
-            }
             let request = transfer_request(item, &mod_ref, descriptor)?;
+            self.append_progress(
+                job_id,
+                grants.len() as u64,
+                total_units,
+                DownloadProgress::Transferring(item),
+            )?;
+            resolving_state = JobState::Running;
             let consumer_id = format!("library-operation:{operation_id}:{}", item.item_id);
             let transfer = self.transfers.attach(&consumer_id, &request)?;
             self.track_consumer(
@@ -584,10 +600,9 @@ impl DownloadCoordinator {
             grants.push((item.item_id.clone(), grant));
             self.append_progress(
                 job_id,
-                operation_id,
                 grants.len() as u64,
                 total_units,
-                Some(item),
+                DownloadProgress::Verified,
             )?;
             self.library.heartbeat_download_operation(
                 operation_id,
@@ -634,24 +649,38 @@ impl DownloadCoordinator {
     fn append_progress(
         &self,
         job_id: &str,
-        operation_id: &str,
         completed_units: u64,
         total_units: u64,
-        item: Option<&DownloadExecutionItem>,
+        progress: DownloadProgress<'_>,
     ) -> Result<(), DownloadCoordinatorError> {
-        let mut update = EventUpdate::state("download-running", JobState::Running);
+        let (phase, state, key, item) = match progress {
+            DownloadProgress::Resolving(item, state) => {
+                ("download-resolving", state, "download.resolving", Some(item))
+            }
+            DownloadProgress::Transferring(item) => (
+                "download-transferring",
+                JobState::Running,
+                "download.transferring",
+                Some(item),
+            ),
+            DownloadProgress::Verified => {
+                ("download-running", JobState::Running, "download.progress", None)
+            }
+        };
+        let mut update = EventUpdate::state(phase, state);
         update.completed_units = Some(completed_units);
         update.total_units = Some(total_units);
-        update.message_key = Some("download.progress".to_owned());
+        update.message_key = Some(key.to_owned());
         update.details = item.map(|item| {
             json!({
                 "profileModId": item.profile_mod_id,
+                "displayName": item.display_name,
                 "incarnationId": item.profile_mod_incarnation_id,
                 "resolvedVersion": item.resolved_version,
             })
         });
-        let snapshot = self.jobs.append_event(job_id, update)?;
-        self.save_checkpoint(job_id, operation_id, snapshot.last_seq)
+        self.jobs.append_event(job_id, update)?;
+        Ok(())
     }
 
     fn interaction_context(

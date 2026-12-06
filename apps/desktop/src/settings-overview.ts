@@ -1,5 +1,6 @@
 import type { ConfiguredSource } from '@mintcat/sdk-ts';
 import { invoke } from '@tauri-apps/api/core';
+import type { ReactNode } from 'react';
 import {
   copyTextToClipboard,
   getSharedRuntime,
@@ -11,6 +12,7 @@ import {
   mountReactView,
   openDataDir,
   openExternalUrl,
+  pickLocalPath,
   presentUiError,
   setUiTheme,
   tr,
@@ -183,7 +185,9 @@ export function mountRuntimeSettings(
   let proxyError = '';
   let gcRunning = false;
   let gcMessage = '';
-  let directories: { dataDir: string; cacheDir?: string; configDir?: string } | undefined;
+  let cacheDirectoryAction: 'change' | 'reset' | undefined;
+  let cacheDirectoryError = '';
+  let directories: { dataDir: string; cacheDir?: string; cacheIsDefault?: boolean; configDir?: string } | undefined;
   let redraw = (): void => {};
 
   const active = (): boolean => alive && !context.signal.aborted;
@@ -232,7 +236,7 @@ export function mountRuntimeSettings(
         context.call('sources.list', {}),
         context.request<{ values: Record<string, unknown>; revision: number }>('settings.get', { scope: { kind: 'global' }, section: 'network' }).catch(() => ({ values: {} as Record<string, unknown>, revision: 0 })),
         context.call('system.status', {}).then(async ({ dataDir }) => {
-          const subdirectories = await invoke<{ cacheDir: string; configDir: string }>('data_directories', { dataDir }).catch(() => undefined);
+          const subdirectories = await invoke<{ cacheDir: string; cacheIsDefault: boolean; configDir: string }>('data_directories', { dataDir }).catch(() => undefined);
           return { dataDir, ...subdirectories };
         }).catch(() => undefined),
       ]);
@@ -320,6 +324,30 @@ export function mountRuntimeSettings(
       }
     }
   };
+  const setCacheDirectory = async (action: 'change' | 'reset'): Promise<void> => {
+    if (!directories || cacheDirectoryAction) return;
+    cacheDirectoryAction = action;
+    cacheDirectoryError = '';
+    redraw();
+    try {
+      const directory = action === 'change'
+        ? await pickLocalPath({ kind: 'directory', title: tr('选择缓存所在的文件夹', 'Choose a parent folder for the cache') })
+        : undefined;
+      if (directory === null || !active()) return;
+      const updated = await context.call('system.setCacheDirectory', { directory });
+      if (!active()) return;
+      directories = { ...directories, ...updated };
+      context.notify(tr('新的缓存将写入当前显示的目录。', 'New cache files will be written to the folder shown.'), tr('缓存目录已更新', 'Cache directory updated'));
+    } catch (cause) {
+      if (!active()) return;
+      const presented = presentUiError(cause);
+      cacheDirectoryError = tr('无法更改缓存目录。请确认文件夹可以写入，或稍后重试。', 'Could not change the cache directory. Check that the folder is writable, or try again later.');
+      context.notify(presented.description, presented.title);
+    } finally {
+      cacheDirectoryAction = undefined;
+      if (active()) redraw();
+    }
+  };
   const saveCredential = async (): Promise<void> => {
     if (!editingSourceId || saving) return;
     const targetSourceId = editingSourceId;
@@ -376,23 +404,26 @@ export function mountRuntimeSettings(
     }
   };
 
-  const directoryRow = (title: string, action: string, path?: string) =>
+  const directoryRow = (title: string, action: string, path?: string, controls?: ReactNode, detail?: ReactNode) =>
     h('div', { className: 'settings-flat-row' },
       h('div', { className: 'settings-flat-row-info' },
         h('div', { className: 'settings-flat-row-title' }, title),
         h('div', { className: 'settings-flat-row-desc settings-directory-path' },
-          path || tr('无法获取目录路径。', 'Directory path unavailable.'))),
-      h(Antd.Button, {
-        size: 'small',
-        icon: h(Icons.FolderOpenOutlined),
-        disabled: !path,
-        onClick: () => {
-          if (!path) return;
-          void openDataDir(path).catch(() => {
-            if (active()) context.notify(tr('无法自动打开目录，请手动前往显示的路径。', 'Could not open the directory. Open the displayed path manually.'));
-          });
-        },
-      }, action));
+          path || tr('无法获取目录路径。', 'Directory path unavailable.')),
+        detail),
+      h(Antd.Space, { wrap: true },
+        h(Antd.Button, {
+          size: 'small',
+          icon: h(Icons.FolderOpenOutlined),
+          disabled: !path,
+          onClick: () => {
+            if (!path) return;
+            void openDataDir(path).catch(() => {
+              if (active()) context.notify(tr('无法自动打开目录，请手动前往显示的路径。', 'Could not open the directory. Open the displayed path manually.'));
+            });
+          },
+        }, action),
+        controls));
 
   function RuntimeView() {
     const [, setTick] = React.useState(0);
@@ -406,7 +437,7 @@ export function mountRuntimeSettings(
         h('div', null,
           h('h2', { className: 'settings-section-title' }, tr('扩展与服务', 'Extensions & services')),
           h('p', { className: 'settings-section-desc' }, tr('查看已签名的游戏支持插件、远程模组源连接器凭据及后台服务运行状态。', 'View signed game support plugins, remote mod source credentials, and background service status.'))),
-        h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined, { spin: loading }), onClick: () => context.guard(load)() }, tr('刷新状态', 'Refresh status'))),
+        h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined, { spin: loading }), disabled: loading || Boolean(cacheDirectoryAction), onClick: () => context.guard(load)() }, tr('刷新状态', 'Refresh status'))),
 
       h('section', { className: 'settings-group-card' },
         h('div', { className: 'settings-group-head' },
@@ -544,7 +575,25 @@ export function mountRuntimeSettings(
               loading: gcRunning,
               onClick: () => context.guard(runCacheGc)(),
             }, tr('立即清理', 'Clean up now'))),
-          directoryRow(tr('缓存目录', 'Cache directory'), tr('打开缓存目录', 'Open cache directory'), directories?.cacheDir),
+          directoryRow(tr('缓存目录', 'Cache directory'), tr('打开缓存目录', 'Open cache directory'), directories?.cacheDir, [
+            h(Antd.Button, {
+              key: 'change',
+              size: 'small',
+              disabled: loading || !directories?.cacheDir || cacheDirectoryAction === 'reset',
+              loading: cacheDirectoryAction === 'change',
+              onClick: () => context.guard(() => setCacheDirectory('change'))(),
+            }, tr('更改目录', 'Change directory')),
+            directories?.cacheIsDefault === false ? h(Antd.Button, {
+              key: 'reset',
+              size: 'small',
+              disabled: loading || cacheDirectoryAction === 'change',
+              loading: cacheDirectoryAction === 'reset',
+              onClick: () => context.guard(() => setCacheDirectory('reset'))(),
+            }, tr('恢复默认', 'Restore default')) : null,
+          ], cacheDirectoryError
+            ? h(Antd.Typography.Text, { type: 'danger', role: 'alert' }, cacheDirectoryError)
+            : h('div', { className: 'settings-flat-row-desc' },
+              tr('新缓存写入所选位置的 MintCat 专用子目录。已有缓存留在原处，仍可使用。', 'New files go to a dedicated MintCat subfolder. Existing cache files stay where they are and remain usable.'))),
           directoryRow(tr('配置目录', 'Configuration directory'), tr('打开配置目录', 'Open configuration directory'), directories?.configDir),
           directoryRow(tr('独立数据目录', 'Dedicated data directory'), tr('打开目录', 'Open directory'), directories?.dataDir),
           h('div', { className: 'settings-flat-row' },

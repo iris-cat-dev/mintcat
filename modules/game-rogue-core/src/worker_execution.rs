@@ -1,5 +1,5 @@
 use mintcat_engine_unreal_pak::UnrealEngineBackend;
-use mintcat_game_api::{WorkerBuiltOutput, WorkerGameBuildRequest, WorkerGameBuildResponse};
+use mintcat_game_api::{GameBuildProgress, WorkerBuiltOutput, WorkerGameBuildRequest, WorkerGameBuildResponse};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, ModuleLease};
 use mintcat_sdk::WorkerRequest;
 
@@ -10,6 +10,7 @@ pub fn execute<E: UnrealEngineBackend>(
     params: WorkerGameBuildRequest,
     builder: &RogueCoreBuilder<E>,
     store: &ArtifactStore,
+    report: &dyn Fn(GameBuildProgress),
 ) -> Result<WorkerGameBuildResponse, RogueCoreError> {
     let base = ArtifactGrant::from_worker_request(request, &params.base_grant_id)?;
     let inputs = params.inputs.iter().map(|input| {
@@ -28,7 +29,7 @@ pub fn execute<E: UnrealEngineBackend>(
             input_id: input.input_id.clone(), artifact,
         }).collect(),
         patch_package,
-    })?;
+    }, report)?;
     let outputs = result.outputs.into_iter().map(|output| {
         let grant = store.grant_blob(&output.artifact)?.descriptor.clone();
         Ok(WorkerBuiltOutput { output, grant })

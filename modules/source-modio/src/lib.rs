@@ -19,6 +19,26 @@ use url::Url;
 
 pub const SOURCE_ID: &str = "modio";
 const MAX_PAGE_SIZE: u32 = 100;
+// URL-derived references are transient. map_mod returns the stable numeric ID.
+const URL_NAME_ID_PREFIX: &str = "name-id:";
+
+enum ModLookup<'a> {
+    Id(u64),
+    NameId(&'a str),
+}
+
+impl<'a> ModLookup<'a> {
+    fn from_remote_id(value: &'a str) -> Self {
+        if let Some(name_id) = value.strip_prefix(URL_NAME_ID_PREFIX) {
+            return Self::NameId(name_id);
+        }
+        // Imported legacy records can also carry an unprefixed, nonnumeric name_id.
+        match value.parse() {
+            Ok(id) => Self::Id(id),
+            Err(_) => Self::NameId(value),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ModioConfig {
@@ -83,28 +103,53 @@ impl ModioProvider {
         cancellation: &CancellationToken,
     ) -> Result<u64, SourceError> {
         validate_ref(game, mod_ref)?;
-        if let Ok(id) = mod_ref.remote_mod_id.parse::<u64>() {
-            return Ok(id);
+        let lookup = ModLookup::from_remote_id(&mod_ref.remote_mod_id);
+        match lookup {
+            ModLookup::Id(id) => Ok(id),
+            ModLookup::NameId(_) => Ok(self.lookup_mod(game, lookup, cancellation).await?.id),
         }
-        let mut endpoint = self.endpoint(&format!("games/{}/mods", provider_game_id(game)?))?;
+    }
+
+    async fn lookup_mod(
+        &self,
+        game: &SourceGameBinding,
+        lookup: ModLookup<'_>,
+        cancellation: &CancellationToken,
+    ) -> Result<ApiMod, SourceError> {
+        let game_id = provider_game_id(game)?;
+        let mut endpoint = self.endpoint(&format!("games/{game_id}/mods"))?;
+        let id_string;
+        let (filter, value) = match lookup {
+            ModLookup::Id(id) => {
+                id_string = id.to_string();
+                ("id", id_string.as_str())
+            }
+            ModLookup::NameId(name_id) => ("name_id", name_id),
+        };
         endpoint
             .query_pairs_mut()
-            .append_pair("name_id", &mod_ref.remote_mod_id)
+            .append_pair(filter, value)
             .append_pair("_limit", "2");
         let response: ApiPage<ApiMod> = self.request_json(endpoint, cancellation).await?;
-        let mut matches = response
-            .data
-            .into_iter()
-            .filter(|item| item.name_id == mod_ref.remote_mod_id);
-        let item = matches
+        let mut items = response.data.into_iter();
+        let item = items
             .next()
-            .ok_or_else(|| SourceError::NotFound(mod_ref.remote_mod_id.clone()))?;
-        if matches.next().is_some() {
+            .ok_or_else(|| SourceError::NotFound(value.to_owned()))?;
+        let matches_identity = match lookup {
+            ModLookup::Id(id) => item.id == id,
+            ModLookup::NameId(name_id) => item.name_id == name_id,
+        };
+        if item.game_id != game_id || !matches_identity {
             return Err(SourceError::InvalidResponse(
-                "mod.io name identity is not unique".to_owned(),
+                "mod.io metadata crossed the requested mod identity".into(),
             ));
         }
-        Ok(item.id)
+        if items.next().is_some() {
+            return Err(SourceError::InvalidResponse(
+                "mod.io mod identity is not unique".into(),
+            ));
+        }
+        Ok(item)
     }
 
     async fn files(
@@ -215,7 +260,7 @@ impl SourceProvider for ModioProvider {
         Ok(Some(ModRef {
             source_id: SOURCE_ID.to_owned(),
             remote_game_key: game.remote_game_key.clone(),
-            remote_mod_id: segments[3].to_owned(),
+            remote_mod_id: format!("{URL_NAME_ID_PREFIX}{}", segments[3]),
             version_id: None,
             remote_file_id: None,
         }))
@@ -279,27 +324,9 @@ impl SourceProvider for ModioProvider {
         mod_ref: &ModRef,
         cancellation: &CancellationToken,
     ) -> Result<SourceMod, SourceError> {
-        let mod_id = self.resolve_mod_id(game, mod_ref, cancellation).await?;
-        let mut endpoint = self.endpoint(&format!("games/{}/mods", provider_game_id(game)?))?;
-        endpoint
-            .query_pairs_mut()
-            .append_pair("id", &mod_id.to_string())
-            .append_pair("_limit", "2");
-        let response: ApiPage<ApiMod> = self.request_json(endpoint, cancellation).await?;
-        if response.data.iter().any(|item| item.id != mod_id) {
-            return Err(SourceError::InvalidResponse(
-                "mod.io metadata crossed the requested mod identity".into(),
-            ));
-        }
-        let mut items = response.data.into_iter();
-        let item = items
-            .next()
-            .ok_or_else(|| SourceError::NotFound(mod_id.to_string()))?;
-        if items.next().is_some() {
-            return Err(SourceError::InvalidResponse(
-                "mod.io mod identity is not unique".into(),
-            ));
-        }
+        validate_ref(game, mod_ref)?;
+        let lookup = ModLookup::from_remote_id(&mod_ref.remote_mod_id);
+        let item = self.lookup_mod(game, lookup, cancellation).await?;
         let mapped = map_mod(game, item)?;
         if mapped.review_status != ReviewStatus::Accepted {
             return Err(SourceError::Unavailable(mapped.mod_ref.remote_mod_id));

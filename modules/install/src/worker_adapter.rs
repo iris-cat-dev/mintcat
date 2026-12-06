@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fs::{self, File, Metadata}, io::ErrorKind, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use mintcat_game_api::{
-    DeployPrecondition, GameBuildPlan, GameDescriptor, LegacyInstallReport,
+    DeployPrecondition, GameBuildPlan, GameBuildProgress, GameDescriptor, LegacyInstallReport,
     ValidatedGameInstallation, WorkerGameBuildRequest, WorkerGameBuildResponse,
     WorkerGameDependency, WorkerGameDeployRequest, WorkerGamePreparationResponse, WorkerInputGrant,
     GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION,
@@ -189,11 +189,21 @@ impl WorkerGameAdapter {
     }
 
     fn invoke<T: DeserializeOwned>(&self, method: &str, params: Value, grants: &[ArtifactGrant]) -> Result<T, String> {
-        let value = self.handle.block_on(self.supervisor.invoke(Invocation {
+        self.invoke_observed(method, params, grants, None)
+    }
+
+    fn invoke_observed<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+        grants: &[ArtifactGrant],
+        progress: Option<&(dyn Fn(Value) + Sync)>,
+    ) -> Result<T, String> {
+        let value = self.handle.block_on(self.supervisor.invoke_with_progress(Invocation {
             scope_id: &self.scope, contract_id: GAME_ADAPTER_CONTRACT_ID,
             contract_version: GAME_ADAPTER_CONTRACT_VERSION, method, params, grants,
             deadline: Duration::from_secs(60 * 30),
-        })).map_err(|error| error.to_string())?;
+        }, progress)).map_err(|error| error.to_string())?;
         serde_json::from_value(value).map_err(|error| error.to_string())
     }
 
@@ -294,6 +304,13 @@ impl GameInstallAdapter for WorkerGameAdapter {
             return Err("requested module closure differs from the pinned worker closure".to_owned());
         }
         if request.cancellation.is_requested() { return Err("build was cancelled".to_owned()); }
+        let report = |stage| (request.report)(stage, &request.profile.ordered_inputs);
+        let worker_progress = |value| {
+            if let Ok(stage) = serde_json::from_value::<GameBuildProgress>(value) {
+                report(stage);
+            }
+        };
+        report(GameBuildProgress::Game);
         let root = Path::new(&request.installation.root_path);
         let base = self.artifacts.publish_blob_file(&root.join(&request.installation.main_pak_relative_path),
             None).map_err(|error| error.to_string())?;
@@ -305,6 +322,7 @@ impl GameInstallAdapter for WorkerGameAdapter {
             && self.descriptor.resources.iter().any(|resource| !resource.optional) {
             return Err("install requires the signed patch package in the module closure".to_owned());
         }
+        report(GameBuildProgress::Prepare);
         let build_plan: GameBuildPlan = self.invoke("build.plan", json!({
             "installation":request.installation, "profileRevision":request.profile.profile_revision,
             "moduleLockDigest":self.closure.digest, "settings":request.settings,
@@ -342,7 +360,9 @@ impl GameInstallAdapter for WorkerGameAdapter {
                 mod_id: input.mod_id.clone(),
             }).collect(), patch_package, patch_archive_path, resources,
         }).map_err(|error| error.to_string())?;
-        let preparation: WorkerGamePreparationResponse = self.invoke("build.prepare", params.clone(), &grants)?;
+        let preparation: WorkerGamePreparationResponse =
+            self.invoke_observed("build.prepare", params.clone(), &grants, Some(&worker_progress))?;
+        report(GameBuildProgress::Prepare);
         let prepared_grants: BTreeMap<_, _> = preparation.grants.iter()
             .map(|grant| (grant.digest.as_str(), grant)).collect();
         for file in preparation.companion_manifests.iter().flat_map(|manifest| &manifest.files) {
@@ -355,13 +375,16 @@ impl GameInstallAdapter for WorkerGameAdapter {
             relative_path: conflict.relative_path, winner_input_id: conflict.winner_input_id,
             shadowed_input_ids: conflict.shadowed_input_ids,
         }).collect();
-        let exported: WorkerGameBuildResponse = self.invoke("build.execute", params, &grants)?;
+        let exported: WorkerGameBuildResponse =
+            self.invoke_observed("build.execute", params, &grants, Some(&worker_progress))?;
+        report(GameBuildProgress::Publish);
         let mut outputs = Vec::with_capacity(exported.outputs.len());
         for exported in exported.outputs {
             self.adopt_output(&exported.output.artifact, &exported.grant)?;
             outputs.push(exported.output);
         }
         let deploy_plan = if request.purpose == BuildPurpose::Install {
+            report(GameBuildProgress::Plan);
             let mut preconditions = BTreeMap::new();
             for target in outputs.iter().map(|output| &output.target_relative_path)
                 .chain(companion_manifests.iter().flat_map(|manifest| manifest.files.iter().map(|file| &file.target_relative_path))) {

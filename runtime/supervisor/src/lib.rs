@@ -204,7 +204,10 @@ struct BrokerContext<'a> {
     original: &'a [ArtifactGrant],
     caller: &'a WorkerInstance,
     host_services: &'a Mutex<HostServices>,
+    progress: Option<&'a ProgressObserver<'a>>,
 }
+
+type ProgressObserver<'a> = dyn Fn(Value) + Sync + 'a;
 
 struct ActiveRequest<'a> {
     count: &'a AtomicUsize,
@@ -377,6 +380,14 @@ impl ModuleSupervisor {
     }
 
     pub async fn invoke(&self, invocation: Invocation<'_>) -> Result<Value, SupervisorError> {
+        self.invoke_with_progress(invocation, None).await
+    }
+
+    pub async fn invoke_with_progress(
+        &self,
+        invocation: Invocation<'_>,
+        progress: Option<&ProgressObserver<'_>>,
+    ) -> Result<Value, SupervisorError> {
         let Invocation {
             scope_id,
             contract_id,
@@ -437,6 +448,7 @@ impl ModuleSupervisor {
                     original: grants,
                     caller: &instance,
                     host_services: &self.inner.host_services,
+                    progress,
                 }),
             )
             .await
@@ -895,6 +907,18 @@ async fn call_worker_broker(
                 WorkerOutbound::Broker { broker: callback } => {
                     let id = callback.id.clone();
                     let outcome = match broker {
+                        Some(context) if callback.contract_id == mintcat_sdk::WORKER_PROGRESS_CONTRACT => {
+                            if let Some(report) = context.progress.filter(|_| {
+                                callback.provider_digest == "host:worker.progress"
+                                    && callback.contract_version == 1 && callback.method == "report"
+                                    && callback.grant_ids.is_empty() && callback.produced.is_empty()
+                            }) {
+                                report(callback.params);
+                                Ok(Value::Null)
+                            } else {
+                                Err(SupervisorError::InvalidBinding("progress is not authorized for this invocation".into()))
+                            }
+                        }
                         Some(context) if callback.contract_id == "source.network" => {
                             dispatch_host_callback(context, callback).await
                         }

@@ -46,6 +46,29 @@
       "agentExposed": true
     },
     {
+      "method": "system.setCacheDirectory",
+      "contractVersion": 1,
+      "paramsSchema": "#/$defs/SystemSetCacheDirectoryParams",
+      "resultSchema": "#/$defs/SystemSetCacheDirectoryResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "system.cache.write",
+      "idempotency": "optional",
+      "confirmation": "none",
+      "errorCodes": [
+        "INVALID_ARGUMENT",
+        "RESOURCE_BUSY",
+        "RECOVERY_REQUIRED",
+        "INCOMPATIBLE_CONTRACT"
+      ],
+      "summary": "Set the parent for new cached files, or restore the default when directory is omitted.",
+      "cli": [
+        "cache",
+        "set-directory"
+      ],
+      "agentExposed": false
+    },
+    {
       "method": "games.list",
       "contractVersion": 1,
       "paramsSchema": "#/$defs/GamesListParams",

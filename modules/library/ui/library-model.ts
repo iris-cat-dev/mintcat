@@ -8,6 +8,7 @@ import type {
   ProfilesContentStateResult,
 } from '@mintcat/sdk-ts';
 import { formatInstallJobProgress, tr } from '@mintcat/sdk-ui';
+import type { InstallFlowProgress } from '@mintcat/sdk-ui';
 import type { LibraryState, LibraryTask } from './library';
 
 export interface ModDownloadOverlay {
@@ -85,7 +86,7 @@ export function deploymentStatus(state: Pick<LibraryState,
 }
 
 export type DeployOperationKind = 'install' | 'uninstall';
-export interface DeployProgress { label: string; percent?: number; kind?: DeployOperationKind; command?: string }
+export type DeployProgress = InstallFlowProgress & { kind?: DeployOperationKind };
 export type DeployTarget = Pick<LibraryState, 'gameId' | 'profileId' | 'installationId' | 'variantId'>;
 
 export interface DeployHudStep {
@@ -99,9 +100,7 @@ export interface DeployHudModel {
   label: string;
   stepIndex: number;
   totalSteps: number;
-  visualPercent: number;
-  exactPercent?: number;
-  indeterminate: boolean;
+  percent?: number;
   steps: readonly DeployHudStep[];
 }
 
@@ -112,12 +111,6 @@ export function sameDeployTarget(a: DeployTarget, b: DeployTarget): boolean {
 
 export function deployJobProgress(job: JobSnapshot, event?: JobEvent): DeployProgress {
   return formatInstallJobProgress(job, event);
-}
-
-function lerpPercent(start: number, end: number, exact?: number): number {
-  if (exact === undefined || !Number.isFinite(exact)) return start;
-  const clamped = Math.max(0, Math.min(100, exact));
-  return Math.round(start + ((end - start) * clamped) / 100);
 }
 
 export function describeDeployProgress(progress: DeployProgress): DeployHudModel {
@@ -131,13 +124,6 @@ export function describeDeployProgress(progress: DeployProgress): DeployHudModel
     const isRestoring = label.includes('恢复游戏目录') || /restoring game folder/i.test(label);
     const isDone = label.includes('完成') || /complete/i.test(label);
     const stepIndex = isDone ? 2 : isRestoring ? 2 : 1;
-    const visualPercent = isDone
-      ? 100
-      : isRestoring
-        ? lerpPercent(68, 96, progress.percent)
-        : label.includes('准备') || /preparing/i.test(label)
-          ? 22
-          : lerpPercent(38, 66, progress.percent);
     const defs = [
       { key: 'remove', label: tr('移除模组文件', 'Remove mod files') },
       { key: 'restore', label: tr('恢复游戏目录', 'Restore game folder') },
@@ -147,9 +133,7 @@ export function describeDeployProgress(progress: DeployProgress): DeployHudModel
       label,
       stepIndex,
       totalSteps: 2,
-      visualPercent,
-      exactPercent: progress.percent,
-      indeterminate: progress.percent === undefined && !isDone,
+      percent: isDone ? 100 : progress.percent,
       steps: defs.map((step, i) => ({
         ...step,
         status: isDone || i + 1 < stepIndex ? 'done' : i + 1 === stepIndex ? 'active' : 'pending',
@@ -158,29 +142,14 @@ export function describeDeployProgress(progress: DeployProgress): DeployHudModel
   }
 
   let stepIndex = 1;
-  let visualPercent = 16;
   if (label.includes('安装完成') || /installation complete/i.test(label)) {
     stepIndex = 4;
-    visualPercent = 100;
   } else if (progress.command === 'install.apply' || label.includes('写入游戏目录') || label.includes('安装中') || /writing to the game folder|^installing$/i.test(label)) {
     stepIndex = 3;
-    visualPercent = label.includes('写入游戏目录') || /writing to the game folder/i.test(label)
-      ? lerpPercent(80, 97, progress.percent)
-      : lerpPercent(70, 94, progress.percent);
-  } else if (progress.command === 'install.plan' || label.includes('打包') || label.includes('生成安装包') || label.includes('准备写入') || /packag|finalizing|preparing installation/i.test(label)) {
+  } else if (progress.command === 'install.plan' || progress.command === 'mods.pack') {
     stepIndex = 2;
-    visualPercent = label.includes('准备写入') || label.includes('生成安装包') || /finalizing|preparing installation/i.test(label)
-      ? 68
-      : lerpPercent(46, 66, progress.percent);
-  } else if (progress.command === 'library.download.apply' || label.includes('下载') || /download/i.test(label)) {
-    stepIndex = 1;
-    visualPercent = lerpPercent(22, 44, progress.percent);
-  } else if (label.includes('恢复旧版') || label.includes('校验') || /restoring legacy|verifying/i.test(label)) {
-    stepIndex = 1;
-    visualPercent = 28;
-  } else if (label.includes('读取') || /checking/i.test(label)) {
+  } else if (!progress.command && (label.includes('读取') || /checking/i.test(label))) {
     stepIndex = 3;
-    visualPercent = 76;
   }
 
   const defs = [
@@ -194,9 +163,7 @@ export function describeDeployProgress(progress: DeployProgress): DeployHudModel
     label,
     stepIndex,
     totalSteps: 4,
-    visualPercent,
-    exactPercent: progress.percent,
-    indeterminate: progress.percent === undefined && stepIndex < 4,
+    percent: stepIndex === 4 ? 100 : progress.percent,
     steps: defs.map((step, i) => ({
       ...step,
       status: stepIndex === 4 || i + 1 < stepIndex ? 'done' : i + 1 === stepIndex ? 'active' : 'pending',
@@ -228,10 +195,13 @@ export function downloadPhaseLabel(phase?: string, fallbackState?: JobSnapshot['
     case 'queued': return tr('等待调度', 'Queued');
     case 'download-preparing':
     case 'preparing': return tr('正在解析模组元数据', 'Reading mod metadata');
+    case 'action-consumed':
+    case 'download-resolving': return tr('查询模组版本与下载地址', 'Checking mod versions and download links');
     case 'awaiting-approval': return tr('等待确认', 'Awaiting confirmation');
     case 'running':
-    case 'download-running':
-    case 'downloading': return tr('正在下载模组文件', 'Downloading mod files');
+    case 'download-running': return tr('处理模组下载', 'Processing mod downloads');
+    case 'download-transferring':
+    case 'downloading': return tr('下载模组文件', 'Downloading mod files');
     case 'verifying': return tr('正在校验文件完整性', 'Verifying files');
     case 'publishing': return tr('正在写入模组缓存', 'Writing to the mod cache');
     case 'commit-started':

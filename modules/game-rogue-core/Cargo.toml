@@ -1,6 +1,6 @@
 [package]
 name = "mintcat-game-rogue-core"
-version = "0.1.0" # Adapter version in module-project.json, independent of the app.
+version = "0.1.1" # Adapter version in module-project.json, independent of the app.
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

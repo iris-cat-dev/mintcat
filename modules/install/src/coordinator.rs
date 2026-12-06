@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::{Arc, Mutex, RwLock}};
 
 use mintcat_feature_backup::MaintenanceGate;
-use mintcat_game_api::{canonical_digest, GameDescriptor};
+use mintcat_game_api::{canonical_digest, GameBuildProgress, GameDescriptor};
 use mintcat_runtime_file_transactions::{FileCancellation, FileTransactionError};
 use mintcat_runtime_jobs::{
     request_hash, ActionBinding, ActionSpec, ConfirmationPolicy, EventUpdate, JobStore,
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::{
     ApplyDisposition, ApprovalGrant, BuildRequest, ContentInputMetadata, GameAdapterRegistry,
     ImmutableInstallPlan, InstallError, InstallService, ModuleClosure, PlanInstallRequest,
-    UnifiedUninstallDisposition, UninstallRequest, WorkerGameAdapter,
+    ProfileInputSnapshot, UnifiedUninstallDisposition, UninstallRequest, WorkerGameAdapter,
 };
 
 type GameVersions = BTreeMap<String, BTreeMap<String, Arc<WorkerGameAdapter>>>;
@@ -383,14 +383,22 @@ impl InstallCoordinator {
         }
         match target {
             InstallJobTarget::Build { request, pack, expires_in_ms } => {
+                let report = |progress, inputs: &[ProfileInputSnapshot]| {
+                    if !cancellation.is_requested() {
+                        // Status is advisory; it must not change the build result or resume policy.
+                        if let Some(event) = build_progress_event(progress, inputs) {
+                            let _ = self.jobs.append_event(job_id, event);
+                        }
+                    }
+                };
                 if pack {
-                    let result = self.service.pack(request, cancellation)?;
+                    let result = self.service.pack(request, cancellation, &report)?;
                     if cancellation.is_requested() { self.jobs.cancel_at_safe_point(job_id)?; return Ok(()); }
                     let mut event = EventUpdate::state("pack-verified", JobState::Succeeded);
                     event.result = Some(serde_json::to_value(result)?);
                     self.jobs.append_event(job_id, event)?;
                 } else {
-                    let plan = self.service.plan_install(PlanInstallRequest { build: request, expires_in_ms }, cancellation)?;
+                    let plan = self.service.plan_install(PlanInstallRequest { build: request, expires_in_ms }, cancellation, &report)?;
                     let mut result = serde_json::to_value(&plan)?;
                     let action = self.jobs.create_action(job_id, ActionSpec {
                         kind: "install-approval".to_owned(), operation_id: plan.plan_id.clone(),
@@ -526,6 +534,36 @@ fn approval_schema() -> Value {
     json!({"type":"object","required":["approved"],"additionalProperties":false,
         "properties":{"approved":{"type":"boolean","const":true}}})
 }
+fn build_progress_event(progress: GameBuildProgress, inputs: &[ProfileInputSnapshot]) -> Option<EventUpdate> {
+    use GameBuildProgress::*;
+    let (key, index) = match progress {
+        Game => ("install.pack.game", None),
+        Prepare => ("install.pack.prepare", None),
+        Loader => ("install.pack.loader", None),
+        Conflicts => ("install.pack.conflicts", None),
+        Scan(index) => ("install.pack.scan", Some(index)),
+        Materialize(index) => ("install.pack.materialize", Some(index)),
+        Merge(index) => ("install.pack.merge", Some(index)),
+        Patch => ("install.pack.patch", None),
+        Write => ("install.pack.write", None),
+        Verify => ("install.pack.verify", None),
+        Publish => ("install.pack.publish", None),
+        Plan => ("install.pack.plan", None),
+    };
+    let mut event = EventUpdate::state("install-running", JobState::Running);
+    event.message_key = Some(key.to_owned());
+    if let Some(index) = index {
+        let input = inputs.get(index)?;
+        event.completed_units = Some(index as u64);
+        event.total_units = Some(inputs.len() as u64);
+        event.details = Some(json!({
+            "profileModId": input.profile_mod_id,
+            "displayName": input.input.display_name,
+        }));
+    }
+    Some(event)
+}
+
 fn is_install_command(command: &str) -> bool {
     matches!(command, "install.plan" | "install.apply" | "install.uninstall" | "mods.pack")
 }

@@ -81,6 +81,8 @@ Workers use framed inherited stdin/stdout and private stderr logs. The host chec
 
 `runtime/jobs` owns durable operation registration in the isolated kernel SQLite database. A new mutation and its idempotency mapping commit before its `jobId` is returned. Per-job event sequences are monotonic; `jobs.watch` reads retained events after a cursor and returns the authoritative snapshot plus `resetRequired` when the cursor predates bounded retention. `jobs.get` remains available after a client disconnect or daemon restart.
 
+One-click install and Package Only show the current phase from those events. Online version resolution and downloads identify the current mod and verified count. The signed DRG and Rogue Core workers report input scans, mod merges, patching, PAK writing, and verification at the point each starts. Phases without measurable progress do not show an estimated percentage.
+
 Cancellation is a persisted request, not a worker kill: `jobs.cancel` moves active work to `cancelling`, and only `cancel_at_safe_point` records the terminal `cancelled` state. Commit entry is persisted separately; an interrupted or unknown commit becomes `recovery-required` instead of restarting from the beginning. Workers may persist resumable checkpoints, which startup recovery validates before requeueing.
 
 Approval is also durable. `actions.get` and `actions.approve` preserve the action revision and response across reconnects. Consumption verifies the exact target, target revision, plan digest, module-lock digest, expiry, and response schema before work resumes.
@@ -113,6 +115,8 @@ In **Settings → Extensions & services → Network proxy**, select **Steamcommu
 
 `modules/source-modio` maps an explicit local game binding to the numeric mod.io game ID. It provides live cursor pagination, sort mapping, detail/review/tag normalization, version and dependency enumeration, URL parsing, and exact remote-file resolution through `runtime/broker`. Stable versions use `file:<remoteFileId>`; selecting an old version cannot silently resolve the latest file. Provider credentials remain broker-owned, and download URLs must stay within the configured CDN origin set.
 
+mod.io webpage links resolve by their `name_id` slug, including all-digit slugs such as `/g/drg/m/99`. Library and download operations use the numeric mod ID returned by the provider.
+
 `modules/source-modcat` keeps ModCat’s `ModId`, `VersionId`, and `FilesId` semantics inside the provider. Game descriptors supply separate ModCat IDs (for example `drg` and `drgrc`), so search/detail results cannot cross DRG and Rogue Core bindings. Every version retains its exact file identity; authenticated download headers and credential references travel only in the bounded `DownloadDescriptor`, not in Library metadata. Empty or blank optional `PicUrl` values are normalized to missing images in search and detail metadata, so absent thumbnails cannot invalidate a result page.
 
 `modules/source-nexusmods` keeps Nexus game-domain, mod ID, and file ID semantics inside the provider. GraphQL search uses game-bound live cursors and retains partial GraphQL failures as structured warnings. REST detail/file lookup never substitutes `latest` for an explicit file ID. API keys remain broker-owned; premium or browser-gated downloads return a durable `browser-download` action whose navigation and callback scopes are host-enforced. A captured `nxm:` callback must match the bound game/mod/file and be unexpired before its short-lived key can resolve a constrained CDN descriptor.
@@ -144,6 +148,8 @@ cargo test -p mintcat-runtime-transfers
 `runtime/downloads` is the single coordinator between source providers, shared transfers, the artifact store, durable jobs, and the Library owner. `mods.setVersion` resolves one exact version/file plan and commits the operation plus outbox before returning its `jobId`; it does not change the requested or effective Profile version early. `cache-only` records verified content without taking a Profile-content lease, while `prepare-and-apply` holds the Profile lease and switches every declared binding and version selection in one fenced Library transaction only after every item has a live verified grant.
 
 After `mods.add` records a remote mod and its requested dependencies in a Profile, the daemon immediately schedules a linked download for their uncached selected versions. Follow both jobs in Download Manager. A download failure does not remove the added entries; a successful download verifies and binds cached files without deploying to the game. Providers that require authorization can pause the download for confirmation.
+
+In **Settings → Extensions & services → Cache directory**, choose **Change directory** to put new cached files in a dedicated MintCat subfolder of the selected folder. The change takes effect immediately and persists across restarts. **Restore default** switches new writes back to `<data-dir>/artifacts/blobs/sha256`. Existing files are not moved; MintCat can still read them and safely clean up unreferenced files across previously used cache directories. Configuration and game plugins stay in the dedicated data directory. The same setting is available via `mintcat cache set-directory --directory <folder>` (omit `--directory` to reset).
 
 When mod.io completes a scan but flags a file as **potentially harmful**, MintCat pauses the download instead of reporting a failed transfer. In **Download Manager**, review the file name and version, then choose **I understand the risk — continue download** or **Cancel download**. Consent applies only to that job's exact file and checksum; a changed risky file asks again. Confirmed malware and incomplete scans still cannot be downloaded.
 
@@ -208,11 +214,11 @@ cargo test -p mintcat-loader-ue4ss
 
 `modules/game-drg` is an independently buildable `mintcat.game-adapter@2` worker. Its descriptor owns Steam/Xbox layouts, exact process names, source game keys, DRG settings schema, and signed patch/optional UE4SS resource requirements. Installation validation fingerprints the exact main PAK and rejects unknown layouts; build plans bind that fingerprint, Profile revision, module/resource locks, ordered artifact inputs, compression, and UE4SS selection.
 
-The builder stages immutable grants away from the selected game root, produces the legacy-compatible DRG mod PAK, verifies every planned output through the Unreal engine, and publishes content-addressed artifacts. Deployment requires the signed DRG patch plan, exact per-target preconditions, and native-code approval for the hook DLL. Legacy detection reports only recognized takeover files; audio-name matches and shared loader directories remain foreign.
+The builder stages outputs away from the selected game root and reads the main game PAK from its immutable artifact grant without copying it into staging. Both game workers write the merged mod PAK once, reopen it to verify format and entry digests, and publish that file as a content-addressed artifact without recompressing it. Deployment requires the signed DRG patch plan, exact per-target preconditions, and native-code approval for the hook DLL. Legacy detection reports only recognized takeover files; audio-name matches and shared loader directories remain foreign.
 
 Registering a verified game root reconciles an imported path to the same main PAK without creating a duplicate installation.
 
-DRG installation-path algorithms, Blueprint patches, raw assets, and compatibility PAK integration live in `modules/game-drg/src/integrator`. Rogue Core owns its separate `modules/game-rogue-core/src/integrator`, including the UE 5.6 UE4SS policy. `algorithms/mintcat-integrator-core` contains only shared `common`, `uasset_utils`, progress and validation helpers; it has no game-builder features or game-specific exports. Each game's normal dependency graph excludes the other game.
+DRG installation-path algorithms, Blueprint patches, raw assets, and compatibility PAK integration live in `modules/game-drg/src/integrator`. Rogue Core owns its separate `modules/game-rogue-core/src/integrator`, including the UE 5.6 UE4SS policy. `algorithms/mintcat-integrator-core` contains only shared `common`, `uasset_utils`, and validation helpers; it has no game-builder features or game-specific exports. Each game's normal dependency graph excludes the other game.
 
 ```shell
 # Exercise descriptor/discovery, settings isolation, representative PAK content,
@@ -226,7 +232,7 @@ cargo test -p mintcat-game-drg
 
 To link a Rogue Core folder manually, select **Steam Release** (App ID `2605790`) or **Steam Playtest** (`2860770`) to match the copy you installed. You can select the folder opened by Steam's **Browse local files** or its `RogueCore` subfolder. MintCat links the inner content root, so the two Steam apps can be linked separately without duplicating a folder already linked through its other path.
 
-Its artifact-only builder creates `RogueCore-Windows_Mods.pak` in isolated staging, verifies published PAK outputs, and emits a clean zero-input build when previously selected Mods disappear. Compression and UE4SS options are bound to `game:rogue-core`; a DRG snapshot is rejected. Running-game checks consume the validated game descriptor's exact process names rather than a shared `FSD.exe` default.
+Its artifact-only builder creates `RogueCore-Windows_Mods.pak` in isolated staging, uses the same single-write verification flow as DRG, and emits a clean zero-input build when previously selected Mods disappear. Compression and UE4SS options are bound to `game:rogue-core`; a DRG snapshot is rejected. Running-game checks consume the validated game descriptor's exact process names rather than a shared `FSD.exe` default.
 
 ```shell
 # Exercise release/Playtest discovery, version rejection, representative and

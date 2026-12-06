@@ -1,12 +1,13 @@
 //! TEST-ONLY host for smoke-games.mjs. Uses the production supervisor/SDK and signed
 //! package grants, but only isolated synthetic PAKs and non-installable marker ZIPs.
 //! Built in the runner's temporary workspace; not a product binary or a game worker.
-use std::{fs, io::Cursor, path::Path, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{fs, io::Cursor, path::Path, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 use anyhow::{ensure, Context, Result};
 use mintcat_game_api::{
-    GameBuildPlan, GameDescriptor, WorkerGameBuildRequest, WorkerGamePreparationResponse,
-    WorkerInputGrant, GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION,
+    GameBuildPlan, GameBuildProgress, GameDescriptor, WorkerGameBuildRequest,
+    WorkerGameBuildResponse, WorkerGamePreparationResponse, WorkerInputGrant,
+    GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION,
 };
 use mintcat_integrator_core::uasset_utils::asset_registry::{AssetRegistry, Writable};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore};
@@ -52,7 +53,7 @@ async fn main() -> Result<()> {
     evidence["instanceId"] = json!(instance);
     evidence["shutdown"] = json!("PASS supervisor drain");
     fs::write(proof.join("worker-proof.json"), serde_json::to_vec_pretty(&evidence)?)?;
-    println!("PASS {scope}: actual worker handshake/describe/discovery/validation/planning/preparation, scoped binding and signed-resource authorization; marker-only patch rejected");
+    println!("PASS {scope}: actual signed worker built a synthetic mod PAK with live progress; marker-only patch rejected");
     Ok(())
 }
 
@@ -108,7 +109,9 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
         json!({"roots":[hint.clone()],"includeSteam":false}), &[]).await?;
     let candidates = discovered.as_array().context("discovery did not return an array")?;
     ensure!(candidates.len() == 1 && candidates[0]["gameId"] == scope
-        && candidates[0]["rootPath"] == json!(installation_root), "discovery escaped the isolated fixture hint");
+        && candidates[0]["rootPath"].as_str().is_some_and(|path| {
+            Path::new(path).canonicalize().is_ok_and(|root| root == installation_root)
+        }), "discovery escaped the isolated fixture hint");
     let installation = invoke(supervisor, scope, "installation.validate", hint, &[]).await?;
     ensure!(installation["fingerprint"] == base.digest, "validated fixture fingerprint differs from host artifact grant");
     let settings = invoke(supervisor, scope, "settings.snapshot",
@@ -148,8 +151,42 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
     wrong_archive.patch_archive_path = Some("resources/NOT-SIGNED.zip".into());
     let unsigned_archive = rejected(invoke(supervisor, scope, "build.execute", serde_json::to_value(wrong_archive)?, &grants).await,
         "INVALID_ARGUMENT", "patch signed identity or archive differs from plan")?;
-    let marker_rejection = rejected(invoke(supervisor, scope, "build.execute", serde_json::to_value(params)?, &grants).await,
+    let marker_rejection = rejected(invoke(supervisor, scope, "build.execute", serde_json::to_value(&params)?, &grants).await,
         "GAME_ADAPTER_FAILED", "undeclared patch resource path TEST-ONLY-NOT-INSTALLABLE.txt")?;
+
+    let patchless_plan: GameBuildPlan = serde_json::from_value(invoke(supervisor, scope, "build.plan", json!({
+        "installation":installation, "profileRevision":1, "moduleLockDigest":digest, "settings":settings,
+        "baseGameArtifact":base, "patchResourceLockDigest":null, "orderedInputs":params.plan.ordered_inputs,
+    }), &[]).await?)?;
+    let pack = WorkerGameBuildRequest {
+        plan: patchless_plan, patch_package: None, patch_archive_path: None, ..params
+    };
+    let stages = Mutex::new(Vec::new());
+    let report = |progress| {
+        stages.lock().unwrap().push(serde_json::from_value::<GameBuildProgress>(progress).unwrap());
+    };
+    let observe = |method| Invocation {
+        scope_id: scope, contract_id: GAME_ADAPTER_CONTRACT_ID,
+        contract_version: GAME_ADAPTER_CONTRACT_VERSION, method, params: serde_json::to_value(&pack).unwrap(),
+        grants: &grants, deadline: Duration::from_secs(30),
+    };
+    supervisor.invoke_with_progress(observe("build.prepare"), Some(&report)).await?;
+    let built: WorkerGameBuildResponse = serde_json::from_value(
+        supervisor.invoke_with_progress(observe("build.execute"), Some(&report)).await?,
+    )?;
+    let stages = stages.into_inner()?;
+    use GameBuildProgress::*;
+    ensure!(stages == [Scan(0), Conflicts, Materialize(0), Game, Merge(0), Write, Verify],
+        "unexpected pack progress reported by {scope}: {stages:?}");
+    let [output] = built.outputs.as_slice() else {
+        anyhow::bail!("synthetic mod did not produce exactly one PAK");
+    };
+    let grant = supervisor.grant_output(scope, GAME_ADAPTER_CONTRACT_ID,
+        GAME_ADAPTER_CONTRACT_VERSION, &output.grant)?;
+    let adopted = store.adopt_verified_grant(&grant)?;
+    ensure!(adopted.verified && adopted.digest == output.output.artifact.digest
+        && adopted.size == output.output.artifact.size,
+        "pack output does not match its verified artifact");
     let other_scope = if scope == "game:drg" { "game:rogue-core" } else { "game:drg" };
     ensure!(matches!(invoke(supervisor, other_scope, "describe", json!({}), &[]).await,
         Err(SupervisorError::ProviderUnavailable { .. })), "game provider escaped its activated scope");
@@ -162,8 +199,9 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
         "preparation":"PASS actual worker build.prepare inspects authorized synthetic PAK input; signed patch context transported",
         "unauthorizedInput":unauthorized_input, "forgedResourceSignature":forged_signature,
         "unsignedArchivePath":unsigned_archive, "nonInstallableMarkerArchive":marker_rejection,
+        "packOnlyProgress":stages, "packOnlyOutput":output.output.artifact,
         "scopeIsolation":"PASS unbound other-game invocation denied",
         "realGameInstallInputs":"UNAVAILABLE: licensed game data, authentic integration archives, optional UE4SS assets",
-        "deployment":"NOT ATTEMPTED; marker archive rejected before build outputs or deployment"
+        "deployment":"NOT ATTEMPTED; marker archive rejected and pack-only output stayed outside game files"
     }))
 }

@@ -2,7 +2,7 @@ import type * as React from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import type { MenuProps } from 'antd';
 import type { DownloadOverlay, GroupSummary, ModConflictItem, ModSummary, SourceSearchItem } from '@mintcat/sdk-ts';
-import { createDiagnosticExportControl, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, tr } from '@mintcat/sdk-ui';
+import { createDiagnosticExportControl, formatInstallProgressDetail, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, tr } from '@mintcat/sdk-ui';
 import type { DiagnosticIncident } from '@mintcat/sdk-ui';
 import {
   canEditProfileContent,
@@ -305,7 +305,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       : deployFeedback?.kind === 'launching'
         ? 'launching'
         : undefined;
-  const bannerProgress = deployHud ? deployHud.visualPercent : deployFeedback ? 100 : undefined;
+  const bannerProgress = deployHud ? deployHud.percent : deployFeedback ? 100 : undefined;
   const enabledModCount = items.reduce((count, mod) => count + (mod.enabled ? 1 : 0), 0);
   const toggleSelected = (id: string): void => setSelected(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
   const openContextMenu = (event: React.MouseEvent, menu: { items: NonNullable<MenuProps['items']>; onClick: (info: { key: string }) => void }): void => {
@@ -1118,6 +1118,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       'mods.setVersion': { label: tr('切换模组版本', 'Change mod version'), iconName: 'SwapOutlined' },
       'mods.refreshVersions': { label: tr('刷新远端版本', 'Refresh online versions'), iconName: 'ReloadOutlined' },
       'install.plan': { label: tr('准备安装包', 'Prepare mod package'), iconName: 'InboxOutlined' },
+      'mods.pack': { label: tr('打包模组', 'Package mods'), iconName: 'InboxOutlined' },
       'install.apply': { label: tr('安装模组到游戏', 'Install mods to game'), iconName: 'DeploymentUnitOutlined' },
       'install.uninstall': { label: tr('卸载已安装模组', 'Uninstall deployed mods'), iconName: 'DeleteOutlined' },
     };
@@ -1189,6 +1190,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const riskFile = riskApproval && [riskMod?.displayName, riskApproval.target.displayVersion, riskApproval.target.filename]
       .filter(value => typeof value === 'string' && value.trim()).join(' · ');
     const profileDisplay = profileLabelOf(task.profileId);
+    const progress = !isTerminal ? task.progress : undefined;
+    const progressDetail = progress ? formatInstallProgressDetail(progress) : '';
     const techLines = [
       tr(`任务命令：${task.job.command}`, `Command: ${task.job.command}`),
       tr(`任务编号：${task.job.jobId}`, `Task ID: ${task.job.jobId}`),
@@ -1224,6 +1227,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
                 : null,
               h(Antd.Button, { size: 'small', type: 'text', icon: icon('CloseOutlined'),
                 onClick: () => actions.dismissTask(task.job.jobId) }, tr('移除记录', 'Dismiss'))))),
+      progress ? h('div', { className: 'library-task-sub', role: 'status' },
+        progress.label, progressDetail ? ` · ${progressDetail}` : '') : null,
       errorInfo ? h('div', { className: `library-task-alert library-task-alert--${st.tone === 'error' ? 'error' : 'warning'}` },
         h('div', { className: 'library-task-alert-title' }, icon('InfoCircleOutlined'), ' ', errorInfo.title),
         h('p', { className: 'library-task-alert-desc' }, errorInfo.description),
@@ -1370,7 +1375,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           : isApplied
             ? tr('启动游戏', 'Launch game')
             : tr('一键安装', 'Install mods'),
-      deployHud ? h('i', { className: `library-deploy-meter${deployHud.indeterminate ? ' is-indeterminate' : ''}`, 'aria-hidden': true, style: { width: `${deployHud.visualPercent}%` } }) : null)));
+      deployHud?.percent !== undefined ? h('i', { className: 'library-deploy-meter', 'aria-hidden': true, style: { width: `${deployHud.percent}%` } }) : null)));
   const showBannerMessage = Boolean(state.message && state.games.length && (page !== 'mods' || state.profileId));
   const statusPills: Array<{ value: ModStatusFilter; label: string; count: number }> = [
     { value: 'all', label: tr('全部', 'All'), count: items.length },
@@ -1390,6 +1395,13 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   }, h('button', { type: 'button', ref: tasksButton, className: 'library-task-status-button',
     'aria-expanded': tasksOpen, 'aria-controls': tasksOpen ? tasksId : undefined, onKeyDown: closeTasksOnEscape },
     icon('CloudDownloadOutlined'), tr(`后台任务 ${state.tasks.length} · 下载操作 ${operations.length}`, `Background tasks ${state.tasks.length} · Downloads ${operations.length}`))) : null;
+  const activeTransfer = progress?.messageKey === 'download.transferring' && progress.profileModId
+    ? operationByJobId.get(progress.jobId ?? '')?.items.find(item => item.profileModId === progress.profileModId && item.transferState === 'downloading')
+    : undefined;
+  const transferred = formatByteSize(activeTransfer?.downloadedBytes);
+  const transferTotal = formatByteSize(activeTransfer?.totalBytes);
+  const deployDetail = progress && [formatInstallProgressDetail(progress),
+    transferred && transferTotal ? `${transferred} / ${transferTotal}` : transferred].filter(Boolean).join(' · ');
   const deployHudNode = page === 'mods' && (deployHud || deployFeedback) ? h('section', {
     className: 'library-deploy-hud',
     'data-state': deployHud ? (deployHud.kind === 'uninstall' ? 'uninstalling' : 'installing') : deployFeedback?.kind,
@@ -1408,13 +1420,13 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           h('div', { className: 'library-deploy-hud-title-row' },
             h('strong', { className: 'library-deploy-hud-title' }, deployHud ? deployHud.label : deployFeedback?.title),
             deployHud ? h('span', { className: 'library-deploy-hud-step-pill' }, tr(`步骤 ${deployHud.stepIndex} / ${deployHud.totalSteps}`, `Step ${deployHud.stepIndex} / ${deployHud.totalSteps}`)) : null),
-          h('span', { className: 'library-deploy-hud-sub' }, deployHud
-            ? (deployHud.kind === 'uninstall'
+          h('span', { className: 'library-deploy-hud-sub', title: deployDetail || undefined }, deployHud
+            ? (deployDetail || (deployHud.kind === 'uninstall'
               ? tr(`${profile?.displayName ?? ''} · 正在清理已安装的模组文件并还原目录`, `${profile?.displayName ?? ''} · Cleaning installed mod files and restoring folder`)
-              : tr(`${profile?.displayName ?? ''} · ${enabledModCount} 个已启用模组`, `${profile?.displayName ?? ''} · ${enabledModCount} enabled ${enabledModCount === 1 ? 'mod' : 'mods'}`))
+              : tr(`${profile?.displayName ?? ''} · ${enabledModCount} 个已启用模组`, `${profile?.displayName ?? ''} · ${enabledModCount} enabled ${enabledModCount === 1 ? 'mod' : 'mods'}`)))
             : deployFeedback?.subtitle))),
       h('div', { className: 'library-deploy-hud-aside' },
-        deployHud ? h('span', { className: 'library-deploy-hud-percent' }, `${deployHud.visualPercent}%`) : null,
+        deployHud?.percent !== undefined ? h('span', { className: 'library-deploy-hud-percent' }, `${deployHud.percent}%`) : null,
         deployFeedback?.kind === 'complete' && canLaunchSteam && isApplied
           ? h(Antd.Button, {
             size: 'small',
@@ -1426,11 +1438,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           : deployFeedback?.kind === 'complete'
             ? h('span', { className: 'library-deploy-hud-percent library-deploy-hud-percent--done' }, '100%')
             : null)),
-    h('div', { className: 'library-deploy-hud-track', 'aria-hidden': true },
-      h('span', {
-        className: `library-deploy-hud-fill${deployHud?.indeterminate || deployFeedback?.kind === 'launching' ? ' is-flowing' : ''}`,
-        style: { width: `${deployHud ? deployHud.visualPercent : 100}%` },
-      })),
+    bannerProgress !== undefined ? h('div', { className: 'library-deploy-hud-track', 'aria-hidden': true },
+      h('span', { className: 'library-deploy-hud-fill', style: { width: `${bannerProgress}%` } })) : null,
     deployHud ? h('ol', { className: 'library-deploy-hud-steps' },
       ...deployHud.steps.map(step => h('li', { key: step.key, className: `library-deploy-hud-step is-${step.status}` },
         h('span', { className: 'library-deploy-hud-dot', 'aria-hidden': true }, step.status === 'done' ? icon('CheckOutlined') : null),

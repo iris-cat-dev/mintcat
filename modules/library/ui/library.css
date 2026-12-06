@@ -494,7 +494,6 @@
     pointer-events: none;
     animation: library-hud-celebrate 880ms cubic-bezier(.2, .85, .28, 1) 1 forwards;
   }
-  .library-deploy-hud-fill.is-flowing::after,
   .library-deploy-hud-fill::after {
     content: '';
     position: absolute;

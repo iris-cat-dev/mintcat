@@ -17,14 +17,14 @@ use crate::integrator::game_pak_patch::{
 };
 use crate::integrator::installation::DRGInstallation;
 use crate::integrator::raw_asset::RawAsset;
-use mintcat_integrator_core::progress::{json_value, text, InstallEvent, InstallProgress};
+use mintcat_game_api::GameBuildProgress;
 use mintcat_integrator_core::uasset_utils::asset_registry::{AssetRegistry, Readable as _, Writable as _};
 use mintcat_integrator_core::uasset_utils::paths::PakPath;
 use mintcat_integrator_core::{ModInfo, ReadSeek};
+use mintcat_unreal_pak::{PakBuildTarget, PakFileDigest};
 use anyhow::{Context, Result};
-use serde_json::json;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -41,8 +41,8 @@ pub struct PakIntegrator {
     deferred_assets: HashMap<&'static str, RawAsset>, // 延迟加载并且等待被 Patch 的资产
     added_paths: HashSet<String>,                     // 防止重复写入
     patch_paths: Vec<String>,
-    init_space_rig_assets: HashSet<String>,
-    init_cave_assets: HashSet<String>,
+    init_space_rig_assets: BTreeSet<String>,
+    init_cave_assets: BTreeSet<String>,
 }
 
 impl PakIntegrator {
@@ -58,16 +58,15 @@ impl PakIntegrator {
             .to_string();
         format!("/Game/{}{}_C", relative, name)
     }
-    pub fn new<P: AsRef<Path>>(fsd_path_pak: P, compress_mod_pak: bool) -> Result<Self> {
-        let pak_path = fsd_path_pak.as_ref();
-        let installation = DRGInstallation::from_pak_path(pak_path)
-            .context("Failed to determine game installation")?;
+    pub fn new(
+        staged_pak_path: &Path,
+        mut fsd_pak_reader: impl Read + Seek,
+        target: &PakBuildTarget,
+    ) -> Result<Self> {
+        let installation = DRGInstallation::from_pak_path(staged_pak_path)
+            .context("Failed to determine staged game layout")?;
         let ar_path = installation.asset_registry_pak_path();
 
-        let mut fsd_pak_reader = BufReader::new(
-            fs::File::open(pak_path)
-                .with_context(|| format!("Failed to open game pak: {:?}", pak_path))?,
-        );
         let fsd_pak = repak::PakBuilder::new()
             .reader(&mut fsd_pak_reader)
             .context("Failed to parse game pak")?;
@@ -100,7 +99,7 @@ impl PakIntegrator {
                     .with_context(|| format!("Failed to create mod pak: {:?}", mod_pak_path))?,
             ),
             &fsd_pak.files(),
-            compress_mod_pak,
+            target,
         )
         .context("Failed to initialize mod bundle writer")?;
 
@@ -111,8 +110,8 @@ impl PakIntegrator {
             bundle,
             added_paths: HashSet::new(),
             patch_paths: Vec::new(),
-            init_space_rig_assets: HashSet::new(),
-            init_cave_assets: HashSet::new(),
+            init_space_rig_assets: BTreeSet::new(),
+            init_cave_assets: BTreeSet::new(),
         })
     }
 
@@ -147,96 +146,52 @@ impl PakIntegrator {
 
     pub fn install(
         mut self,
-        progress: &dyn InstallProgress,
+        report: &dyn Fn(GameBuildProgress),
         mods: &mut [ModInfo],
         skip_ue4ss: bool,
         ue4ss_zip_path: Option<&Path>,
         drg_zip_path: Option<&Path>,
-    ) -> Result<()> {
-        let total_percent = 70.0;
-        let mods_size = mods.len();
+    ) -> Result<Vec<PakFileDigest>> {
         let ue4ss_enabled = !skip_ue4ss;
+        if drg_zip_path.is_some() {
+            report(GameBuildProgress::Patch);
+        }
         let patch = drg_zip_path
             .map(|path| self.load_patch_files(path).map(|files| (path, files)))
             .transpose()?;
 
         // Install UE4SS once before processing mods (unless skipped)
         if ue4ss_enabled {
-            progress.emit(InstallEvent::StatusLog(text("backend.install.ue4ss")))?;
+            report(GameBuildProgress::Loader);
             install_ue4ss(&self.installation.binaries_directory(), ue4ss_zip_path)?;
         }
 
-        for (current_index, mod_info) in mods.iter_mut().enumerate() {
-            progress.emit(InstallEvent::StatusLog(json_value(
-                json!({ "key": "backend.install.process_mod_start", "name": mod_info.name }),
-            )))?;
-
-            let current_percent = (current_index as f32 / mods_size as f32) * total_percent + 10.0;
-            progress.emit(InstallEvent::Percent(current_percent))?;
-
-            let result = self.process_mod(mod_info, ue4ss_enabled);
-            match result {
-                Ok(_) => {
-                    progress.emit(InstallEvent::StatusLog(json_value(json!({ "key": "backend.install.process_mod_success", "name": mod_info.name }))))?;
-                }
-                Err(error) => {
-                    progress.emit(InstallEvent::Error(json_value(
-                        json!({ "key": "backend.install.mod_failed", "name": mod_info.name }),
-                    )))?;
-                    return Err(error).with_context(|| format!("Mod install failed: {}", mod_info.name));
-                }
-            }
+        for (index, mod_info) in mods.iter_mut().enumerate() {
+            report(GameBuildProgress::Merge(index));
+            self.process_mod(mod_info, ue4ss_enabled)
+                .with_context(|| format!("Mod install failed: {}", mod_info.name))?;
         }
 
         if let Some((drg_zip, mut mint_files)) = patch {
-            progress.emit(InstallEvent::StatusLog(text("backend.install.patch_pak")))?;
-            progress.emit(InstallEvent::Percent(80.0))?;
+            report(GameBuildProgress::Patch);
 
             for (path, asset) in &mint_files {
-                self.process_loose_asset_file(&mint_files, path, asset)?;
+                self.process_loose_asset_file(path, asset, |name| mint_files.get(name))?;
             }
             Self::write_hook_dll_from_drg_zip(drg_zip, &self.installation.binaries_directory())?;
 
-            self.apply_mint_patch(&mut mint_files)?;
+            self.apply_mint_patch(&mint_files)?;
             self.apply_pcb_patch()?;
             self.apply_sandbox_patch()?;
 
-            progress.emit(InstallEvent::StatusLog(text("backend.install.write_mod")))?;
-            progress.emit(InstallEvent::Percent(90.0))?;
-
+            report(GameBuildProgress::Write);
             self.write_mint_files(&mut mint_files)?;
         } else {
-            progress.emit(InstallEvent::StatusLog(text("backend.install.write_mod")))?;
-            progress.emit(InstallEvent::Percent(90.0))?;
+            report(GameBuildProgress::Write);
         }
 
         self.serialize_asset_registry()?;
-        //ensure_ue4ss_config_directory(&binaries_dir)?;
-        //self.write_ue4ss_mods_config()?;
-        self.bundle.finish().context("Failed to finalize mod pak")?;
-
-        progress.emit(InstallEvent::StatusLog(text("backend.install.success")))?;
-        progress.emit(InstallEvent::Percent(100.0))?;
-
-        let mod_pak_path = self
-            .installation
-            .paks_path()
-            .join(self.installation.mod_pak_name());
-
-        //recovery_modio(&self.installation).unwrap();
-
-        let metadata =
-            fs::metadata(&mod_pak_path).context("Failed to get mod pak metadata after install")?;
-        let mod_pak_timestamp = metadata
-            .modified()
-            .context("Failed to get mod pak modified time")?
-            .duration_since(std::time::UNIX_EPOCH)
-            .context("Failed to calculate timestamp")?
-            .as_secs();
-
-        progress.emit(InstallEvent::Success(mod_pak_timestamp))?;
-
-        Ok(())
+        self.bundle.finish().context("Failed to finalize mod pak")
     }
 
     /// Direct-copy an audio-only mod pak to the game Paks directory, bypassing the full
@@ -369,10 +324,11 @@ impl PakIntegrator {
 
         let pak_dir = path.join("pak");
         if pak_dir.is_dir() {
-            for entry in fs::read_dir(&pak_dir)
+            let mut entries = fs::read_dir(&pak_dir)
                 .with_context(|| format!("Failed to read pak directory: {:?}", pak_dir))?
-            {
-                let entry = entry?;
+                .collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_unstable_by_key(|entry| entry.file_name());
+            for entry in entries {
                 let entry_path = entry.path();
                 if entry_path.is_file()
                     && entry_path
@@ -450,11 +406,13 @@ impl PakIntegrator {
 
         let files = unpacked_mod.files();
 
-        for (pak_path, data) in files {
+        let mut ordered = files.iter().collect::<Vec<_>>();
+        ordered.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        for (pak_path, data) in ordered {
             if self.is_patch_path(pak_path) {
                 continue;
             }
-            self.process_loose_asset_file(files, pak_path, data)?;
+            self.process_loose_asset_file(pak_path, data, |name| files.get(name))?;
             let lowercase = pak_path.to_lowercase();
             if self.added_paths.contains(&lowercase) {
                 continue;
@@ -549,8 +507,8 @@ impl PakIntegrator {
         &self,
         pak: &repak::PakReader,
         mount: &PakPath,
-    ) -> Result<HashMap<PathBuf, String>> {
-        let mut files = HashMap::new();
+    ) -> Result<BTreeMap<PathBuf, String>> {
+        let mut files = BTreeMap::new();
         for path in pak.files() {
             let full_path = mount.join(&path);
             let normalized = full_path
@@ -566,7 +524,7 @@ impl PakIntegrator {
     fn process_asset_registry(
         &mut self,
         pak: &repak::PakReader,
-        pak_files: &HashMap<PathBuf, String>,
+        pak_files: &BTreeMap<PathBuf, String>,
         pak_buf: &mut Box<dyn ReadSeek>,
     ) -> Result<()> {
         for (normalized, pak_path) in pak_files {
@@ -596,17 +554,17 @@ impl PakIntegrator {
         Ok(())
     }
 
-    fn process_loose_asset_file(
+    fn process_loose_asset_file<'a>(
         &mut self,
-        files: &HashMap<String, Vec<u8>>,
         path: &str,
         uasset: &[u8],
+        get_file: impl FnOnce(&str) -> Option<&'a Vec<u8>>,
     ) -> Result<()> {
         let normalized = Path::new(path);
         self.collect_init_asset(normalized);
         if let Some("uasset" | "umap") = normalized.extension().and_then(|e| e.to_str()) {
             let uexp_path = normalized.with_extension("uexp");
-            if let Some(uexp) = files.get(uexp_path.to_str().unwrap()) {
+            if let Some(uexp) = get_file(uexp_path.to_str().unwrap()) {
                 let asset = AssetBuilder::new(Cursor::new(uasset), EngineVersion::VER_UE4_27)
                     .bulk(Cursor::new(uexp.as_slice()))
                     .skip_data(true)
@@ -623,7 +581,7 @@ impl PakIntegrator {
     fn write_mod_assets(
         &mut self,
         pak: repak::PakReader,
-        pak_files: HashMap<PathBuf, String>,
+        pak_files: BTreeMap<PathBuf, String>,
         pak_buf: &mut Box<dyn ReadSeek>,
     ) -> Result<()> {
         for (pak_file, pak_path) in pak_files {
@@ -654,7 +612,7 @@ impl PakIntegrator {
         Ok(())
     }
 
-    fn apply_mint_patch(&mut self, mint_files: &mut HashMap<String, Vec<u8>>) -> Result<()> {
+    fn apply_mint_patch(&mut self, mint_files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
         let mint_path = (
             "FSD/Content/_AssemblyStorm/ModIntegration/MI_SpawnMods.uasset",
             "FSD/Content/_AssemblyStorm/ModIntegration/MI_SpawnMods.uexp",
@@ -671,8 +629,8 @@ impl PakIntegrator {
 
         game_pak_patch::patch_init_actors(
             &mut asset,
-            self.init_space_rig_assets.clone(),
-            self.init_cave_assets.clone(),
+            &self.init_space_rig_assets,
+            &self.init_cave_assets,
         );
         self.bundle
             .write_asset(
@@ -748,7 +706,7 @@ impl PakIntegrator {
         Ok(())
     }
 
-    fn write_mint_files(&mut self, mint_files: &mut HashMap<String, Vec<u8>>) -> Result<()> {
+    fn write_mint_files(&mut self, mint_files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
         let mint_path = (
             "FSD/Content/_AssemblyStorm/ModIntegration/MI_SpawnMods.uasset",
             "FSD/Content/_AssemblyStorm/ModIntegration/MI_SpawnMods.uexp",
@@ -763,8 +721,8 @@ impl PakIntegrator {
         Ok(())
     }
 
-    fn load_patch_files(&mut self, archive: &Path) -> Result<HashMap<String, Vec<u8>>> {
-        let mut files = HashMap::new();
+    fn load_patch_files(&mut self, archive: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut files = BTreeMap::new();
         Self::collect_mint_files_from_drg_zip(archive, &mut files)?;
         // Signed resources and patched game blueprints own their output paths. Exclude
         // mod copies before reading their assets or writing any part of the pair.
@@ -786,7 +744,7 @@ impl PakIntegrator {
     /// 从 DRG.zip 读取 Paks/ 目录下全部文件，映射为 FSD/Content/ 下的 pak 路径。
     fn collect_mint_files_from_drg_zip(
         zip_path: &Path,
-        files: &mut HashMap<String, Vec<u8>>,
+        files: &mut BTreeMap<String, Vec<u8>>,
     ) -> Result<()> {
         const ZIP_PREFIX: &str = "Paks/";
         const KEY_PREFIX: &str = "FSD/Content/";
@@ -886,13 +844,16 @@ mod tests {
         };
 
         // Pack-only builds have no signed patch and preserve the mod's export.
-        let mut pack_only = PakIntegrator::new(&base, false).unwrap();
+        let target = PakBuildTarget::default();
+        let mut pack_only =
+            PakIntegrator::new(&base, fs::File::open(&base).unwrap(), &target).unwrap();
         let mut input: Box<dyn ReadSeek> = Box::new(Cursor::new(packed_mod));
         pack_only.process_pak_files(&mut input).unwrap();
         pack_only.bundle.finish().unwrap();
         assert_eq!(read_output("fsd/content/_assemblystorm/modintegration/mi_spawnmods.uexp"), b"old export");
 
-        let mut install = PakIntegrator::new(&base, false).unwrap();
+        let mut install =
+            PakIntegrator::new(&base, fs::File::open(&base).unwrap(), &target).unwrap();
         let mut patch = install.load_patch_files(&archive).unwrap();
         input.rewind().unwrap();
         install.process_pak_files(&mut input).unwrap();

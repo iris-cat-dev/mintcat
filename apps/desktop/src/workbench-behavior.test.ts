@@ -662,8 +662,11 @@ describe('bundled workbench pages', () => {
             ...jobTimes,
             result: planning ? { planId: 'plan', planHash, ...(requiresTakeover ? { requiredApprovals: ['legacy-install-takeover'] } : {}) } : finished ? { disposition: 'committed', planHash } : undefined },
             events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state,
-              ...(packing ? { completedUnits: packedUnits, totalUnits: 5 }
-                : planning ? { details: { actionId: 'human' } } : { completedUnits: 2, totalUnits: 5 }) }],
+              ...(packing ? packedUnits === 4 ? { messageKey: 'install.pack.verify' } : {
+                messageKey: packedUnits === 2 ? 'install.pack.scan' : 'install.pack.merge',
+                completedUnits: packedUnits, totalUnits: 5,
+                details: { displayName: packedUnits === 2 ? 'Scanning Fixture' : 'Merging Fixture' },
+              } : planning ? { details: { actionId: 'human' } } : { completedUnits: 2, totalUnits: 5 }) }],
             nextAfterSeq: seq };
         }
         default: throw new Error(`Unexpected deployment request ${method}`);
@@ -677,14 +680,23 @@ describe('bundled workbench pages', () => {
     expect(calls.mock.calls.filter(([, method]) => method === 'install.plan')).toHaveLength(1);
     expect(nativeConfirm).not.toHaveBeenCalled();
     if (outcome === 'navigated') {
-      expect(button().textContent).toContain('打包模组 40%');
+      const hud = () => root.querySelector('.library-deploy-hud[data-state="installing"]');
+      expect(button().textContent).toContain('扫描模组 40%');
+      expect(hud()?.textContent).toContain('Scanning Fixture');
+      expect(hud()?.textContent).toContain('已完成 2 / 5 个模组');
       await React.act(async () => { await workbench!.navigate('/mintcat.desktop/settings'); });
       packedUnits = 3;
       await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
       await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
       expect(button().disabled).toBe(true);
-      expect(button().textContent).toContain('打包模组 60%');
-      expect(root.querySelector('.library-deploy-hud[data-state="installing"]')?.textContent).toContain('打包模组');
+      expect(button().textContent).toContain('合并模组 60%');
+      expect(hud()?.textContent).toContain('Merging Fixture');
+      expect(hud()?.textContent).toContain('已完成 3 / 5 个模组');
+      packedUnits = 4;
+      await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(hud()?.textContent).toContain('校验打包产物');
+      expect(hud()?.textContent).not.toContain('Merging Fixture');
+      expect(hud()?.querySelector('.library-deploy-hud-percent')).toBeNull();
       await React.act(async () => { await workbench!.navigate('/mintcat.desktop/settings'); });
       packedUnits = 5;
       await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
@@ -704,7 +716,7 @@ describe('bundled workbench pages', () => {
       for (let elapsed = 0; elapsed < 65_000; elapsed += 5_000) {
         await React.act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
       }
-      expect(button().textContent).toContain('打包模组 40%');
+      expect(button().textContent).toContain('扫描模组 40%');
       packedUnits = 5;
       await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
     }
@@ -899,9 +911,13 @@ describe('bundled workbench pages', () => {
           const seq = downloading ? (state === 'running' ? 1 : 2) : planning && approved ? 2 : 1;
           const result = downloading ? (state === 'succeeded' ? { applied: true, contentRevision: downloadRevision } : undefined) :
             planning ? { planId: 'plan', planHash } : { disposition: 'committed', planHash };
-          const details = state === 'awaiting-approval' ? { actionId: downloading ? 'provider' : 'human' } : undefined;
+          const transfer = downloading && state === 'running';
+          const event = transfer ? {
+            messageKey: 'download.transferring', completedUnits: 0, totalUnits: 1,
+            details: { displayName: '在线模组', profileModId: '在线模组' },
+          } : state === 'awaiting-approval' ? { details: { actionId: downloading ? 'provider' : 'human' } } : {};
           return { snapshot: { jobId, command, state, generationId: 'g', lastSeq: seq, result, ...jobTimes },
-            events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state, details, completedUnits: 1, totalUnits: 4 }],
+            events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state, ...event }],
             nextAfterSeq: seq };
         }
         default: throw new Error(`Unexpected cache preflight request ${method}`);
@@ -916,7 +932,8 @@ describe('bundled workbench pages', () => {
       expect(detectedRevisions).toEqual([3, 4]);
       expect(count('mods.updateBatch')).toBe(0);
     } else {
-      expect(button().textContent).toContain('下载缺失模组 25%');
+      expect(button().textContent).toContain('下载模组文件 0%');
+      expect(root.querySelector('.library-deploy-hud')?.textContent).toContain('当前模组：在线模组 · 已完成 0 / 1 个模组');
       expect(button().disabled).toBe(true);
       expect(count('install.plan')).toBe(0);
       expect(document.querySelector('[role="dialog"]')).toBeNull();
@@ -939,7 +956,7 @@ describe('bundled workbench pages', () => {
         }
         if (outcome !== 'switched') expect(count('mods.list')).toBeGreaterThan(oldLists);
         expect(count('install.plan')).toBe(0);
-        if (outcome !== 'switched') expect(button().textContent).toContain('下载缺失模组 25%');
+        if (outcome !== 'switched') expect(button().textContent).toContain('下载模组文件 0%');
         if (outcome === 'still-missing') cached = false;
       }
       downloadState = outcome === 'failed' || outcome === 'cancelled' ? outcome :

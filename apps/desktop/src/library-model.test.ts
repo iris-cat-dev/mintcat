@@ -79,11 +79,11 @@ describe('deployment status', () => {
   it('only shows units from the current job event, never borrowing progress from a previous phase', () => {
     const job = { jobId: 'apply', command: 'install.apply', generationId: 'g', lastSeq: 3, state: 'committing' as const, createdAt: '', updatedAt: '' };
     const event = { jobId: job.jobId, generationId: 'g', seq: 3, phase: 'commit-started', state: job.state, completedUnits: 2, totalUnits: 8 };
-    expect(deployJobProgress(job, event)).toEqual({ label: '写入游戏目录', percent: 25 });
+    expect(deployJobProgress(job, event).percent).toBe(25);
     for (const difference of [{ seq: 2 }, { generationId: 'old' }, { totalUnits: 0 }, { completedUnits: undefined }, { completedUnits: 9 }]) {
-      expect(deployJobProgress(job, { ...event, ...difference })).toEqual({ label: '写入游戏目录' });
+      expect(deployJobProgress(job, { ...event, ...difference }).percent).toBeUndefined();
     }
-    expect(deployJobProgress({ ...job, command: 'install.plan', state: 'awaiting-approval' }, event)).toEqual({ label: '准备写入游戏' });
+    expect(deployJobProgress({ ...job, command: 'install.plan', state: 'awaiting-approval' }, event).percent).toBeUndefined();
   });
 
   it('requires a receipt for the live content, even with a stale profile list or no enabled mods', () => {

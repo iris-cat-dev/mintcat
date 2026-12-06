@@ -1218,6 +1218,31 @@
         }
       }
     },
+    "SystemSetCacheDirectoryParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "directory": {
+          "type": "string",
+          "minLength": 1,
+          "description": "An existing absolute parent directory for a private MintCat cache. Omit to restore the default."
+        }
+      }
+    },
+    "SystemSetCacheDirectoryResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cacheDir", "cacheIsDefault"],
+      "properties": {
+        "cacheDir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cacheIsDefault": {
+          "type": "boolean"
+        }
+      }
+    },
     "DoctorCheckStatus": {
       "type": "string",
       "enum": [

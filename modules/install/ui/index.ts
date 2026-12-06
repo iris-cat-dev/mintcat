@@ -1,6 +1,8 @@
-import type { DetectedInstallInput, InstallationSummary, InstallReceiptSummary, JobRef, JobSnapshot, ModSummary, ProfileSummary } from '@mintcat/sdk-ts';
+import type { DetectedInstallInput, InstallationSummary, InstallReceiptSummary, JobEvent, JobRef, JobSnapshot, ModSummary, ProfileSummary } from '@mintcat/sdk-ts';
 import {
+  foldInstallJobProgressEvent,
   formatInstallJobProgress,
+  formatInstallProgressDetail,
   getSharedRuntime,
   getUiLanguage,
   isUserFacingError,
@@ -96,6 +98,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   const metadata: Record<string, InputMetadata> = {};
   const tracked = saved.jobs;
   const snapshots: Record<string, JobSnapshot> = {};
+  const progressEvents: Record<string, JobEvent> = {};
   const taskErrors: Record<string, string> = {};
   let redraw = (): void => {};
   const update = (): void => { if (active()) redraw(); };
@@ -274,6 +277,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     if (index >= 0) {
       tracked.splice(index, 1);
       delete snapshots[jobId];
+      delete progressEvents[jobId];
       delete taskErrors[jobId];
       persist();
     }
@@ -284,16 +288,21 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     try {
       for (const task of tracked.slice()) {
         try {
-          let afterSeq = 0;
+          let afterSeq = snapshots[task.jobId]?.lastSeq ?? 0;
+          let lastEvent: JobEvent | undefined = progressEvents[task.jobId];
           let page = await context.call('jobs.watch', { jobId: task.jobId, afterSeq, limit: 200 });
           for (;;) {
             if (!active()) return;
-            const event = page.events.slice().reverse().find(item => typeof item.details?.actionId === 'string');
-            if (event) task.actionId = event.details!.actionId as string;
+            for (const event of page.events) {
+              if (typeof event.details?.actionId === 'string') task.actionId = event.details.actionId;
+              lastEvent = foldInstallJobProgressEvent(lastEvent, event);
+            }
             if (page.nextAfterSeq >= page.snapshot.lastSeq || page.nextAfterSeq <= afterSeq) break;
             afterSeq = page.nextAfterSeq;
             page = await context.call('jobs.watch', { jobId: task.jobId, afterSeq, limit: 200 });
           }
+          if (!tracked.includes(task)) continue;
+          if (lastEvent) progressEvents[task.jobId] = lastEvent;
           snapshots[task.jobId] = page.snapshot;
           taskErrors[task.jobId] = '';
         } catch (cause) {
@@ -405,7 +414,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       resolveModName: modId => mods.find(mod => mod.profileModId === modId)?.displayName,
     });
     if (!prepared || !active()) return;
-    activeProgress = { label: tr('打包模组', 'Packaging mods') };
+    activeProgress = { label: tr('准备打包模组', 'Preparing to package mods') };
     update();
     const settings = await context.request<{ values: Record<string, Json>; revision: number }>('settings.get', {
       scope: { kind: 'game', gameId },
@@ -544,6 +553,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       return !state || !['succeeded', 'failed', 'cancelled'].includes(state);
     });
     const hasFinishedTasks = tracked.some(task => ['succeeded', 'failed', 'cancelled'].includes(snapshots[task.jobId]?.state ?? ''));
+    const activeDetail = activeProgress ? formatInstallProgressDetail(activeProgress) : '';
 
     return h('div', { className: 'mintcat-install-page' },
       h('div', { className: 'mintcat-install-header' },
@@ -564,6 +574,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
           h(Antd.Spin, { size: 'small' }),
           h('span', { className: 'mintcat-install-progress-label' }, activeProgress.label),
           activeProgress.percent !== undefined ? h('span', { className: 'mintcat-install-progress-pct' }, `${activeProgress.percent}%`) : null),
+        activeDetail ? h('span', null, activeDetail) : null,
         activeProgress.percent !== undefined
           ? h(Antd.Progress, { percent: activeProgress.percent, size: 'small', showInfo: false })
           : null) : null,
@@ -668,12 +679,15 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
         title: tr('进行中 / 待处理任务', 'Active & pending tasks'),
       }, h('div', { className: 'mintcat-install-task-list' }, ...pendingTasks.map(task => {
         const snapshot = snapshots[task.jobId];
+        const progress = snapshot ? formatInstallJobProgress(snapshot, progressEvents[task.jobId]) : undefined;
+        const detail = progress ? formatInstallProgressDetail(progress) : '';
         return h('div', { key: task.jobId, className: 'mintcat-install-task-item' },
           h('div', { className: 'mintcat-install-task-meta' },
             h('strong', null, snapshot ? jobCommandLabels[snapshot.command] ?? tr('后台任务', 'Background task') : tr('后台任务', 'Background task')),
             h(Antd.Tag, {
               color: snapshot?.state === 'awaiting-approval' ? 'warning' : snapshot?.state === 'failed' ? 'error' : 'processing',
-            }, snapshot ? jobStateLabels[snapshot.state] ?? snapshot.state : tr('读取中', 'Loading'))),
+            }, progress?.messageKey ? progress.label : snapshot ? jobStateLabels[snapshot.state] : tr('读取中', 'Loading')),
+            detail ? h('span', null, detail) : null),
           h(Antd.Space, { size: 8 },
             snapshot?.state === 'awaiting-approval' && task.actionId
               ? h(Antd.Button, {
@@ -742,8 +756,14 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
               hasFinishedTasks ? h(Antd.Button, {
                 size: 'small',
                 onClick: () => {
-                  const keep = tracked.filter(task => !['succeeded', 'failed', 'cancelled'].includes(snapshots[task.jobId]?.state ?? ''));
-                  tracked.splice(0, tracked.length, ...keep);
+                  for (let index = tracked.length - 1; index >= 0; index--) {
+                    const { jobId } = tracked[index];
+                    if (!['succeeded', 'failed', 'cancelled'].includes(snapshots[jobId]?.state ?? '')) continue;
+                    tracked.splice(index, 1);
+                    delete snapshots[jobId];
+                    delete progressEvents[jobId];
+                    delete taskErrors[jobId];
+                  }
                   persist();
                   update();
                 },

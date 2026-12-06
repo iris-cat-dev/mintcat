@@ -2,7 +2,7 @@ use mintcat_integrator_core::uasset_utils::splice::{
     extract_tracked_statements, inject_tracked_statements, walk, AssetVersion, TrackedStatement,
 };
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::io;
 use std::io::{Read, Seek};
 use tracing::info;
@@ -690,16 +690,16 @@ pub fn patch_server_list_entry<C: Seek + Read>(asset: &mut Asset<C>) -> Result<(
 
 pub fn patch_init_actors<C: Read + Seek>(
     asset: &mut Asset<C>,
-    init_space_rig: HashSet<String>,
-    init_cave: HashSet<String>,
+    init_space_rig: &BTreeSet<String>,
+    init_cave: &BTreeSet<String>,
 ) {
     let init_spacerig_fnames = init_space_rig
-        .into_iter()
-        .map(|p| asset.add_fname(&p))
+        .iter()
+        .map(|p| asset.add_fname(p))
         .collect::<Vec<_>>();
     let init_cave_fnames = init_cave
-        .into_iter()
-        .map(|p| asset.add_fname(&p))
+        .iter()
+        .map(|p| asset.add_fname(p))
         .collect::<Vec<_>>();
 
     let ancestry = Ancestry::new(FName::new_dummy("".to_owned(), 0));

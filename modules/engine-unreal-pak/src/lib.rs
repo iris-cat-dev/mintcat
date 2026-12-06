@@ -6,7 +6,7 @@ pub use backend::UnrealEngineBackend;
 
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -17,7 +17,7 @@ use mintcat_runtime_artifacts::{ArtifactError, ArtifactGrant, ArtifactStore};
 use mintcat_sdk::ArtifactRef;
 use mintcat_unreal_pak::{
     normalize_entry_path, validate_output_path, PakAlgorithmError, PakArchive, PakBuildTarget,
-    PakBundleWriter, PakMetadata,
+    PakBundleWriter, PakFileDigest, PakMetadata,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -361,6 +361,41 @@ impl UnrealPakEngine {
         )
     }
 
+    /// Verify the game integrator's output against the bytes it wrote, then publish it as-is.
+    pub fn publish_generated_pak(
+        &self,
+        path: &Path,
+        target: &PakBuildTarget,
+        files: &[PakFileDigest],
+    ) -> Result<(ArtifactRef, PakMetadata), UnrealEngineError> {
+        let mut file =
+            File::open(path).map_err(|source| io_error("opening generated PAK", source))?;
+        let size = file
+            .metadata()
+            .map_err(|source| io_error("sizing generated PAK", source))?
+            .len();
+        if size > self.limits.max_input_bytes {
+            return Err(output_limit(format!(
+                "PAK exceeds {} bytes",
+                self.limits.max_input_bytes
+            )));
+        }
+        let (metadata, _) = verify_entries(
+            &mut file,
+            target,
+            files.iter().map(|file| {
+                (file.relative_path.as_str(), file.size, file.digest.as_str())
+            }),
+            self.limits,
+        )?;
+        file.rewind()
+            .map_err(|source| io_error("rewinding generated PAK", source))?;
+        let artifact = self
+            .artifacts
+            .publish_blob_reader(&mut file, Some(OUTPUT_MEDIA_TYPE.to_owned()))?;
+        Ok((artifact, metadata))
+    }
+
     fn workspace(&self) -> Result<tempfile::TempDir, UnrealEngineError> {
         Builder::new()
             .prefix("unreal-pak-")
@@ -430,28 +465,51 @@ fn verify_reader(
     manifest: &UnrealBuildManifest,
     limits: UnrealEngineLimits,
 ) -> Result<VerificationReport, UnrealEngineError> {
+    let (metadata, expanded_bytes) = verify_entries(
+        file,
+        &manifest.target,
+        manifest.files.iter().map(|file| {
+            (file.relative_path.as_str(), file.size, file.digest.as_str())
+        }),
+        limits,
+    )?;
+    Ok(VerificationReport {
+        artifact_digest: artifact_digest.to_owned(),
+        file_count: metadata.files.len() as u64,
+        expanded_bytes,
+        metadata,
+    })
+}
+
+fn verify_entries<'a>(
+    file: &mut File,
+    target: &PakBuildTarget,
+    files: impl Iterator<Item = (&'a str, u64, &'a str)>,
+    limits: UnrealEngineLimits,
+) -> Result<(PakMetadata, u64), UnrealEngineError> {
     let archive = PakArchive::open(file)?;
-    let metadata = archive.metadata().clone();
+    let metadata = archive.metadata();
     if metadata.encrypted_index {
         return Err(UnrealEngineError::Verification(
             "output index is unexpectedly encrypted".to_owned(),
         ));
     }
-    if metadata.version != format!("V{}", manifest.target.version) {
+    if metadata.version != format!("V{}", target.version) {
         return Err(UnrealEngineError::Verification(format!(
             "expected PAK version {}, found {}",
-            manifest.target.version, metadata.version
+            target.version, metadata.version
         )));
     }
-    if metadata.mount_point != manifest.target.mount_point {
+    if metadata.mount_point != target.mount_point {
         return Err(UnrealEngineError::Verification(format!(
             "expected mount point {}, found {}",
-            manifest.target.mount_point, metadata.mount_point
+            target.mount_point, metadata.mount_point
         )));
     }
-    let expected_codec = match manifest.target.codec {
-        mintcat_unreal_pak::PakBuildCodec::None => Vec::new(),
-        mintcat_unreal_pak::PakBuildCodec::Zlib => vec![mintcat_unreal_pak::PakCodec::Zlib],
+    let expected_codec = match target.codec {
+        mintcat_unreal_pak::PakBuildCodec::None => &[][..],
+        mintcat_unreal_pak::PakBuildCodec::Zlib if metadata.files.is_empty() => &[],
+        mintcat_unreal_pak::PakBuildCodec::Zlib => &[mintcat_unreal_pak::PakCodec::Zlib],
     };
     if metadata.codecs != expected_codec {
         return Err(UnrealEngineError::Verification(format!(
@@ -460,45 +518,48 @@ fn verify_reader(
         )));
     }
 
+    if metadata.files.len() as u64 > limits.max_entries {
+        return Err(output_limit(format!(
+            "entry count exceeds {}",
+            limits.max_entries
+        )));
+    }
     let mut expected = BTreeMap::new();
-    for file in &manifest.files {
-        validate_output_path(&file.relative_path).map_err(|error| {
+    for (path, size, digest) in files {
+        validate_output_path(path).map_err(|error| {
             UnrealEngineError::Verification(format!("invalid manifest path: {error}"))
         })?;
         if expected
-            .insert(file.relative_path.to_ascii_lowercase(), file)
+            .insert(path.to_ascii_lowercase(), (size, digest))
             .is_some()
         {
             return Err(UnrealEngineError::Verification(format!(
-                "manifest contains duplicate or case-colliding path {}",
-                file.relative_path
+                "manifest contains duplicate or case-colliding path {path}"
             )));
         }
     }
-    let mut observed = BTreeSet::new();
+    let expected_count = expected.len();
     let mut expanded_bytes = 0_u64;
     for stored_path in &metadata.files {
         let path = normalize_entry_path(&metadata.mount_point, stored_path)?;
-        let key = path.to_ascii_lowercase();
-        if !observed.insert(key.clone()) {
-            return Err(UnrealEngineError::Verification(format!(
-                "case-colliding output path {path}"
+        if path.len() > limits.max_path_bytes {
+            return Err(output_limit(format!(
+                "path {path} exceeds {} bytes",
+                limits.max_path_bytes
             )));
         }
-        let expected_file = expected.get(&key).ok_or_else(|| {
-            UnrealEngineError::Verification(format!("unexpected output file {path}"))
-        })?;
+        let (expected_size, expected_digest) =
+            expected.remove(&path.to_ascii_lowercase()).ok_or_else(|| {
+                UnrealEngineError::Verification(format!("unexpected or case-colliding output file {path}"))
+            })?;
         let mut digest_writer = LimitedDigestWriter::new(io::sink(), limits.max_entry_bytes);
         let result = archive.read_file_to(stored_path, file, &mut digest_writer);
         if digest_writer.exceeded {
-            return Err(UnrealEngineError::LimitExceeded {
-                input_id: "build-output".to_owned(),
-                limit: format!("entry exceeds {} bytes", limits.max_entry_bytes),
-            });
+            return Err(output_limit(format!("entry exceeds {} bytes", limits.max_entry_bytes)));
         }
         result?;
         let (size, digest) = digest_writer.finish();
-        if size != expected_file.size || digest != expected_file.digest {
+        if size != expected_size || digest != expected_digest {
             return Err(UnrealEngineError::Verification(format!(
                 "output file {path} digest or size differs from build manifest"
             )));
@@ -507,27 +568,23 @@ fn verify_reader(
             UnrealEngineError::Verification("expanded byte count overflow".to_owned())
         })?;
         if expanded_bytes > limits.max_expanded_bytes {
-            return Err(UnrealEngineError::LimitExceeded {
-                input_id: "build-output".to_owned(),
-                limit: format!("expanded bytes exceed {}", limits.max_expanded_bytes),
-            });
+            return Err(output_limit(format!("expanded bytes exceed {}", limits.max_expanded_bytes)));
         }
     }
-    if observed.len() != expected.len() {
+    if !expected.is_empty() {
         return Err(UnrealEngineError::Verification(format!(
-            "expected {} files, observed {}",
-            expected.len(),
-            observed.len()
+            "expected {expected_count} files, observed {}",
+            metadata.files.len()
         )));
     }
-    Ok(VerificationReport {
-        artifact_digest: artifact_digest.to_owned(),
-        file_count: u64::try_from(observed.len()).map_err(|_| {
-            UnrealEngineError::Verification("file count does not fit u64".to_owned())
-        })?,
-        expanded_bytes,
-        metadata,
-    })
+    Ok((archive.into_metadata(), expanded_bytes))
+}
+
+fn output_limit(limit: String) -> UnrealEngineError {
+    UnrealEngineError::LimitExceeded {
+        input_id: "build-output".to_owned(),
+        limit,
+    }
 }
 
 #[derive(Serialize)]

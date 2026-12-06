@@ -2051,6 +2051,31 @@
       "confirmation": "none"
     },
     {
+      "command": "system.setCacheDirectory",
+      "path": [
+        "cache",
+        "set-directory"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "directory": {
+            "type": "string",
+            "minLength": 1,
+            "description": "An existing absolute parent directory for a private MintCat cache. Omit to restore the default."
+          }
+        }
+      },
+      "resultSchema": "#/$defs/SystemSetCacheDirectoryResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "system.cache.write",
+      "idempotency": "optional",
+      "confirmation": "none"
+    },
+    {
       "command": "games.list",
       "path": [
         "games",

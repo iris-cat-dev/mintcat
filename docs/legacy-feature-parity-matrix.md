@@ -141,7 +141,7 @@
 | D04 | 在线检查 Mod 更新与过期/下架提醒 | `main+dev` | `CheckModUpdateTask`（启动 120s 自动查 + 手动按钮）：拉 mod.io events、ModCat 批量版本、Nexus 元数据，在列表标出时钟（有新版本）与红色叹号（已下架/本地缺失） | **未实现**：`commands.json` 中没有主动批量检查更新或刷新在线元数据的命令；工具栏「刷新列表」仅重读本地 Library 数据库；UI 列表无「发现新版本」「作者已删除」告警图标 | **未实现** | `commands.json` + `library.ts` `refresh` |
 | D05 | 批量并发下载更新（`batchDownloadModFiles`） | `dev` | 多选后点击「更新」并发 3 路刷新元数据并下载；安装前自动补齐缺失缓存 | 后端 `runtime/downloads` 支持多 item 原子批下载（部分失败保留已缓存 artifact 且回滚 Profile 绑定），但 UI 仅提供单 Mod 切版本触发下载，无多选「批量更新」入口 | **实现但有差异** | `mintcat-runtime-downloads` 测试 + `library-view.tsx` |
 | D06 | 下载进度展示与任务管理 | `main+dev` | TreeView 行内圆形进度条 + 底部状态栏进度条，刷新或关窗进度丢失 | 模组行内以 pending 圆点/Tooltip 展示待生效版本与百分比，并升级为独立「下载管理」侧栏页（`/mintcat.library/downloads`）与折叠任务面板展示所有持久后台任务与取消按钮，关窗后 Daemon 继续执行 | **实现但有差异** | `library-view.tsx` + `workbench-behavior.test.ts` |
-| D07 | 自定义缓存目录与清除当前/旧版缓存 | `main+dev` | 设置页可查看/打开/修改缓存目录（修改时清空 modio 缓存路径），一键清除旧版 MINT 缓存（`main`）或当前全部缓存（`dev`） | 缓存由 Daemon 隔离 data-dir 下的 `artifacts/` 托管，提供 `updates.gc` 契约进行安全引用计数垃圾回收（保护活跃任务、收据、Library 绑定与回滚租约）；**无**自定义缓存目录 UI 和「清除缓存」按钮 | **实现但有差异** | `commands.json` `updates.gc` + `settings-overview.ts` |
+| D07 | 自定义缓存目录与清除当前/旧版缓存 | `main+dev` | 设置页可查看/打开/修改缓存目录（修改时清空 modio 缓存路径），一键清除旧版 MINT 缓存（`main`）或当前全部缓存（`dev`） | 设置页可打开、更改缓存目录和恢复默认；仅切换新写入位置，已有文件留在原处并继续可读。`updates.gc` 可清理当前和历史目录中未被引用的缓存，保护活跃任务、收据、Library 绑定与回滚租约，不执行无条件全量清除 | **实现但有差异** | `system.setCacheDirectory`、`updates.gc`、`settings-overview.ts` |
 
 ---
 

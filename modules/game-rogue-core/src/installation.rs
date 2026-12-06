@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
 };
 
@@ -182,7 +182,11 @@ pub fn validate_installation(
         }
     }
 
-    validate_supported_main_pak(&main_pak)?;
+    let file = File::open(&main_pak).map_err(|source| RogueCoreError::Io {
+        scope: "opening Rogue Core main PAK".to_owned(),
+        source,
+    })?;
+    read_supported_main_pak(&mut BufReader::new(file))?;
     Ok(ValidatedGameInstallation {
         game_id: ROGUE_CORE_GAME_ID.to_owned(),
         variant_id: variant.id().to_owned(),
@@ -194,12 +198,10 @@ pub fn validate_installation(
     })
 }
 
-pub(crate) fn validate_supported_main_pak(path: &Path) -> Result<(), RogueCoreError> {
-    let mut reader = File::open(path).map_err(|source| RogueCoreError::Io {
-        scope: "opening Rogue Core main PAK".to_owned(),
-        source,
-    })?;
-    let archive = PakArchive::open(&mut reader)?;
+pub(crate) fn read_supported_main_pak(
+    reader: &mut (impl Read + Seek),
+) -> Result<PakArchive, RogueCoreError> {
+    let archive = PakArchive::open(reader)?;
     if archive.metadata().encrypted_index {
         return Err(RogueCoreError::UnsupportedVersion(
             "encrypted Rogue Core PAK indexes are unsupported".to_owned(),
@@ -220,7 +222,6 @@ pub(crate) fn validate_supported_main_pak(path: &Path) -> Result<(), RogueCoreEr
                 normalized.eq_ignore_ascii_case("RogueCore/AssetRegistry.bin")
             })
         })
-        .cloned()
         .ok_or_else(|| {
             RogueCoreError::UnsupportedVersion(
                 "Rogue Core main PAK lacks RogueCore/AssetRegistry.bin".to_owned(),
@@ -228,7 +229,7 @@ pub(crate) fn validate_supported_main_pak(path: &Path) -> Result<(), RogueCoreEr
         })?;
     let mut bytes = Vec::new();
     archive
-        .read_file_to(&stored, &mut reader, &mut bytes)
+        .read_file_to(stored, reader, &mut bytes)
         .map_err(|error| {
             RogueCoreError::UnsupportedVersion(format!(
                 "Rogue Core AssetRegistry could not be read: {error}"
@@ -239,7 +240,7 @@ pub(crate) fn validate_supported_main_pak(path: &Path) -> Result<(), RogueCoreEr
             "Rogue Core AssetRegistry format is unsupported: {error:#}"
         ))
     })?;
-    Ok(())
+    Ok(archive)
 }
 
 pub fn validate_main_pak_path(

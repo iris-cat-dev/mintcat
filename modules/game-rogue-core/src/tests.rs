@@ -249,10 +249,10 @@ fn discovers_both_editions_and_checks_only_rogue_core_processes() {
 fn builds_supported_content_and_zero_input_build_drops_missing_mods() {
     let fixture = Fixture::new();
     let (installation, base, base_grant) = fixture.installation_and_base();
-    let mod_bytes = pak(&[(
-        "RogueCore/Content/Mods/Example/payload.bin",
-        b"rogue core mod",
-    )]);
+    let mod_bytes = pak(&[
+        ("roguecore/Content/Mods/Example/payload.bin", b"rogue core mod"),
+        ("RogueCore/Content/mods/Example/extra.bin", b"extra mod file"),
+    ]);
     let (mod_artifact, mod_grant) = fixture.blob(&mod_bytes, "application/vnd.unreal.pak");
     let with_mod = plan(
         installation.clone(),
@@ -264,9 +264,8 @@ fn builds_supported_content_and_zero_input_build_drops_missing_mods() {
         None,
         vec![input("mod-a", mod_artifact)],
     );
-    let built = fixture
-        .builder
-        .build(RogueCoreBuildRequest {
+    let build = || {
+        fixture.builder.build(RogueCoreBuildRequest {
             plan: &with_mod,
             base_game_artifact: &base_grant,
             inputs: vec![RogueCoreBuildInput {
@@ -274,8 +273,17 @@ fn builds_supported_content_and_zero_input_build_drops_missing_mods() {
                 artifact: &mod_grant,
             }],
             patch_package: None,
-        })
-        .unwrap();
+        }, &|_| {}).unwrap()
+    };
+    let built = build();
+    let output_digest = &built.outputs[0].artifact.digest;
+    assert_eq!(output_digest, &build().outputs[0].artifact.digest);
+    let metadata = &built.manifest.pak_metadata[MOD_PAK];
+    assert_eq!(metadata.codecs, [mintcat_unreal_pak::PakCodec::Zlib]);
+    assert_eq!(metadata.files, [
+        "RogueCore/Content/mods/Example/extra.bin",
+        "RogueCore/Content/mods/Example/payload.bin",
+    ]);
     assert_eq!(built.outputs[0].target_relative_path, MOD_PAK);
     assert_eq!(
         read_pak_file(
@@ -301,7 +309,7 @@ fn builds_supported_content_and_zero_input_build_drops_missing_mods() {
             base_game_artifact: &base_grant,
             inputs: Vec::new(),
             patch_package: None,
-        })
+        }, &|_| {})
         .unwrap();
     assert!(read_pak_file(
         &fixture.store,

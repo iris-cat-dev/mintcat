@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use mintcat_runtime_broker::{
     CancellationToken, CredentialVault, InteractionContext, MemoryCredentialStore, NetworkBroker, Origin, ProxyPolicy,
@@ -461,14 +461,6 @@ async fn expired_credentials_remain_unauthorized_and_links_are_game_scoped() {
         .to_ascii_lowercase()
         .contains("authorization: bearer expired-token"));
 
-    let parsed = source
-        .parse_url(
-            &game(),
-            &Url::parse("https://mod.io/g/drg/m/verified-link").unwrap(),
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(parsed.remote_mod_id, "verified-link");
     assert!(source
         .parse_url(
             &game(),
@@ -476,8 +468,44 @@ async fn expired_credentials_remain_unauthorized_and_links_are_game_scoped() {
         )
         .unwrap()
         .is_none());
+}
 
-    tokio::time::sleep(Duration::from_millis(1)).await;
+#[tokio::test]
+async fn modio_web_links_resolve_by_slug_even_when_it_matches_another_mod_id() {
+    let server = spawn_server(|request| {
+        let mods = if request.starts_with("GET /v1/games/2475/mods?name_id=99&") {
+            vec![api_mod(6576273, "99", 1)]
+        } else if request.starts_with("GET /v1/games/2475/mods?name_id=verified-link&") {
+            vec![api_mod(7, "Verified Link", 1)]
+        } else if request.starts_with("GET /v1/games/2475/mods?id=99&") {
+            vec![api_mod(99, "Different Mod", 1)]
+        } else if request.starts_with("GET /v1/games/2475/mods?id=404&") {
+            vec![api_mod(404, "Another Mod", 1)]
+        } else {
+            vec![]
+        };
+        (200, json!({ "data": mods }))
+    })
+    .await;
+    let source = provider(&server.origin, vec![]);
+    let game = game();
+    let cancellation = CancellationToken::default();
+    for (path, expected_id) in [
+        ("99#description", "6576273"),
+        ("verified-link", "7"),
+    ] {
+        let url = Url::parse(&format!("https://mod.io/g/drg/m/{path}")).unwrap();
+        let reference = source.parse_url(&game, &url).unwrap().unwrap();
+        let item = source.get_mod(&game, &reference, &cancellation).await.unwrap();
+        assert_eq!(item.mod_ref.remote_mod_id, expected_id);
+    }
+
+    let url = Url::parse("https://mod.io/g/drg/m/404").unwrap();
+    let reference = source.parse_url(&game, &url).unwrap().unwrap();
+    assert!(matches!(
+        source.get_mod(&game, &reference, &cancellation).await,
+        Err(SourceError::NotFound(_))
+    ));
 }
 
 #[tokio::test]

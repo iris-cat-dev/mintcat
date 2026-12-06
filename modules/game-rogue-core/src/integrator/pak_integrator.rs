@@ -11,12 +11,12 @@ use mintcat_integrator_core::common::ue4ss::{
 };
 use mintcat_integrator_core::common::unpacked_mod::UnpackedMod;
 use mintcat_integrator_core::common::zip::read_files_from_zip_by_extension;
-use mintcat_integrator_core::progress::{json_value, text, InstallEvent, InstallProgress};
+use mintcat_game_api::GameBuildProgress;
 use mintcat_integrator_core::uasset_utils::paths::PakPath;
 use mintcat_integrator_core::{ModInfo, ReadSeek};
+use mintcat_unreal_pak::{PakBuildTarget, PakFileDigest};
 use anyhow::{Context, Result};
-use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -35,20 +35,13 @@ pub struct RcPakIntegrator {
 }
 
 impl RcPakIntegrator {
-    pub fn new<P: AsRef<Path>>(game_pak_path: P, compress_mod_pak: bool) -> Result<Self> {
-        let pak_path = game_pak_path.as_ref();
-        let installation = RcInstallation::from_pak_path(pak_path)
-            .context("Failed to determine RC installation")?;
-
-        let mut reader = BufReader::new(
-            fs::File::open(pak_path)
-                .with_context(|| format!("Failed to open game pak: {:?}", pak_path))?,
-        );
-        let rc_pak = repak::PakBuilder::new()
-            .reader(&mut reader)
-            .context("Failed to parse RC game pak")?;
-
-        let file_list = rc_pak.files();
+    pub fn new(
+        staged_pak_path: &Path,
+        reference_paths: &[String],
+        target: &PakBuildTarget,
+    ) -> Result<Self> {
+        let installation = RcInstallation::from_pak_path(staged_pak_path)
+            .context("Failed to determine staged RC game layout")?;
 
         let mod_pak_path = installation.paks_path().join(installation.mod_pak_name());
         let bundle = ModBundleWriter::new(
@@ -60,8 +53,8 @@ impl RcPakIntegrator {
                     .open(&mod_pak_path)
                     .with_context(|| format!("Failed to create mod pak: {:?}", mod_pak_path))?,
             ),
-            &file_list,
-            compress_mod_pak,
+            reference_paths,
+            target,
         )
         .context("Failed to initialize mod bundle writer")?;
 
@@ -76,7 +69,7 @@ impl RcPakIntegrator {
     /// 跳过目录条目、__MACOSX、.DS_Store 等无关文件。
     fn collect_files_from_rc_zip(
         zip_path: &Path,
-        files: &mut HashMap<String, Vec<u8>>,
+        files: &mut BTreeMap<String, Vec<u8>>,
     ) -> Result<()> {
         const ZIP_PREFIX: &str = "Paks/";
         const KEY_PREFIX: &str = "RogueCore/Content/";
@@ -106,49 +99,31 @@ impl RcPakIntegrator {
 
     pub fn install(
         mut self,
-        progress: &dyn InstallProgress,
+        report: &dyn Fn(GameBuildProgress),
         mods: &mut [ModInfo],
         skip_ue4ss: bool,
         ue4ss_zip_path: Option<&Path>,
         rc_zip_path: Option<&Path>,
-    ) -> Result<()> {
-        let total_percent = 70.0f32;
-        let mods_size = mods.len();
+    ) -> Result<Vec<PakFileDigest>> {
         let ue4ss_enabled = !skip_ue4ss;
 
         // 有传入 ue4ssl.zip 且未勾选跳过时安装 UE4SS
         if ue4ss_enabled {
             if let Some(zip_path) = ue4ss_zip_path {
-                progress.emit(InstallEvent::StatusLog(text("backend.install.ue4ss")))?;
+                report(GameBuildProgress::Loader);
                 install_ue4ss(&self.installation.binaries_directory(), Some(zip_path))?;
             }
         }
 
-        for (current_index, mod_info) in mods.iter_mut().enumerate() {
-            progress.emit(InstallEvent::StatusLog(json_value(
-                json!({ "key": "backend.install.process_mod_start", "name": mod_info.name }),
-            )))?;
-            let current_percent = (current_index as f32 / mods_size as f32) * total_percent + 10.0;
-            progress.emit(InstallEvent::Percent(current_percent))?;
-
-            if let Err(e) = self.process_mod(mod_info, ue4ss_enabled) {
-                progress.emit(InstallEvent::Error(json_value(
-                    json!({ "key": "backend.install.mod_failed", "name": mod_info.name }),
-                )))?;
-                return Err(e);
-            }
-            progress.emit(InstallEvent::StatusLog(json_value(
-                json!({ "key": "backend.install.process_mod_success", "name": mod_info.name }),
-            )))?;
+        for (index, mod_info) in mods.iter_mut().enumerate() {
+            report(GameBuildProgress::Merge(index));
+            self.process_mod(mod_info, ue4ss_enabled)?;
         }
-
-        progress.emit(InstallEvent::StatusLog(text("backend.install.write_mod")))?;
-        progress.emit(InstallEvent::Percent(90.0))?;
 
         // RC.zip：将 Paks/ 目录下全部文件写入 mod pak（RogueCore/Content/...）
         if let Some(zip_path) = rc_zip_path {
-            progress.emit(InstallEvent::StatusLog(text("backend.install.rc_zip")))?;
-            let mut rc_files = HashMap::new();
+            report(GameBuildProgress::Patch);
+            let mut rc_files = BTreeMap::new();
             Self::collect_files_from_rc_zip(zip_path, &mut rc_files)?;
             for (pak_path, data) in rc_files {
                 self.bundle
@@ -157,28 +132,11 @@ impl RcPakIntegrator {
             }
         }
 
+        report(GameBuildProgress::Write);
         if ue4ss_enabled {
             ensure_rogue_core_ue4ss_settings_file(&self.installation.binaries_directory())?;
         }
-        self.bundle.finish().context("Failed to finalize mod pak")?;
-
-        progress.emit(InstallEvent::StatusLog(text("backend.install.success")))?;
-        progress.emit(InstallEvent::Percent(100.0))?;
-
-        let mod_pak_path = self
-            .installation
-            .paks_path()
-            .join(self.installation.mod_pak_name());
-        let metadata =
-            fs::metadata(&mod_pak_path).context("Failed to get mod pak metadata after install")?;
-        let mod_pak_timestamp = metadata
-            .modified()
-            .context("Failed to get mod pak modified time")?
-            .duration_since(std::time::UNIX_EPOCH)
-            .context("Failed to calculate timestamp")?
-            .as_secs();
-        progress.emit(InstallEvent::Success(mod_pak_timestamp))?;
-        Ok(())
+        self.bundle.finish().context("Failed to finalize mod pak")
     }
 
     /// Direct-copy an audio-only mod pak to the game Paks directory, bypassing the full
@@ -310,10 +268,11 @@ impl RcPakIntegrator {
 
         let pak_dir = path.join("pak");
         if pak_dir.is_dir() {
-            for entry in fs::read_dir(&pak_dir)
+            let mut entries = fs::read_dir(&pak_dir)
                 .with_context(|| format!("Failed to read pak directory: {:?}", pak_dir))?
-            {
-                let entry = entry?;
+                .collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_unstable_by_key(|entry| entry.file_name());
+            for entry in entries {
                 let entry_path = entry.path();
                 if entry_path.is_file()
                     && entry_path
@@ -387,7 +346,9 @@ impl RcPakIntegrator {
             .load_files(self.installation.content_prefix())
             .with_context(|| format!("Failed to load unpacked mod files: {:?}", mod_path))?;
 
-        for (pak_path, data) in unpacked_mod.iter() {
+        let mut ordered = unpacked_mod.iter().collect::<Vec<_>>();
+        ordered.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        for (pak_path, data) in ordered {
             let lowercase = pak_path.to_lowercase();
             if self.added_paths.contains(&lowercase) {
                 continue;
@@ -443,7 +404,7 @@ impl RcPakIntegrator {
         &self,
         pak: &repak::PakReader,
         mount: &PakPath,
-    ) -> Result<HashMap<PathBuf, String>> {
+    ) -> Result<BTreeMap<PathBuf, String>> {
         pak.files()
             .into_iter()
             .map(|p| {
@@ -459,7 +420,7 @@ impl RcPakIntegrator {
     fn write_mod_assets(
         &mut self,
         pak: repak::PakReader,
-        pak_files: HashMap<PathBuf, String>,
+        pak_files: BTreeMap<PathBuf, String>,
         pak_buf: &mut Box<dyn ReadSeek>,
     ) -> Result<()> {
         for (pak_file, pak_path) in pak_files {

@@ -1,3 +1,4 @@
+mod blob_directories;
 mod worker_grants;
 pub use worker_grants::WorkerModuleGrant;
 
@@ -6,10 +7,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use blob_directories::{usable_directory, BlobDirectories};
 use ed25519_dalek::{Signature, VerifyingKey};
 use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimeLayout};
 use mintcat_sdk::{
@@ -57,6 +59,8 @@ pub enum ArtifactError {
     SignatureVerification,
     #[error("artifact digest {0} is invalid")]
     InvalidDigest(String),
+    #[error("cache directory must be an accessible absolute directory: {0}")]
+    InvalidCacheDirectory(PathBuf),
     #[error("artifact {0} was not found")]
     NotFound(String),
     #[error("artifact {0} is not verified")]
@@ -241,7 +245,8 @@ pub struct GarbageCollectionReport {
 pub struct ArtifactStore {
     root: PathBuf,
     modules: PathBuf,
-    blobs: PathBuf,
+    default_blobs: PathBuf,
+    blob_directories: Arc<RwLock<BlobDirectories>>,
     staging: PathBuf,
     environment: RuntimeEnvironment,
     target: String,
@@ -264,7 +269,8 @@ impl ArtifactStore {
         let root = layout.artifacts_dir.clone();
         let store = Self {
             modules: root.join("modules").join("sha256"),
-            blobs: Self::blob_directory_for_layout(layout),
+            default_blobs: root.join("blobs").join("sha256"),
+            blob_directories: Arc::new(RwLock::new(BlobDirectories::load(&root)?)),
             staging: root.join("staging"),
             root,
             environment,
@@ -274,7 +280,7 @@ impl ArtifactStore {
             leases: Arc::new(Mutex::new(HashMap::new())),
         };
         fs::create_dir_all(&store.modules)?;
-        fs::create_dir_all(&store.blobs)?;
+        fs::create_dir_all(&store.default_blobs)?;
         fs::create_dir_all(&store.staging)?;
         Ok(store)
     }
@@ -283,9 +289,18 @@ impl ArtifactStore {
         &self.root
     }
 
-    /// Directory containing the content-addressed cache files.
-    pub fn blob_directory_for_layout(layout: &RuntimeLayout) -> PathBuf {
-        layout.artifacts_dir.join("blobs").join("sha256")
+    /// Read the selected cache directory without opening the store.
+    pub fn cache_directory_for_layout(layout: &RuntimeLayout) -> Result<(PathBuf, bool), ArtifactError> {
+        let directories = BlobDirectories::load(&layout.artifacts_dir)?;
+        let default = layout.artifacts_dir.join("blobs").join("sha256");
+        Ok((directories.active(&default).to_path_buf(), directories.is_default()))
+    }
+
+    /// Select a parent for new cached blobs, or restore the default. Historical locations
+    /// stay readable for existing digests and worker grants.
+    pub fn set_blob_directory(&self, parent: Option<&Path>) -> Result<PathBuf, ArtifactError> {
+        self.blob_directories.write().expect("blob directories poisoned")
+            .select(&self.root, &self.default_blobs, parent)
     }
 
     /// Resolve a cached blob's location without opening the store or granting access to its contents.
@@ -293,8 +308,8 @@ impl ArtifactStore {
         layout: &RuntimeLayout,
         digest: &str,
     ) -> Result<PathBuf, ArtifactError> {
-        let hex = digest_hex(digest)?;
-        Ok(Self::blob_directory_for_layout(layout).join(hex))
+        BlobDirectories::load(&layout.artifacts_dir)?
+            .find_blob(&layout.artifacts_dir.join("blobs").join("sha256"), digest_hex(digest)?)
     }
 
     /// Changes signature authority for an authenticated release while preserving the exact
@@ -401,10 +416,12 @@ impl ArtifactStore {
         source: &mut impl Read,
         media_type: Option<String>,
     ) -> Result<ArtifactRef, ArtifactError> {
-        let temporary = self.staging.join(format!("blob-{}", Uuid::new_v4()));
+        let directory = self.active_blob_directory()?;
+        // Staging beside the destination keeps publication atomic across drive changes.
+        let temporary = directory.join(format!("blob-{}", Uuid::new_v4()));
         let (digest_bytes, size) = copy_reader_hash_and_sync(source, &temporary)?;
         let digest = format_digest(digest_bytes);
-        let destination = self.blob_path(&digest)?;
+        let destination = directory.join(digest_hex(&digest)?);
         set_payload_permissions(&temporary, false)?;
         match fs::rename(&temporary, &destination) {
             Ok(()) => sync_directory(destination.parent().expect("blob path has parent"))?,
@@ -436,7 +453,8 @@ impl ArtifactStore {
         if !artifact.verified {
             return Err(ArtifactError::UnverifiedArtifact(artifact.digest.clone()));
         }
-        let path = self.blob_path(&artifact.digest)?;
+        let directories = self.blob_directories.read().expect("blob directories poisoned");
+        let path = directories.find_blob(&self.default_blobs, digest_hex(&artifact.digest)?)?;
         let metadata =
             fs::metadata(&path).map_err(|error| map_not_found(error, &artifact.digest))?;
         if metadata.len() != artifact.size {
@@ -465,6 +483,7 @@ impl ArtifactStore {
         &self,
         retained_digests: &HashSet<String>,
     ) -> Result<GarbageCollectionReport, ArtifactError> {
+        let directories = self.blob_directories.read().expect("blob directories poisoned");
         let leases = self
             .leases
             .lock()
@@ -478,14 +497,11 @@ impl ArtifactStore {
             &leases,
             &mut report,
         )?;
-        collect_kind(
-            &self.blobs,
-            false,
-            "blob",
-            retained_digests,
-            &leases,
-            &mut report,
-        )?;
+        for directory in directories.locations(&self.default_blobs) {
+            if usable_directory(directory)? {
+                collect_kind(directory, false, "blob", retained_digests, &leases, &mut report)?;
+            }
+        }
         report.removed.sort();
         report.leased.sort();
         report.retained.sort();
@@ -564,8 +580,13 @@ impl ArtifactStore {
         Ok(self.modules.join(digest_hex(digest)?))
     }
 
-    fn blob_path(&self, digest: &str) -> Result<PathBuf, ArtifactError> {
-        Ok(self.blobs.join(digest_hex(digest)?))
+    fn active_blob_directory(&self) -> Result<PathBuf, ArtifactError> {
+        let directory = self.blob_directories.read().expect("blob directories poisoned")
+            .active(&self.default_blobs).to_path_buf();
+        if !usable_directory(&directory)? {
+            return Err(ArtifactError::InvalidCacheDirectory(directory));
+        }
+        Ok(directory)
     }
 
     fn acquire_lease(&self, key: String) -> ArtifactLease {
@@ -979,6 +1000,9 @@ fn collect_kind(
         {
             continue;
         }
+        if !directories && !entry.file_type()?.is_file() {
+            continue;
+        }
         let digest = format!("sha256:{name}");
         let key = format!("{kind}:{digest}");
         if retained.contains(&digest) {
@@ -990,7 +1014,7 @@ fn collect_kind(
                 make_tree_writable(&entry.path())?;
                 fs::remove_dir_all(entry.path())?;
             } else {
-                fs::remove_file(entry.path())?;
+                remove_staged_blob(&entry.path())?;
             }
             report.removed.push(key);
         }
@@ -1150,6 +1174,45 @@ mod tests {
         let report = store.collect_garbage(&HashSet::new()).unwrap();
         assert_eq!(report.removed, vec![format!("module:{}", installed.digest)]);
         assert!(!installed.root.exists());
+    }
+
+    #[test]
+    fn switching_blob_directories_preserves_existing_references_and_leases() {
+        let sandbox = tempdir().unwrap();
+        let data_dir = sandbox.path().join("data");
+        let layout = RuntimePaths::new(data_dir).unwrap().initialize(RuntimeEnvironment::Test).unwrap();
+        let open = || ArtifactStore::from_layout(&layout, RuntimeEnvironment::Test, "test-target", "1", TrustStore::default()).unwrap();
+        let store = open();
+        let (default, _) = ArtifactStore::cache_directory_for_layout(&layout).unwrap();
+        let original = store.publish_blob_reader(&mut &b"original"[..], None).unwrap();
+        let original_lease = store.grant_blob(&original).unwrap();
+        let parent = dunce::canonicalize(sandbox.path()).unwrap();
+        let selected = store.set_blob_directory(Some(&parent)).unwrap();
+        assert_eq!(selected.parent(), Some(parent.as_path()));
+        assert_eq!(store.set_blob_directory(Some(&parent)).unwrap(), selected);
+        let custom = store.clone().publish_blob_reader(&mut &b"custom"[..], None).unwrap();
+        let lookup = |digest: &str| ArtifactStore::blob_path_for_layout(&layout, digest).unwrap();
+        let original_path = lookup(&original.digest);
+        let custom_path = lookup(&custom.digest);
+        assert!(original_path.starts_with(&default));
+        assert!(custom_path.starts_with(&selected));
+        assert_eq!(fs::read(&custom_path).unwrap(), b"custom");
+
+        let retained = HashSet::from([custom.digest.clone()]);
+        assert_eq!(store.collect_garbage(&retained).unwrap().leased, [format!("blob:{}", original.digest)]);
+        assert!(original_lease.open_read().is_ok());
+        drop(original_lease);
+        drop(store);
+
+        let reopened = open();
+        assert_eq!(ArtifactStore::cache_directory_for_layout(&layout).unwrap(), (selected.clone(), false));
+        assert!(reopened.set_blob_directory(Some(&custom_path)).is_err());
+        assert_eq!(reopened.set_blob_directory(None).unwrap(), default);
+        assert_eq!(reopened.grant_blob(&custom).unwrap().descriptor.path, custom_path.to_str().unwrap());
+        let report = reopened.collect_garbage(&retained).unwrap();
+        assert_eq!(report.removed, [format!("blob:{}", original.digest)]);
+        assert!(!original_path.exists());
+        assert!(custom_path.exists());
     }
 
     #[test]

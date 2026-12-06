@@ -102,6 +102,9 @@ pub enum BuildPurpose {
     Install,
 }
 
+pub type BuildProgressObserver<'a> =
+    dyn Fn(mintcat_game_api::GameBuildProgress, &[ProfileInputSnapshot]) + Sync + 'a;
+
 pub struct AdapterBuildRequest<'a> {
     pub purpose: BuildPurpose,
     pub installation: &'a ValidatedGameInstallation,
@@ -110,6 +113,7 @@ pub struct AdapterBuildRequest<'a> {
     pub module_closure: &'a ModuleClosure,
     pub input_grants: &'a [ArtifactGrant],
     pub cancellation: &'a mintcat_runtime_file_transactions::FileCancellation,
+    pub report: &'a BuildProgressObserver<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

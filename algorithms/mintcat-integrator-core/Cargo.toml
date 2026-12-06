@@ -9,6 +9,7 @@ mintcat-integrator-api = { path = "../mintcat-integrator-api" }
 mintcat-unreal-pak = { path = "../unreal-pak", features = ["legacy-path-api"] }
 zip = { version = "2.2.0", default-features = false, features = ["aes-crypto", "deflate", "time"] }
 repak = { workspace = true, features = ["oodle"] }
+sha2.workspace = true
 typed-path = "0.8"
 unicase = "2.7"
 unreal_asset = { git = "https://github.com/trumank/unrealmodding", branch = "patches" }

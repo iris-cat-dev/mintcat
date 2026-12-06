@@ -77,15 +77,15 @@ impl ArtifactStore {
         })
     }
 
-    /// Adopt verified broker bytes by same-volume hardlink publication. The
-    /// private producer workspace remains host-owned until final publication.
+    /// Adopt verified broker bytes by hardlink when possible, or checked copy when
+    /// the selected cache is on another volume or does not support hardlinks.
     pub fn adopt_verified_grant(&self, grant: &ArtifactGrant) -> Result<ArtifactRef, ArtifactError> {
         let file = grant.open_read()?;
         if file.metadata()?.len() != grant.descriptor.size
             || format_digest(hash_file(&grant.path)?) != grant.descriptor.digest {
             return Err(ArtifactError::UnverifiedArtifact(grant.descriptor.digest.clone()));
         }
-        let destination = self.blob_path(&grant.descriptor.digest)?;
+        let destination = self.active_blob_directory()?.join(digest_hex(&grant.descriptor.digest)?);
         match fs::hard_link(&grant.path, &destination) {
             Ok(()) => {
                 set_payload_permissions(&destination, false)?;
@@ -97,14 +97,13 @@ impl ArtifactStore {
                     return Err(ArtifactError::UnverifiedArtifact(grant.descriptor.digest.clone()));
                 }
             }
-            Err(error) if error.raw_os_error() == Some(18) => {
+            Err(_) => {
                 let artifact = self.publish_blob_reader(&mut { file }, None)?;
                 if artifact.digest != grant.descriptor.digest || artifact.size != grant.descriptor.size {
                     return Err(ArtifactError::UnverifiedArtifact(grant.descriptor.digest.clone()));
                 }
                 return Ok(artifact);
             }
-            Err(error) => return Err(error.into()),
         }
         Ok(ArtifactRef {
             digest: grant.descriptor.digest.clone(), size: grant.descriptor.size,
@@ -187,11 +186,14 @@ mod tests {
             grant_id: "producer".into(), digest: format_digest(hash_file(&path).unwrap()),
             size: 13, path: path.to_string_lossy().into_owned(), access: ArtifactGrantAccess::Read,
         };
+        let cache = store.set_blob_directory(Some(sandbox.path())).unwrap();
         let granted = store.grant_produced(&workspace, &descriptor).unwrap();
         assert_ne!(granted.descriptor.grant_id, descriptor.grant_id);
         let adopted = store.adopt_verified_grant(&granted).unwrap();
         assert_eq!(adopted.digest, descriptor.digest);
         assert_eq!(adopted.size, descriptor.size);
+        let cached = store.grant_blob(&adopted).unwrap();
+        assert_eq!(Path::new(&cached.descriptor.path).parent(), Some(cache.as_path()));
         let outside = sandbox.path().join("outside");
         fs::write(&outside, b"actual-output").unwrap();
         let mut forged = descriptor.clone();

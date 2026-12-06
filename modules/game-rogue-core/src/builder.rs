@@ -10,9 +10,10 @@ use mintcat_engine_unreal_pak::{
     UnrealPakEngine,
 };
 use mintcat_game_api::{
-    build_plan_hash, BuiltGameOutput, GameBuildPlan, GameBuildStep, GameInputFormat, GameOutputRole,
+    build_plan_hash, BuiltGameOutput, GameBuildPlan, GameBuildProgress, GameBuildStep,
+    GameInputFormat, GameOutputRole,
 };
-use mintcat_integrator_core::{InstallEvent, InstallProgress, ModInfo};
+use mintcat_integrator_core::ModInfo;
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, ModuleLease};
 use mintcat_sdk::{read_directory_snapshot_index, DirectorySnapshotError, DirectorySnapshotLimits};
 use mintcat_unreal_pak::{PakBuildCodec, PakBuildTarget, PakMetadata};
@@ -22,7 +23,7 @@ use zip::ZipArchive;
 
 use crate::{
     descriptor::{descriptor, ROGUE_CORE_PATCH_RESOURCE_ID},
-    installation::validate_supported_main_pak,
+    installation::read_supported_main_pak,
     integrator::pak_integrator::RcPakIntegrator,
     plan::{RogueCoreCompression, RogueCoreSettings},
     RogueCoreError, RogueCoreVariant, ROGUE_CORE_GAME_ID,
@@ -147,6 +148,7 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
     pub fn build(
         &self,
         request: RogueCoreBuildRequest<'_>,
+        report: &dyn Fn(GameBuildProgress),
     ) -> Result<RogueCoreBuildResult, RogueCoreError> {
         validate_plan(request.plan)?;
         let settings = RogueCoreSettings::from_snapshot(&request.plan.settings)?;
@@ -204,13 +206,6 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
             },
         )?;
         let base_path = game_root.join(&variant_descriptor.main_pak_relative_path);
-        copy_grant_to(
-            request.base_game_artifact,
-            &base_path,
-            expected_base.size,
-            "base-game",
-        )?;
-        validate_supported_main_pak(&base_path)?;
 
         let inputs_root = workspace.path().join("inputs");
         fs::create_dir(&inputs_root).map_err(|source| RogueCoreError::Io {
@@ -220,6 +215,7 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
         let mut legacy_inputs = Vec::with_capacity(request.plan.ordered_inputs.len());
         let mut ordered_input_digests = Vec::with_capacity(request.plan.ordered_inputs.len());
         for (index, planned) in request.plan.ordered_inputs.iter().enumerate() {
+            report(GameBuildProgress::Materialize(index));
             let grant = granted_inputs.remove(&planned.input_id).ok_or_else(|| {
                 RogueCoreError::InvalidRequest(format!(
                     "grant is missing for planned input {}",
@@ -262,6 +258,7 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
 
         let patch_path = match (expected_patch.as_deref(), request.patch_package) {
             (Some(expected), Some(package)) => {
+                report(GameBuildProgress::Patch);
                 Some(validate_patch_package(package, expected, self.limits)?)
             }
             (None, None) => None,
@@ -277,25 +274,33 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
             }
         };
 
-        RcPakIntegrator::new(
-            &base_path,
-            settings.compression == RogueCoreCompression::Zlib,
-        )
-        .map_err(|error| RogueCoreError::CompatibilityBuild(error.to_string()))?
-        .install(
-            &SilentProgress,
-            &mut legacy_inputs,
-            true,
-            None,
-            patch_path.as_deref(),
-        )
-        .map_err(|error| RogueCoreError::CompatibilityBuild(error.to_string()))?;
+        let target = PakBuildTarget {
+            codec: if settings.compression == RogueCoreCompression::Zlib {
+                PakBuildCodec::Zlib
+            } else {
+                PakBuildCodec::None
+            },
+            ..PakBuildTarget::default()
+        };
+        report(GameBuildProgress::Game);
+        let integrator = {
+            let mut base_reader = io::BufReader::new(request.base_game_artifact.open_read()?);
+            let base = read_supported_main_pak(&mut base_reader)?;
+            RcPakIntegrator::new(&base_path, &base.metadata().files, &target)
+                .map_err(|error| RogueCoreError::CompatibilityBuild(error.to_string()))?
+        };
+        let mod_files = integrator
+            .install(
+                report,
+                &mut legacy_inputs,
+                true,
+                None,
+                patch_path.as_deref(),
+            )
+            .map_err(|error| RogueCoreError::CompatibilityBuild(error.to_string()))?;
 
-        verify_staged_file_set(
-            &game_root,
-            &variant_descriptor.main_pak_relative_path,
-            &request.plan.outputs,
-        )?;
+        report(GameBuildProgress::Verify);
+        verify_staged_file_set(&game_root, &request.plan.outputs)?;
         let mut outputs = Vec::with_capacity(request.plan.outputs.len());
         let mut pak_metadata = BTreeMap::new();
         for planned in &request.plan.outputs {
@@ -321,11 +326,13 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
                 }
                 GameOutputRole::LoaderFile => Some("application/octet-stream".to_owned()),
             };
-            let mut artifact = self.artifacts.publish_blob_file(&source, media_type)?;
-            if matches!(
-                planned.role,
-                GameOutputRole::ModPak | GameOutputRole::AudioPak
-            ) {
+            let artifact = if planned.role == GameOutputRole::ModPak {
+                let (artifact, metadata) =
+                    self.engine.publish_generated_pak(&source, &target, &mod_files)?;
+                pak_metadata.insert(planned.target_relative_path.clone(), metadata);
+                artifact
+            } else if planned.role == GameOutputRole::AudioPak {
+                let artifact = self.artifacts.publish_blob_file(&source, media_type)?;
                 let grant = self.artifacts.grant_blob(&artifact)?;
                 let inspection = self.engine.inspect(UnrealInput {
                     input_id: planned.target_relative_path.clone(),
@@ -361,20 +368,17 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
                     target: PakBuildTarget {
                         version,
                         mount_point: metadata.mount_point.clone(),
-                        codec: if settings.compression == RogueCoreCompression::Zlib {
-                            PakBuildCodec::Zlib
-                        } else {
-                            PakBuildCodec::None
-                        },
+                        codec: target.codec,
                     },
                 })?;
                 self.engine.verify(&grant, &built.manifest)?;
                 let built_grant = self.artifacts.grant_blob(&built.artifact)?;
                 let verified = self.engine.verify(&built_grant, &built.manifest)?;
-                artifact = built.artifact;
-                let metadata = verified.metadata;
-                pak_metadata.insert(planned.target_relative_path.clone(), metadata);
-            }
+                pak_metadata.insert(planned.target_relative_path.clone(), verified.metadata);
+                built.artifact
+            } else {
+                self.artifacts.publish_blob_file(&source, media_type)?
+            };
             outputs.push(BuiltGameOutput {
                 role: planned.role.clone(),
                 target_relative_path: planned.target_relative_path.clone(),
@@ -408,14 +412,6 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
             pak_metadata,
         };
         Ok(RogueCoreBuildResult { outputs, manifest })
-    }
-}
-
-struct SilentProgress;
-
-impl InstallProgress for SilentProgress {
-    fn emit(&self, _: InstallEvent) -> anyhow::Result<()> {
-        Ok(())
     }
 }
 
@@ -722,14 +718,12 @@ pub(crate) fn validate_patch_archive(
 
 fn verify_staged_file_set(
     game_root: &Path,
-    base_relative: &str,
     outputs: &[mintcat_game_api::PlannedGameOutput],
 ) -> Result<(), RogueCoreError> {
-    let mut allowed = outputs
+    let allowed = outputs
         .iter()
         .map(|output| output.target_relative_path.to_lowercase())
         .collect::<BTreeSet<_>>();
-    allowed.insert(base_relative.to_lowercase());
     let mut actual = Vec::new();
     collect_files(game_root, game_root, &mut actual)?;
     for path in actual {

@@ -18,6 +18,7 @@ pub const WORKER_MODULE_VERSION_ENV: &str = "MINTCAT_WORKER_MODULE_VERSION";
 pub const WORKER_MODULE_DIGEST_ENV: &str = "MINTCAT_WORKER_MODULE_DIGEST";
 pub const WORKER_PROVIDES_ENV: &str = "MINTCAT_WORKER_PROVIDES_JSON";
 pub const WORKER_WORKSPACE_ENV: &str = "MINTCAT_WORKER_WORKSPACE";
+pub const WORKER_PROGRESS_CONTRACT: &str = "worker.progress";
 
 /// Worker callbacks contain no scope or binding authority. The host selects the
 /// frozen required provider and authenticates every input and produced descriptor.
@@ -72,6 +73,23 @@ impl WorkerBroker {
         self.sender.blocking_send(BrokerCall { request, response })
             .map_err(|_| WorkerProtocolError::Rejected("broker invocation is no longer active".into()))?;
         receive.blocking_recv().map_err(|_| WorkerProtocolError::Rejected("broker response channel closed".into()))?
+    }
+
+    /// Best-effort, invocation-local status, not a capability to access host services.
+    /// Older supervisors reject this callback without rejecting the build.
+    pub fn blocking_report_progress(&self, progress: impl Serialize) {
+        if let Ok(params) = serde_json::to_value(progress) {
+            let _ = self.blocking_invoke(WorkerBrokerRequest {
+                id: String::new(),
+                provider_digest: "host:worker.progress".into(),
+                contract_id: WORKER_PROGRESS_CONTRACT.into(),
+                contract_version: 1,
+                method: "report".into(),
+                params,
+                grant_ids: Vec::new(),
+                produced: Vec::new(),
+            });
+        }
     }
 }
 

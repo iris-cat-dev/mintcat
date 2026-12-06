@@ -879,8 +879,11 @@ fn data_directories(data_dir: String) -> Result<Value, String> {
     let layout = RuntimePaths::new(data_dir)
         .map_err(|error| error.to_string())?
         .layout();
+    let (cache_dir, cache_is_default) =
+        ArtifactStore::cache_directory_for_layout(&layout).map_err(|error| error.to_string())?;
     Ok(json!({
-        "cacheDir": ArtifactStore::blob_directory_for_layout(&layout),
+        "cacheDir": cache_dir,
+        "cacheIsDefault": cache_is_default,
         "configDir": layout.state_dir.join("mintcat.library"),
     }))
 }

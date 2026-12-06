@@ -4,10 +4,11 @@ import type {
   ModUpdateCheckItem, ModsImportLocalParams, ModsListResult, ProfileSummary, ProfilesContentStateResult,
   SourceSearchItem,
 } from '@mintcat/sdk-ts';
-import type { Disposable, UiContext, UiErrorPresentation, UiOnlineModJobs } from '@mintcat/sdk-ui';
+import type { Disposable, InstallFlowProgress, UiContext, UiErrorPresentation, UiOnlineModJobs } from '@mintcat/sdk-ui';
 import {
   UserFacingError,
   copyTextToClipboard,
+  foldInstallJobProgressEvent,
   formatUserError,
   getSharedRuntime,
   launchSteamGame,
@@ -41,7 +42,13 @@ import type { LibraryPage } from './library-view';
 import { gameTargetPreference, librarySession, loadAvailableGames, selectedTarget } from './game-inventory';
 import type { AvailableGame } from './game-inventory';
 
-export interface LibraryTask { profileId: string; job: JobSnapshot; action?: ActionRequired; downloadErrorCode?: string }
+export interface LibraryTask {
+  profileId: string;
+  job: JobSnapshot;
+  action?: ActionRequired;
+  downloadErrorCode?: string;
+  progress?: InstallFlowProgress;
+}
 
 interface TrackedTask {
   profileId: string;
@@ -332,6 +339,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     for (const listener of listeners) listener();
   };
   const setDeployment = (gameId: string, deployment: ActiveDeployment | undefined, patch?: Partial<LibraryState>): void => {
+    if (!patch && samePollSnapshot(runtime.deployments.get(gameId), deployment)) return;
     const next = new Map(runtime.deployments);
     if (deployment) next.set(gameId, deployment);
     else next.delete(gameId);
@@ -646,8 +654,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       let pageResult = await context.call('jobs.watch', { jobId, afterSeq: trackedTask.afterSeq, limit: 200 });
       for (;;) {
         if (!alive() || session !== epoch) return;
-        for (const event of pageResult.events) if (typeof event.details?.actionId === 'string') trackedTask.actionId = event.details.actionId;
-        if (trackedTask.deployTarget && pageResult.events.length) trackedTask.lastEvent = pageResult.events[pageResult.events.length - 1];
+        const watchProgress = ['library.download.apply', 'install.plan', 'mods.pack', 'install.apply'].includes(pageResult.snapshot.command);
+        for (const event of pageResult.events) {
+          if (typeof event.details?.actionId === 'string') trackedTask.actionId = event.details.actionId;
+          if (watchProgress) trackedTask.lastEvent = foldInstallJobProgressEvent(trackedTask.lastEvent, event);
+        }
         const previous = trackedTask.afterSeq;
         trackedTask.afterSeq = pageResult.nextAfterSeq;
         if (pageResult.nextAfterSeq >= pageResult.snapshot.lastSeq || pageResult.nextAfterSeq <= previous) break;
@@ -660,14 +671,18 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       if (tracked.get(jobId) !== trackedTask) continue;
       const download = onlineAddDownload(pageResult.snapshot);
       if (download.jobId) followAddDownload(jobId, download.jobId);
-      tasks.push({ profileId: trackedTask.profileId, job: pageResult.snapshot, action, downloadErrorCode: download.errorCode });
+      const job = pageResult.snapshot;
+      const progress = trackedTask.lastEvent ? deployJobProgress(job, trackedTask.lastEvent) : undefined;
+      tasks.push({ profileId: trackedTask.profileId, job, action, downloadErrorCode: download.errorCode, progress });
       const { command, state: jobState } = pageResult.snapshot;
       const deployTarget = trackedTask.deployTarget;
       const active = deployTarget && state.deployments.get(deployTarget.gameId);
       const watchingApply = command === 'install.apply' && active?.jobId === jobId ? active : undefined;
       if (watchingApply && !TERMINAL_JOB_STATES.has(jobState)) {
-        const next = { ...watchingApply, kind: 'install' as const, command, ...deployJobProgress(pageResult.snapshot, trackedTask.lastEvent) };
-        if (!samePollSnapshot(watchingApply, next)) setDeployment(watchingApply.target.gameId, next);
+        setDeployment(watchingApply.target.gameId, {
+          target: watchingApply.target, apply: watchingApply.apply, kind: 'install',
+          ...(progress ?? deployJobProgress(job)),
+        });
       }
       if (TERMINAL_JOB_STATES.has(jobState) && !trackedTask.refreshed) {
         if (['install.plan', 'install.apply', 'install.uninstall'].includes(command)) await loadReceipts();

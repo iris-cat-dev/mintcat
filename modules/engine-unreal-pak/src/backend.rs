@@ -1,4 +1,8 @@
+use std::path::Path;
+
 use mintcat_runtime_artifacts::ArtifactGrant;
+use mintcat_sdk::ArtifactRef;
+use mintcat_unreal_pak::{PakBuildTarget, PakFileDigest, PakMetadata};
 
 use crate::{FileConflict, InputInspection, UnrealBuildManifest, UnrealBuildRequest, UnrealBuildResult,
     UnrealEngineError, UnrealInput, UnrealPakEngine, VerificationReport};
@@ -10,6 +14,8 @@ pub trait UnrealEngineBackend: Clone {
     fn build(&self, request: UnrealBuildRequest<'_>) -> Result<UnrealBuildResult, UnrealEngineError>;
     fn verify(&self, artifact: &ArtifactGrant, manifest: &UnrealBuildManifest)
         -> Result<VerificationReport, UnrealEngineError>;
+    fn publish_generated_pak(&self, path: &Path, target: &PakBuildTarget, files: &[PakFileDigest])
+        -> Result<(ArtifactRef, PakMetadata), UnrealEngineError>;
 }
 
 impl UnrealEngineBackend for UnrealPakEngine {
@@ -28,6 +34,11 @@ impl UnrealEngineBackend for UnrealPakEngine {
     fn verify(&self, artifact: &ArtifactGrant, manifest: &UnrealBuildManifest)
         -> Result<VerificationReport, UnrealEngineError> {
         UnrealPakEngine::verify(self, artifact, manifest)
+    }
+
+    fn publish_generated_pak(&self, path: &Path, target: &PakBuildTarget, files: &[PakFileDigest])
+        -> Result<(ArtifactRef, PakMetadata), UnrealEngineError> {
+        UnrealPakEngine::publish_generated_pak(self, path, target, files)
     }
 }
 

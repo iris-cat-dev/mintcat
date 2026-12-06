@@ -5,7 +5,7 @@ use std::{
 };
 
 use mintcat_game_api::{
-    canonical_digest, DeployPrecondition, LegacyFileDisposition, LegacyInstallReport,
+    canonical_digest, DeployPrecondition, GameBuildProgress, LegacyFileDisposition, LegacyInstallReport,
     ValidatedGameInstallation,
 };
 use mintcat_library_service::{
@@ -26,7 +26,7 @@ use crate::{
     store::{InstallPlanStore, StoredPlanState},
     validation::{valid_digest, validate_build_product, verify_artifacts},
     AdapterBuildProduct, AdapterBuildRequest, ApplyDisposition, ApplyResult, ApprovalGrant,
-    BuildPurpose, BuildRequest, BuildSummary, GameAdapterRegistry, ImmutableInstallPlan,
+    BuildProgressObserver, BuildPurpose, BuildRequest, BuildSummary, GameAdapterRegistry, ImmutableInstallPlan,
     InstallError, ModuleClosure, PackResult, PlanInstallRequest, ProfileBuildSnapshot,
     UnifiedUninstallDisposition, UnifiedUninstallResult, UninstallRequest,
 };
@@ -116,9 +116,10 @@ impl InstallService {
         &self,
         request: BuildRequest,
         cancellation: &FileCancellation,
+        report: &BuildProgressObserver<'_>,
     ) -> Result<PackResult, InstallError> {
         let closure = request.module_closure.clone();
-        let executed = self.execute_build(&request, BuildPurpose::Pack, cancellation)?;
+        let executed = self.execute_build(&request, BuildPurpose::Pack, cancellation, report)?;
         Ok(PackResult {
             profile: executed.profile,
             module_closure: closure,
@@ -133,6 +134,7 @@ impl InstallService {
         &self,
         mut request: PlanInstallRequest,
         cancellation: &FileCancellation,
+        report: &BuildProgressObserver<'_>,
     ) -> Result<ImmutableInstallPlan, InstallError> {
         if request.expires_in_ms == 0 || request.expires_in_ms > 24 * 60 * 60 * 1_000 {
             return Err(InstallError::InvalidRequest(
@@ -143,12 +145,13 @@ impl InstallService {
             .build
             .input_metadata
             .sort_by(|left, right| left.profile_mod_id.cmp(&right.profile_mod_id));
-        let executed = self.execute_build(&request.build, BuildPurpose::Install, cancellation)?;
+        let executed = self.execute_build(&request.build, BuildPurpose::Install, cancellation, report)?;
         if cancellation.is_requested() {
             return Err(InstallError::InvalidRequest(
                 "install planning was cancelled before publication".to_owned(),
             ));
         }
+        report(GameBuildProgress::Plan, &[]);
         let adapter = self.adapters.get(
             &executed.profile.game_id, &request.build.module_closure.digest,
         )?;
@@ -561,6 +564,7 @@ impl InstallService {
         request: &BuildRequest,
         purpose: BuildPurpose,
         cancellation: &FileCancellation,
+        report: &BuildProgressObserver<'_>,
     ) -> Result<ExecutedBuild, InstallError> {
         if request.owner_scope != self.authorization.owner_scope() {
             return Err(InstallError::InvalidRequest(
@@ -577,10 +581,12 @@ impl InstallService {
         let profile = capture_profile(&self.library.snapshot()?, request)?;
         verify_profile_snapshot(&profile)?;
         let adapter = self.adapters.get(&profile.game_id, &request.module_closure.digest)?;
+        report(GameBuildProgress::Game, &[]);
         let root = Path::new(&profile.root_path);
         adapter.ensure_stopped(root).map_err(FileTransactionError::TargetRunning)?;
         let installation = adapter.validate_installation(root, &request.variant_id)?;
         validate_installation_identity(&profile, &installation, &request.variant_id)?;
+        report(GameBuildProgress::Prepare, &[]);
         let grants = profile
             .ordered_inputs
             .iter()
@@ -606,6 +612,7 @@ impl InstallService {
                 module_closure: &request.module_closure,
                 input_grants: &grants,
                 cancellation,
+                report,
             })
             .map_err(|message| adapter_error_for_profile(&profile, message))?;
         if cancellation.is_requested() {
@@ -622,6 +629,7 @@ impl InstallService {
                     .to_owned(),
             ));
         }
+        report(GameBuildProgress::Verify, &[]);
         let summary = validate_build_product(purpose, &profile, &request.module_closure, &product)?;
         let artifacts: Vec<_> = match purpose {
             BuildPurpose::Pack => product

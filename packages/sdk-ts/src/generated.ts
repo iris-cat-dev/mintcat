@@ -313,6 +313,15 @@ export interface SystemStatusResult {
   "ready": boolean;
 }
 
+export interface SystemSetCacheDirectoryParams {
+  "directory"?: string;
+}
+
+export interface SystemSetCacheDirectoryResult {
+  "cacheDir": string;
+  "cacheIsDefault": boolean;
+}
+
 export type DoctorCheckStatus = "ok" | "warning" | "error";
 
 export interface DoctorCheck {
@@ -1301,11 +1310,12 @@ export interface InstallRestoreLegacyCacheResult {
   "restoredCount": number;
 }
 
-export type CommandName = "system.status" | "system.doctor" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
+export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
 
 export interface CommandParams {
   "system.status": SystemStatusParams;
   "system.doctor": SystemDoctorParams;
+  "system.setCacheDirectory": SystemSetCacheDirectoryParams;
   "games.list": GamesListParams;
   "profiles.list": ProfilesListParams;
   "profiles.contentState": ProfilesContentStateParams;
@@ -1395,6 +1405,7 @@ export interface CommandParams {
 export interface CommandResult {
   "system.status": SystemStatusResult;
   "system.doctor": SystemDoctorResult;
+  "system.setCacheDirectory": SystemSetCacheDirectoryResult;
   "games.list": GamesListResult;
   "profiles.list": ProfilesListResult;
   "profiles.contentState": ProfilesContentStateResult;
@@ -2697,6 +2708,34 @@ export const CORE_SCHEMA: Record<string, unknown> = {
           "minLength": 1
         },
         "ready": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SystemSetCacheDirectoryParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "directory": {
+          "type": "string",
+          "minLength": 1,
+          "description": "An existing absolute parent directory for a private MintCat cache. Omit to restore the default."
+        }
+      }
+    },
+    "SystemSetCacheDirectoryResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cacheDir",
+        "cacheIsDefault"
+      ],
+      "properties": {
+        "cacheDir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cacheIsDefault": {
           "type": "boolean"
         }
       }
@@ -6494,6 +6533,29 @@ export const COMMAND_SPECS = [
       "doctor"
     ],
     "agentExposed": true
+  },
+  {
+    "method": "system.setCacheDirectory",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/SystemSetCacheDirectoryParams",
+    "resultSchema": "#/$defs/SystemSetCacheDirectoryResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "system.cache.write",
+    "idempotency": "optional",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "RESOURCE_BUSY",
+      "RECOVERY_REQUIRED",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Set the parent for new cached files, or restore the default when directory is omitted.",
+    "cli": [
+      "cache",
+      "set-directory"
+    ],
+    "agentExposed": false
   },
   {
     "method": "games.list",

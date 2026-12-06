@@ -19,8 +19,8 @@ const games = [
 const { archive: ue4ssArchive } = JSON.parse(readFileSync(new URL('../modules/loader-ue4ss/ue4ss-package.json', import.meta.url), 'utf8'));
 const bundleUe4ss = process.platform === 'win32';
 const archives = bundleUe4ss ? [...games, ue4ssArchive] : games;
-// Re-sign default packages so the installed workers support native-only UE4SS ZIPs.
-const cacheVersion = 9;
+// Rebuild signed workers with live packaging stages.
+const cacheVersion = 10;
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -120,7 +120,7 @@ export async function provisionOnlineGames(root, directory) {
     return config;
   }
   const assets = await downloadArchives(archives.map(archive => {
-    for (const cache of ['', 'online-v8', 'online-v7', 'online-v6', 'online-v5', 'online-v4', 'online-v2', 'online']) {
+    for (const cache of ['', 'online-v9', 'online-v8', 'online-v7', 'online-v6', 'online-v5', 'online-v4', 'online-v2', 'online']) {
       const path = join(directory, cache, archive.file);
       if (existsSync(path)) {
         const bytes = readFileSync(path);
@@ -164,7 +164,7 @@ export async function provisionOnlineGames(root, directory) {
     });
     const pinned = join(stage, 'root.json');
     // Keep the original local trust pin while advancing release sequence numbers.
-    const previousRoot = ['online', 'online-v2', 'online-v4', 'online-v5', 'online-v6', 'online-v7', 'online-v8']
+    const previousRoot = ['online', 'online-v2', 'online-v4', 'online-v5', 'online-v6', 'online-v7', 'online-v8', 'online-v9']
       .map(cache => join(directory, cache, 'root.json')).find(path => existsSync(path));
     const expires = Math.floor(Date.now() / 1000) + 365 * 24 * 3600;
     if (previousRoot) {
