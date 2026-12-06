@@ -25,9 +25,9 @@
   --mc-warning: #b45309;
   --mc-warning-bg: rgba(217, 119, 6, .11);
   --mc-warning-border: rgba(217, 119, 6, .3);
-  --mc-success: #2f7a56;
-  --mc-success-bg: rgba(47, 122, 86, .11);
-  --mc-success-border: rgba(47, 122, 86, .28);
+  --mc-success: var(--mc-accent);
+  --mc-success-bg: color-mix(in srgb, var(--mc-success) 11%, transparent);
+  --mc-success-border: color-mix(in srgb, var(--mc-success) 28%, transparent);
   --mc-info: #9b4d8a;
   --mc-info-bg: rgba(155, 77, 138, .1);
   --mc-info-border: rgba(155, 77, 138, .28);
@@ -79,6 +79,10 @@
 }
 
 :root[data-ui-theme="Pink"] {
+  .library-status.ant-alert-info {
+    background: var(--mc-info-bg);
+    border-color: var(--mc-info-border);
+  }
   .library-atlas {
     --atlas-rule: var(--berry-glint);
     background: var(--berry-night);

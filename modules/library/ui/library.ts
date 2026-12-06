@@ -275,12 +275,14 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     checkingUpdates: false, checkingConflicts: false, loadingSubscribed: false, subscribedItems: [],
   };
   let closed = false, epoch = 0, renderGeneration = 0, inventoryGeneration = 0, profileGeneration = 0;
-  let modsLoads = 0;
+  let expansionWrites = Promise.resolve();
+  const expansionReaders = new Set<Map<string, boolean>>();
   let pollPending = false;
   let sweepTimer: number | undefined;
   let feedbackTimer: number | undefined;
   let receiptGeneration = 0, contentGeneration = 0, lastReceiptRead = 0;
   let searchTimer: number | undefined;
+  let loadedModsQuery = '';
   let importJobs = new Set<string>(), importMarkTimer: number | undefined;
   const listeners = new Set<() => void>();
   const cache = new Map<string, { mods: ModsListResult; groups: GroupSummary[] }>(warm?.cache ?? []);
@@ -400,7 +402,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     const generation = ++renderGeneration, session = epoch, query = state.query.trim();
     const key = `${profileId}\u0000${query}`;
     if (!silent) update({ loading: true });
-    modsLoads++;
+    const savedExpansions = new Map<string, boolean>();
+    expansionReaders.add(savedExpansions);
     try {
       let result = force ? undefined : cache.get(key);
       if (!result) {
@@ -419,12 +422,20 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           return { mods: { ...first, items, nextCursor: undefined }, groups: groups.items };
         });
         if (session !== epoch || !alive()) return;
+        if (savedExpansions.size) {
+          // A list request started before a disclosure was saved may carry its old value.
+          result = { ...result, groups: result.groups.map(group => {
+            const expanded = savedExpansions.get(group.groupId);
+            return expanded === undefined || expanded === group.expanded ? group : { ...group, expanded };
+          }) };
+        }
         cache.set(key, result);
       }
       if (generation !== renderGeneration || session !== epoch || profileId !== state.profileId || !alive()) return;
+      loadedModsQuery = query;
       update({ mods: result.mods, groups: result.groups, loading: false });
     } finally {
-      modsLoads--;
+      expansionReaders.delete(savedExpansions);
       if (generation === renderGeneration && session === epoch && profileId === state.profileId && state.loading) update({ loading: false });
     }
   };
@@ -560,36 +571,18 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     }
     return { profileId: state.profileId, revision: state.mods.contentRevision };
   };
-  type MutationPatch = Pick<LibraryState, 'mods' | 'groups' | 'content'>;
-  const mutate = async <T>(
-    operation: (profileId: string, revision: number) => Promise<T>,
-    applyResult?: (result: T, revision: number) => MutationPatch | undefined,
-  ): Promise<void> => {
+  const mutate = async (operation: (profileId: string, revision: number) => Promise<unknown>): Promise<void> => {
     const { profileId, revision } = writable(), session = epoch;
     if (state.pending) throw new UserFacingError(tr('请等待当前操作完成。', 'Wait for the current operation to finish.'));
-    const snapshot = state.mods;
-    let patch: MutationPatch | undefined;
     update({ pending: true });
-    try {
-      const result = await operation(profileId, revision);
-      if (applyResult && alive() && session === epoch && profileId === state.profileId
-        && !modsLoads && state.mods === snapshot) {
-        patch = applyResult(result, revision);
-      }
-    } finally {
+    try { await operation(profileId, revision); }
+    finally {
       if (alive() && session === epoch && profileId === state.profileId) {
-        if (patch) {
-          // Keep the loaded rows; cached queries and older content polls still have the old revision.
-          contentGeneration++;
-          invalidate(profileId);
-          update({ ...patch, pending: false });
-        } else {
-          try {
-            await Promise.all([loadMods(profileId, true, true), pollContent()]);
-          } finally {
-            if (alive() && session === epoch && profileId === state.profileId) {
-              update({ pending: false, versions: {} });
-            }
+        try {
+          await Promise.all([loadMods(profileId, true, true), pollContent()]);
+        } finally {
+          if (alive() && session === epoch && profileId === state.profileId) {
+            update({ pending: false, versions: {} });
           }
         }
       } else {
@@ -797,20 +790,28 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     renameGroup: (group, name) => mutate((profileId, revision) => context.call('groups.update', {
       profileId, groupId: group.groupId, expectedContentRevision: revision, name,
     }, crypto.randomUUID())),
-    expandGroup: (group, expanded) => mutate((profileId, revision) => context.call('groups.update', {
-      profileId, groupId: group.groupId, expectedContentRevision: revision, expanded,
-    }, crypto.randomUUID()), (updated, revision) => {
-      const { mods, content, groups } = state;
-      // groups.update checks the passed revision and increments it once for an actual change.
-      const nextRevision = revision + 1;
-      if (!mods || !content || !groups.includes(group) || updated.expanded === group.expanded
-        || (content.contentRevision !== revision && content.contentRevision !== nextRevision)) return;
-      return {
-        mods: { ...mods, contentRevision: nextRevision },
-        groups: groups.map(item => item === group ? updated : item),
-        content: { ...content, contentRevision: nextRevision },
-      };
-    }),
+    expandGroup(group, expanded) {
+      const session = epoch;
+      const write = expansionWrites.then(async () => {
+        if (!alive() || session !== epoch || group.profileId !== state.profileId) return;
+        const current = state.groups.find(item => item.groupId === group.groupId);
+        if (!current || current.expanded === expanded) return;
+        const { profileId, revision } = writable();
+        const saved = await context.call('groups.update', {
+          profileId, groupId: group.groupId, expectedContentRevision: revision, expanded,
+        }, crypto.randomUUID());
+        if (!alive() || session !== epoch) return;
+        invalidate(profileId);
+        for (const reader of expansionReaders) reader.set(group.groupId, saved.expanded);
+        if (profileId === state.profileId) {
+          update({ groups: state.groups.map(item => item.groupId === group.groupId && item.expanded !== saved.expanded
+            ? { ...item, expanded: saved.expanded } : item) });
+        }
+      });
+      // Commit rapid toggles in click order, even if an earlier write is rejected.
+      expansionWrites = write.catch(() => {});
+      return write;
+    },
     deleteGroup: group => mutate((profileId, revision) => context.call('groups.delete', {
       profileId, groupId: group.groupId, expectedContentRevision: revision,
     }, crypto.randomUUID())),
@@ -848,17 +849,23 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     }),
     async sortMods(mode) {
       if (state.query.trim()) throw new UserFacingError(tr('请先清除搜索筛选再排序。', 'Clear the search filter before sorting mods.'));
-      const target = state.profileId, session = epoch;
-      const groups = new Set(state.mods?.items.map(mod => mod.groupId));
-      for (const groupId of groups) {
-        const sorted = (state.mods?.items ?? [])
-          .filter(mod => mod.groupId === groupId)
-          .sort((a, b) => compareModsForSort(a, b, mode));
-        for (let position = 0; position < sorted.length; position++) {
-          if (!alive() || session !== epoch || target !== state.profileId) return;
-          await actions.moveMod(sorted[position], position, groupId);
-        }
-      }
+      const { profileId } = writable(), session = epoch;
+      clearTimeout(searchTimer);
+      // Clearing the search does not immediately replace the previously filtered rows.
+      if (loadedModsQuery) await loadMods(profileId);
+      if (!alive() || session !== epoch || state.profileId !== profileId || state.query.trim() || loadedModsQuery) return;
+      const items = state.mods?.items;
+      if (!items?.length) return;
+      const ordered = [...items].sort((a, b) => compareModsForSort(a, b, mode));
+      const positions = new Map<string | undefined, number>();
+      if (!ordered.some(mod => {
+        const position = positions.get(mod.groupId) ?? 0;
+        positions.set(mod.groupId, position + 1);
+        return mod.sortOrder !== position;
+      })) return;
+      await mutate((profileId, revision) => context.call('mods.reorder', {
+        profileId, expectedContentRevision: revision, profileModIds: ordered.map(mod => mod.profileModId),
+      }, crypto.randomUUID()));
     },
     async loadVersions(mod, refreshRemote = true) {
       const target = state.profileId, generation = renderGeneration, session = epoch;

@@ -30,6 +30,25 @@ test('upgrades generated configs missing online sources without changing game re
   const { sources, ...unchanged } = JSON.parse(updated);
   assert.deepEqual(unchanged, runtime);
   assert.deepEqual(Object.keys(sources).sort(), ['modcat', 'modio', 'nexusmods']);
+  assert.equal(sources.modio.apiBase, 'https://g-2475.modapi.io/v1/');
+});
+
+test('migrates the old mod.io API in a generated config without replacing its other settings', async (t) => {
+  const config = { ...runtime, sources: {
+    modio: { apiBase: 'https://api.mod.io/v1/', downloadOrigins: ['https://binary.modcdn.io'] },
+    modcat: { apiBase: 'https://custom.example/' },
+  } };
+  const { updated } = await cachedRuntime(t, config);
+  assert.deepEqual(JSON.parse(updated), { ...config, sources: {
+    ...config.sources,
+    modio: { ...config.sources.modio, apiBase: 'https://g-2475.modapi.io/v1/' },
+  } });
+});
+
+test('leaves a custom mod.io API address in a generated config unchanged', async (t) => {
+  const config = { ...runtime, sources: { modio: { apiBase: 'https://custom.example/v1/' } } };
+  const { updated } = await cachedRuntime(t, config);
+  assert.deepEqual(JSON.parse(updated), config);
 });
 
 test('keeps generated configs with explicitly disabled online sources offline', async (t) => {

@@ -425,7 +425,11 @@ export async function runOneClickInstall(
   }, crypto.randomUUID());
   onTrackPlan?.(planJob.jobId);
 
-  const { snapshot, action } = await waitForInstallJob(context, planJob.jobId, { progress: onProgress });
+  // Keep the approval consumer alive while the backend prepares large packages.
+  const { snapshot, action } = await waitForInstallJob(context, planJob.jobId, {
+    progress: onProgress,
+    maxAttempts: Infinity,
+  });
   if (!action || action.kind !== 'install-approval' || action.state !== 'pending') {
     const reason = formatSnapshotFailure(snapshot);
     throw new UserFacingError(tr(`打包模组失败。${reason}`, `Could not prepare mod installation. ${reason}`));

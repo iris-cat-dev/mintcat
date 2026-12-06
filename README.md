@@ -44,7 +44,7 @@ pnpm --filter @mintcat/desktop-vnext dev  # Browser-only preview; no native RPC.
 
 On the first native development launch, `pnpm dev` checks the size and SHA-256 of the pinned patches `DRG.zip` 0.9.0 and `RC.zip` 0.11.0 and, on Windows, `UE4SSL.zip` 0.31.0. It uses valid cached archives or the legacy `origin/dev` OSS mirrors (Hangzhou first, Singapore as fallback), then builds and signs both game workers into `dev-games.local/online-v4`. Later starts reuse the signed repository without downloading, and the daemon verifies both releases before activating them.
 
-The automatic development config enables mod.io, ModCat and Nexus Mods for games that bind them. An existing generated config without `sources` gains those defaults without changing its signed release pins. The Online Mods page guides users to the provider's own credential page when authorization is required. Credentials are stored separately in the OS vault; explicit runtime overrides are never modified.
+The automatic development config enables mod.io, ModCat and Nexus Mods for games that bind them. DRG searches use the official game-specific API, `https://g-2475.modapi.io/v1/`, in development and in the default Windows installer. Reusing the generated configuration adds the defaults if `sources` is absent, or replaces only the old `https://api.mod.io/v1/` endpoint, without changing signed release pins. The Online Mods page guides users to the provider's own credential page when authorization is required. Credentials are stored separately in the OS vault; explicit runtime overrides are never modified.
 
 `MINTCAT_RUNTIME_CONFIG` (absolute path) overrides `dev-games.local/runtime.json`, which in turn overrides automatic provisioning. A local override pins both `game:drg` and `game:rogue-core` in a `schemaVersion: 2` configuration with `trustRoot`, `verificationPolicy`, and `repositoryPath`; relative paths resolve from that file. Restart the daemon after changing the configuration. Keep `dev-games.local/publisher.seed` private and retain it with the dev repository; do not clear a pinned trust root to force a refresh.
 
@@ -106,6 +106,8 @@ cargo test -p mintcat-runtime-broker
 `modules/source/api` defines the only source-provider interface used by vNext search, detail, version, dependency, and download-resolution workflows. Source results use stable `ModRef` identities; a short-lived URL is returned only in a `DownloadDescriptor`, never persisted as a version identity.
 
 Configured mod.io, ModCat and Nexus providers run inside the daemon with the real `NetworkBroker`; no source workers are installed. `sources.list` reports configured providers, while verified game descriptors supply bindings. Local input uses a host-authorized grant and a real game binding, not a pretend remote provider.
+
+In **Settings → Extensions & services → Network proxy**, select **Steamcommunity 302** and save to use `http://127.0.0.1:80` for daemon network requests. Start Steamcommunity 302 separately. If it listens on a different HTTP port, use **Manual HTTP proxy**.
 
 `modules/source-modio` maps an explicit local game binding to the numeric mod.io game ID. It provides live cursor pagination, sort mapping, detail/review/tag normalization, version and dependency enumeration, URL parsing, and exact remote-file resolution through `runtime/broker`. Stable versions use `file:<remoteFileId>`; selecting an old version cannot silently resolve the latest file. Provider credentials remain broker-owned, and download URLs must stay within the configured CDN origin set.
 

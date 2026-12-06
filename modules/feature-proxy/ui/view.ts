@@ -110,7 +110,7 @@ export function ProxyView(props: ProxyViewProps) {
         ),
       ),
       h(Space, { className: 'accelerator-page__hero-state-tags', wrap: true },
-        h(Tag, { color: status?.identity ? 'green' : 'default' }, status?.identity ? tr('模块身份已加载', 'Module identity loaded') : tr('模块身份待获取', 'Module identity not loaded')),
+        h(Tag, { color: status?.identity ? 'success' : 'default' }, status?.identity ? tr('模块身份已加载', 'Module identity loaded') : tr('模块身份待获取', 'Module identity not loaded')),
         h(Tag, { color: running ? 'processing' : 'default' }, status ? running ? tr('运行中', 'Running') : tr('已停止', 'Stopped') : tr('状态未知', 'Unknown status')),
       ),
       h(Flex, { wrap: true, gap: 12, align: 'center', justify: 'center', className: 'accelerator-page__status-strip' },

@@ -78,6 +78,7 @@ type LibraryRow =
   | { key: string; kind: 'group'; group: GroupSummary; depth: number }
   | { key: string; kind: 'source'; source: string; mods: ModSummary[]; count: number; collapsed: boolean }
   | { key: string; kind: 'divider'; count: number };
+type ExpansionIntent = { expanded: boolean; save: boolean };
 
 const ROOT_GROUP_VALUE = '__root__';
 const MOD_COLUMNS = ['order', 'name', 'compat', 'version', 'category', 'multiplayer', 'approval', 'enabled', 'actions'];
@@ -124,15 +125,19 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const [multiSelect, setMultiSelect] = React.useState(false);
   const [selected, setSelected] = React.useState<string[]>([]);
   const [expansion, setExpansion] = React.useState(() => ({
-    groups: state.groups, ids: state.groups.filter(group => group.expanded).map(group => group.groupId),
+    groups: state.groups, intents: new Map<string, ExpansionIntent>(),
   }));
-  const expanded = expansion.ids;
   if (expansion.groups !== state.groups) {
-    // Reconcile before the table commits so scroll restoration sees the final row count.
-    const next = state.groups.filter(group => group.expanded).map(group => group.groupId);
-    const unchanged = expanded.length === next.length && next.every(id => expanded.includes(id));
-    setExpansion({ groups: state.groups, ids: unchanged ? expanded : next });
+    const intents = new Map<string, ExpansionIntent>();
+    for (const group of state.groups) {
+      const intent = expansion.intents.get(group.groupId);
+      if (intent?.save) intents.set(group.groupId, intent);
+    }
+    setExpansion({ groups: state.groups, intents });
   }
+  const expanded = React.useMemo(() => state.groups
+    .filter(group => expansion.intents.get(group.groupId)?.expanded ?? group.expanded)
+    .map(group => group.groupId), [state.groups, expansion.intents]);
   const [profilesOpen, setProfilesOpen] = React.useState(false);
   const [importModalOpen, setImportModalOpen] = React.useState(false);
   const [importTab, setImportTab] = React.useState<ImportTab>('local');
@@ -413,8 +418,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     { key: 'approval-desc', label: tr('认证状态 沙盒 → 已验证', 'Approval: Sandbox → Verified'), icon: icon('SafetyCertificateOutlined') },
   ];
   const triggerSort = (mode: ModSortMode): void => {
-    setActiveSort(mode);
-    actions.run(() => actions.sortMods(mode));
+    actions.run(async () => {
+      await actions.sortMods(mode);
+      setActiveSort(mode);
+    });
   };
   const groupChoices = [{ key: 'move:', label: tr('未分组', 'Ungrouped'), icon: icon('FolderOutlined') },
     ...state.groups.map(group => ({ key: `move:${group.groupId}`, label: group.name, icon: icon('FolderOutlined') }))];
@@ -938,10 +945,19 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           : null,
         h('button', { type: 'button', className: 'library-group-toggle', 'aria-expanded': open, onClick: () => {
           if (Date.now() < suppressClickUntil.current) return;
-          setExpansion(current => ({ ...current,
-            ids: open ? current.ids.filter(id => id !== group.groupId) : [...current.ids, group.groupId],
-          }));
-          if (writable) actions.run(() => actions.expandGroup(group, !open));
+          const intent = { expanded: !open, save: writable };
+          setExpansion(current => ({ ...current, intents: new Map(current.intents).set(group.groupId, intent) }));
+          if (intent.save) actions.run(async () => {
+            try { await actions.expandGroup(group, intent.expanded); }
+            finally {
+              setExpansion(current => {
+                if (current.intents.get(group.groupId) !== intent) return current;
+                const intents = new Map(current.intents);
+                intents.delete(group.groupId);
+                return { ...current, intents };
+              });
+            }
+          });
         } },
         h('span', { className: `library-chevron${open ? ' is-open' : ''}`, 'aria-hidden': true }, icon('RightOutlined')),
         h('span', { className: 'library-group-icon-badge', 'aria-hidden': true }, icon(open ? 'FolderOpenOutlined' : 'FolderOutlined')),
@@ -1498,8 +1514,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       description: tr('在游戏设置中选择游戏所在的文件夹，点击「验证并关联」，再回来安装模组。', 'Choose the folder where the game is installed in Game settings, click “Verify and link,” then return to install mods.'),
       action: h(Antd.Button, { href: '#/mintcat.library/game-directories', size: 'small' }, tr('前往游戏设置', 'Open game settings')),
     }) : null,
-    state.content && !canEditProfileContent(state.content) ? h(Antd.Alert, { type: 'warning', showIcon: true, className: 'library-status',
-      message: state.content.recoveryRequired ? tr('配置需要恢复，内容修改已锁定', 'This profile needs recovery. Editing is locked.') : tr(`后台任务 ${state.content.busyOperationId ?? ''} 正在修改内容`, `Background task ${state.content.busyOperationId ?? ''} is modifying this profile`),
+    state.content?.recoveryRequired ? h(Antd.Alert, { type: 'warning', showIcon: true, className: 'library-status',
+      title: tr('配置需要恢复，内容修改已锁定', 'This profile needs recovery. Editing is locked.'),
       description: tr('搜索、切换配置和修改所有配置共用的模组名称仍然可用。', 'You can still search, switch profiles, and rename mods across profiles.') }) : null,
     page === 'mods' ? h(FileListArea, {
       targetRef: fileDrop.listRef, scanning: fileDrop.hover === 'list',

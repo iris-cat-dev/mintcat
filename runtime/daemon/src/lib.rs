@@ -392,6 +392,9 @@ pub(crate) fn parse_network_proxy_setting(values: &Value) -> Result<Option<url::
         .unwrap_or("direct");
     match mode {
         "direct" => Ok(None),
+        "steamcommunity302" => Ok(Some(
+            url::Url::parse("http://127.0.0.1:80").expect("valid Steamcommunity 302 proxy URL"),
+        )),
         "manual" => {
             let raw = object
                 .get("proxyUrl")
@@ -667,6 +670,14 @@ fn handle_core_request(state: &DaemonState, request: ValidatedRequest) -> Result
         ApplicationCommand::ModsMoveBatch(params) => library_value(
             &request_id,
             state.library.move_mods_batch(
+                &state.library_authorization,
+                mutation_key.expect("validated mutation has an idempotency key"),
+                &params,
+            ),
+        ),
+        ApplicationCommand::ModsReorder(params) => library_value(
+            &request_id,
+            state.library.reorder_mods(
                 &state.library_authorization,
                 mutation_key.expect("validated mutation has an idempotency key"),
                 &params,

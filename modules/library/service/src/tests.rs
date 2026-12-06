@@ -10,7 +10,7 @@ use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
 use mintcat_sdk::{
     BatchVersionPolicy, DownloadMode, GamesListParams, GroupsCreateParams, GroupsListParams,
     GroupsMoveParams, GroupsUpdateParams, ModsCleanupMissingParams, ModsListParams,
-    ModsMoveBatchParams, ModsMoveParams,
+    ModsMoveBatchParams, ModsMoveParams, ModsReorderParams,
     ModsRemoveParams, ModsRenameParams, ModsSetEnabledBatchParams, ModsSetVersionParams,
     ModsUpdateBatchParams, ProfilesActivateParams, ProfilesCloneParams, ProfilesCreateParams,
     ProfilesDeleteParams, ProfilesListParams, ProfilesUpdateParams, VersionSelection,
@@ -688,6 +688,57 @@ fn batch_move_is_atomic_and_keeps_request_order() {
     let already_there = fixture.store.move_mods_batch(&fixture.authorization, "already-at-root", &request).unwrap();
     assert_eq!(already_there.content_revision, result.content_revision);
     assert_eq!(fixture.store.snapshot().unwrap().profile_mods, after.profile_mods);
+}
+
+#[test]
+fn reorder_commits_one_complete_permutation_or_leaves_the_library_unchanged() {
+    let temporary = tempdir().unwrap();
+    let fixture = gate_fixture(temporary.path());
+    let before = fixture.store.snapshot().unwrap();
+    let profile_id = &fixture.profile.profile_id;
+    let ids = before.profile_mods.iter()
+        .filter(|item| &item.profile_id == profile_id)
+        .map(|item| item.profile_mod_id.clone())
+        .collect::<Vec<_>>();
+    let root = fixture.store.move_mods_batch(
+        &fixture.authorization, "prepare-reorder", &ModsMoveBatchParams {
+            profile_id: profile_id.clone(),
+            profile_mod_ids: ids.clone(),
+            group_id: None,
+            expected_content_revision: fixture.profile.content_revision,
+        },
+    ).unwrap();
+    let initial = fixture.store.snapshot().unwrap();
+    let mut request = ModsReorderParams {
+        profile_id: profile_id.clone(),
+        profile_mod_ids: vec![ids[1].clone(), ids[1].clone()],
+        expected_content_revision: root.content_revision,
+    };
+    assert!(matches!(
+        fixture.store.reorder_mods(&fixture.authorization, "duplicate", &request),
+        Err(LibraryError::InvalidRecord(_))
+    ));
+    assert_eq!(fixture.store.snapshot().unwrap().profile_mods, initial.profile_mods);
+
+    request.profile_mod_ids[1] = ids[0].clone();
+    let result = fixture.store.reorder_mods(&fixture.authorization, "reverse", &request).unwrap();
+    assert!(result.changed);
+    assert_eq!(result.content_revision, root.content_revision + 1);
+    let saved = fixture.store.snapshot().unwrap();
+    let associations = saved.profile_mods.iter().filter(|mod_| &mod_.profile_id == profile_id)
+        .map(|mod_| (mod_.profile_mod_id.as_str(), mod_.group_id.as_deref(), mod_.sort_order))
+        .collect::<Vec<_>>();
+    assert_eq!(associations, vec![(ids[1].as_str(), None, 0), (ids[0].as_str(), None, 1)]);
+    let replay = fixture.store.reorder_mods(&fixture.authorization, "reverse", &request).unwrap();
+    assert_eq!(replay.operation_id, result.operation_id);
+    assert!(matches!(
+        fixture.store.reorder_mods(&fixture.authorization, "stale", &request),
+        Err(LibraryError::RevisionConflict { .. })
+    ));
+    request.expected_content_revision = result.content_revision;
+    let unchanged = fixture.store.reorder_mods(&fixture.authorization, "unchanged", &request).unwrap();
+    assert!(!unchanged.changed);
+    assert_eq!(unchanged.content_revision, result.content_revision);
 }
 
 fn artifact_store(root: &Path) -> ArtifactStore {
@@ -1481,6 +1532,32 @@ fn profile_group_and_mod_commands_preserve_explicit_targets_and_shared_metadata(
             .collect::<Vec<_>>(),
         vec![0, 1]
     );
+    let folded = fixture
+        .store
+        .update_group(
+            &authorization,
+            "group-fold",
+            &GroupsUpdateParams {
+                profile_id: fixture.profile.profile_id.clone(),
+                group_id: created_group.group_id.clone(),
+                expected_content_revision: after_create.content_revision,
+                name: None,
+                expanded: Some(false),
+            },
+        )
+        .unwrap();
+    assert!(!folded.expanded);
+    let after_fold = fixture
+        .store
+        .list_groups(
+            &authorization,
+            &GroupsListParams {
+                profile_id: fixture.profile.profile_id.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(after_fold.content_revision, after_create.content_revision);
+    assert!(!after_fold.items.iter().find(|group| group.group_id == folded.group_id).unwrap().expanded);
     fixture
         .store
         .update_group(
@@ -1491,7 +1568,7 @@ fn profile_group_and_mod_commands_preserve_explicit_targets_and_shared_metadata(
                 group_id: created_group.group_id.clone(),
                 expected_content_revision: after_create.content_revision,
                 name: Some("Pinned versions".to_owned()),
-                expanded: Some(false),
+                expanded: Some(true),
             },
         )
         .unwrap();
@@ -1504,6 +1581,7 @@ fn profile_group_and_mod_commands_preserve_explicit_targets_and_shared_metadata(
             },
         )
         .unwrap();
+    assert_eq!(after_update.content_revision, after_create.content_revision + 1);
     fixture
         .store
         .move_group(

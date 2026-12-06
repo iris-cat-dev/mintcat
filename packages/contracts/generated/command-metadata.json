@@ -2917,6 +2917,49 @@
       "confirmation": "none"
     },
     {
+      "command": "mods.reorder",
+      "path": [
+        "mods",
+        "reorder"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "profileId",
+          "profileModIds",
+          "expectedContentRevision"
+        ],
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "profileModIds": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "expectedContentRevision": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "resultSchema": "#/$defs/LibraryMutationResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "library.content.write",
+      "idempotency": "required",
+      "confirmation": "none"
+    },
+    {
       "command": "mods.remove",
       "path": [
         "mods",

@@ -9,7 +9,7 @@ use mintcat_sdk::{
     GroupsDeleteParams, GroupsListParams, GroupsListResult, GroupsMoveParams, GroupsUpdateParams,
     InstallationSummary, LibraryMutationResult, ModDetails, ModEntityResult, ModRef, ModSummary,
     ModVersionSummary, ModsCleanupMissingParams, ModsGetParams, ModsListParams, ModsListResult,
-    ModsMoveBatchParams, ModsMoveParams, ModsRemoveParams, ModsRenameParams, ModsSetEnabledBatchParams,
+    ModsMoveBatchParams, ModsMoveParams, ModsRemoveParams, ModsRenameParams, ModsReorderParams, ModsSetEnabledBatchParams,
     ModsSetEnabledParams, ProfileSummary, ProfilesActivateParams, ProfilesCloneParams,
     ProfilesCreateParams, ProfilesDeleteParams, ProfilesListParams, ProfilesListResult,
     ProfilesUpdateParams, VersionSelection, VersionSelectionKind,
@@ -1345,13 +1345,16 @@ pub fn update_group(
     }
     let name = request.name.as_deref().unwrap_or(&group.name).trim();
     let expanded = request.expanded.unwrap_or(group.expanded);
-    let changed = name != group.name || expanded != group.expanded;
-    if changed {
+    let renamed = name != group.name;
+    if renamed || expanded != group.expanded {
         transaction.execute(
             "UPDATE library_groups SET name = ?2, expanded = ?3, updated_at_ms = ?4
              WHERE group_id = ?1",
             params![group.group_id, name, expanded, now],
         )?;
+    }
+    // Disclosure is a view preference, not a change to the installed mod inputs.
+    if renamed {
         bump_content_revision(&transaction, &profile.profile_id, now)?;
     }
     let result = load_group(&transaction, &request.group_id)?;
@@ -1366,16 +1369,18 @@ pub fn update_group(
         &result,
         now,
     )?;
-    insert_application_event(
-        &transaction,
-        "profile.content.changed",
-        &json!({
-            "operationId": operation_id,
-            "profileId": profile.profile_id,
-            "changed": changed,
-        }),
-        now,
-    )?;
+    if request.name.is_some() {
+        insert_application_event(
+            &transaction,
+            "profile.content.changed",
+            &json!({
+                "operationId": operation_id,
+                "profileId": profile.profile_id,
+                "changed": renamed,
+            }),
+            now,
+        )?;
+    }
     transaction.commit()?;
     Ok(result)
 }
@@ -2082,6 +2087,87 @@ pub fn move_mods_batch(
         for source in sources {
             normalize_profile_mods(&transaction, &profile.profile_id, source.as_deref(), now)?;
         }
+        bump_content_revision(&transaction, &profile.profile_id, now)?
+    } else {
+        profile.content_revision
+    };
+    let operation_id = Uuid::new_v4().to_string();
+    let result = LibraryMutationResult {
+        operation_id: operation_id.clone(),
+        profile_id: profile.profile_id,
+        revision: profile.revision,
+        content_revision,
+        changed,
+    };
+    record_mutation(
+        &transaction, authorization, scope, idempotency_key, &inputs_hash, &operation_id, &result, now,
+    )?;
+    if changed {
+        insert_application_event(
+            &transaction, "profile.content.changed", &serde_json::to_value(&result)?, now,
+        )?;
+    }
+    transaction.commit()?;
+    Ok(result)
+}
+
+pub fn reorder_mods(
+    &self,
+    authorization: &LibraryAuthorization,
+    idempotency_key: &str,
+    request: &ModsReorderParams,
+) -> Result<LibraryMutationResult, LibraryError> {
+    authorization.require(CONTENT_WRITE_PERMISSION)?;
+    let scope = "mods.reorder";
+    let inputs_hash = hash_json(&serde_json::to_value(request)?)?;
+    let now = now_ms()?;
+    let mut connection = self.connection()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(result) = replay_mutation::<LibraryMutationResult>(
+        &transaction, authorization, scope, idempotency_key, &inputs_hash,
+    )? {
+        transaction.commit()?;
+        return Ok(result);
+    }
+    let profile = load_profile(&transaction, &request.profile_id)?;
+    authorize_profile(authorization, &profile)?;
+    ensure_revision(request.expected_content_revision, profile.content_revision)?;
+    ensure_content_available(&transaction, &profile.profile_id)?;
+
+    let invalid_order = || LibraryError::InvalidRecord(
+        "reorder must list every association in the profile exactly once".to_owned(),
+    );
+    let mut existing = HashMap::with_capacity(request.profile_mod_ids.len());
+    {
+        let mut statement = transaction.prepare(
+            "SELECT profile_mod_id, group_id, sort_order FROM library_profile_mods WHERE profile_id = ?1",
+        )?;
+        let mut rows = statement.query(params![profile.profile_id])?;
+        while let Some(row) = rows.next()? {
+            existing.insert(row.get::<_, String>(0)?, (row.get::<_, Option<String>>(1)?, row.get::<_, u64>(2)?));
+        }
+    }
+    if existing.is_empty() || existing.len() != request.profile_mod_ids.len() {
+        return Err(invalid_order());
+    }
+    let mut changed = false;
+    let mut group_positions = HashMap::new();
+    {
+        let mut update = transaction.prepare(
+            "UPDATE library_profile_mods SET sort_order = ?2, updated_at_ms = ?3 WHERE profile_mod_id = ?1",
+        )?;
+        for id in &request.profile_mod_ids {
+            // Removing the entry rejects a duplicate or an ID from another profile.
+            let (group_id, previous) = existing.remove(id).ok_or_else(&invalid_order)?;
+            let position = group_positions.entry(group_id).or_insert(0_u64);
+            if *position != previous {
+                update.execute(params![id, *position, now])?;
+                changed = true;
+            }
+            *position += 1;
+        }
+    }
+    let content_revision = if changed {
         bump_content_revision(&transaction, &profile.profile_id, now)?
     } else {
         profile.content_revision

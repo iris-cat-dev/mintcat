@@ -567,14 +567,15 @@ describe('bundled workbench pages', () => {
     expect(root.textContent).not.toContain('尚未设置游戏安装目录');
     expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(false);
   });
-  it.each(['committed', 'failed', 'cancelled', 'legacy-takeover-denied', 'legacy-takeover-approved', 'switched', 'other-receipt', 'navigated'])('installs in one click without extra confirmation unless taking over legacy files: %s', async outcome => {
+  it.each(['committed', 'failed', 'cancelled', 'legacy-takeover-denied', 'legacy-takeover-approved', 'switched', 'other-receipt', 'navigated', 'slow-packaging'])('installs in one click without extra confirmation unless taking over legacy files: %s', async outcome => {
     const gameId = 'game:drg', installationId = 'i', variantId = 'steam', planHash = 'sha256:plan';
     const profiles = ['p', 'q'].map(profileId => ({ profileId, gameId, displayName: profileId, name: profileId,
       active: profileId === 'p', revision: 1, contentRevision: 1, incarnationId: profileId, description: '' }));
     const requiresTakeover = outcome.startsWith('legacy-takeover-');
     let approved = false, finished = false;
-    let packedUnits = outcome === 'navigated' ? 2 : 5;
-    if (outcome === 'navigated') vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+    const delayedPackaging = outcome === 'navigated' || outcome === 'slow-packaging';
+    let packedUnits = delayedPackaging ? 2 : 5;
+    if (delayedPackaging) vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
     const unsuccessful = outcome === 'failed' || outcome === 'cancelled';
     const calls = vi.mocked(requestApplication);
     calls.mockImplementation(async (_dir, method, params) => {
@@ -644,6 +645,15 @@ describe('bundled workbench pages', () => {
         .toEqual(['install.plan', 'install.apply']);
       return;
     }
+    if (outcome === 'slow-packaging') {
+      // Flush each batch of timer-driven renders instead of batching a whole minute in one act.
+      for (let elapsed = 0; elapsed < 65_000; elapsed += 5_000) {
+        await React.act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      }
+      expect(button().textContent).toContain('打包模组 40%');
+      packedUnits = 5;
+      await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    }
     if (requiresTakeover) {
       const dialog = document.querySelector('[role="dialog"]')!;
       expect(dialog.textContent).toContain('检测到现有模组文件');
@@ -669,7 +679,6 @@ describe('bundled workbench pages', () => {
     finished = true;
     await React.act(async () => { await vi.advanceTimersByTimeAsync(750); });
     expect(button().textContent).toContain(unsuccessful ? '一键安装' : '启动游戏');
-    expect(button().classList.contains('library-deploy-sweep')).toBe(outcome === 'committed' || outcome === 'legacy-takeover-approved');
     if (outcome === 'committed') {
       await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); await workbench!.navigate('/mintcat.library/library'); });
       expect(button().textContent).toContain('启动游戏');

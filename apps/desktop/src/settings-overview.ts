@@ -152,6 +152,9 @@ export function mountAppearanceSettings(root: HTMLElement): Disposable {
   return mountReactView(root, h(AppearanceView));
 }
 
+type NetworkProxyMode = 'direct' | 'steamcommunity302' | 'manual';
+const STEAMCOMMUNITY_302_PROXY = 'http://127.0.0.1:80';
+
 export function mountRuntimeSettings(
   root: HTMLElement,
   context: UiContext,
@@ -171,7 +174,7 @@ export function mountRuntimeSettings(
   let clearingSourceId = '';
   let copiedUrl = '';
   let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
-  let proxyMode: 'direct' | 'manual' = 'direct';
+  let proxyMode: NetworkProxyMode = 'direct';
   let proxyUrl = '';
   let proxyRevision = 0;
   let proxySaving = false;
@@ -237,8 +240,8 @@ export function mountRuntimeSettings(
       sources = src.sources;
       const netValues = netSettings.values as Record<string, unknown>;
       proxyRevision = netSettings.revision;
-      proxyMode = netValues.mode === 'manual' ? 'manual' : 'direct';
-      proxyUrl = typeof netValues.proxyUrl === 'string' ? netValues.proxyUrl : '';
+      proxyMode = netValues.mode === 'steamcommunity302' || netValues.mode === 'manual' ? netValues.mode : 'direct';
+      proxyUrl = proxyMode === 'manual' && typeof netValues.proxyUrl === 'string' ? netValues.proxyUrl : '';
       directories = paths;
     } finally {
       if (active()) {
@@ -249,8 +252,8 @@ export function mountRuntimeSettings(
   };
   const saveProxy = async (): Promise<void> => {
     if (proxySaving) return;
-    const trimmed = proxyUrl.trim();
-    if (proxyMode === 'manual' && !/^https?:\/\/.+/i.test(trimmed)) {
+    const address = proxyMode === 'steamcommunity302' ? STEAMCOMMUNITY_302_PROXY : proxyMode === 'manual' ? proxyUrl.trim() : '';
+    if (proxyMode === 'manual' && !/^https?:\/\/.+/i.test(address)) {
       proxyError = tr('手动代理模式下请输入有效的 http:// 或 https:// 代理地址（例如 http://127.0.0.1:7890）。', 'Enter a valid http:// or https:// proxy address, such as http://127.0.0.1:7890.');
       proxyMessage = '';
       if (active()) redraw();
@@ -265,13 +268,15 @@ export function mountRuntimeSettings(
         scope: { kind: 'global' },
         section: 'network',
         expectedRevision: proxyRevision,
-        values: { mode: proxyMode, proxyUrl: proxyMode === 'manual' ? trimmed : '' },
+        values: { mode: proxyMode, proxyUrl: address },
       }, crypto.randomUUID());
       if (!active()) return;
       proxyRevision = saved.revision;
-      proxyMessage = proxyMode === 'manual'
-        ? tr(`已启用 HTTP 代理 ${trimmed}，所有在线请求立即生效。`, `All online requests now use the HTTP proxy at ${trimmed}.`)
-        : tr('已切换为直连模式，立即生效。', 'Requests now connect directly.');
+      proxyMessage = proxyMode === 'steamcommunity302'
+        ? tr('已启用 302 加速代理。', 'Steamcommunity 302 proxy enabled.')
+        : address
+          ? tr(`已启用 HTTP 代理 ${address}。`, `HTTP proxy enabled at ${address}.`)
+          : tr('已切换为直连模式，立即生效。', 'Requests now connect directly.');
       context.notify(proxyMessage, tr('网络代理设置已更新', 'Proxy settings updated'));
     } catch (cause) {
       if (!active()) return;
@@ -478,7 +483,7 @@ export function mountRuntimeSettings(
             h('div', { className: 'settings-flat-row-info' },
               h('div', { className: 'settings-flat-row-title' }, tr('代理模式', 'Proxy mode')),
               h('div', { className: 'settings-flat-row-desc' }, tr('直连模式不读取环境变量；手动模式通过指定 HTTP/HTTPS 代理转发外部请求。', 'Direct mode ignores environment variables. Manual mode sends external requests through the specified HTTP/HTTPS proxy.'))),
-            h(Antd.Select<'direct' | 'manual'>, {
+            h(Antd.Select<NetworkProxyMode>, {
               size: 'small',
               style: { width: 170 },
               value: proxyMode,
@@ -486,21 +491,25 @@ export function mountRuntimeSettings(
               disabled: proxySaving,
               options: [
                 { value: 'direct', label: tr('直连（默认）', 'Direct (default)') },
+                { value: 'steamcommunity302', label: tr('302 加速', 'Steamcommunity 302') },
                 { value: 'manual', label: tr('手动 HTTP 代理', 'Manual HTTP proxy') },
               ],
-              onChange: (value: 'direct' | 'manual') => { proxyMode = value; proxyError = ''; proxyMessage = ''; redraw(); },
+              onChange: (value: NetworkProxyMode) => { proxyMode = value; proxyError = ''; proxyMessage = ''; redraw(); },
             })),
-          proxyMode === 'manual' ? h('div', { className: 'settings-flat-row' },
+          proxyMode !== 'direct' ? h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
               h('div', { className: 'settings-flat-row-title' }, tr('代理服务器地址', 'Proxy server address')),
-              h('div', { className: 'settings-flat-row-desc' }, tr('支持 http:// 或 https:// 协议，例如 http://127.0.0.1:7890。', 'Use http:// or https://, for example http://127.0.0.1:7890.'))),
+              h('div', { className: 'settings-flat-row-desc' }, proxyMode === 'steamcommunity302'
+                ? tr('请先启动 Steamcommunity 302。若修改过 302 的 HTTP 监听端口，请使用手动代理。', 'Start Steamcommunity 302 first. Use Manual HTTP proxy if you changed its HTTP port.')
+                : tr('支持 http:// 或 https:// 协议，例如 http://127.0.0.1:7890。', 'Use http:// or https://, for example http://127.0.0.1:7890.'))),
             h(Antd.Input, {
               size: 'small',
               style: { width: 260 },
-              value: proxyUrl,
+              value: proxyMode === 'steamcommunity302' ? STEAMCOMMUNITY_302_PROXY : proxyUrl,
               placeholder: 'http://127.0.0.1:7890',
               'aria-label': tr('代理服务器地址', 'Proxy server address'),
               disabled: proxySaving,
+              readOnly: proxyMode === 'steamcommunity302',
               onChange: (event: { target: { value: string } }) => { proxyUrl = event.target.value; proxyError = ''; redraw(); },
             })) : null,
           h('div', { className: 'settings-flat-row' },

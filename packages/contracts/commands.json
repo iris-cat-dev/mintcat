@@ -542,6 +542,29 @@
       "agentExposed": false
     },
     {
+      "method": "mods.reorder",
+      "contractVersion": 1,
+      "paramsSchema": "#/$defs/ModsReorderParams",
+      "resultSchema": "#/$defs/LibraryMutationResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "library.content.write",
+      "idempotency": "required",
+      "confirmation": "none",
+      "errorCodes": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "CONFLICT",
+        "RESOURCE_BUSY",
+        "REVISION_CONFLICT",
+        "PERMISSION_DENIED",
+        "INCOMPATIBLE_CONTRACT"
+      ],
+      "summary": "Atomically reorder every association within its existing group, in relative request order.",
+      "cli": ["mods", "reorder"],
+      "agentExposed": false
+    },
+    {
       "method": "mods.remove",
       "contractVersion": 1,
       "paramsSchema": "#/$defs/ModsRemoveParams",

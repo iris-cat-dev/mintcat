@@ -55,8 +55,8 @@ export function getUiThemeConfig(name: UiThemeName): ThemeConfig {
     ...(dark ? { algorithm: Antd.theme.darkAlgorithm } : {}),
     token: {
       colorPrimary: accent,
-      colorInfo: '#376d90',
-      colorSuccess: '#28815d',
+      colorInfo: name === 'Pink' ? '#9b4d8a' : '#376d90',
+      colorSuccess: name === 'Pink' ? accent : '#28815d',
       colorWarning: '#aa7423',
       colorError: '#b24245',
       colorText: text,

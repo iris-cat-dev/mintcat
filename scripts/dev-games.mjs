@@ -26,7 +26,7 @@ const { version } = JSON.parse(readFileSync(new URL('../package.json', import.me
 // Public endpoints only. The daemon collects credentials separately in the OS vault.
 const sources = {
   modio: {
-    apiBase: 'https://api.mod.io/v1/',
+    apiBase: 'https://g-2475.modapi.io/v1/',
     downloadOrigins: ['https://api.mod.io', 'https://g-2475.modapi.io', 'https://binary.modcdn.io'],
   },
   modcat: {
@@ -44,12 +44,18 @@ const sources = {
   },
 };
 
-// Older generated configs omitted this field. Preserve custom sources, including an explicit {}.
+// Migrate only automatic runtime configurations, without replacing custom source settings.
 function migrateCachedRuntime(config) {
   const runtime = JSON.parse(readFileSync(config, 'utf8'));
-  if (Object.hasOwn(runtime, 'sources')) return;
+  if (!Object.hasOwn(runtime, 'sources')) {
+    runtime.sources = sources;
+  } else if (runtime.sources?.modio?.apiBase === 'https://api.mod.io/v1/') {
+    runtime.sources.modio.apiBase = sources.modio.apiBase;
+  } else {
+    return;
+  }
   const temporary = `${config}.${randomBytes(8).toString('hex')}.tmp`;
-  writeFileSync(temporary, JSON.stringify({ ...runtime, sources }, null, 2), { flag: 'wx' });
+  writeFileSync(temporary, JSON.stringify(runtime, null, 2), { flag: 'wx' });
   try {
     renameSync(temporary, config);
   } finally {
