@@ -10,7 +10,7 @@ use mintcat_library_service::{
 };
 use mintcat_runtime_artifacts::{ArtifactError, ArtifactGrant, ArtifactStore};
 use mintcat_runtime_broker::{CancellationToken, InteractionContext};
-use mintcat_runtime_jobs::{EventUpdate, JobError, JobStore, ResumePolicy, WorkerCheckpoint};
+use mintcat_runtime_jobs::{ActionBinding, ActionSpec, EventUpdate, JobError, JobStore, ResumePolicy, WorkerCheckpoint};
 use mintcat_runtime_transfers::{
     TransferError, TransferEvent, TransferFileKey, TransferManager, TransferRequest,
     TransferSharing, TransferSnapshot, TransferValidation,
@@ -20,11 +20,12 @@ use mintcat_source_api::{
     DownloadDescriptor, DownloadResolution, SourceError, SourceGameBinding, SourceProvider,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
 const DEFAULT_INTERACTION_TTL_MS: i64 = 15 * 60 * 1_000;
+const DOWNLOAD_RISK_ACTION: &str = "download-risk-confirmation";
 
 #[derive(Debug, Error)]
 pub enum DownloadCoordinatorError {
@@ -486,48 +487,65 @@ impl DownloadCoordinator {
                     job_running = true;
                 }
                 grants.push((item.item_id.clone(), grant));
-                self.append_progress(
-                    job_id,
-                    operation_id,
-                    grants.len() as u64,
-                    total_units,
-                    Some(item),
-                )?;
+                if continuation.is_none() {
+                    self.append_progress(job_id, operation_id, grants.len() as u64, total_units, Some(item))?;
+                }
                 continue;
             }
             let (provider, game) = self
                 .catalog
                 .resolve(&item.source_id, &item.remote_game_key)?;
             let mod_ref = resolve_item_version(item, &provider, &game).await?;
-            let resumed_action = continuation.is_some();
-            let descriptor = if let Some(action) = continuation.take() {
-                match provider
-                    .provider
-                    .resume_download_action(action, &game, &mod_ref, &CancellationToken::default())
-                    .await
-                {
-                    Ok(descriptor) => descriptor,
-                    Err(SourceError::InteractionRequired { .. }) => {
-                        match self
-                            .begin_download(job_id, &plan, item, &provider, &game, &mod_ref)
-                            .await?
-                        {
-                            DownloadResolution::Ready(descriptor) => descriptor,
-                            DownloadResolution::InteractionRequired(action) => {
-                                return Ok(DownloadExecutionResult::AwaitingAction { action });
-                            }
-                        }
-                    }
+            let action = continuation.take();
+            let resumed_action = action.is_some();
+            let descriptor = if let Some(action) = action.filter(|action| action.kind != DOWNLOAD_RISK_ACTION) {
+                match provider.provider.resume_download_action(action, &game, &mod_ref, &CancellationToken::default()).await {
+                    Ok(descriptor) => Some(descriptor),
+                    Err(SourceError::InteractionRequired { .. }) => None,
                     Err(error) => return Err(error.into()),
                 }
             } else {
-                match self
-                    .begin_download(job_id, &plan, item, &provider, &game, &mod_ref)
-                    .await?
-                {
-                    DownloadResolution::Ready(descriptor) => descriptor,
-                    DownloadResolution::InteractionRequired(action) => {
-                        return Ok(DownloadExecutionResult::AwaitingAction { action });
+                None
+            };
+            let descriptor = match descriptor {
+                Some(descriptor) => descriptor,
+                None => {
+                    let context = self.interaction_context(&plan, &provider)?;
+                    let resolution = provider.provider.begin_download(
+                        job_id, &context, &game, &mod_ref, &CancellationToken::default(),
+                    ).await?;
+                    let approval = action.filter(|action| action.kind == DOWNLOAD_RISK_ACTION);
+                    if let Some(approval) = approval {
+                        self.consume_risk_approval(job_id, item, &context, approval)?;
+                    }
+                    match resolution {
+                        DownloadResolution::Ready(descriptor) => descriptor,
+                        DownloadResolution::InteractionRequired(action) => {
+                            return Ok(DownloadExecutionResult::AwaitingAction { action });
+                        }
+                        DownloadResolution::RiskConfirmationRequired { descriptor, filename, display_version } => {
+                            validate_descriptor(item, &mod_ref, &descriptor)?;
+                            let target = risk_target(item, &descriptor, filename, display_version)?;
+                            if approval.is_none_or(|approval| approval.target != target) {
+                                let action = self.jobs.create_action(job_id, ActionSpec {
+                                    kind: DOWNLOAD_RISK_ACTION.to_owned(),
+                                    operation_id: context.operation_id,
+                                    target,
+                                    target_revision: context.target_revision,
+                                    plan_hash: context.plan_hash,
+                                    module_lock_digest: context.module_lock_digest,
+                                    expires_at_ms: context.expires_at_ms,
+                                    response_schema: json!({
+                                        "type": "object",
+                                        "required": ["acceptRisk"],
+                                        "properties": {"acceptRisk": {"const": true}},
+                                        "additionalProperties": false,
+                                    }),
+                                })?;
+                                return Ok(DownloadExecutionResult::AwaitingAction { action });
+                            }
+                            descriptor
+                        }
                     }
                 }
             };
@@ -636,16 +654,12 @@ impl DownloadCoordinator {
         self.save_checkpoint(job_id, operation_id, snapshot.last_seq)
     }
 
-    async fn begin_download(
+    fn interaction_context(
         &self,
-        job_id: &str,
         plan: &mintcat_library_service::DownloadExecutionPlan,
-        item: &DownloadExecutionItem,
         provider: &ProviderEntry,
-        game: &SourceGameBinding,
-        mod_ref: &ModRef,
-    ) -> Result<DownloadResolution, DownloadCoordinatorError> {
-        let context = InteractionContext {
+    ) -> Result<InteractionContext, DownloadCoordinatorError> {
+        Ok(InteractionContext {
             operation_id: plan.operation.operation_id.clone(),
             target_revision: plan.operation.fence.expected_content_revision,
             plan_hash: plan.operation.inputs_hash.clone(),
@@ -655,21 +669,27 @@ impl DownloadCoordinator {
                 .ok_or_else(|| {
                     DownloadCoordinatorError::InvalidPlan("interaction expiry overflow".to_owned())
                 })?,
-        };
-        let resolution = provider
-            .provider
-            .begin_download(
-                job_id,
-                &context,
-                game,
-                mod_ref,
-                &CancellationToken::default(),
-            )
-            .await?;
-        if let DownloadResolution::Ready(descriptor) = &resolution {
-            validate_descriptor(item, mod_ref, descriptor)?;
+        })
+    }
+
+    fn consume_risk_approval(
+        &self,
+        job_id: &str,
+        item: &DownloadExecutionItem,
+        context: &InteractionContext,
+        action: &ActionRequired,
+    ) -> Result<(), DownloadCoordinatorError> {
+        let action_job = self.jobs.action_job(self.authorization.owner_scope(), &action.action_id)?;
+        if action_job.job_id != job_id || action.target.get("itemId").and_then(Value::as_str) != Some(item.item_id.as_str()) {
+            return Err(JobError::StalePlan.into());
         }
-        Ok(resolution)
+        self.jobs.consume_action(&action.action_id, &ActionBinding {
+            target: action.target.clone(),
+            target_revision: context.target_revision,
+            plan_hash: context.plan_hash.clone(),
+            module_lock_digest: context.module_lock_digest.clone(),
+        })?;
+        Ok(())
     }
 
     async fn run_transfer_shared(
@@ -915,6 +935,27 @@ fn validate_descriptor(
         )));
     }
     Ok(())
+}
+
+fn risk_target(
+    item: &DownloadExecutionItem,
+    descriptor: &DownloadDescriptor,
+    filename: String,
+    display_version: String,
+) -> Result<Value, DownloadCoordinatorError> {
+    let md5 = descriptor.expected_md5.as_deref()
+        .filter(|hash| hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| SourceError::InvalidResponse("risk confirmation requires a file checksum".into()))?;
+    // Bind consent to the file bytes and identity, not the short-lived CDN URL.
+    Ok(json!({
+        "itemId": item.item_id,
+        "profileModId": item.profile_mod_id,
+        "modRef": descriptor.mod_ref,
+        "filename": filename,
+        "displayVersion": display_version,
+        "fileSize": descriptor.expected_size,
+        "md5": md5,
+    }))
 }
 
 fn transfer_request(

@@ -1,12 +1,12 @@
 use std::{sync::Arc, time::Duration};
 
 use mintcat_runtime_broker::{
-    CancellationToken, CredentialVault, MemoryCredentialStore, NetworkBroker, Origin, ProxyPolicy,
+    CancellationToken, CredentialVault, InteractionContext, MemoryCredentialStore, NetworkBroker, Origin, ProxyPolicy,
     SecretValue,
 };
 use mintcat_sdk::ModRef;
 use mintcat_source_api::{
-    ReviewStatus, SearchRequest, SearchSortField, SortDirection, SourceError, SourceGameBinding,
+    DownloadResolution, ReviewStatus, SearchRequest, SearchSortField, SortDirection, SourceError, SourceGameBinding,
     SourceProvider,
 };
 use serde_json::{json, Value};
@@ -332,6 +332,55 @@ async fn exact_old_file_resolution_never_falls_back_to_latest() {
         .await
         .unwrap();
     assert_eq!(dependencies[0].mod_ref.remote_mod_id, "8");
+}
+
+#[tokio::test]
+async fn only_completed_potentially_harmful_scans_can_request_consent() {
+    let server = spawn_server(|_| {
+        let files = [(1, 0), (1, 2), (1, 1), (2, 2), (1, 3)].into_iter().enumerate()
+            .map(|(i, (status, result))| {
+                let mut file = api_file(7, i as u64 + 1, "1.0", "https://downloads.example/file.zip");
+                file["virus_status"] = json!(status);
+                file["virus_positive"] = json!(result);
+                file
+            }).collect::<Vec<_>>();
+        (200, json!({"data": files}))
+    }).await;
+    let source = provider(&server.origin, vec![Origin::parse("https://downloads.example").unwrap()]);
+    let mut reference = ModRef {
+        source_id: SOURCE_ID.to_owned(),
+        remote_game_key: "drg".to_owned(),
+        remote_mod_id: "7".to_owned(),
+        version_id: None,
+        remote_file_id: None,
+    };
+    let context = InteractionContext {
+        operation_id: "op".into(), target_revision: 0, plan_hash: String::new(),
+        module_lock_digest: String::new(), expires_at_ms: i64::MAX,
+    };
+    let cancellation = CancellationToken::default();
+    reference.remote_file_id = Some("1".to_owned());
+    assert!(matches!(
+        source.begin_download("job", &context, &game(), &reference, &cancellation).await,
+        Ok(DownloadResolution::Ready(_))
+    ));
+    reference.remote_file_id = Some("2".to_owned());
+    assert!(matches!(
+        source.begin_download("job", &context, &game(), &reference, &cancellation).await,
+        Ok(DownloadResolution::RiskConfirmationRequired { descriptor, filename, .. })
+            if descriptor.mod_ref.remote_file_id.as_deref() == Some("2") && filename == "2.zip"
+    ));
+    assert!(matches!(
+        source.resolve_download(&game(), &reference, &cancellation).await,
+        Err(SourceError::Unavailable(_))
+    ));
+    for id in ["3", "4", "5"] {
+        reference.remote_file_id = Some(id.to_owned());
+        assert!(matches!(
+            source.begin_download("job", &context, &game(), &reference, &cancellation).await,
+            Err(SourceError::Unavailable(_))
+        ));
+    }
 }
 
 #[tokio::test]

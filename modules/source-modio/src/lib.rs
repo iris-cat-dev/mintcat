@@ -4,12 +4,13 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use mintcat_runtime_broker::{
     BrokerError, CancellationToken, CredentialBinding, CredentialPlacement, CredentialRef,
-    NetworkBroker, NetworkRequest, Origin, ProxyPolicy,
+    InteractionContext, NetworkBroker, NetworkRequest, Origin, ProxyPolicy,
 };
 use mintcat_sdk::ModRef;
 use mintcat_source_api::{
-    DownloadDescriptor, ReviewStatus, SearchPage, SearchRequest, SearchSortField, SortDirection,
-    SourceDependency, SourceError, SourceGameBinding, SourceMod, SourceProvider, SourceVersion,
+    DownloadDescriptor, DownloadResolution, ReviewStatus, SearchPage, SearchRequest,
+    SearchSortField, SortDirection, SourceDependency, SourceError, SourceGameBinding, SourceMod,
+    SourceProvider, SourceVersion,
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
@@ -121,6 +122,64 @@ impl ModioProvider {
             return Err(SourceError::InvalidResponse("mod.io files crossed the requested mod identity".into()));
         }
         Ok(response.data)
+    }
+
+    async fn download_resolution(
+        &self,
+        game: &SourceGameBinding,
+        mod_ref: &ModRef,
+        cancellation: &CancellationToken,
+    ) -> Result<DownloadResolution, SourceError> {
+        let mod_id = self.resolve_mod_id(game, mod_ref, cancellation).await?;
+        let files = self.files(game, mod_id, cancellation).await?;
+        let mut selected = select_file(mod_ref, files)?;
+        // "Potentially harmful" is distinct from confirmed malware or an incomplete scan.
+        let confirm_risk = selected.virus_status == 1 && selected.virus_positive == 2;
+        let download = selected.download.take();
+        let version = map_file(selected)?;
+        if !confirm_risk && version.review_status != ReviewStatus::Accepted {
+            return Err(SourceError::Unavailable(version.remote_file_id));
+        }
+        let binary_url = download
+            .as_ref()
+            .and_then(|download| download.binary_url.as_deref())
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                SourceError::Unavailable(format!("file {} has no download", version.remote_file_id))
+            })?;
+        let url = Url::parse(binary_url)
+            .map_err(|_| SourceError::InvalidResponse("invalid download URL".to_owned()))?;
+        let download_origin = Origin::from_url(&url)?;
+        if !self.config.download_origins.contains(&download_origin) {
+            return Err(SourceError::InvalidResponse(
+                "download URL escaped the configured origin scope".to_owned(),
+            ));
+        }
+        let descriptor = DownloadDescriptor {
+            mod_ref: ModRef {
+                source_id: SOURCE_ID.to_owned(),
+                remote_game_key: game.remote_game_key.clone(),
+                remote_mod_id: mod_id.to_string(),
+                version_id: Some(version.version_id),
+                remote_file_id: Some(version.remote_file_id),
+            },
+            url,
+            headers: Default::default(),
+            credential: None,
+            allowed_origins: self.config.download_origins.clone(),
+            expires_at: download.and_then(|download| download.date_expires),
+            expected_size: version.file_size,
+            expected_md5: version.md5,
+        };
+        Ok(if confirm_risk {
+            DownloadResolution::RiskConfirmationRequired {
+                descriptor,
+                filename: version.filename,
+                display_version: version.display_version,
+            }
+        } else {
+            DownloadResolution::Ready(descriptor)
+        })
     }
 }
 
@@ -308,47 +367,23 @@ impl SourceProvider for ModioProvider {
         mod_ref: &ModRef,
         cancellation: &CancellationToken,
     ) -> Result<DownloadDescriptor, SourceError> {
-        let mod_id = self.resolve_mod_id(game, mod_ref, cancellation).await?;
-        let files = self.files(game, mod_id, cancellation).await?;
-        let selected = select_file(mod_ref, files)?;
-        let version = map_file(selected.clone())?;
-        if version.review_status != ReviewStatus::Accepted {
-            return Err(SourceError::Unavailable(version.remote_file_id));
+        match self.download_resolution(game, mod_ref, cancellation).await? {
+            DownloadResolution::Ready(descriptor) => Ok(descriptor),
+            _ => Err(SourceError::Unavailable(
+                "mod.io file requires download risk confirmation".to_owned(),
+            )),
         }
-        let download = selected.download.ok_or_else(|| {
-            SourceError::Unavailable(format!("file {} has no download", selected.id))
-        })?;
-        let binary_url = download
-            .binary_url
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| {
-                SourceError::Unavailable(format!("file {} has no download", selected.id))
-            })?;
-        let url = Url::parse(binary_url)
-            .map_err(|_| SourceError::InvalidResponse("invalid download URL".to_owned()))?;
-        let download_origin = Origin::from_url(&url)?;
-        if !self.config.download_origins.contains(&download_origin) {
-            return Err(SourceError::InvalidResponse(
-                "download URL escaped the configured origin scope".to_owned(),
-            ));
-        }
-        Ok(DownloadDescriptor {
-            mod_ref: ModRef {
-                source_id: SOURCE_ID.to_owned(),
-                remote_game_key: game.remote_game_key.clone(),
-                remote_mod_id: mod_id.to_string(),
-                version_id: Some(version.version_id),
-                remote_file_id: Some(version.remote_file_id),
-            },
-            url,
-            headers: Default::default(),
-            credential: None,
-            allowed_origins: self.config.download_origins.clone(),
-            expires_at: download.date_expires,
-            expected_size: version.file_size,
-            expected_md5: version.md5,
-        })
+    }
+
+    async fn begin_download(
+        &self,
+        _job_id: &str,
+        _context: &InteractionContext,
+        game: &SourceGameBinding,
+        mod_ref: &ModRef,
+        cancellation: &CancellationToken,
+    ) -> Result<DownloadResolution, SourceError> {
+        self.download_resolution(game, mod_ref, cancellation).await
     }
 
     async fn list_subscribed(
@@ -719,14 +754,11 @@ fn map_mod_status(status: i64, visible: i64) -> ReviewStatus {
 }
 
 fn map_file_status(virus_status: i64, virus_positive: i64) -> ReviewStatus {
-    if virus_positive > 0 {
-        ReviewStatus::Rejected
-    } else {
-        match virus_status {
-            1 => ReviewStatus::Accepted,
-            0 | 2 => ReviewStatus::Pending,
-            _ => ReviewStatus::Unavailable,
-        }
+    match (virus_status, virus_positive) {
+        (_, 1..) => ReviewStatus::Rejected,
+        (1, 0) => ReviewStatus::Accepted,
+        (0 | 2, 0) => ReviewStatus::Pending,
+        _ => ReviewStatus::Unavailable,
     }
 }
 

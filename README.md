@@ -143,6 +143,8 @@ cargo test -p mintcat-runtime-transfers
 
 After `mods.add` records a remote mod and its requested dependencies in a Profile, the daemon immediately schedules a linked download for their uncached selected versions. Follow both jobs in Download Manager. A download failure does not remove the added entries; a successful download verifies and binds cached files without deploying to the game. Providers that require authorization can pause the download for confirmation.
 
+When mod.io completes a scan but flags a file as **potentially harmful**, MintCat pauses the download instead of reporting a failed transfer. In **Download Manager**, review the file name and version, then choose **I understand the risk — continue download** or **Cancel download**. Consent applies only to that job's exact file and checksum; a changed risky file asks again. Confirmed malware and incomplete scans still cannot be downloaded.
+
 Verified items from a failed batch remain cache entries, but the Profile keeps all prior bindings and its prior content revision. Cancellation revokes Library commit authority before detaching transfer consumers. Provider interactions remain durable actions bound to the operation plan and its frozen authority. Safe checkpoints resume with a fresh fence only while source identity still matches; a crash after the Library commit is reconciled from the recorded operation result instead of applying a second revision.
 
 ```shell

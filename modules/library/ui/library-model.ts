@@ -8,7 +8,7 @@ import type {
   ProfilesContentStateResult,
 } from '@mintcat/sdk-ts';
 import { formatInstallJobProgress, tr } from '@mintcat/sdk-ui';
-import type { LibraryState } from './library';
+import type { LibraryState, LibraryTask } from './library';
 
 export interface ModDownloadOverlay {
   operation: DownloadOverlay;
@@ -40,6 +40,12 @@ const APPROVAL_TAGS = new Set(['Verified', 'Auto-Verified', 'Approved', 'Sandbox
 const VERSION_TAG_PATTERN = /^v?\d+\.\d+(\.\d+)*$/i;
 const VERSION_TAG_COLLATOR = new Intl.Collator('en', { numeric: true });
 const TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled']);
+
+export function pendingDownloadRisk({ job, action }: LibraryTask) {
+  return job.command === 'library.download.apply' && job.state === 'awaiting-approval'
+    && action?.kind === 'download-risk-confirmation' && action.state === 'pending'
+    ? action : undefined;
+}
 
 export function indexDownloadOverlays(
   state: ProfilesContentStateResult,

@@ -836,9 +836,9 @@ fn handle_core_request(state: &DaemonState, request: ValidatedRequest) -> Result
                 .expect("validated mutation has an idempotency key");
             let hash = request_hash(&envelope.params)
                 .map_err(|error| Box::new(job_error(&request_id, error)))?;
-            let job = state
+            let (job, newly_approved) = state
                 .jobs
-                .approve_action(
+                .approve_action_with_status(
                     LOCAL_OWNER_SCOPE,
                     &params.action_id,
                     params.expected_revision,
@@ -851,7 +851,7 @@ fn handle_core_request(state: &DaemonState, request: ValidatedRequest) -> Result
                 .jobs
                 .get_job(LOCAL_OWNER_SCOPE, &job.job_id)
                 .map_err(|error| Box::new(job_error(&request_id, error)))?;
-            if snapshot.command == "library.download.apply"
+            if newly_approved && snapshot.command == "library.download.apply"
                 && snapshot.state == mintcat_sdk::JobState::AwaitingApproval
             {
                 let action = state

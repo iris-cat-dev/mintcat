@@ -837,6 +837,20 @@ impl JobStore {
         idempotency_key: &str,
         request_hash: &str,
     ) -> Result<JobRef, JobError> {
+        self.approve_action_with_status(owner_scope, action_id, expected_revision, response, idempotency_key, request_hash)
+            .map(|(job, _)| job)
+    }
+
+    /// Returns whether this request newly approved the action, so callers dispatch work only once.
+    pub fn approve_action_with_status(
+        &self,
+        owner_scope: &str,
+        action_id: &str,
+        expected_revision: u64,
+        response: &Value,
+        idempotency_key: &str,
+        request_hash: &str,
+    ) -> Result<(JobRef, bool), JobError> {
         let mut connection = self.database.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((existing_hash, job_id)) = find_operation(
@@ -849,7 +863,7 @@ impl JobStore {
                 return Err(JobError::IdempotencyConflict);
             }
             transaction.commit()?;
-            return Ok(JobRef { job_id });
+            return Ok((JobRef { job_id }, false));
         }
         let raw = load_action(&transaction, action_id)?;
         if raw.owner_scope != owner_scope {
@@ -874,12 +888,15 @@ impl JobStore {
         }
         let schema: Value = serde_json::from_str(&raw.response_schema_json)?;
         validate_response(&schema, response)?;
+        let current = load_job(&transaction, &raw.job_id)?;
+        if current.cancel_requested != 0 || is_terminal(&current.state) {
+            return Err(JobError::ActionState(current.state));
+        }
         transaction.execute(
             "UPDATE actions SET state = 'approved', revision = revision + 1,
                response_json = ?2, approved_at_ms = ?3 WHERE action_id = ?1",
             params![action_id, serde_json::to_string(response)?, now_ms()],
         )?;
-        let current = load_job(&transaction, &raw.job_id)?;
         self.transition(
             &transaction,
             &raw.job_id,
@@ -904,7 +921,7 @@ impl JobStore {
             now_ms(),
         )?;
         transaction.commit()?;
-        Ok(JobRef { job_id: raw.job_id })
+        Ok((JobRef { job_id: raw.job_id }, true))
     }
     pub fn reject_action(
         &self,

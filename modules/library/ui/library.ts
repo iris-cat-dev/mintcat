@@ -30,6 +30,7 @@ import {
   deployJobProgress,
   sameDeployTarget,
   modSourceUrl,
+  pendingDownloadRisk,
   shouldRefreshLibrary,
 } from './library-model';
 import type { DeployProgress, DeployTarget, ModSortMode } from './library-model';
@@ -114,6 +115,7 @@ export interface LibraryActions {
   cleanupMissing(): Promise<void>;
   cancelDownload(operation: DownloadOverlay): Promise<void>;
   cancelTask(task: LibraryTask): Promise<void>; rejectSelection(task: LibraryTask): Promise<void>;
+  approveDownloadRisk(task: LibraryTask): Promise<void>;
   approveSelection(task: LibraryTask, path: string): Promise<void>;
   dismissTask(jobId: string): void;
   clearCompletedTasks(): void;
@@ -1008,6 +1010,14 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const updated = await context.call('jobs.cancel', { jobId: job.jobId, expectedRevision: job.lastSeq }, crypto.randomUUID());
       await poll();
       if (updated.state === 'cancelled') update({ message: tr('后台任务已取消。', 'Background task canceled.') });
+    },
+    async approveDownloadRisk(task) {
+      const action = pendingDownloadRisk(task);
+      if (!action) throw new UserFacingError(tr('这项下载已不再等待风险确认。', 'This download is no longer awaiting risk confirmation.'));
+      await context.call('actions.approve', {
+        actionId: action.actionId, expectedRevision: action.revision, response: { acceptRisk: true },
+      }, `download-risk:${action.actionId}`);
+      await poll();
     },
     async rejectSelection(task) {
       if (!task.action) return;

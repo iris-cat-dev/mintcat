@@ -131,6 +131,11 @@ pub struct DownloadDescriptor {
 pub enum DownloadResolution {
     Ready(DownloadDescriptor),
     InteractionRequired(ActionRequired),
+    RiskConfirmationRequired {
+        descriptor: DownloadDescriptor,
+        filename: String,
+        display_version: String,
+    },
 }
 
 #[derive(Debug, Error)]

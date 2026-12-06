@@ -135,31 +135,35 @@ async fn scripted_server(
 
 #[derive(Clone)]
 struct FixtureProvider {
-    descriptors: Arc<HashMap<String, DownloadDescriptor>>,
+    descriptors: Arc<Mutex<HashMap<String, DownloadDescriptor>>>,
     resolve_count: Arc<AtomicUsize>,
     interactive_jobs: Option<JobStore>,
+    requires_risk_confirmation: bool,
 }
 
 impl FixtureProvider {
     fn direct(descriptors: HashMap<String, DownloadDescriptor>) -> Self {
         Self {
-            descriptors: Arc::new(descriptors),
+            descriptors: Arc::new(Mutex::new(descriptors)),
             resolve_count: Arc::new(AtomicUsize::new(0)),
             interactive_jobs: None,
+            requires_risk_confirmation: false,
         }
     }
 
     fn interactive(descriptors: HashMap<String, DownloadDescriptor>, jobs: JobStore) -> Self {
         Self {
-            descriptors: Arc::new(descriptors),
+            descriptors: Arc::new(Mutex::new(descriptors)),
             resolve_count: Arc::new(AtomicUsize::new(0)),
             interactive_jobs: Some(jobs),
+            requires_risk_confirmation: false,
         }
     }
 
     fn descriptor(&self, mod_ref: &ModRef) -> Result<DownloadDescriptor, SourceError> {
         self.resolve_count.fetch_add(1, Ordering::SeqCst);
         self.descriptors
+            .lock().unwrap()
             .get(&mod_ref.remote_mod_id)
             .cloned()
             .ok_or_else(|| SourceError::NotFound(mod_ref.remote_mod_id.clone()))
@@ -233,6 +237,13 @@ impl SourceProvider for FixtureProvider {
         mod_ref: &ModRef,
         _cancellation: &CancellationToken,
     ) -> Result<DownloadResolution, SourceError> {
+        if self.requires_risk_confirmation {
+            return Ok(DownloadResolution::RiskConfirmationRequired {
+                descriptor: self.descriptor(mod_ref)?,
+                filename: format!("{}.zip", mod_ref.remote_mod_id),
+                display_version: "2.0".to_owned(),
+            });
+        }
         let Some(jobs) = &self.interactive_jobs else {
             return self.descriptor(mod_ref).map(DownloadResolution::Ready);
         };
@@ -1079,6 +1090,72 @@ async fn approved_interaction_resumes_the_same_fixed_plan() {
         .unwrap();
     assert!(matches!(resumed, DownloadExecutionResult::Succeeded { .. }));
     assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn explicit_risk_consent_resumes_or_cancels_the_original_download() {
+    for (cancel, changed) in [(false, false), (true, false), (false, true)] {
+        let fixture = fixture();
+        let body = b"abc";
+        let (base, server) = scripted_server(vec![ScriptedResponse::ok(body)]).await;
+        let mut file = descriptor(&base, "mod-1", body.len());
+        let md5 = "900150983cd24fb0d6963f7d28e17f72";
+        file.expected_md5 = Some(if changed { "d16fb36f0911f878998c136191af705e" } else { md5 }.to_owned());
+        let mut provider = FixtureProvider::direct(HashMap::from([("mod-1".to_owned(), file)]));
+        provider.requires_risk_confirmation = true;
+        let provider = install_provider(&fixture, provider);
+        let started = start_version(&fixture, "profile-a", "pm-a-1", DownloadMode::PrepareAndApply, "risk");
+        let operation_id = &started.operation.operation_id;
+        let job_id = register_job(&fixture, &started.operation);
+        let DownloadExecutionResult::AwaitingAction { action } =
+            fixture.coordinator.execute(&job_id, operation_id, None).await.unwrap()
+        else {
+            panic!("risky file did not wait for explicit consent");
+        };
+        assert_eq!(action.kind, DOWNLOAD_RISK_ACTION);
+        assert_eq!(fixture.jobs.get_job(OWNER, &job_id).unwrap().state, JobState::AwaitingApproval);
+        assert!(!server.is_finished());
+        let approve = |action: &ActionRequired, answer: bool| {
+            let response = json!({"acceptRisk": answer});
+            fixture.jobs.approve_action(OWNER, &action.action_id, action.revision,
+                &response, &action.action_id, &request_hash(&response).unwrap())
+        };
+        assert!(matches!(approve(&action, false), Err(JobError::InvalidResponse(_))));
+        if cancel {
+            let job = fixture.jobs.get_job(OWNER, &job_id).unwrap();
+            fixture.jobs.request_cancel(OWNER, &job_id, job.last_seq, "risk-cancel", "risk-cancel").unwrap();
+            fixture.coordinator.cancel(&job_id, operation_id).unwrap();
+            assert_eq!(fixture.jobs.get_job(OWNER, &job_id).unwrap().state, JobState::Cancelled);
+            assert!(matches!(approve(&action, true), Err(JobError::ActionState(_))));
+            assert!(!server.is_finished());
+            server.abort();
+        } else {
+            approve(&action, true).unwrap();
+            let mut approved = fixture.jobs.get_action(OWNER, &action.action_id).unwrap();
+            if changed {
+                provider.descriptors.lock().unwrap().get_mut("mod-1").unwrap().expected_md5 = Some(md5.to_owned());
+                let DownloadExecutionResult::AwaitingAction { action: refreshed } =
+                    fixture.coordinator.execute(&job_id, operation_id, Some(&approved)).await.unwrap()
+                else {
+                    panic!("approval unexpectedly covered a changed checksum");
+                };
+                assert_ne!(refreshed.action_id, action.action_id);
+                assert!(!server.is_finished());
+                approve(&refreshed, true).unwrap();
+                approved = fixture.jobs.get_action(OWNER, &refreshed.action_id).unwrap();
+            }
+            assert!(matches!(
+                fixture.coordinator.execute(&job_id, operation_id, Some(&approved)).await.unwrap(),
+                DownloadExecutionResult::Succeeded { .. }
+            ));
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("GET /mod-1.bin "));
+            let snapshot = fixture.library.snapshot().unwrap();
+            let applied = snapshot.profile_content_bindings.iter().find(|row| row.profile_mod_id == "pm-a-1").unwrap();
+            assert_eq!(applied.artifact_digest, digest(body));
+        }
+    }
 }
 
 #[tokio::test]

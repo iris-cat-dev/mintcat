@@ -27,6 +27,7 @@ import {
   MULTIPLAYER_TAGS,
   overlayProgressPercent,
   parseModUrlLines,
+  pendingDownloadRisk,
   pendingVersionLabel,
 } from './library-model';
 import type { ModFacetFilters, ModSortMode, ModStatusFilter } from './library-model';
@@ -1168,6 +1169,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const isDownload = task.job.command === 'library.download.apply';
     const authorizationUrl = isDownload && task.action?.kind === 'browser-download' && task.action.state === 'pending'
       && typeof task.action.target.authorizationUrl === 'string' ? task.action.target.authorizationUrl : undefined;
+    const riskApproval = pendingDownloadRisk(task);
+    const riskMod = riskApproval && items.find(mod => mod.profileModId === riskApproval.target.profileModId);
+    const riskFile = riskApproval && [riskMod?.displayName, riskApproval.target.displayVersion, riskApproval.target.filename]
+      .filter(value => typeof value === 'string' && value.trim()).join(' · ');
     const profileDisplay = profileLabelOf(task.profileId);
     const techLines = [
       tr(`任务命令：${task.job.command}`, `Command: ${task.job.command}`),
@@ -1211,6 +1216,13 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         h('div', { className: 'library-task-alert-title' }, icon('InfoCircleOutlined'), tr(' 模组已添加，但未能启动缓存下载', ' Mods were added, but the cache download could not start')),
         h('p', { className: 'library-task-alert-desc' }, tr('请重试下载，或展开下方技术详情查看原因。', 'Retry the download or expand Technical details below for more information.'))) : null,
       operation ? renderDownloadProgress(operation) : null,
+      riskApproval ? h('div', { className: 'library-task-alert library-task-alert--warning' },
+        h('div', { className: 'library-task-alert-title' }, icon('WarningOutlined'), ' ', tr('此文件可能有风险，下载已暂停', 'Potentially harmful file — download paused')),
+        riskFile ? h('p', { className: 'library-task-alert-desc' }, riskFile) : null,
+        h('p', { className: 'library-task-alert-desc' },
+          tr('mod.io 扫描发现此文件可能包含有风险的内容。仅在信任发布者并了解风险时继续。', 'mod.io flagged this file as potentially harmful. Continue only if you trust the publisher and understand the risk.')),
+        h(Antd.Button, { size: 'small', style: { marginTop: 6 }, onClick: () => actions.run(() => actions.approveDownloadRisk(task)) },
+          tr('了解风险，继续下载', 'I understand the risk — continue download'))) : null,
       authorizationUrl ? h('div', { className: 'library-input-selection' },
         h('div', { className: 'library-selection-title' }, tr('此文件需要先在来源网站完成下载授权。', 'Authorize the download on the source website first.')),
         h(Antd.Button, { size: 'small', icon: icon('ExportOutlined'), onClick: () => actions.run(() => openExternalUrl(authorizationUrl)) }, tr('打开来源下载页面', 'Open source download page'))) : null,
@@ -1280,6 +1292,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   React.useEffect(() => {
     if (!hasTasks) setTasksOpen(false);
   }, [hasTasks]);
+  const hasPendingDownloadRisk = state.tasks.some(task => pendingDownloadRisk(task) !== undefined);
   const activeTaskCount = state.tasks.filter(task => !terminalStates.includes(task.job.state) && task.job.state !== 'awaiting-approval').length
     + untrackedOperations.filter(op => !terminalStates.includes(op.state) && op.state !== 'awaiting-approval').length;
   const awaitingTaskCount = state.tasks.filter(task => task.job.state === 'awaiting-approval').length
@@ -1534,6 +1547,11 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     needsApply && statusHost ? createPortal(h('span', { className: 'library-unsaved-badge', role: 'status' }, tr('有尚未安装的更改', 'Changes not installed')), statusHost) : null,
     taskStatusNode && statusHost ? createPortal(taskStatusNode, statusHost) : null,
     showBannerMessage ? h(Antd.Alert, { type: 'info', message: state.message, showIcon: true, closable: true, className: 'library-status' }) : null,
+    page !== 'downloads' && hasPendingDownloadRisk ? h(Antd.Alert, {
+      type: 'warning', showIcon: true, className: 'library-status',
+      title: tr('有模组下载正在等待风险确认', 'A mod download is awaiting risk confirmation'),
+      action: h(Antd.Button, { size: 'small', onClick: () => navigateUi('downloads') }, tr('前往下载管理', 'Open downloads')),
+    }) : null,
     missingInstallation ? h(Antd.Alert, {
       type: 'warning', showIcon: true, className: 'library-status',
       title: tr('尚未设置游戏安装目录', 'No game installation folder linked'),
