@@ -19,9 +19,11 @@ use crate::{
         MutationResultRecord, OperationLeaseRecord, OutboxRecord, ProfileContentBindingRecord,
         ProfileModRecord, ProfileRecord, SettingRecord, GLOBAL_SETTING_SCOPE,
     },
-    schema::{MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6},
+    schema::{MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7},
     LibraryError,
 };
+
+const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Clone)]
 pub struct OwnerStore {
@@ -76,7 +78,7 @@ impl OwnerStore {
             [],
             |row| row.get(0),
         )?;
-        if version > 6 {
+        if version > CURRENT_SCHEMA_VERSION {
             return Err(LibraryError::UnsupportedSchema(version));
         }
         if version == 0 {
@@ -131,8 +133,34 @@ impl OwnerStore {
                  VALUES (6, CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
                 [],
             )?;
+            version = 6;
         }
         transaction.commit()?;
+        if version == 6 {
+            connection.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            let migrated = (|| -> Result<(), LibraryError> {
+                let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                transaction.execute_batch(MIGRATION_7)?;
+                let fk_violation = transaction
+                    .query_row("PRAGMA foreign_key_check", [], |row| row.get::<_, String>(0))
+                    .optional()?;
+                if let Some(table) = fk_violation {
+                    return Err(LibraryError::InvalidRecord(format!(
+                        "migration 7 foreign key violation in {table}"
+                    )));
+                }
+                transaction.execute(
+                    "INSERT INTO library_schema(version, applied_at_ms)
+                     VALUES (7, CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
+                    [],
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })();
+            let restore_fk = connection.execute_batch("PRAGMA foreign_keys = ON;");
+            migrated?;
+            restore_fk?;
+        }
         Ok(Self {
             path,
             connection: Arc::new(Mutex::new(connection)),
@@ -175,7 +203,7 @@ impl OwnerStore {
 
     fn check_read_only_health(connection: &Connection, require_current: bool) -> Result<(), LibraryError> {
         let version: u32 = connection.query_row("SELECT COALESCE(MAX(version), 0) FROM library_schema", [], |r| r.get(0))?;
-        if version > 6 || version == 0 || (require_current && version != 6) {
+        if version > CURRENT_SCHEMA_VERSION || version == 0 || (require_current && version != CURRENT_SCHEMA_VERSION) {
             return Err(LibraryError::UnsupportedSchema(version));
         }
         let check: String = connection.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;

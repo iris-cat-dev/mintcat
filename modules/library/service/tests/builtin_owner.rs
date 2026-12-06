@@ -42,10 +42,10 @@ fn unsupported_schema_is_rejected_without_mutating_database() {
     let path = library.database_path().to_owned();
     drop(library);
     let connection = rusqlite::Connection::open(&path).unwrap();
-    connection.execute("INSERT INTO library_schema VALUES(7,0)", []).unwrap();
+    connection.execute("INSERT INTO library_schema VALUES(8,0)", []).unwrap();
     drop(connection);
     let bytes = fs::read(&path).unwrap();
-    assert!(matches!(LibraryStore::open(&fixture.layout), Err(LibraryError::UnsupportedSchema(7))));
+    assert!(matches!(LibraryStore::open(&fixture.layout), Err(LibraryError::UnsupportedSchema(8))));
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
 #[test]

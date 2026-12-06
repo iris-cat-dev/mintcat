@@ -212,7 +212,7 @@ fn schema_four_compatibility_rejects_mismatches_credentials_and_execution_author
             payload_json: "{}".into(), delivery_state: "pending".into(), delivery_ref: None, created_at_ms: 0, delivered_at_ms: None,
         })),
     ];
-    for schema in [0, 1, 2, 3, 7] {
+    for schema in [0, 1, 2, 3, LIBRARY_SCHEMA_VERSION + 1] {
         rejected.push(rewrite_archive(&bytes, |archive| {
             archive.manifest.owner_schemas.insert("mintcat.library".into(), schema);
             archive.manifest.module_versions.get_mut("mintcat.library").unwrap().schema_version = schema;
@@ -224,7 +224,7 @@ fn schema_four_compatibility_rejects_mismatches_credentials_and_execution_author
         assert_eq!(owners.snapshot().unwrap(), empty_owners);
         assert!(MaintenanceGate::enter_mutation(&layout).is_ok());
     }
-    for (id, schema) in [("mintcat.library", 4), ("mintcat.library", 7), (SETTINGS_OWNER, 2)] {
+    for (id, schema) in [("mintcat.library", 4), ("mintcat.library", LIBRARY_SCHEMA_VERSION + 1), (SETTINGS_OWNER, 2)] {
         assert!(target.restore_bytes(&bytes, || { let mut state = settings_state()?; state.modules.get_mut(id).unwrap().schema_version = schema; Ok(state) }).is_err());
     }
     for id in ["mintcat.library", SETTINGS_OWNER] {

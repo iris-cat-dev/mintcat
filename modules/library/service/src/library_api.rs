@@ -1022,13 +1022,26 @@ pub fn delete_profile_command(
     )?;
     let revision = profile.revision + 1;
     let content_revision = profile.content_revision + 1;
-    transaction.execute(
-        "UPDATE library_profiles
-         SET active = 0, revision = ?2, content_revision = ?3,
-             deleted_at_ms = ?4, updated_at_ms = ?4
-         WHERE profile_id = ?1",
-        params![profile.profile_id, revision, content_revision, now],
+    let has_references: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM library_download_operations WHERE profile_id = ?1)
+             OR EXISTS(SELECT 1 FROM library_profile_content_guards WHERE profile_id = ?1)",
+        params![profile.profile_id],
+        |row| row.get(0),
     )?;
+    if has_references {
+        transaction.execute(
+            "UPDATE library_profiles
+             SET active = 0, revision = ?2, content_revision = ?3,
+                 deleted_at_ms = ?4, updated_at_ms = ?4
+             WHERE profile_id = ?1",
+            params![profile.profile_id, revision, content_revision, now],
+        )?;
+    } else {
+        transaction.execute(
+            "DELETE FROM library_profiles WHERE profile_id = ?1",
+            params![profile.profile_id],
+        )?;
+    }
     let operation_id = Uuid::new_v4().to_string();
     let result = LibraryMutationResult {
         operation_id: operation_id.clone(),
@@ -1184,25 +1197,46 @@ pub fn clone_profile(
                 })
             })
             .transpose()?;
+        let target_profile_mod_id = format!("profile-mod:{}", Uuid::new_v4());
+        let used_version = membership
+            .binding
+            .as_ref()
+            .map(|binding| binding.version_id.as_str())
+            .or(membership.used_version.as_deref());
         transaction.execute(
             "INSERT INTO library_profile_mods(
                profile_mod_id, profile_id, mod_id, group_id, incarnation_id, sort_order,
                enabled, used_version, version_selection_kind, selected_version_id,
                created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
             params![
-                format!("profile-mod:{}", Uuid::new_v4()),
+                target_profile_mod_id,
                 target_id,
                 membership.mod_id,
                 target_group_id,
                 format!("incarnation:profile-mod:{}", Uuid::new_v4()),
                 membership.sort_order,
                 membership.enabled,
+                used_version,
                 membership.version_selection.kind_name(),
                 membership.version_selection.version_id,
                 now
             ],
         )?;
+        if let Some(binding) = membership.binding {
+            transaction.execute(
+                "INSERT INTO library_profile_content_bindings(
+                   profile_mod_id, version_id, artifact_digest, operation_id, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    target_profile_mod_id,
+                    binding.version_id,
+                    binding.artifact_digest,
+                    binding.operation_id,
+                    now
+                ],
+            )?;
+        }
     }
     let result = load_profile(&transaction, &target_id)?.summary();
     let operation_id = Uuid::new_v4().to_string();
@@ -2497,12 +2531,21 @@ impl From<GroupRow> for GroupSummary {
 }
 
 #[derive(Debug)]
+struct ClonedContentBinding {
+    version_id: String,
+    artifact_digest: String,
+    operation_id: String,
+}
+
+#[derive(Debug)]
 struct ProfileModCloneRow {
     mod_id: String,
     group_id: Option<String>,
     sort_order: u64,
     enabled: bool,
+    used_version: Option<String>,
     version_selection: VersionSelection,
+    binding: Option<ClonedContentBinding>,
 }
 
 trait VersionSelectionExt {
@@ -2748,25 +2791,46 @@ fn load_profile_mod_rows(
     profile_id: &str,
 ) -> Result<Vec<ProfileModCloneRow>, LibraryError> {
     let mut statement = transaction.prepare(
-        "SELECT mod_id, group_id, sort_order, enabled, version_selection_kind,
-                selected_version_id
-         FROM library_profile_mods WHERE profile_id = ?1 ORDER BY sort_order, profile_mod_id",
+        "SELECT pm.mod_id, pm.group_id, pm.sort_order, pm.enabled, pm.used_version,
+                pm.version_selection_kind, pm.selected_version_id,
+                b.version_id, b.artifact_digest, b.operation_id
+         FROM library_profile_mods pm
+         LEFT JOIN library_profile_content_bindings b
+           ON b.profile_mod_id = pm.profile_mod_id
+         WHERE pm.profile_id = ?1
+         ORDER BY pm.sort_order, pm.profile_mod_id",
     )?;
     let rows = statement.query_map(params![profile_id], |row| {
-        let kind: String = row.get(4)?;
+        let kind: String = row.get(5)?;
+        let binding = match (
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+        ) {
+            (Some(version_id), Some(artifact_digest), Some(operation_id)) => {
+                Some(ClonedContentBinding {
+                    version_id,
+                    artifact_digest,
+                    operation_id,
+                })
+            }
+            _ => None,
+        };
         Ok(ProfileModCloneRow {
             mod_id: row.get(0)?,
             group_id: row.get(1)?,
             sort_order: row.get(2)?,
             enabled: row.get(3)?,
+            used_version: row.get(4)?,
             version_selection: VersionSelection {
                 kind: if kind == "pinned" {
                     VersionSelectionKind::Pinned
                 } else {
                     VersionSelectionKind::Auto
                 },
-                version_id: row.get(5)?,
+                version_id: row.get(6)?,
             },
+            binding,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

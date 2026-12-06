@@ -297,3 +297,77 @@ CREATE INDEX library_profile_content_guards_profile
 pub(crate) const MIGRATION_6: &str = r#"
 ALTER TABLE library_mod_versions ADD COLUMN display_version TEXT NOT NULL DEFAULT '';
 "#;
+
+pub(crate) const MIGRATION_7: &str = r#"
+CREATE TABLE library_profiles_new (
+  profile_id TEXT PRIMARY KEY,
+  game_id TEXT NOT NULL REFERENCES library_games(game_id),
+  owner_scope TEXT NOT NULL,
+  name TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  active INTEGER NOT NULL CHECK (active IN (0, 1)),
+  description TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  content_revision INTEGER NOT NULL CHECK (content_revision >= 0),
+  incarnation_id TEXT NOT NULL,
+  last_used_at_ms INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  lease_epoch INTEGER NOT NULL DEFAULT 0,
+  deleted_at_ms INTEGER
+);
+INSERT INTO library_profiles_new (
+  profile_id, game_id, owner_scope, name, display_name, active, description,
+  revision, content_revision, incarnation_id, last_used_at_ms,
+  created_at_ms, updated_at_ms, lease_epoch, deleted_at_ms
+)
+SELECT
+  profile_id, game_id, owner_scope, name, display_name, active, description,
+  revision, content_revision, incarnation_id, last_used_at_ms,
+  created_at_ms, updated_at_ms, lease_epoch, deleted_at_ms
+FROM library_profiles;
+DROP TABLE library_profiles;
+ALTER TABLE library_profiles_new RENAME TO library_profiles;
+CREATE INDEX library_profiles_game_owner ON library_profiles(game_id, owner_scope, active);
+CREATE UNIQUE INDEX library_profiles_active_name
+  ON library_profiles(owner_scope, game_id, name)
+  WHERE deleted_at_ms IS NULL;
+
+INSERT OR IGNORE INTO library_profile_content_bindings (
+  profile_mod_id, version_id, artifact_digest, operation_id, updated_at_ms
+)
+SELECT
+  target_pm.profile_mod_id,
+  source_b.version_id,
+  source_b.artifact_digest,
+  source_b.operation_id,
+  target_pm.updated_at_ms
+FROM library_outbox e
+JOIN library_profile_mods target_pm
+  ON target_pm.profile_id = json_extract(e.payload_json, '$.profile.profileId')
+JOIN library_profile_mods source_pm
+  ON source_pm.profile_id = json_extract(e.payload_json, '$.sourceProfileId')
+ AND source_pm.mod_id = target_pm.mod_id
+JOIN library_profile_content_bindings source_b
+  ON source_b.profile_mod_id = source_pm.profile_mod_id
+WHERE e.event_type = 'profile.cloned'
+  AND target_pm.used_version IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM library_profile_content_bindings existing
+    WHERE existing.profile_mod_id = target_pm.profile_mod_id
+  )
+  AND (target_pm.selected_version_id IS NULL OR target_pm.selected_version_id = source_b.version_id);
+
+UPDATE library_profile_mods
+SET used_version = (
+  SELECT b.version_id
+  FROM library_profile_content_bindings b
+  WHERE b.profile_mod_id = library_profile_mods.profile_mod_id
+)
+WHERE used_version IS NULL
+  AND EXISTS (
+    SELECT 1
+    FROM library_profile_content_bindings b
+    WHERE b.profile_mod_id = library_profile_mods.profile_mod_id
+  );
+"#;

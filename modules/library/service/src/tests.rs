@@ -71,14 +71,21 @@ fn open_store(root: &Path) -> OwnerStore {
 
 #[test]
 fn builtin_library_migrates_every_historical_schema_without_losing_settings() {
-    for version in 1usize..=5 {
+    for version in 1usize..=6 {
         let sandbox = tempdir().unwrap();
         let layout = RuntimePaths::new(sandbox.path().join("data")).unwrap().initialize(RuntimeEnvironment::Test).unwrap();
         let directory = layout.state_dir.join("mintcat.library");
         fs::create_dir_all(&directory).unwrap();
         let database = Connection::open(directory.join("library.sqlite")).unwrap();
         database.execute_batch("CREATE TABLE library_schema(version INTEGER PRIMARY KEY,applied_at_ms INTEGER NOT NULL);").unwrap();
-        for (index, migration) in [crate::schema::MIGRATION_1, crate::schema::MIGRATION_2, crate::schema::MIGRATION_3, crate::schema::MIGRATION_4, crate::schema::MIGRATION_5].iter().take(version).enumerate() {
+        for (index, migration) in [
+            crate::schema::MIGRATION_1,
+            crate::schema::MIGRATION_2,
+            crate::schema::MIGRATION_3,
+            crate::schema::MIGRATION_4,
+            crate::schema::MIGRATION_5,
+            crate::schema::MIGRATION_6,
+        ].iter().take(version).enumerate() {
             database.execute_batch(migration).unwrap();
             database.execute("INSERT INTO library_schema VALUES(?1,0)", [index + 1]).unwrap();
         }
@@ -2098,4 +2105,349 @@ fn every_profile_content_command_obeys_the_backend_gate_while_metadata_remains_e
             .unwrap()
             .changed
     );
+}
+
+#[test]
+fn deleting_profile_allows_recreating_same_name_with_or_without_operation_history() {
+    let sandbox = tempdir().unwrap();
+    let fixture = gate_fixture(sandbox.path());
+    let authorization = full_authorization(&fixture.profile.owner_scope);
+
+    // 1. Unreferenced profile: hard-deleted from SQLite and name immediately reusable.
+    let unreferenced = fixture
+        .store
+        .create_profile(
+            &authorization,
+            "create-profile-a",
+            &ProfilesCreateParams {
+                game_id: fixture.profile.game_id.clone(),
+                name: "配置A".to_owned(),
+                display_name: None,
+                description: None,
+                active: Some(false),
+            },
+        )
+        .unwrap();
+    fixture
+        .store
+        .delete_profile_command(
+            &authorization,
+            "delete-profile-a",
+            &ProfilesDeleteParams {
+                profile_id: unreferenced.profile_id.clone(),
+                expected_revision: unreferenced.revision,
+            },
+        )
+        .unwrap();
+    assert!(!fixture
+        .store
+        .snapshot()
+        .unwrap()
+        .profiles
+        .iter()
+        .any(|p| p.profile_id == unreferenced.profile_id));
+    let recreated = fixture
+        .store
+        .create_profile(
+            &authorization,
+            "recreate-profile-a",
+            &ProfilesCreateParams {
+                game_id: fixture.profile.game_id.clone(),
+                name: "配置A".to_owned(),
+                display_name: None,
+                description: None,
+                active: Some(false),
+            },
+        )
+        .unwrap();
+    assert_ne!(recreated.profile_id, unreferenced.profile_id);
+    assert_eq!(recreated.name, "配置A");
+
+    // 2. Referenced profile (has a completed download operation): soft-deleted tombstone
+    // preserves FK integrity while allowing a new active profile with the exact same name.
+    let started = fixture
+        .store
+        .start_download_operation(
+            &authorization,
+            &fixture.request("ref-op-before-delete", "generation-1", None),
+        )
+        .unwrap();
+    fixture
+        .store
+        .cancel_download_operation(&authorization, &started.operation.operation_id)
+        .unwrap();
+    let original_name = fixture.profile.name.clone();
+    fixture
+        .store
+        .delete_profile_command(
+            &authorization,
+            "delete-referenced-profile",
+            &ProfilesDeleteParams {
+                profile_id: fixture.profile.profile_id.clone(),
+                expected_revision: fixture.profile.revision,
+            },
+        )
+        .unwrap();
+    let snapshot = fixture.store.snapshot().unwrap();
+    assert!(snapshot
+        .profiles
+        .iter()
+        .any(|p| p.profile_id == fixture.profile.profile_id && p.deleted_at_ms.is_some()));
+    let recreated_referenced = fixture
+        .store
+        .create_profile(
+            &authorization,
+            "recreate-referenced-name",
+            &ProfilesCreateParams {
+                game_id: fixture.profile.game_id.clone(),
+                name: original_name.clone(),
+                display_name: None,
+                description: None,
+                active: Some(true),
+            },
+        )
+        .unwrap();
+    assert_eq!(recreated_referenced.name, original_name);
+
+    // Active duplicate name must still be rejected.
+    assert!(matches!(
+        fixture.store.create_profile(
+            &authorization,
+            "duplicate-live-name",
+            &ProfilesCreateParams {
+                game_id: fixture.profile.game_id.clone(),
+                name: original_name,
+                display_name: None,
+                description: None,
+                active: Some(false),
+            },
+        ),
+        Err(LibraryError::InvalidRecord(_))
+    ));
+}
+
+#[test]
+fn cloning_profile_preserves_verified_content_bindings_and_used_versions() {
+    let sandbox = tempdir().unwrap();
+    let fixture = gate_fixture(sandbox.path());
+    let authorization = full_authorization(&fixture.profile.owner_scope);
+    let artifacts_store = artifact_store(sandbox.path());
+    let artifact = publish_fixture_artifact(sandbox.path(), &artifacts_store);
+    let grant = artifacts_store.grant_blob(&artifact).unwrap();
+    let digest = artifact.digest.clone();
+
+    let started = fixture
+        .store
+        .start_download_operation(
+            &authorization,
+            &fixture.request("bind-source-profile", "generation-1", Some(digest.clone())),
+        )
+        .unwrap();
+    fixture
+        .store
+        .mark_download_running(
+            &started.operation.operation_id,
+            started.operation.fence.fence_epoch,
+            "generation-1",
+        )
+        .unwrap();
+    fixture
+        .store
+        .record_download_artifact(
+            &authorization,
+            &started.operation.operation_id,
+            started.operation.fence.fence_epoch,
+            "generation-1",
+            "primary",
+            &grant,
+        )
+        .unwrap();
+    let applied = fixture
+        .store
+        .apply_download_operation(
+            &authorization,
+            &started.operation.operation_id,
+            started.operation.fence.fence_epoch,
+            "generation-1",
+            &[AppliedArtifact {
+                item_id: "primary",
+                grant: &grant,
+            }],
+        )
+        .unwrap();
+
+    let cloned = fixture
+        .store
+        .clone_profile(
+            &authorization,
+            "clone-bound-profile",
+            &ProfilesCloneParams {
+                source_profile_id: fixture.profile.profile_id.clone(),
+                expected_content_revision: applied.content_revision,
+                name: "A 副本".to_owned(),
+                display_name: None,
+                description: None,
+                active: Some(true),
+            },
+        )
+        .unwrap();
+
+    let snapshot = fixture.store.snapshot().unwrap();
+    let cloned_pm = snapshot
+        .profile_mods
+        .iter()
+        .find(|item| item.profile_id == cloned.profile_id && item.mod_id == fixture.profile_mod.mod_id)
+        .unwrap();
+    assert_eq!(cloned_pm.used_version.as_deref(), Some(fixture.version.version_id.as_str()));
+    let cloned_binding = snapshot
+        .profile_content_bindings
+        .iter()
+        .find(|binding| binding.profile_mod_id == cloned_pm.profile_mod_id)
+        .expect("cloned profile mod must preserve verified content binding");
+    assert_eq!(cloned_binding.version_id, fixture.version.version_id);
+    assert_eq!(cloned_binding.artifact_digest, digest);
+
+    let artifacts = fixture
+        .store
+        .list_profile_mod_artifacts(&authorization, &cloned.profile_id, None, true)
+        .unwrap();
+    assert!(artifacts
+        .iter()
+        .any(|item| item.profile_mod_id == cloned_pm.profile_mod_id
+            && item.artifact_digest.as_deref() == Some(digest.as_str())));
+
+    // Deleting the source profile must keep the cloned profile's binding and FK valid.
+    let source_after_clone = fixture
+        .store
+        .list_profiles(
+            &authorization,
+            &ProfilesListParams {
+                game_id: fixture.profile.game_id.clone(),
+                cursor: None,
+                page_size: 100,
+            },
+        )
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|p| p.profile_id == fixture.profile.profile_id)
+        .unwrap();
+    fixture
+        .store
+        .delete_profile_command(
+            &authorization,
+            "delete-source-after-clone",
+            &ProfilesDeleteParams {
+                profile_id: source_after_clone.profile_id,
+                expected_revision: source_after_clone.revision,
+            },
+        )
+        .unwrap();
+    let after_delete = fixture.store.snapshot().unwrap();
+    assert!(after_delete
+        .profile_content_bindings
+        .iter()
+        .any(|binding| binding.profile_mod_id == cloned_pm.profile_mod_id && binding.artifact_digest == digest));
+}
+
+#[test]
+fn migration_7_frees_soft_deleted_profile_names_and_backfills_cloned_bindings() {
+    let sandbox = tempdir().unwrap();
+    let layout = RuntimePaths::new(sandbox.path().join("data"))
+        .unwrap()
+        .initialize(RuntimeEnvironment::Test)
+        .unwrap();
+    let directory = layout.state_dir.join("mintcat.library");
+    fs::create_dir_all(&directory).unwrap();
+    let database = Connection::open(directory.join("library.sqlite")).unwrap();
+    database
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE library_schema(version INTEGER PRIMARY KEY,applied_at_ms INTEGER NOT NULL);",
+        )
+        .unwrap();
+    for (index, migration) in [
+        crate::schema::MIGRATION_1,
+        crate::schema::MIGRATION_2,
+        crate::schema::MIGRATION_3,
+        crate::schema::MIGRATION_4,
+        crate::schema::MIGRATION_5,
+        crate::schema::MIGRATION_6,
+    ]
+    .iter()
+    .enumerate()
+    {
+        database.execute_batch(migration).unwrap();
+        database
+            .execute("INSERT INTO library_schema VALUES(?1, 0)", [index + 1])
+            .unwrap();
+    }
+    let digest = format!("sha256:{}", "c".repeat(64));
+    database
+        .execute_batch(&format!(
+            "INSERT INTO library_games VALUES('game:drg','drg','DRG','',1,0,0);
+             INSERT INTO library_profiles(
+               profile_id,game_id,owner_scope,name,display_name,active,description,
+               revision,content_revision,incarnation_id,last_used_at_ms,created_at_ms,updated_at_ms,lease_epoch,deleted_at_ms
+             ) VALUES
+               ('profile:deleted','game:drg','local-user','A','A',0,'',2,2,'inc:del',0,0,0,0,12345),
+               ('profile:src','game:drg','local-user','Orig','Orig',0,'',1,1,'inc:src',0,0,0,1,NULL),
+               ('profile:clone','game:drg','local-user','Orig 副本','Orig 副本',1,'',1,1,'inc:clone',0,0,0,0,NULL);
+             INSERT INTO library_mods(
+               mod_id,game_id,source_id,remote_game_key,remote_mod_id,name_id,display_name,original_name,url,tags_json,
+               approval_status,last_update_at_ms,online_update_at_ms,online_available,local_missing,created_at_ms,updated_at_ms,revision,incarnation_id
+             ) VALUES('mod:1','game:drg','local','drg','{digest}','mod-1','Mod 1','Mod 1','','[]','Verified',0,0,0,0,0,0,1,'inc:mod:1');
+             INSERT INTO library_mod_versions(
+               mod_id,version_id,remote_file_id,artifact_digest,legacy_location,source_url,file_size,legacy_download_status,availability,current,created_at_ms,updated_at_ms,display_version
+             ) VALUES('mod:1','{digest}',NULL,'{digest}',NULL,NULL,123,NULL,'metadata-only',1,0,0,'1.0');
+             INSERT INTO library_profile_mods(
+               profile_mod_id,profile_id,mod_id,group_id,incarnation_id,sort_order,enabled,used_version,created_at_ms,updated_at_ms,version_selection_kind,selected_version_id
+             ) VALUES
+               ('pm:src','profile:src','mod:1',NULL,'inc:pm:src',0,1,'{digest}',0,0,'pinned','{digest}'),
+               ('pm:clone','profile:clone','mod:1',NULL,'inc:pm:clone',0,1,NULL,0,0,'pinned','{digest}');
+             INSERT INTO library_download_operations(
+               operation_id,owner_scope,idempotency_scope,idempotency_key,inputs_hash,profile_id,mode,expected_content_revision,target_incarnation_id,owner_generation,fence_epoch,state,created_at_ms,updated_at_ms,completed_at_ms
+             ) VALUES('op:1','local-user','mods.importLocal','k1','h1','profile:src','prepare-and-apply',1,'inc:src','gen:1',1,'succeeded',0,0,0);
+             INSERT INTO library_content_refs VALUES('{digest}',123,1,'{digest}',0);
+             INSERT INTO library_profile_content_bindings VALUES('pm:src','{digest}','{digest}','op:1',0);
+             INSERT INTO library_outbox(event_id,operation_id,event_type,destination,payload_json,delivery_state,created_at_ms)
+             VALUES('evt:clone',NULL,'profile.cloned','application-events','{{\"operationId\":\"op:clone\",\"sourceProfileId\":\"profile:src\",\"profile\":{{\"profileId\":\"profile:clone\"}}}}','delivered',0);"
+        ))
+        .unwrap();
+    drop(database);
+
+    let store = OwnerStore::open(&layout).unwrap();
+    let authorization = full_authorization("local-user");
+
+    // Creating profile 'A' succeeds despite existing soft-deleted 'profile:deleted' named 'A'.
+    let created = store
+        .create_profile(
+            &authorization,
+            "create-after-migration",
+            &ProfilesCreateParams {
+                game_id: "game:drg".to_owned(),
+                name: "A".to_owned(),
+                display_name: None,
+                description: None,
+                active: Some(false),
+            },
+        )
+        .unwrap();
+    assert_eq!(created.name, "A");
+
+    // Previously cloned profile had its missing content binding and used_version repaired.
+    let snapshot = store.snapshot().unwrap();
+    let cloned_pm = snapshot
+        .profile_mods
+        .iter()
+        .find(|item| item.profile_mod_id == "pm:clone")
+        .unwrap();
+    assert_eq!(cloned_pm.used_version.as_deref(), Some(digest.as_str()));
+    let cloned_binding = snapshot
+        .profile_content_bindings
+        .iter()
+        .find(|binding| binding.profile_mod_id == "pm:clone")
+        .expect("migration 7 must backfill cloned binding");
+    assert_eq!(cloned_binding.artifact_digest, digest);
+    assert_eq!(cloned_binding.operation_id, "op:1");
 }

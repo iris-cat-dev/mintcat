@@ -1277,3 +1277,80 @@ fn adapter_and_app_errors_identify_the_failing_mod_by_display_name() {
         Some(target_input.input.display_name.as_str())
     );
 }
+
+#[test]
+fn cloned_profile_can_be_packed_and_installed_immediately() {
+    let fixture = GameFixture::new(FixtureGame::Drg, 1);
+    let authorization = LibraryAuthorization::new(
+        OWNER,
+        [
+            mintcat_library_service::READ_PERMISSION,
+            mintcat_library_service::PROFILE_WRITE_PERMISSION,
+            CONTENT_WRITE_PERMISSION,
+        ],
+    );
+    let cloned = fixture
+        .library
+        .clone_profile(
+            &authorization,
+            "clone-for-pack-and-install",
+            &mintcat_sdk::ProfilesCloneParams {
+                source_profile_id: "profile:0".to_owned(),
+                expected_content_revision: CONTENT_REVISION,
+                name: "A 副本".to_owned(),
+                display_name: None,
+                description: None,
+                active: Some(true),
+            },
+        )
+        .unwrap();
+    let snapshot = fixture.library.snapshot().unwrap();
+    let mut cloned_mods: Vec<_> = snapshot
+        .profile_mods
+        .iter()
+        .filter(|item| item.profile_id == cloned.profile_id && item.enabled)
+        .collect();
+    cloned_mods.sort_by_key(|item| item.sort_order);
+    assert_eq!(cloned_mods.len(), 2);
+
+    let mut request = fixture.requests[0].clone();
+    request.profile_id = cloned.profile_id.clone();
+    request.expected_profile_revision = cloned.revision;
+    request.expected_content_revision = cloned.content_revision;
+    request.input_metadata = cloned_mods
+        .iter()
+        .map(|item| ContentInputMetadata {
+            profile_mod_id: item.profile_mod_id.clone(),
+            format: GameInputFormat::Pak,
+            audio_only_hint: false,
+        })
+        .collect();
+
+    let packed = fixture
+        .service
+        .pack(request.clone(), &FileCancellation::default())
+        .unwrap();
+    assert_eq!(packed.profile.profile_id, cloned.profile_id);
+    assert_eq!(packed.profile.ordered_inputs.len(), 2);
+
+    let plan = fixture
+        .service
+        .plan_install(
+            PlanInstallRequest {
+                build: request,
+                expires_in_ms: 60_000,
+            },
+            &FileCancellation::default(),
+        )
+        .unwrap();
+    let applied = fixture
+        .service
+        .apply(
+            &plan.plan_id,
+            &plan.plan_hash,
+            &GameFixture::approval(&plan),
+            &FileCancellation::default(),
+        )
+        .unwrap();
+    assert_eq!(applied.disposition, ApplyDisposition::Committed);
+}

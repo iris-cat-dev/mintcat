@@ -3,6 +3,7 @@ import {
   formatInstallJobProgress,
   getSharedRuntime,
   getUiLanguage,
+  isUserFacingError,
   mountReactView,
   openConfirmDialog,
   prepareInstallInputs,
@@ -11,6 +12,7 @@ import {
   runOneClickInstall,
   runOneClickUninstall,
   tr,
+  UserFacingError,
   waitForInstallJob,
 } from '@mintcat/sdk-ui';
 import type {
@@ -65,6 +67,7 @@ function formatModInputFormat(format: string | undefined): string {
 }
 
 function formatCause(cause: unknown): string {
+  if (isUserFacingError(cause)) return cause.message;
   const failure = presentUiError(cause);
   return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
 }
@@ -317,17 +320,17 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   };
   const oneClickInstall = async (): Promise<void> => {
     if (metadataProfileId !== profileId || loading) {
-      throw new Error(tr('请等待当前配置读取完成。', 'Wait for the current profile to finish loading.'));
+      throw new UserFacingError(tr('请等待当前配置读取完成。', 'Wait for the current profile to finish loading.'));
     }
     const selected = profiles.find(item => item.profileId === profileId);
     if (!selected || !installationId || !variantId) {
-      throw new Error(tr('请先选择游戏配置和安装目录。', 'Select a profile and installation folder first.'));
+      throw new UserFacingError(tr('请先选择游戏配置和安装目录。', 'Select a profile and installation folder first.'));
     }
     const generation = selectionGeneration;
     const content = await context.call('profiles.contentState', { profileId: selected.profileId });
     if (!active() || generation !== selectionGeneration) return;
     if (!content.writable) {
-      throw new Error(tr('配置当前有其他任务正在执行，请稍后再试。', 'Another task is modifying this profile. Try again later.'));
+      throw new UserFacingError(tr('配置当前有其他任务正在执行，请稍后再试。', 'Another task is modifying this profile. Try again later.'));
     }
     status = '';
     activeProgress = { label: tr('准备模组', 'Preparing mods') };
@@ -376,17 +379,17 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   };
   const oneClickPack = async (): Promise<void> => {
     if (metadataProfileId !== profileId || loading) {
-      throw new Error(tr('请等待当前配置读取完成。', 'Wait for the current profile to finish loading.'));
+      throw new UserFacingError(tr('请等待当前配置读取完成。', 'Wait for the current profile to finish loading.'));
     }
     const selected = profiles.find(item => item.profileId === profileId);
     if (!selected || !installationId || !variantId) {
-      throw new Error(tr('请先选择游戏配置和安装目录。', 'Select a profile and installation folder first.'));
+      throw new UserFacingError(tr('请先选择游戏配置和安装目录。', 'Select a profile and installation folder first.'));
     }
     const generation = selectionGeneration;
     const content = await context.call('profiles.contentState', { profileId: selected.profileId });
     if (!active() || generation !== selectionGeneration) return;
     if (!content.writable) {
-      throw new Error(tr('配置当前有其他任务正在执行，请稍后再试。', 'Another task is modifying this profile. Try again later.'));
+      throw new UserFacingError(tr('配置当前有其他任务正在执行，请稍后再试。', 'Another task is modifying this profile. Try again later.'));
     }
     status = '';
     activeProgress = { label: tr('准备模组', 'Preparing mods') };
@@ -467,11 +470,11 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     if (action.state !== 'pending'
       || !['install-approval', 'uninstall-approval'].includes(action.kind)
       || (action.kind === 'install-approval' ? snapshot.command !== 'install.plan' : snapshot.command !== 'install.uninstall')) {
-      throw new Error(tr('此待确认操作已过期或不匹配。', 'This pending operation is expired or mismatched.'));
+      throw new UserFacingError(tr('此待确认操作已过期或不匹配。', 'This pending operation is expired or mismatched.'));
     }
     const plan = snapshot.result as InstallPlanResult | undefined;
     if (action.kind === 'install-approval' && (!plan?.planId || plan.planHash !== action.planHash)) {
-      throw new Error(tr('安装计划已失效，请直接点击「一键安装到游戏」重新执行。', 'The installation plan is out of date. Click Install mods to game to run again.'));
+      throw new UserFacingError(tr('安装计划已失效，请直接点击「一键安装到游戏」重新执行。', 'The installation plan is out of date. Click Install mods to game to run again.'));
     }
     const isInstall = action.kind === 'install-approval';
     const { confirmed } = await openConfirmDialog({
