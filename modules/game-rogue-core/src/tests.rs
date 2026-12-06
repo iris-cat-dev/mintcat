@@ -169,6 +169,14 @@ fn zip(path: &Path, files: &[(&str, &[u8])]) {
 #[test]
 fn discovers_both_editions_and_checks_only_rogue_core_processes() {
     let fixture = Fixture::new();
+    let playtest_folder = fixture
+        ._sandbox
+        .path()
+        .join("Deep Rock Galactic Rogue Core Playtest");
+    let playtest_root = playtest_folder.join("RogueCore");
+    fs::create_dir_all(playtest_root.join("Content/Paks")).unwrap();
+    fs::create_dir_all(playtest_root.join("Binaries/Win64")).unwrap();
+    fs::copy(fixture.root.join(MAIN_PAK), playtest_root.join(MAIN_PAK)).unwrap();
     let candidates = discover_roots([
         (
             fixture.root.clone(),
@@ -176,14 +184,32 @@ fn discovers_both_editions_and_checks_only_rogue_core_processes() {
             DiscoveryConfidence::UserSelected,
         ),
         (
-            fixture.root.clone(),
+            playtest_folder,
             RogueCoreVariant::SteamPlaytest,
             DiscoveryConfidence::UserSelected,
         ),
     ])
     .unwrap();
     assert_eq!(candidates.len(), 2);
-    let validated = validate_installation(&fixture.root, RogueCoreVariant::SteamPlaytest).unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate.variant_id == "steam-playtest")
+        .unwrap();
+    assert_eq!(
+        Path::new(&candidate.root_path),
+        playtest_root.canonicalize().unwrap()
+    );
+    let release = candidates
+        .iter()
+        .find(|candidate| candidate.variant_id == "steam-release")
+        .unwrap();
+    assert_eq!(
+        Path::new(&release.root_path),
+        fixture.root.canonicalize().unwrap()
+    );
+    let validated =
+        validate_installation(Path::new(&candidate.root_path), RogueCoreVariant::SteamPlaytest)
+            .unwrap();
     assert_eq!(validated.main_pak_relative_path, MAIN_PAK);
     assert_eq!(
         validate_main_pak_path(

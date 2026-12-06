@@ -70,7 +70,7 @@ pub fn discover_steam() -> Result<Vec<GameInstallationCandidate>, RogueCoreError
             .map_err(|error| RogueCoreError::UnsupportedLayout(error.to_string()))?
         {
             roots.push((
-                library.resolve_app_dir(&app).join("RogueCore"),
+                library.resolve_app_dir(&app),
                 variant,
                 DiscoveryConfidence::StoreManifest,
             ));
@@ -84,24 +84,9 @@ pub fn discover_roots(
 ) -> Result<Vec<GameInstallationCandidate>, RogueCoreError> {
     let mut candidates = Vec::new();
     for (root, variant, confidence) in roots {
-        let main_pak = root.join(MAIN_PAK);
-        let metadata = match fs::symlink_metadata(&main_pak) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(RogueCoreError::Io {
-                    scope: format!("inspecting Rogue Core candidate {}", main_pak.display()),
-                    source,
-                });
-            }
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+        let Some(canonical_root) = discover_root(&root)? else {
             continue;
-        }
-        let canonical_root = root.canonicalize().map_err(|source| RogueCoreError::Io {
-            scope: format!("canonicalizing Rogue Core root {}", root.display()),
-            source,
-        })?;
+        };
         candidates.push(GameInstallationCandidate {
             game_id: ROGUE_CORE_GAME_ID.to_owned(),
             variant_id: variant.id().to_owned(),
@@ -123,6 +108,38 @@ pub fn discover_roots(
         left.root_path == right.root_path && left.variant_id == right.variant_id
     });
     Ok(candidates)
+}
+
+fn discover_root(root: &Path) -> Result<Option<PathBuf>, RogueCoreError> {
+    let contains_main_pak = |directory: &Path| {
+        let main_pak = directory.join(MAIN_PAK);
+        match fs::symlink_metadata(&main_pak) {
+            Ok(metadata) => Ok(!metadata.file_type().is_symlink() && metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(RogueCoreError::Io {
+                scope: format!("inspecting Rogue Core candidate {}", main_pak.display()),
+                source,
+            }),
+        }
+    };
+    let canonicalize = |path: &Path| {
+        path.canonicalize().map_err(|source| RogueCoreError::Io {
+            scope: format!("canonicalizing Rogue Core root {}", path.display()),
+            source,
+        })
+    };
+    if contains_main_pak(root)? {
+        return canonicalize(root).map(Some);
+    }
+    // Steam opens the folder containing RogueCore.exe, one level above the
+    // content root used by validation and deployment.
+    let child = root.join("RogueCore");
+    if !contains_main_pak(&child)? {
+        return Ok(None);
+    }
+    let selected = canonicalize(root)?;
+    let content = canonicalize(&child)?;
+    Ok((content != selected && content.starts_with(selected)).then_some(content))
 }
 
 pub fn validate_installation(

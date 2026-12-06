@@ -220,6 +220,8 @@ cargo test -p mintcat-game-drg
 
 `modules/game-rogue-core` is a separate `mintcat.game-adapter@2` worker for Steam release and Playtest installations. Both variants use the explicit `RogueCore/Content/Paks/RogueCore-Windows.pak` layout, Rogue Core process names, Nexus/ModCat/local source keys, and independent signed patch/UE4SS resource locks. Enrollment and staged builds read and validate the unencrypted V11 main PAK's `RogueCore/AssetRegistry.bin`, including the UE 5.6 cooked version 21 layout. Oodle decompression is compiled into the signed worker and requires no DLL or runtime download. As in the legacy installer, the generated mod PAK does not replace the game's AssetRegistry.
 
+To link a Rogue Core folder manually, select **Steam Release** (App ID `2605790`) or **Steam Playtest** (`2860770`) to match the copy you installed. You can select the folder opened by Steam's **Browse local files** or its `RogueCore` subfolder. MintCat links the inner content root, so the two Steam apps can be linked separately without duplicating a folder already linked through its other path.
+
 Its artifact-only builder creates `RogueCore-Windows_Mods.pak` in isolated staging, verifies published PAK outputs, and emits a clean zero-input build when previously selected Mods disappear. Compression and UE4SS options are bound to `game:rogue-core`; a DRG snapshot is rejected. Running-game checks consume the validated game descriptor's exact process names rather than a shared `FSD.exe` default.
 
 ```shell

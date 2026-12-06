@@ -137,7 +137,34 @@ impl WorkerGameAdapter {
         self.ensure_stopped(root).map_err(|message| InstallError::FileTransaction(
             mintcat_runtime_file_transactions::FileTransactionError::TargetRunning(message)
         ))?;
-        <Self as GameInstallAdapter>::validate_installation(self, root, variant_id)
+        let result = <Self as GameInstallAdapter>::validate_installation(self, root, variant_id);
+        let Err(error @ InstallError::InvalidGameDirectory { .. }) = result else {
+            return result;
+        };
+        if !root.is_absolute() || !root.is_dir() {
+            return Err(error);
+        }
+        let Ok(selected_root) = root.canonicalize() else {
+            return Err(error);
+        };
+        // Resolve only this explicit folder, never a different Steam installation.
+        let hint = (selected_root, variant_id.to_owned());
+        let candidates = self.discover_installations(std::slice::from_ref(&hint), false)
+            .map_err(|message| InstallError::Adapter { game_id: self.descriptor.game_id.clone(), message, failed_mod: None })?;
+        let [candidate] = candidates.as_slice() else {
+            return Err(error);
+        };
+        let Ok(candidate_root) = Path::new(&candidate.root_path).canonicalize() else {
+            return Err(error);
+        };
+        let selected_root = hint.0;
+        if candidate.variant_id != variant_id
+            || candidate_root == selected_root
+            || !candidate_root.starts_with(&selected_root)
+        {
+            return Err(error);
+        }
+        <Self as GameInstallAdapter>::validate_installation(self, &candidate_root, variant_id)
     }
     pub fn settings_snapshot(
         &self,
