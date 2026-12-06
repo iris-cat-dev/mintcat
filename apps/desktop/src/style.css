@@ -70,7 +70,7 @@
   --mc-chip-active-fg: #1d4459;
   --mc-shadow: 0 8px 28px rgba(18, 36, 30, .16);
 }
-:root:not([data-ui-theme]), :root[data-ui-theme="Dark"] {
+:root[data-ui-theme="Dark"] {
   --mc-accent: #7ac8a9;
   --mc-accent-strong: #a6dfc6;
   --mc-accent-secondary: #6366f1;

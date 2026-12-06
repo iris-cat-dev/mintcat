@@ -33,6 +33,17 @@ interface ThemeOption {
 
 export const THEME_OPTIONS: readonly ThemeOption[] = [
   {
+    id: 'Pink',
+    name: tr('草莓奶霜', 'Strawberry Frosting'),
+    desc: tr('奶霜粉底、莓果按钮与动漫背景图', 'Cream-pink surfaces, berry buttons, and an anime background'),
+    windowBg: '#fff5f8',
+    sidebarBg: '#fbe2eb',
+    cardBg: '#fffbfd',
+    accent: '#ba376d',
+    swatchFg: '#ffffff',
+    text: '#42263a',
+  },
+  {
     id: 'Dark',
     name: tr('石墨黑', 'Graphite Black'),
     desc: tr('深石墨底色，浅玉绿强调色', 'Dark graphite with pale jade accents'),
@@ -42,17 +53,6 @@ export const THEME_OPTIONS: readonly ThemeOption[] = [
     accent: '#7ac8a9',
     swatchFg: '#0b0e14',
     text: '#e3ebe5',
-  },
-  {
-    id: 'Pink',
-    name: tr('草莓奶霜', 'Strawberry Frosting'),
-    desc: tr('奶霜白底、莓果粉按钮与手绘草莓纹样', 'Cream white, berry-pink buttons, and hand-drawn strawberries'),
-    windowBg: '#fff5f8',
-    sidebarBg: '#fbe2eb',
-    cardBg: '#fffbfd',
-    accent: '#ba376d',
-    swatchFg: '#ffffff',
-    text: '#42263a',
   },
   {
     id: 'Blue',

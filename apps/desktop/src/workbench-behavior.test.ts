@@ -35,7 +35,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 });
 afterEach(async () => {
-  await React.act(async () => { workbench?.dispose(); workbench = undefined; setUiTheme('Dark'); });
+  await React.act(async () => { workbench?.dispose(); workbench = undefined; setUiTheme('Pink'); });
   vi.useRealTimers(); vi.restoreAllMocks(); document.body.replaceChildren();
 });
 

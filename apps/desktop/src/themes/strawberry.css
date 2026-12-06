@@ -1,5 +1,5 @@
-/* The saved Pink preference follows the new skin; no geometry or motion overrides. */
-:root[data-ui-theme="Pink"] {
+/* Default theme (Pink): tokens apply before JS hydration; anime backdrop activates with data-ui-theme="Pink". */
+:root:not([data-ui-theme]), :root[data-ui-theme="Pink"] {
   --mc-accent: #ba376d;
   --mc-accent-strong: #96244f;
   --mc-text: #42263a;
@@ -43,6 +43,15 @@
   --berry-night: #47293e;
   --library-brass: var(--mc-accent);
   --library-mint: #d17da3;
+}
+:root[data-ui-theme="Pink"] body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background: url('https://www.loliapi.com/acg/pc/') center / cover no-repeat;
+  opacity: 0.1;
+  pointer-events: none;
+  z-index: 9999;
 }
 :root[data-ui-theme="Pink"] .app-sidebar-host {
   background: url('./strawberries.svg') right 13px bottom 68px / 86px auto no-repeat,

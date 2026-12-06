@@ -20,7 +20,7 @@ export function getUiTheme(): UiThemeName {
   const current = document.documentElement.dataset.uiTheme;
   if (themes.includes(current as UiThemeName)) return current as UiThemeName;
   try { const name = localStorage.getItem('theme'); if (themes.includes(name as UiThemeName)) return name as UiThemeName; } catch { /* UI preferences are optional, not business authority. */ }
-  return 'Dark';
+  return 'Pink';
 }
 export function setUiTheme(name: UiThemeName): void {
   if (!themes.includes(name)) throw new Error('Unknown UI theme');
