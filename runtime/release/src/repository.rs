@@ -48,6 +48,25 @@ impl RepositoryVerifier {
     pub fn from_pinned_file(state_path: impl Into<PathBuf>, pinned_file: &Path) -> Result<Self> {
         Ok(Self::new(state_path, crate::load_root_rotation_anchor(pinned_file)?))
     }
+    /// Keep the original pin when an installed app bundles the same signing authority
+    /// with a different root expiry. This neither rotates the root nor extends its lifetime.
+    pub fn from_bundled_pinned_file(state_path: impl Into<PathBuf>, pinned_file: &Path) -> Result<Self> {
+        let mut verifier = Self::from_pinned_file(state_path, pinned_file)?;
+        if verifier.state_path.try_exists()? {
+            let state: TrustState = read_json(&verifier.state_path)?;
+            let bundled = verifier.pinned_root.envelope();
+            if state.pinned_digest != sha256(&canonical(bundled)?)
+                && state.pinned_digest == sha256(&canonical(&state.root)?)
+            {
+                let mut original = state.root.signed.clone();
+                original.header.expires = bundled.signed.header.expires;
+                if original == bundled.signed {
+                    verifier.pinned_root = trust_pinned_root(state.root, 0)?;
+                }
+            }
+        }
+        Ok(verifier)
+    }
     pub fn verify(&self, bundle: &RepositoryBundle, policy: &VerificationPolicy, now: u64) -> Result<Vec<VerifiedScopeRelease>> {
         self.verify_selected(bundle, policy, now, None)
     }

@@ -26,6 +26,25 @@ async fn concurrent_scopes_cas_merge_latest_and_local_rollback_preserves_later_u
 }
 
 #[tokio::test]
+async fn local_repository_cannot_stage_a_release_other_than_the_bundled_pin() {
+    let f = Fixture::new().await;
+    let scope = "game:drg";
+    let (source, first) = f.package(scope, 1, b"confirmed", None, false);
+    f.publish(scope, 1, first, source);
+    let active = f.install(scope).await;
+    let (source, second) = f.package(scope, 2, b"upgrade", None, false);
+    f.publish(scope, 2, second.clone(), source);
+
+    let stage = |pin| f.updates.stage_local_with_pin(&f.repository, scope, "stable", 1, 100, Some(pin));
+    assert!(stage(("game:drg-other", 2)).await.is_err());
+    assert!(stage(("game:drg-2", 3)).await.is_err());
+    assert_eq!(f.updates.environment().unwrap().scopes[scope].generation_id, active.generation.generation_id);
+    // The mismatched pin left no pending operation blocking the correct release.
+    let candidate = stage(("game:drg-2", 2)).await.unwrap();
+    assert!(candidate.generation.targets.signed.packages.contains_key(&second.digest));
+}
+
+#[tokio::test]
 async fn parked_receipt_closure_survives_multiple_upgrades_then_reclaims_only_unleased_bytes() {
     let f = Fixture::new().await;
     let (source, oldest) = f.package("game:drg", 1, b"old task dependency", None, false); f.publish("game:drg", 1, oldest.clone(), source);

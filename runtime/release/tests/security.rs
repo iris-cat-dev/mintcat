@@ -130,6 +130,35 @@ fn rollback_and_equivocation_survive_verifier_restart() {
 }
 
 #[test]
+fn renewed_bundled_root_keeps_the_original_pin_and_rollback_protection() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let (_, record) = package(sandbox.path(), "pack", b"signed payload");
+    let first = bundle(&record, "game:drg", 1, 1, None);
+    let second = bundle(&record, "game:drg", 2, 2, Some(&first));
+    let state = sandbox.path().join("client-trust.json");
+    let pinned = sandbox.path().join("root.json");
+    let original = root();
+    RepositoryVerifier::new(&state, original.clone())
+        .verify(&first, &policy(), 100).unwrap();
+
+    let mut renewed = original.envelope().signed.clone();
+    renewed.header.expires += 100;
+    fs::write(&pinned, serde_json::to_vec(&sign(renewed.clone(), &keys()).unwrap()).unwrap()).unwrap();
+    let verifier = RepositoryVerifier::from_bundled_pinned_file(&state, &pinned).unwrap();
+    verifier.verify(&second, &policy(), 101).unwrap();
+    assert!(verifier.verify(&first, &policy(), 102).is_err());
+    assert_eq!(verifier.trusted_root(102).unwrap().envelope(), original.envelope());
+    assert!(RepositoryVerifier::from_pinned_file(&state, &pinned).unwrap()
+        .verify(&second, &policy(), 102).is_err());
+
+    // A self-signed root with changed publisher authorization isn't just an expiry refresh.
+    renewed.publishers.clear();
+    fs::write(&pinned, serde_json::to_vec(&sign(renewed, &keys()).unwrap()).unwrap()).unwrap();
+    assert!(RepositoryVerifier::from_bundled_pinned_file(&state, &pinned).unwrap()
+        .verify(&second, &policy(), 102).is_err());
+}
+
+#[test]
 fn signed_wrong_metadata_lengths_and_package_lengths_are_rejected() {
     let sandbox = tempfile::tempdir().unwrap();
     let (_, record) = package(sandbox.path(), "pack", b"trusted payload");

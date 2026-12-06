@@ -6,7 +6,7 @@ use mintcat_runtime_artifacts::{ArtifactStore, TrustStore};
 use mintcat_runtime_broker::{CredentialRef, Origin};
 use mintcat_runtime_kernel::{KernelDatabase, RuntimeLayout};
 use mintcat_runtime_release::{LocalRepository, RepositoryVerifier, VerificationPolicy};
-use mintcat_runtime_updates::{EnvironmentSnapshot, UpdatesCoordinator};
+use mintcat_runtime_updates::{EnvironmentSnapshot, LeaseKind, UpdatesCoordinator};
 use mintcat_source_api::SourceConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,6 +26,7 @@ pub(super) struct ScopePin {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RuntimeConfiguration {
+    #[serde(skip)] bundled: bool,
     schema_version: u64,
     #[serde(default)] trust_root: PathBuf,
     #[serde(default)] verification_policy: PathBuf,
@@ -46,14 +47,28 @@ impl RuntimeConfiguration {
     pub fn load(layout: &RuntimeLayout) -> Result<Option<Self>> {
         let explicit = std::env::var_os("MINTCAT_RUNTIME_CONFIG").map(PathBuf::from);
         let provisioned = layout.state_dir.join("trust/runtime.json");
-        let path = match explicit {
-            Some(path) => path,
-            None if provisioned.exists() => provisioned,
+        let packaged = || {
+            let executable = std::env::current_exe()?;
+            mintcat_runtime_kernel::packaged_resource_directory(&executable)
+        };
+        let (path, bundled) = match explicit {
+            Some(path) => {
+                // The desktop passes its own bundled path through this variable.
+                // A different path is an explicit override and requires manual updates.
+                let bundled = packaged().ok().flatten().is_some_and(|directory| {
+                    let configuration = directory.join("runtime.json");
+                    directory.join("release-manifest.json").is_file() && (path == configuration
+                        || std::fs::canonicalize(&path).ok().is_some_and(|resolved| {
+                            std::fs::canonicalize(configuration).is_ok_and(|bundled| bundled == resolved)
+                        }))
+                });
+                (path, bundled)
+            }
+            None if provisioned.exists() => (provisioned, false),
             None => {
-                let executable = std::env::current_exe().map_err(message)?;
-                let Some(directory) = mintcat_runtime_kernel::packaged_resource_directory(&executable).map_err(message)? else { return Ok(None); };
-                directory.join("runtime.json")
-            },
+                let Some(directory) = packaged().map_err(message)? else { return Ok(None); };
+                (directory.join("runtime.json"), directory.join("release-manifest.json").is_file())
+            }
         };
         let mut configuration: Self = mintcat_runtime_release::read_json(&path).map_err(message)?;
         if !matches!(configuration.schema_version, 1 | 2) {
@@ -69,6 +84,7 @@ impl RuntimeConfiguration {
         for value in [&mut configuration.trust_root, &mut configuration.verification_policy, &mut configuration.repository_path] {
             if !value.as_os_str().is_empty() && value.is_relative() { *value = base.join(&*value); }
         }
+        configuration.bundled = bundled && configuration.schema_version == 2;
         Ok(Some(configuration))
     }
     pub fn has_game_runtime(&self) -> bool { !self.trust_root.as_os_str().is_empty() }
@@ -82,7 +98,12 @@ impl RuntimeConfiguration {
         if policy.target != target_lexicon::HOST.to_string() || policy.host_api != "1" {
             return Err("runtime policy must match this daemon's exact compiled target and host API".into());
         }
-        let verifier = RepositoryVerifier::from_pinned_file(layout.state_dir.join("trust/metadata-state.json"), &self.trust_root).map_err(message)?;
+        let state_path = layout.state_dir.join("trust/metadata-state.json");
+        let verifier = if self.bundled {
+            RepositoryVerifier::from_bundled_pinned_file(state_path, &self.trust_root)
+        } else {
+            RepositoryVerifier::from_pinned_file(state_path, &self.trust_root)
+        }.map_err(message)?;
         let identity = layout.state_dir.join("installation-id");
         let installation_id = if identity.exists() {
             let value = std::fs::read_to_string(&identity).map_err(message)?;
@@ -108,6 +129,51 @@ impl RuntimeConfiguration {
     }
 }
 
+async fn provision_games(configuration: &RuntimeConfiguration, updates: &UpdatesCoordinator) -> Result<()> {
+    let environment = updates.environment().map_err(message)?;
+    let mut repository = None;
+    let mut leases = None;
+    for (scope, pin) in &configuration.scopes {
+        if !scope.starts_with("game:") { continue; }
+        if let Some(current) = environment.scopes.get(scope) {
+            let release = &current.targets.signed.release;
+            if !configuration.bundled || pin.channel != release.channel || pin.sequence <= release.sequence {
+                continue;
+            }
+            let leases = leases.get_or_insert_with(|| updates.leases().map_err(message)).as_ref().map_err(Clone::clone)?;
+            if leases.iter().any(|lease| {
+                lease.running && matches!(lease.kind, LeaseKind::Task | LeaseKind::Service)
+                    && lease.digests.iter().any(|digest| current.targets.signed.packages.contains_key(digest))
+            }) {
+                eprintln!("mintcatd bundled game update for {scope} deferred: an unfinished job still uses its current release");
+                continue;
+            }
+        }
+        let repository = repository.get_or_insert_with(|| LocalRepository::open(&configuration.repository_path).map_err(message));
+        let result: Result<()> = async {
+            let repository = repository.as_ref().map_err(Clone::clone)?;
+            let revision = updates.scope_revision(scope).map_err(message)?;
+            let operation = updates.stage_local_with_pin(
+                repository, scope, &pin.channel, revision, super::unix_seconds().map_err(message)?,
+                Some((&pin.release_id, pin.sequence)),
+            ).await.map_err(message)?;
+            updates.prepare(&operation.operation_id, super::unix_seconds().map_err(message)?).await.map_err(message)?;
+            updates.activate(&operation.operation_id, super::unix_seconds().map_err(message)?).map_err(message)?;
+            updates.confirm(&operation.operation_id, super::unix_seconds().map_err(message)?).await.map_err(message)?;
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            // A bad bundled update must not take a still-confirmed game offline.
+            let active = updates.environment().map_err(message)?;
+            if !active.scopes.get(scope).is_some_and(|generation| generation.confirmed) {
+                return Err(error);
+            }
+            eprintln!("mintcatd bundled game update for {scope} was not applied: {error}");
+        }
+    }
+    Ok(())
+}
+
 
 pub(super) async fn bootstrap(state: &Arc<DaemonState>) -> Result<()> {
     if let Some(updates) = &state.updates { updates.recover_startup_readonly().await.map_err(message)?; }
@@ -119,24 +185,7 @@ pub(super) async fn bootstrap(state: &Arc<DaemonState>) -> Result<()> {
     state.library.resume_after_recovery().map_err(message)?;
     if let (Some(updates), Some(configuration)) = (&state.updates, &state.configuration) {
         updates.finish_startup_recovery().await.map_err(message)?;
-        let environment = updates.environment().map_err(message)?;
-        let scopes: Vec<_> = configuration.scopes.iter()
-            .filter(|(scope, _)| scope.starts_with("game:") && !environment.scopes.contains_key(*scope)).collect();
-        if !scopes.is_empty() {
-            let repository = LocalRepository::open(&configuration.repository_path).map_err(message)?;
-            for (scope, pin) in scopes {
-                let now = super::unix_seconds().map_err(message)?;
-                let revision = updates.scope_revision(scope).map_err(message)?;
-                updates.authorize_channel(scope, &pin.channel, revision).map_err(message)?;
-                let operation = updates.stage_local(&repository, scope, &pin.channel, revision, now).await.map_err(message)?;
-                if operation.generation.targets.signed.release.release_id != pin.release_id || operation.generation.targets.signed.release.sequence != pin.sequence {
-                    return Err(format!("game scope {scope} differs from its provisioned exact release pin"));
-                }
-                updates.prepare(&operation.operation_id, now).await.map_err(message)?;
-                updates.activate(&operation.operation_id, now).map_err(message)?;
-                updates.confirm(&operation.operation_id, now).await.map_err(message)?;
-            }
-        }
+        provision_games(configuration, updates).await?;
     }
     refresh(state).await?;
     let cloned = state.clone();

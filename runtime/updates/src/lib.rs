@@ -134,16 +134,33 @@ impl UpdatesCoordinator {
         self.change("update-rejected", |s| { let op = s.operations.get_mut(operation_id).ok_or_else(|| UpdateError::Blocked("unknown update operation".into()))?; require(!matches!(op.phase, UpdatePhase::Probation | UpdatePhase::Confirmed | UpdatePhase::RolledBack), "published operation must use scoped rollback, not rejection")?; op.quarantined = !matches!(error, UpdateError::MetadataExpired { .. } | UpdateError::Io(_) | UpdateError::Artifact(ArtifactError::Io(_))); op.phase = UpdatePhase::Rejected; op.failure = Some(error.to_string()); Ok(()) })
     }
     pub async fn stage_local(&self, repository: &LocalRepository, scope: &str, channel: &str, expected_scope_revision: u64, now: u64) -> Result<UpdateOperation> {
+        self.stage_local_with_pin(repository, scope, channel, expected_scope_revision, now, None).await
+    }
+    pub async fn stage_local_with_pin(
+        &self, repository: &LocalRepository, scope: &str, channel: &str, expected_scope_revision: u64,
+        now: u64, pin: Option<(&str, u64)>,
+    ) -> Result<UpdateOperation> {
         let coordinator = self.clone();
         let repository = repository.clone();
         let scope = scope.to_owned();
         let channel = channel.to_owned();
+        let pin = pin.map(|(id, sequence)| (id.to_owned(), sequence));
         tokio::task::spawn_blocking(move || {
-            coordinator.stage_local_blocking(&repository, &scope, &channel, expected_scope_revision, now)
+            coordinator.stage_local_blocking(&repository, &scope, &channel, expected_scope_revision, now, pin.as_ref().map(|(id, sequence)| (id.as_str(), *sequence)))
         }).await.map_err(|error| UpdateError::Blocked(format!("local staging task failed: {error}")))?
     }
-    fn stage_local_blocking(&self, repository: &LocalRepository, scope: &str, channel: &str, expected_scope_revision: u64, now: u64) -> Result<UpdateOperation> {
+    fn stage_local_blocking(
+        &self, repository: &LocalRepository, scope: &str, channel: &str, expected_scope_revision: u64,
+        now: u64, pin: Option<(&str, u64)>,
+    ) -> Result<UpdateOperation> {
         let bundle = repository.current_bundle()?.ok_or_else(|| UpdateError::Blocked("repository has no signed current bundle".into()))?;
+        if let Some((release_id, sequence)) = pin {
+            let key = mintcat_runtime_release::scope_metadata_key(scope, channel, &self.inner.policy.target)?;
+            require(bundle.targets.get(&key).is_some_and(|targets| {
+                let release = &targets.signed.release;
+                release.release_id == release_id && release.sequence == sequence
+            }), format!("game scope {scope} differs from its provisioned exact release pin"))?;
+        }
         let verified = self.select(&bundle, scope, channel, now)?;
         let operation = self.begin(bundle, verified, expected_scope_revision, now)?;
         let result = (|| {
