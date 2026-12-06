@@ -1,0 +1,57 @@
+[package]
+name = "mintcat-desktop-vnext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "mintcat_desktop_vnext"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mintcat-desktop-vnext"
+path = "src/main.rs"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "=2.5.1", features = [] }
+tauri-codegen = "=2.5.0"
+# 2.8.2 is the first release with the bundle-type marker expected by Tauri CLI 2.10+.
+tauri-utils = "=2.8.2"
+
+[dependencies]
+mintcat-runtime-artifacts.workspace = true
+mintcat-runtime-ipc.workspace = true
+mintcat-runtime-kernel.workspace = true
+mintcat-runtime-release.workspace = true
+mintcat-sdk.workspace = true
+regex = "1"
+rusqlite = { workspace = true, features = ["backup"] }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "=2.9.1", features = ["macos-private-api"] }
+tauri-macros = "=2.5.0"
+tauri-utils = "=2.8.2"
+tauri-runtime = "=2.9.1"
+tauri-runtime-wry = "=2.9.1"
+uuid.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+zip.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSUserInterfaceItemIdentification", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSNotification", "NSObject", "NSOperation", "NSString", "NSThread", "NSURL", "block2"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.38"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+mintcat-daemon = { path = "../../../runtime/daemon" }

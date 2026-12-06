@@ -1,0 +1,44 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MintCat",
+  "version": "1.0.0",
+  "identifier": "work.mintcat.vnext",
+  "build": {
+    "beforeDevCommand": "pnpm --filter @mintcat/desktop-vnext dev",
+    "devUrl": "http://127.0.0.1:1430",
+    "beforeBuildCommand": "pnpm --filter @mintcat/desktop-vnext build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "width": 1500,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 620,
+        "decorations": true,
+        "titleBarStyle": "Overlay",
+        "trafficLightPosition": { "x": 18, "y": 18 },
+        "backgroundColor": "#fff5f8",
+        "hiddenTitle": true,
+        "title": "MintCat"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' https: data: blob:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/bundle-icon.png", "../src/assets/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installerIcon": "../src/assets/icon.ico",
+        "installerHooks": "nsis-hooks.nsh"
+      }
+    }
+  }
+}

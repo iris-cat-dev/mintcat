@@ -1,0 +1,35 @@
+[package]
+name = "mintcat-game-rogue-core"
+version = "0.1.0" # Adapter version in module-project.json, independent of the app.
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mintcat-game-rogue-core-worker"
+path = "src/bin/worker.rs"
+
+[dependencies]
+anyhow.workspace = true
+log = "0.4.27"
+mintcat-engine-unreal-pak.workspace = true
+mintcat-game-api.workspace = true
+mintcat-integrator-core.workspace = true
+mintcat-loader-ue4ss.workspace = true
+mintcat-runtime-artifacts.workspace = true
+mintcat-runtime-kernel.workspace = true
+mintcat-sdk.workspace = true
+mintcat-unreal-pak.workspace = true
+repak = { workspace = true, features = ["oodle"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+steamlocate.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zip.workspace = true
+

@@ -1,0 +1,24 @@
+[package]
+name = "mintcat-feature-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+fs2.workspace = true
+mintcat-runtime-broker.workspace = true
+mintcat-sdk.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+mintcat-runtime-jobs.workspace = true
+mintcat-runtime-kernel.workspace = true

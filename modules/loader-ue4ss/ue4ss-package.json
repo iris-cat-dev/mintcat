@@ -1,0 +1,16 @@
+{
+  "archive": {
+    "name": "ue4ssl",
+    "file": "UE4SSL.zip",
+    "version": "0.31.0",
+    "size": 4982822,
+    "sha256": "e4af3674571d79860a1522bb98ccddbe27a7132718b4d1817e73c12f48625890"
+  },
+  "resourceVersion": "3.0.0",
+  "files": [
+    "dwmapi.dll",
+    "ue4ss/UE4SSL.dll",
+    "ue4ss/mods/UE4SSL.JavaScript/main.dll",
+    "ue4ss/mods/UE4SSL.JavaScript.Framework/js/main.js"
+  ]
+}

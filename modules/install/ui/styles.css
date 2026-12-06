@@ -1,0 +1,214 @@
+.mintcat-install-page {
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 22px 26px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--mc-page-bg, transparent);
+  color: var(--mc-text, var(--ant-color-text));
+  font-size: 12.5px;
+}
+.mintcat-install-page > .ant-card {
+  flex: 0 0 auto;
+  border-color: var(--mc-border, rgba(100, 116, 148, .15));
+  border-radius: var(--mc-radius-card, 10px);
+  background: var(--mc-card-bg, rgba(255, 255, 255, .74));
+  box-shadow: none;
+}
+.mintcat-install-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.mintcat-install-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mintcat-install-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--mc-text, var(--ant-color-text));
+}
+.mintcat-install-header .anticon { color: var(--mc-accent, #ec4899); }
+.mintcat-install-subtitle {
+  color: var(--mc-text-muted, var(--mc-muted, #5b6478));
+  font-size: 12.5px;
+}
+.mintcat-install-count-meta {
+  color: var(--mc-text-muted, var(--mc-muted, #5b6478));
+  font-size: 12px;
+  font-weight: 500;
+}
+.mintcat-install-sr-status:empty { display: none; }
+.mintcat-install-progress-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--mc-radius-md, 10px);
+  border: 1px solid color-mix(in srgb, var(--mc-accent, #ec4899) 30%, var(--mc-border));
+  background: color-mix(in srgb, var(--mc-accent, #ec4899) 7%, var(--mc-card-bg, rgba(255, 255, 255, .8)));
+}
+.mintcat-install-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mintcat-install-progress-label {
+  font-weight: 600;
+  color: var(--mc-text, var(--ant-color-text));
+}
+.mintcat-install-progress-pct {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--mc-accent, #ec4899);
+}
+.mintcat-install-targets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 14px;
+}
+.mintcat-install-targets .ant-form-item { margin-bottom: 12px; }
+.mintcat-install-targets .ant-form-item-label { padding-bottom: 4px !important; }
+.mintcat-install-targets .ant-select { width: 100%; }
+.mintcat-install-page .ant-alert { border-radius: 10px; }
+
+.mintcat-install-mod-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--mc-border, rgba(100, 116, 148, .15));
+  border-radius: 10px;
+  overflow: hidden;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.mintcat-install-mod-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--mc-border, rgba(100, 116, 148, .1));
+}
+.mintcat-install-mod-row:last-child { border-bottom: 0; }
+.mintcat-install-mod-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.mintcat-install-empty-hint {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--mc-row-alt, rgba(100, 116, 148, .06));
+  color: var(--mc-muted, #5b6478);
+  font-size: 12px;
+}
+.mintcat-install-clean-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mc-text-muted, var(--mc-muted, #5b6478));
+  padding: 4px 0;
+}
+.mintcat-install-clean-state .anticon { color: var(--mc-success, #16a34a); }
+.mintcat-install-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mintcat-install-task-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--mc-border, rgba(100, 116, 148, .14));
+}
+.mintcat-install-task-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mintcat-install-advanced {
+  border: 1px solid var(--mc-border, rgba(100, 116, 148, .15));
+  border-radius: var(--mc-radius-card, 10px);
+  background: var(--mc-card-bg, rgba(255, 255, 255, .64));
+  padding: 10px 14px;
+}
+.mintcat-install-advanced > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--mc-muted, #5b6478);
+  user-select: none;
+}
+.mintcat-install-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 12px;
+}
+.mintcat-install-advanced-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mintcat-install-advanced-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mintcat-install-advanced-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mc-muted, #5b6478);
+}
+
+.mintcat-install-page pre {
+  margin: 0 0 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 320px;
+  padding: 10px 12px;
+  border: 1px solid var(--mc-border);
+  border-radius: 9px;
+  background: var(--mc-code-bg, rgba(235, 239, 249, .78));
+  color: var(--mc-text, var(--ant-color-text));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.55;
+}
+.mintcat-install-page .ant-card-head {
+  min-height: 42px;
+  padding-inline: 16px;
+  font-size: 13.5px;
+  font-weight: 650;
+  border-bottom-color: var(--mc-border, rgba(100, 116, 148, .15));
+}
+.mintcat-install-page .ant-card-body { padding: 14px 16px; }
+.mintcat-install-page .ant-table-thead > tr > th,
+.mintcat-install-page .ant-table-tbody > tr > td {
+  padding: 8px 12px;
+  border-bottom-color: var(--mc-border, rgba(100, 116, 148, .14));
+}
+.mintcat-install-page .ant-tag { border-radius: 6px; font-size: 11px; }
+
+@media (max-width: 680px) {
+  .mintcat-install-targets { grid-template-columns: 1fr; }
+}

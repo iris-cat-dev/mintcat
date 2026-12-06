@@ -1,10 +1,14 @@
 /target
 /hook/target
+
 /.idea
 /result
 .DS_Store
 Cargo.lock
+!mintcat-proxy/Cargo.lock
+mintcat-proxy/target
 pnpm-lock.yaml
+package-lock.json
 
 # Logs
 logs
@@ -30,3 +34,4 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+target

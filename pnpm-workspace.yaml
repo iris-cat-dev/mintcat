@@ -1,0 +1,13 @@
+packages:
+  - 'apps/*'
+  - 'packages/*'
+  - 'modules/feature-agent'
+  - 'modules/library/ui'
+  - 'modules/ui-search/ui'
+  - 'modules/install/ui'
+
+allowBuilds:
+  esbuild: true
+
+overrides:
+  '@rc-component/util': ^1.11.1

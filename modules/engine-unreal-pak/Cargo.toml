@@ -1,0 +1,24 @@
+[package]
+name = "mintcat-engine-unreal-pak"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mintcat-game-api.workspace = true
+mintcat-loader-ue4ss.workspace = true
+memmap2.workspace = true
+mintcat-runtime-artifacts.workspace = true
+mintcat-sdk.workspace = true
+mintcat-unreal-pak.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+mintcat-runtime-kernel.workspace = true
