@@ -1,4 +1,5 @@
 mod diagnostics;
+mod window_placement;
 mod window_surface;
 
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use mintcat_sdk::{JsonRpcId, JsonRpcRequest, JsonRpcResponse};
 use serde_json::{json, Value};
 use tauri::Manager;
 use uuid::Uuid;
+use window_placement::MainWindowPlacement;
 
 // Allow the same bounded cold-start budget exercised by the standalone CLI.
 const APPLICATION_REQUEST_DEADLINE_MS: u64 = 120_000;
@@ -1069,8 +1071,17 @@ pub fn run() {
                 }
             }
             for config in app.config().app.windows.iter() {
+                let placement = if config.label == "main" {
+                    MainWindowPlacement::load(app.handle())
+                } else {
+                    None
+                };
+                let restore_before_show = placement
+                    .as_ref()
+                    .is_some_and(MainWindowPlacement::has_saved);
                 // Keep task observations responsive while the workbench is in the background.
                 let _window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
+                    .visible(config.visible && !restore_before_show)
                     .transparent(cfg!(any(target_os = "macos", windows)))
                     .background_throttling(
                         tauri::utils::config::BackgroundThrottlingPolicy::Disabled,
@@ -1084,15 +1095,26 @@ pub fn run() {
                     .build()?;
                 #[cfg(windows)]
                 disable_webview_find_shortcut(&_window)?;
+                if let Some(placement) = placement {
+                    placement.restore(
+                        &_window.as_ref().window(),
+                        config.visible && restore_before_show,
+                    )?;
+                    app.manage(placement);
+                }
             }
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let Some(placement) = window.try_state::<MainWindowPlacement>() {
+                    placement.on_event(window, event);
+                }
+            }
             #[cfg(target_os = "macos")]
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 window_surface::prepare_for_destruction(window.label());
             }
-            let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
             daemon_status,
@@ -1114,13 +1136,17 @@ pub fn run() {
         ])
         .build(context)
         .expect("vNext desktop host failed");
-    app.run(|_app, event| {
-        #[cfg(target_os = "macos")]
+    app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {
+            if let (Some(window), Some(placement)) = (
+                app.get_webview_window("main"),
+                app.try_state::<MainWindowPlacement>(),
+            ) {
+                placement.save(&window.as_ref().window());
+            }
+            #[cfg(target_os = "macos")]
             window_surface::prepare_for_termination();
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = event;
     });
 }
 
