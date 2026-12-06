@@ -94,6 +94,28 @@ impl GameAdapterRegistry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedModContext {
+    pub profile_mod_id: String,
+    pub mod_id: String,
+    pub display_name: String,
+}
+
+fn format_adapter_error(
+    game_id: &str,
+    failed_mod: Option<&FailedModContext>,
+    message: &str,
+) -> String {
+    match failed_mod {
+        Some(failed) => format!(
+            "mod \"{}\" ({}) failed in game adapter {game_id}: {message}",
+            failed.display_name, failed.profile_mod_id
+        ),
+        None => format!("game adapter {game_id} failed: {message}"),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum InstallError {
     #[error(transparent)]
@@ -114,10 +136,19 @@ pub enum InstallError {
     Job(#[from] mintcat_runtime_jobs::JobError),
     #[error("invalid install request: {0}")]
     InvalidRequest(String),
+    #[error("mod \"{}\" ({}) is invalid: {reason}", failed_mod.display_name, failed_mod.profile_mod_id)]
+    ModInput {
+        failed_mod: FailedModContext,
+        reason: String,
+    },
     #[error("game adapter is unavailable for {0}")]
     AdapterUnavailable(String),
-    #[error("game adapter {game_id} failed: {message}")]
-    Adapter { game_id: String, message: String },
+    #[error("{}", format_adapter_error(game_id, failed_mod.as_ref(), message))]
+    Adapter {
+        game_id: String,
+        message: String,
+        failed_mod: Option<FailedModContext>,
+    },
     #[error(
         "Profile changed: expected revisions {expected_revision}/{expected_content_revision}, actual {actual_revision}/{actual_content_revision}"
     )]
@@ -137,5 +168,14 @@ pub enum InstallError {
     Approval(String),
 }
 
+impl InstallError {
+    pub fn failed_mod(&self) -> Option<&FailedModContext> {
+        match self {
+            Self::ModInput { failed_mod, .. } => Some(failed_mod),
+            Self::Adapter { failed_mod, .. } => failed_mod.as_ref(),
+            _ => None,
+        }
+    }
+}
 #[cfg(test)]
 mod tests;

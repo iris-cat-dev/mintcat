@@ -44,9 +44,9 @@ pub(crate) fn scan_zip(
             reason,
         })?;
         let raw_name =
-            std::str::from_utf8(entry.name_raw()).map_err(|_| LoaderError::InvalidInput {
+            decode_zip_entry_name(entry.name_raw()).map_err(|reason| LoaderError::InvalidInput {
                 input_id: input_id.to_owned(),
-                reason: "ZIP entry name is not UTF-8".to_owned(),
+                reason,
             })?;
         let directory = entry.is_dir();
         let raw_name = raw_name.trim_end_matches('/');
@@ -106,6 +106,29 @@ pub(crate) fn scan_zip(
         });
     }
     Ok(result)
+}
+
+/// Decodes a raw ZIP entry name, preferring strict UTF-8 and falling back to common
+/// legacy Windows encodings (GB18030/GBK, Shift-JIS, EUC-KR, Windows-1252) so mods
+/// archived by non-UTF-8 tools do not fail or collapse into replacement characters.
+pub fn decode_zip_entry_name(raw: &[u8]) -> Result<String, String> {
+    if raw.contains(&0) {
+        return Err("ZIP entry name contains NUL byte".to_owned());
+    }
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return Ok(utf8.to_owned());
+    }
+    for encoding in [
+        encoding_rs::GB18030,
+        encoding_rs::SHIFT_JIS,
+        encoding_rs::EUC_KR,
+    ] {
+        if let Some(decoded) = encoding.decode_without_bom_handling_and_without_replacement(raw) {
+            return Ok(decoded.into_owned());
+        }
+    }
+    let (decoded, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(raw);
+    Ok(decoded.into_owned())
 }
 
 pub(crate) fn checked_relative_path(value: &str, max_bytes: usize) -> Result<String, String> {

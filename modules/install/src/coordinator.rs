@@ -43,7 +43,7 @@ impl GameCatalog {
         }
         let adapter = WorkerGameAdapter::activate(supervisor.clone(), game_id, game_digest,
             closure.clone()).await
-            .map_err(|message| InstallError::Adapter { game_id: game_id.to_owned(), message })?;
+            .map_err(|message| InstallError::Adapter { game_id: game_id.to_owned(), message, failed_mod: None })?;
         let mut pinned = self.pinned.write().expect("game catalog poisoned");
         let versions = pinned.entry(game_id.to_owned()).or_default();
         if let Some(existing) = versions.get(&closure.digest) { return Ok(existing.clone()); }
@@ -148,7 +148,7 @@ impl InstallCoordinator {
         let options: BuildOptions = serde_json::from_value(params.options)?;
         let adapter = self.catalog.current(&params.game_id)?;
         let settings = adapter.settings_snapshot(options.settings_revision, options.settings)
-            .map_err(|message| InstallError::Adapter { game_id: params.game_id, message })?;
+            .map_err(|message| InstallError::Adapter { game_id: params.game_id, message, failed_mod: None })?;
         let request = BuildRequest {
             owner_scope: self.owner.clone(), profile_id: params.profile_id,
             expected_profile_revision: params.revision, expected_content_revision: params.content_revision,
@@ -540,7 +540,14 @@ pub fn install_app_error(job_id: &str, error: &InstallError) -> AppError {
         InstallError::FileTransaction(FileTransactionError::RecoveryRequired { .. }) => "RECOVERY_REQUIRED",
         _ => "INSTALL_FAILED",
     };
+    let mut details = serde_json::Map::new();
+    details.insert("reason".to_owned(), Value::String(error.to_string()));
+    if let Some(failed_mod) = error.failed_mod() {
+        if let Ok(value) = serde_json::to_value(failed_mod) {
+            details.insert("failedMod".to_owned(), value);
+        }
+    }
     AppError { code: code.to_owned(), message_key: "install.operation.failed".to_owned(),
-        details: json!({"reason":error.to_string()}), request_id: job_id.to_owned(), job_id: Some(job_id.to_owned()),
+        details: Value::Object(details), request_id: job_id.to_owned(), job_id: Some(job_id.to_owned()),
         retryable: false, recovery_actions: Vec::new() }
 }

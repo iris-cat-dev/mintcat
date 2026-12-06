@@ -13,6 +13,7 @@ mintcat-sdk.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+encoding_rs.workspace = true
 zip.workspace = true
 
 [dev-dependencies]

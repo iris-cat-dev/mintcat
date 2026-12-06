@@ -591,7 +591,18 @@ impl InstallService {
         let grants = profile
             .ordered_inputs
             .iter()
-            .map(|input| self.artifacts.grant_blob(&input.input.artifact))
+            .map(|input| {
+                self.artifacts
+                    .grant_blob(&input.input.artifact)
+                    .map_err(|error| InstallError::ModInput {
+                        failed_mod: crate::FailedModContext {
+                            profile_mod_id: input.profile_mod_id.clone(),
+                            mod_id: input.mod_id.clone(),
+                            display_name: input.input.display_name.clone(),
+                        },
+                        reason: error.to_string(),
+                    })
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let product = adapter
             .build(AdapterBuildRequest {
@@ -603,7 +614,7 @@ impl InstallService {
                 input_grants: &grants,
                 cancellation,
             })
-            .map_err(|message| adapter_error(&profile.game_id, message))?;
+            .map_err(|message| adapter_error_for_profile(&profile, message))?;
         if cancellation.is_requested() {
             return Err(InstallError::InvalidRequest(
                 "build was cancelled before output publication".to_owned(),
@@ -939,7 +950,106 @@ fn adapter_error(game_id: &str, message: String) -> InstallError {
     InstallError::Adapter {
         game_id: game_id.to_owned(),
         message,
+        failed_mod: None,
     }
+}
+
+pub(crate) fn adapter_error_for_profile(profile: &ProfileBuildSnapshot, message: String) -> InstallError {
+    let failed_mod = identify_failed_mod(&profile.ordered_inputs, &message);
+    let enriched = match &failed_mod {
+        Some(failed) => annotate_mod_identifier(&message, failed),
+        None => message,
+    };
+    InstallError::Adapter {
+        game_id: profile.game_id.clone(),
+        message: enriched,
+        failed_mod,
+    }
+}
+
+fn is_id_word_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+fn contains_identifier_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let index = start + offset;
+        let end = index + needle.len();
+        let before_ok = index == 0
+            || (!is_id_word_char(bytes[index - 1])
+                && !(bytes[index - 1] == b':'
+                    && index >= 2
+                    && is_id_word_char(bytes[index - 2])));
+        let after_ok = end == bytes.len()
+            || (!is_id_word_char(bytes[end])
+                && !(bytes[end] == b':'
+                    && end + 1 < bytes.len()
+                    && is_id_word_char(bytes[end + 1])));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = index + 1;
+    }
+    false
+}
+
+fn identify_failed_mod(
+    inputs: &[crate::ProfileInputSnapshot],
+    message: &str,
+) -> Option<crate::FailedModContext> {
+    // Prefer exact profileModId / modId matches (longest first to avoid prefix collisions).
+    let mut candidates: Vec<(usize, &str, &crate::ProfileInputSnapshot)> = Vec::new();
+    for input in inputs {
+        candidates.push((input.profile_mod_id.len(), input.profile_mod_id.as_str(), input));
+        if input.mod_id != input.profile_mod_id {
+            candidates.push((input.mod_id.len(), input.mod_id.as_str(), input));
+        }
+    }
+    candidates.sort_by(|left, right| right.0.cmp(&left.0));
+    for (_, needle, input) in candidates {
+        if contains_identifier_token(message, needle) {
+            return Some(crate::FailedModContext {
+                profile_mod_id: input.profile_mod_id.clone(),
+                mod_id: input.mod_id.clone(),
+                display_name: input.input.display_name.clone(),
+            });
+        }
+    }
+    // Fall back to staged compatibility-builder paths such as `inputs/3.zip`, `inputs/3.pak`, or `directory-3`.
+    for (index, input) in inputs.iter().enumerate() {
+        for marker in [
+            format!("inputs/{index}.zip"),
+            format!("inputs/{index}.pak"),
+            format!("inputs\\{index}.zip"),
+            format!("inputs\\{index}.pak"),
+            format!("directory-{index}"),
+        ] {
+            if message.contains(&marker) {
+                return Some(crate::FailedModContext {
+                    profile_mod_id: input.profile_mod_id.clone(),
+                    mod_id: input.mod_id.clone(),
+                    display_name: input.input.display_name.clone(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn annotate_mod_identifier(message: &str, failed: &crate::FailedModContext) -> String {
+    if message.contains(&failed.display_name) {
+        return message.to_owned();
+    }
+    let label = format!("\"{}\" ({})", failed.display_name, failed.profile_mod_id);
+    if contains_identifier_token(message, &failed.profile_mod_id) {
+        return message.replacen(&failed.profile_mod_id, &label, 1);
+    }
+    message.to_owned()
 }
 
 pub(crate) fn now_ms() -> Result<i64, InstallError> {

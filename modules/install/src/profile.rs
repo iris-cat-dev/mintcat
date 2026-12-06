@@ -128,42 +128,50 @@ pub(crate) fn capture_profile(
         }
         previous_order = Some((item.sort_order, &item.profile_mod_id));
 
+        let library_mod = mods.get(item.mod_id.as_str()).ok_or_else(|| {
+            InstallError::InvalidRequest(format!("Mod {} was not found", item.mod_id))
+        })?;
+        let failed_mod = || crate::FailedModContext {
+            profile_mod_id: item.profile_mod_id.clone(),
+            mod_id: item.mod_id.clone(),
+            display_name: library_mod.display_name.clone(),
+        };
+        if library_mod.game_id != profile.game_id {
+            return Err(InstallError::ModInput {
+                failed_mod: failed_mod(),
+                reason: format!(
+                    "belongs to {}, not {}",
+                    library_mod.game_id, profile.game_id
+                ),
+            });
+        }
         let item_metadata = metadata.get(&item.profile_mod_id).ok_or_else(|| {
-            InstallError::InvalidRequest(format!(
-                "enabled Profile Mod {} has no immutable input metadata",
-                item.profile_mod_id
-            ))
+            InstallError::ModInput {
+                failed_mod: failed_mod(),
+                reason: "has no immutable input metadata".to_owned(),
+            }
         })?;
         let binding = bindings.get(item.profile_mod_id.as_str()).ok_or_else(|| {
-            InstallError::InvalidRequest(format!(
-                "enabled Profile Mod {} has no verified content binding",
-                item.profile_mod_id
-            ))
+            InstallError::ModInput {
+                failed_mod: failed_mod(),
+                reason: "has no verified content binding".to_owned(),
+            }
         })?;
         if item.used_version.as_deref() != Some(binding.version_id.as_str()) {
-            return Err(InstallError::InvalidRequest(format!(
-                "Profile Mod {} used version differs from its content binding",
-                item.profile_mod_id
-            )));
+            return Err(InstallError::ModInput {
+                failed_mod: failed_mod(),
+                reason: "used version differs from its content binding".to_owned(),
+            });
         }
         if item
             .selected_version_id
             .as_ref()
             .is_some_and(|selected| selected != &binding.version_id)
         {
-            return Err(InstallError::InvalidRequest(format!(
-                "Profile Mod {} selected version differs from its content binding",
-                item.profile_mod_id
-            )));
-        }
-        let library_mod = mods.get(item.mod_id.as_str()).ok_or_else(|| {
-            InstallError::InvalidRequest(format!("Mod {} was not found", item.mod_id))
-        })?;
-        if library_mod.game_id != profile.game_id {
-            return Err(InstallError::InvalidRequest(format!(
-                "Mod {} belongs to {}, not {}",
-                item.mod_id, library_mod.game_id, profile.game_id
-            )));
+            return Err(InstallError::ModInput {
+                failed_mod: failed_mod(),
+                reason: "selected version differs from its content binding".to_owned(),
+            });
         }
         let version = library
             .versions
@@ -171,30 +179,29 @@ pub(crate) fn capture_profile(
             .find(|version| {
                 version.mod_id == item.mod_id && version.version_id == binding.version_id
             })
-            .ok_or_else(|| {
-                InstallError::InvalidRequest(format!(
-                    "version {} for Mod {} was not found",
-                    binding.version_id, item.mod_id
-                ))
+            .ok_or_else(|| InstallError::ModInput {
+                failed_mod: failed_mod(),
+                reason: format!("version {} was not found", binding.version_id),
             })?;
         if version
             .artifact_digest
             .as_ref()
             .is_some_and(|digest| digest != &binding.artifact_digest)
         {
-            return Err(InstallError::InvalidRequest(format!(
-                "version {} artifact differs from its Profile binding",
-                binding.version_id
-            )));
+            return Err(InstallError::ModInput {
+                failed_mod: failed_mod(),
+                reason: format!(
+                    "version {} artifact differs from its Profile binding",
+                    binding.version_id
+                ),
+            });
         }
         let content = content_refs
             .get(binding.artifact_digest.as_str())
             .filter(|content| content.verified)
-            .ok_or_else(|| {
-                InstallError::InvalidRequest(format!(
-                    "Profile Mod {} content {} is not verified",
-                    item.profile_mod_id, binding.artifact_digest
-                ))
+            .ok_or_else(|| InstallError::ModInput {
+                failed_mod: failed_mod(),
+                reason: format!("content {} is not verified", binding.artifact_digest),
             })?;
         let artifact = ArtifactRef {
             digest: content.digest.clone(),

@@ -95,4 +95,23 @@ describe('human error presentation boundaries', () => {
     expect(stale.description).toContain('移除这条记录');
     expect(stale.retryable).toBe(false);
   });
+  it('surfaces the failing mod display name in title, description, and diagnostics for INSTALL_FAILED', () => {
+    const error = presentUiError({
+      code: 'INSTALL_FAILED',
+      messageKey: 'install.operation.failed',
+      requestId: 'job-install-1',
+      details: {
+        reason: 'mod "中文测试模组" (profile-mod:legacy:13144) failed in game adapter game:drg: invalid loader input: corrupt archive',
+        failedMod: {
+          profileModId: 'profile-mod:legacy:13144',
+          modId: 'mod:legacy:13144',
+          displayName: '中文测试模组',
+        },
+      },
+    }, 'host');
+    expect(error.title).toContain('中文测试模组');
+    expect(error.description).toContain('中文测试模组');
+    expect(error.description).not.toContain('worker');
+    expect(error.diagnostics[0]).toBe('出错模组：中文测试模组 (profile-mod:legacy:13144)');
+  });
 });

@@ -18,6 +18,7 @@ use thiserror::Error;
 use sha2::Digest as _;
 use zip::ZipArchive;
 
+pub use archive::decode_zip_entry_name;
 pub use settings::Ue4ssSettings;
 
 const UE4SS_SETTINGS_TARGET: &str = "ue4ss/ue4ss-settings.ini";
