@@ -33,6 +33,7 @@ import type { LibraryActions, LibraryState, LibraryTask, UrlBatchAddReport } fro
 import { ProfileManager } from './profile-manager';
 import { useLibraryFileDrop, FileListArea } from './library-file-drop';
 import { GameBanner, type BannerActivity, type GameChange } from './game-banner';
+import { LibraryTableBody } from './library-table-body';
 
 export type LibraryPage = 'mods' | 'downloads';
 type ImportTab = 'local' | 'url' | 'subscribed';
@@ -45,14 +46,43 @@ interface LibraryViewProps {
 }
 type Dialog = { title: string; value: string; submit(value: string): Promise<void> };
 type ContextMenuState = { x: number; y: number; items: NonNullable<MenuProps['items']>; onClick: (key: string) => void };
+type DropSide = 'before' | 'after' | 'inside';
+type DragDrop = { targetKey: string; side: DropSide } & (
+  | { kind: 'mod'; groupId?: string; position: number }
+  | { kind: 'batch'; groupId?: string }
+  | { kind: 'group'; parentGroupId?: string; position: number }
+);
+type PointerDrag = {
+  pointerId: number;
+  key: string;
+  label: string;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  active: boolean;
+  batchIds?: string[];
+  drop?: DragDrop;
+};
+
+function positionDragGhost(node: HTMLDivElement, drag: PointerDrag): void {
+  node.style.translate = `${drag.x + 14}px ${drag.y + 12}px`;
+}
 interface GroupTreeOption {
   value: string;
   title: ReactNode;
   children?: GroupTreeOption[];
 }
+type LibraryRow =
+  | { key: string; kind: 'mod'; mod: ModSummary; order: number; depth: number }
+  | { key: string; kind: 'group'; group: GroupSummary; depth: number }
+  | { key: string; kind: 'source'; source: string; mods: ModSummary[]; count: number; collapsed: boolean }
+  | { key: string; kind: 'divider'; count: number };
 
 const ROOT_GROUP_VALUE = '__root__';
 const MOD_COLUMNS = ['order', 'name', 'compat', 'version', 'category', 'multiplayer', 'approval', 'enabled', 'actions'];
+const sourceOrder = ['modio', 'nexusmods', 'modcat', 'local'];
+const terminalStates = ['succeeded', 'failed', 'cancelled', 'recovery-required'];
 const DEFAULT_FACETS: ModFacetFilters = {
   status: 'all',
   sourceId: '',
@@ -93,7 +123,16 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const state = React.useSyncExternalStore(subscribe, getSnapshot);
   const [multiSelect, setMultiSelect] = React.useState(false);
   const [selected, setSelected] = React.useState<string[]>([]);
-  const [expanded, setExpanded] = React.useState<string[]>([]);
+  const [expansion, setExpansion] = React.useState(() => ({
+    groups: state.groups, ids: state.groups.filter(group => group.expanded).map(group => group.groupId),
+  }));
+  const expanded = expansion.ids;
+  if (expansion.groups !== state.groups) {
+    // Reconcile before the table commits so scroll restoration sees the final row count.
+    const next = state.groups.filter(group => group.expanded).map(group => group.groupId);
+    const unchanged = expanded.length === next.length && next.every(id => expanded.includes(id));
+    setExpansion({ groups: state.groups, ids: unchanged ? expanded : next });
+  }
   const [profilesOpen, setProfilesOpen] = React.useState(false);
   const [importModalOpen, setImportModalOpen] = React.useState(false);
   const [importTab, setImportTab] = React.useState<ImportTab>('local');
@@ -132,23 +171,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     tasksButton.current?.focus();
   };
   const lastClickedId = React.useRef<string | undefined>(undefined);
-  const pointerDrag = React.useRef<{
-    pointerId: number;
-    key: string;
-    label: string;
-    startX: number;
-    startY: number;
-    active: boolean;
-    drop?: {
-      kind: 'mod' | 'group';
-      targetKey: string;
-      side: 'before' | 'after' | 'inside';
-      modTarget?: { groupId?: string; position: number };
-      groupTarget?: { parentGroupId?: string; position: number };
-    };
-  } | undefined>(undefined);
+  const pointerDrag = React.useRef<PointerDrag | undefined>(undefined);
   const suppressClickUntil = React.useRef(0);
   const tableBody = React.useRef<HTMLTableSectionElement>(null);
+  const revealMod = React.useRef<((id: string) => void) | null>(null);
   const beforeDrop = React.useRef<Map<HTMLTableRowElement, number> | undefined>(undefined);
   React.useLayoutEffect(() => { beforeDrop.current = undefined; }, [
     page, state.gameId, state.profileId, state.generation, state.query, facets, groupBy, collapsedSources, expanded,
@@ -166,12 +192,21 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     }
   }, [state.mods]);
   const [draggingKey, setDraggingKey] = React.useState<string | undefined>(undefined);
-  const [dragGhost, setDragGhost] = React.useState<{ label: string; x: number; y: number } | undefined>(undefined);
-  const [dropTarget, setDropTarget] = React.useState<{ key: string; side: 'before' | 'after' | 'inside' }>();
+  const [dragGhost, setDragGhost] = React.useState<string>();
+  const dragGhostNode = React.useRef<HTMLDivElement>(null);
+  const attachDragGhost = React.useCallback((node: HTMLDivElement | null) => {
+    dragGhostNode.current = node;
+    if (node && pointerDrag.current) positionDragGhost(node, pointerDrag.current);
+  }, []);
+  const [dropTarget, setDropTarget] = React.useState<{ key: string; side: DropSide }>();
   const searchInput = React.useRef<HTMLInputElement>(null);
   const { modal } = Antd.App.useApp();
   const writable = canEditProfileContent(state.content) && !state.pending && !!state.mods;
   const items = state.mods?.items ?? [];
+  const itemsById = React.useMemo(() => new Map(items.map(mod => [mod.profileModId, mod])), [items]);
+  const selectedIds = React.useMemo(() => selected.filter(id => itemsById.has(id)), [selected, itemsById]);
+  const selectedIdSet = React.useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedMods = React.useMemo(() => items.filter(mod => selectedIdSet.has(mod.profileModId)), [items, selectedIdSet]);
   const profile = state.profiles.find(item => item.profileId === state.profileId);
   const currentGame = state.games.find(game => game.gameId === state.gameId);
   const [gameChange, setGameChange] = React.useState<GameChange>();
@@ -193,16 +228,22 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   });
   const modioSupported = !!currentGame?.sourceIds.includes('modio');
   const canLaunchSteam = Boolean(currentVariant?.storeAppId);
-  const overlays = state.content ? indexDownloadOverlays(state.content) : undefined;
-  const terminalStates = ['succeeded', 'failed', 'cancelled', 'recovery-required'];
-  const pendingIds = new Set(items.filter(mod => {
-    const overlay = overlays?.get(mod.profileModId);
-    return overlay && !terminalStates.includes(overlay.item.transferState ?? overlay.operation.state);
-  }).map(mod => mod.profileModId));
-  const updatableIds = new Set(items.filter(mod => {
-    const check = state.updateChecks[mod.profileModId];
-    return check ? check.hasUpdate : modHasUpdate(mod);
-  }).map(mod => mod.profileModId));
+  const overlays = React.useMemo(() => state.content ? indexDownloadOverlays(state.content) : undefined, [state.content]);
+  const pendingIds = React.useMemo(() => {
+    const pending = new Set<string>();
+    for (const mod of items) {
+      const overlay = overlays?.get(mod.profileModId);
+      if (overlay && !terminalStates.includes(overlay.item.transferState ?? overlay.operation.state)) pending.add(mod.profileModId);
+    }
+    return pending;
+  }, [items, overlays]);
+  const updatableIds = React.useMemo(() => {
+    const updatable = new Set<string>();
+    for (const mod of items) {
+      if (state.updateChecks[mod.profileModId]?.hasUpdate ?? modHasUpdate(mod)) updatable.add(mod.profileModId);
+    }
+    return updatable;
+  }, [items, state.updateChecks]);
   const conflictMap = new Map<string, ModConflictItem[]>();
   for (const conflict of state.conflicts) {
     for (const id of [conflict.winnerProfileModId, ...conflict.shadowedProfileModIds]) {
@@ -216,7 +257,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const activeFacetCount = [facets.sourceId, facets.approval, facets.multiplayer, facets.category, facets.updatesOnly].filter(Boolean).length;
   const hasFacetFilter = activeFacetCount > 0;
   const filterLabel = hasFacetFilter ? tr(`筛选（已启用 ${activeFacetCount} 项条件）`, `Filters (${activeFacetCount} active)`) : tr('筛选', 'Filters');
-  const visibleItems = items.filter(mod => matchesModFacets(mod, facets, pendingIds, updatableIds));
+  const visibleItems = React.useMemo(() => items.filter(mod => matchesModFacets(mod, facets, pendingIds, updatableIds)),
+    [items, facets, pendingIds, updatableIds]);
   const deployment = deploymentStatus(state);
   const activeDeployment = state.deployments.get(state.gameId);
   const progress = activeDeployment && sameDeployTarget(state, activeDeployment.target) ? activeDeployment : undefined;
@@ -299,7 +341,6 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     window.addEventListener('mintcat-open-import-modal', onOpenImport);
     return () => window.removeEventListener('mintcat-open-import-modal', onOpenImport);
   }, [page]);
-  React.useEffect(() => { setExpanded(state.groups.filter(group => group.expanded).map(group => group.groupId)); }, [state.groups]);
   React.useEffect(() => { setCollapsedSources([]); }, [state.gameId]);
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -391,16 +432,14 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const modMenu = (mod: ModSummary) => {
     const url = modSourceUrl(mod);
     const isRemote = mod.mod.sourceId !== 'local';
-    const currentSelectedIds = selected.filter(id => items.some(item => item.profileModId === id));
-    const currentSelectedMods = items.filter(item => currentSelectedIds.includes(item.profileModId));
-    const isBatchContext = currentSelectedIds.length >= 2 && currentSelectedIds.includes(mod.profileModId);
+    const isBatchContext = selectedIds.length >= 2 && selectedIdSet.has(mod.profileModId);
     const batchItems: NonNullable<MenuProps['items']> = isBatchContext ? [
-      { key: 'batch-enable', label: tr(`批量启用（${currentSelectedIds.length}）`, `Enable selected (${currentSelectedIds.length})`), icon: icon('PlayCircleOutlined'), disabled: !writable },
-      { key: 'batch-disable', label: tr(`批量禁用（${currentSelectedIds.length}）`, `Disable selected (${currentSelectedIds.length})`), icon: icon('PauseCircleOutlined'), disabled: !writable },
-      { key: 'batch-update', label: tr(`批量更新（${currentSelectedMods.filter(m => m.mod.sourceId !== 'local').length}）`, `Update selected (${currentSelectedMods.filter(m => m.mod.sourceId !== 'local').length})`), icon: icon('CloudDownloadOutlined'), disabled: !writable || !currentSelectedMods.some(m => m.mod.sourceId !== 'local') },
-      { key: 'batch-move', label: tr(`批量移动到分组（${currentSelectedIds.length}）`, `Move selected to group (${currentSelectedIds.length})`), icon: icon('DragOutlined'), disabled: !writable || !!state.query.trim(), children: groupChoices.map(choice => ({ ...choice, key: `batch-${choice.key}` })) },
-      { key: 'batch-copy', label: tr(`批量复制链接（${currentSelectedIds.length}）`, `Copy links for selected mods (${currentSelectedIds.length})`), icon: icon('CopyOutlined'), disabled: !currentSelectedMods.some(m => Boolean(modSourceUrl(m))) },
-      { key: 'batch-remove', label: tr(`批量移除（${currentSelectedIds.length}）`, `Remove selected (${currentSelectedIds.length})`), icon: icon('DeleteOutlined'), danger: true, disabled: !writable },
+      { key: 'batch-enable', label: tr(`批量启用（${selectedIds.length}）`, `Enable selected (${selectedIds.length})`), icon: icon('PlayCircleOutlined'), disabled: !writable },
+      { key: 'batch-disable', label: tr(`批量禁用（${selectedIds.length}）`, `Disable selected (${selectedIds.length})`), icon: icon('PauseCircleOutlined'), disabled: !writable },
+      { key: 'batch-update', label: tr(`批量更新（${selectedMods.filter(m => m.mod.sourceId !== 'local').length}）`, `Update selected (${selectedMods.filter(m => m.mod.sourceId !== 'local').length})`), icon: icon('CloudDownloadOutlined'), disabled: !writable || !selectedMods.some(m => m.mod.sourceId !== 'local') },
+      { key: 'batch-move', label: tr(`批量移动到分组（${selectedIds.length}）`, `Move selected to group (${selectedIds.length})`), icon: icon('DragOutlined'), disabled: !writable || !!state.query.trim(), children: groupChoices.map(choice => ({ ...choice, key: `batch-${choice.key}` })) },
+      { key: 'batch-copy', label: tr(`批量复制链接（${selectedIds.length}）`, `Copy links for selected mods (${selectedIds.length})`), icon: icon('CopyOutlined'), disabled: !selectedMods.some(m => Boolean(modSourceUrl(m))) },
+      { key: 'batch-remove', label: tr(`批量移除（${selectedIds.length}）`, `Remove selected (${selectedIds.length})`), icon: icon('DeleteOutlined'), danger: true, disabled: !writable },
       { type: 'divider' as const },
     ] : [];
     return {
@@ -426,16 +465,16 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         { key: 'top', label: tr('置顶', 'Move to top'), icon: icon('VerticalAlignTopOutlined'), disabled: !writable || !!state.query.trim() },
         { key: 'up', label: tr('上移', 'Move up'), icon: icon('ArrowUpOutlined'), disabled: !writable || !!state.query.trim() },
         { key: 'down', label: tr('下移', 'Move down'), icon: icon('ArrowDownOutlined'), disabled: !writable || !!state.query.trim() },
-        { key: 'move', label: tr('移动到', 'Move to'), icon: icon('DragOutlined'), children: groupChoices, disabled: !writable || !!state.query.trim() },
+        ...(isBatchContext ? [] : [{ key: 'move', label: tr('移动到', 'Move to'), icon: icon('DragOutlined'), children: groupChoices, disabled: !writable || !!state.query.trim() }]),
         { key: 'remove', label: tr('删除', 'Delete'), icon: icon('DeleteOutlined'), danger: true, disabled: !writable },
       ],
       onClick: ({ key }: { key: string }) => {
-        if (key === 'batch-enable') actions.run(() => actions.setBatchEnabled(currentSelectedIds, true));
-        else if (key === 'batch-disable') actions.run(() => actions.setBatchEnabled(currentSelectedIds, false));
-        else if (key === 'batch-update') actions.run(() => actions.updateMods(currentSelectedMods.filter(m => m.mod.sourceId !== 'local').map(m => m.profileModId)));
-        else if (key.startsWith('batch-move:')) moveSelectedToGroup(currentSelectedIds, key.slice(11) || undefined);
-        else if (key === 'batch-copy') actions.run(() => actions.copyModLinks(currentSelectedMods));
-        else if (key === 'batch-remove') confirm(tr('批量移除模组', 'Remove selected mods'), tr(`从当前配置中移除选中的 ${currentSelectedIds.length} 个模组？`, `Remove ${currentSelectedIds.length} selected ${currentSelectedIds.length === 1 ? 'mod' : 'mods'} from this profile?`), () => actions.removeMods(currentSelectedIds), tr('移除', 'Remove'));
+        if (key === 'batch-enable') actions.run(() => actions.setBatchEnabled(selectedIds, true));
+        else if (key === 'batch-disable') actions.run(() => actions.setBatchEnabled(selectedIds, false));
+        else if (key === 'batch-update') actions.run(() => actions.updateMods(selectedMods.filter(m => m.mod.sourceId !== 'local').map(m => m.profileModId)));
+        else if (key.startsWith('batch-move:')) moveSelectedToGroup(selectedIds, key.slice(11) || undefined);
+        else if (key === 'batch-copy') actions.run(() => actions.copyModLinks(selectedMods));
+        else if (key === 'batch-remove') confirm(tr('批量移除模组', 'Remove selected mods'), tr(`从当前配置中移除选中的 ${selectedIds.length} 个模组？`, `Remove ${selectedIds.length} selected ${selectedIds.length === 1 ? 'mod' : 'mods'} from this profile?`), () => actions.removeMods(selectedIds), tr('移除', 'Remove'));
         else if (key === 'new-group') { setGroupByPersisted('profile'); ask(tr('新建分组', 'New group'), '', value => actions.createGroup(value)); }
         else if (key === 'open-url') actions.run(() => actions.openModPage(mod));
         else if (key === 'copy-url') actions.run(() => actions.copyModLinks([mod]));
@@ -534,83 +573,92 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       event.preventDefault();
       event.stopPropagation();
     }
-    pointerDrag.current = { pointerId: event.pointerId, key, label, startX: event.clientX, startY: event.clientY, active: false };
+    const batchIds = key.startsWith('mod:') && selectedIds.length >= 2 && selectedIdSet.has(key.slice(4)) ? selectedIds : undefined;
+    if (batchIds && groupBy === 'source') return;
+    pointerDrag.current = { pointerId: event.pointerId, key,
+      label: batchIds ? tr(`${batchIds.length} 个模组`, `${batchIds.length} selected mods`) : label,
+      startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, active: false, batchIds };
   };
   React.useEffect(() => {
-    const onPointerMove = (event: PointerEvent): void => {
-      const drag = pointerDrag.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      if (!drag.active) {
-        if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 6) return;
-        drag.active = true;
-        setDraggingKey(drag.key);
-        setContextMenu(undefined);
-      }
-      setDragGhost({ label: drag.label, x: event.clientX, y: event.clientY });
+    const resolveDrop = (event: PointerEvent, drag: PointerDrag): DragDrop | undefined => {
       const element = document.elementFromPoint(event.clientX, event.clientY);
       const modRow = element?.closest<HTMLTableRowElement>('tr[data-mod-id]');
       const groupRow = element?.closest<HTMLTableRowElement>('tr[data-group-id]');
-      if (modRow) {
-        const targetId = modRow.dataset.modId;
-        const targetMod = items.find(item => item.profileModId === targetId);
-        const draggedMod = items.find(item => `mod:${item.profileModId}` === drag.key);
-        if (targetMod && draggedMod) {
-          const bounds = modRow.getBoundingClientRect();
-          const side: 'before' | 'after' = event.clientY > bounds.top + bounds.height / 2 ? 'after' : 'before';
-          const resolved = modDropTarget(items, draggedMod, targetMod, side, groupBy);
-          if (resolved) {
-            const targetKey = `mod:${targetMod.profileModId}`;
-            drag.drop = { kind: 'mod', targetKey, side, modTarget: resolved };
-            setDropTarget(current => current?.key === targetKey && current.side === side ? current : { key: targetKey, side });
-            return;
-          }
+      const targetMod = modRow?.dataset.modId ? itemsById.get(modRow.dataset.modId) : undefined;
+      const targetGroup = groupRow && state.groups.find(group => group.groupId === groupRow.dataset.groupId);
+      const draggedMod = drag.key.startsWith('mod:') ? itemsById.get(drag.key.slice(4)) : undefined;
+      let drop: DragDrop | undefined;
+      if (drag.batchIds) {
+        // Batch moves insert into the folder, not at a row's before/after position.
+        const groupId = targetGroup ? targetGroup.groupId : targetMod?.groupId;
+        const targetKey = targetGroup ? `group:${targetGroup.groupId}` : targetMod && `mod:${targetMod.profileModId}`;
+        if (groupBy === 'profile' && targetKey && drag.batchIds.some(id => itemsById.get(id)?.groupId !== groupId)) {
+          drop = { kind: 'batch', targetKey, side: 'inside', groupId };
         }
-      } else if (groupRow) {
-        const targetGroupId = groupRow.dataset.groupId;
-        const targetGroup = state.groups.find(g => g.groupId === targetGroupId);
-        const draggedMod = items.find(item => `mod:${item.profileModId}` === drag.key);
-        const draggedGroup = state.groups.find(g => `group:${g.groupId}` === drag.key);
-        if (targetGroup && draggedMod) {
-          const targetKey = `group:${targetGroup.groupId}`;
-          drag.drop = { kind: 'mod', targetKey, side: 'inside', modTarget: { groupId: targetGroup.groupId, position: 0 } };
-          setDropTarget(current => current?.key === targetKey && current.side === 'inside' ? current : { key: targetKey, side: 'inside' });
-          return;
-        }
-        if (targetGroup && draggedGroup) {
-          const bounds = groupRow.getBoundingClientRect();
-          const side: 'before' | 'after' = event.clientY > bounds.top + bounds.height / 2 ? 'after' : 'before';
-          const resolved = groupDropTarget(state.groups, draggedGroup, targetGroup, side, event.shiftKey);
-          if (resolved) {
-            const visualSide = event.shiftKey ? 'inside' : side;
-            const targetKey = `group:${targetGroup.groupId}`;
-            drag.drop = { kind: 'group', targetKey, side: visualSide, groupTarget: resolved };
-            setDropTarget(current => current?.key === targetKey && current.side === visualSide ? current : { key: targetKey, side: visualSide });
-            return;
+      } else if (targetMod && modRow && draggedMod) {
+        const bounds = modRow.getBoundingClientRect();
+        const side = event.clientY > bounds.top + bounds.height / 2 ? 'after' : 'before';
+        const resolved = modDropTarget(items, draggedMod, targetMod, side, groupBy);
+        if (resolved) drop = { kind: 'mod', targetKey: `mod:${targetMod.profileModId}`, side, ...resolved };
+      } else if (targetGroup && groupRow) {
+        const targetKey = `group:${targetGroup.groupId}`;
+        if (draggedMod) {
+          drop = { kind: 'mod', targetKey, side: 'inside', groupId: targetGroup.groupId, position: 0 };
+        } else {
+          const draggedGroup = state.groups.find(group => `group:${group.groupId}` === drag.key);
+          if (draggedGroup) {
+            const bounds = groupRow.getBoundingClientRect();
+            const side = event.clientY > bounds.top + bounds.height / 2 ? 'after' : 'before';
+            const resolved = groupDropTarget(state.groups, draggedGroup, targetGroup, side, event.shiftKey);
+            if (resolved) drop = { kind: 'group', targetKey, side: event.shiftKey ? 'inside' : side, ...resolved };
           }
         }
       }
-      drag.drop = undefined;
-      setDropTarget(undefined);
+      return drop;
+    };
+    const onPointerMove = (event: PointerEvent): void => {
+      const drag = pointerDrag.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      drag.x = event.clientX;
+      drag.y = event.clientY;
+      if (!drag.active) {
+        if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 6) return;
+        drag.active = true;
+        setDraggingKey(drag.key);
+        setDragGhost(drag.label);
+        setContextMenu(undefined);
+      }
+      if (dragGhostNode.current) positionDragGhost(dragGhostNode.current, drag);
+      const drop = resolveDrop(event, drag);
+      const previous = drag.drop;
+      drag.drop = drop;
+      if (previous?.targetKey !== drop?.targetKey || previous?.side !== drop?.side) {
+        setDropTarget(drop ? { key: drop.targetKey, side: drop.side } : undefined);
+      }
     };
     const onPointerUp = (event: PointerEvent): void => {
       const drag = pointerDrag.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
       const wasActive = drag.active;
-      const drop = drag.drop;
+      const drop = wasActive ? resolveDrop(event, drag) : undefined;
       const dragKey = drag.key;
       finishDrag();
       if (!wasActive) return;
       suppressClickUntil.current = Date.now() + 250;
       if (!drop || !writable || state.query.trim()) return;
       if (tableBody.current && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        beforeDrop.current = new Map(Array.from(tableBody.current.rows, row => [row, row.offsetTop] as const));
+        const rows = tableBody.current.querySelectorAll<HTMLTableRowElement>('tr[data-mod-id], tr[data-group-id]');
+        beforeDrop.current = new Map(Array.from(rows, row => [row, row.offsetTop] as const));
       }
-      if (drop.kind === 'mod' && drop.modTarget) {
-        const draggedMod = items.find(item => `mod:${item.profileModId}` === dragKey);
-        if (draggedMod) actions.run(() => actions.moveMod(draggedMod, drop.modTarget!.position, drop.modTarget!.groupId));
-      } else if (drop.kind === 'group' && drop.groupTarget) {
+      if (drop.kind === 'batch' && drag.batchIds) {
+        const ids = drag.batchIds;
+        actions.run(() => actions.moveModsBatch(ids, drop.groupId));
+      } else if (drop.kind === 'mod') {
+        const draggedMod = itemsById.get(dragKey.slice(4));
+        if (draggedMod) actions.run(() => actions.moveMod(draggedMod, drop.position, drop.groupId));
+      } else if (drop.kind === 'group') {
         const draggedGroup = state.groups.find(item => `group:${item.groupId}` === dragKey);
-        if (draggedGroup) actions.run(() => actions.moveGroup(draggedGroup, drop.groupTarget!.parentGroupId, drop.groupTarget!.position));
+        if (draggedGroup) actions.run(() => actions.moveGroup(draggedGroup, drop.parentGroupId, drop.position));
       }
     };
     const onCancel = (event: PointerEvent): void => {
@@ -631,14 +679,14 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       window.removeEventListener('keydown', onEscape);
       window.removeEventListener('blur', finishDrag);
     };
-  }, [items, state.groups, groupBy, writable, state.query]);
+  }, [items, itemsById, state.groups, groupBy, writable, state.query]);
   const sourceDisplayNames: Record<string, string> = {
     modio: 'mod.io',
     nexusmods: 'Nexus Mods',
     modcat: 'ModCat',
     local: tr('本地导入', 'Local import'),
   };
-  const renderMod = (mod: ModSummary, order: number, visibleOrderIds: readonly string[], depth = 0): ReactElement => {
+  const renderMod = (mod: ModSummary, order: number, depth: number, rowIndex: number): ReactElement => {
     const overlay = overlays?.get(mod.profileModId);
     const pending = pendingVersionLabel(overlay);
     const progressPct = overlayProgressPercent(overlay);
@@ -679,13 +727,14 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const sourceKey = ['modio', 'nexusmods', 'modcat', 'local'].includes(mod.mod.sourceId) ? mod.mod.sourceId : 'other';
     return h('tr', {
       key: mod.profileModId,
-      className: `library-mod-row${order % 2 === 0 ? ' library-row-alt' : ''}${!mod.enabled ? ' library-row-disabled' : ''}${selected.includes(mod.profileModId) ? ' library-row-selected' : ''}${pendingIds.has(mod.profileModId) ? ' library-row-busy' : ''}${progressPct !== undefined ? ' library-row-progress' : ''}${draggingKey === `mod:${mod.profileModId}` ? ' library-row-dragging' : ''}${depth > 0 ? ' library-row-nested' : ''}`,
+      'aria-rowindex': rowIndex,
+      className: `library-mod-row${order % 2 === 0 ? ' library-row-alt' : ''}${!mod.enabled ? ' library-row-disabled' : ''}${selectedIdSet.has(mod.profileModId) ? ' library-row-selected' : ''}${pendingIds.has(mod.profileModId) ? ' library-row-busy' : ''}${progressPct !== undefined ? ' library-row-progress' : ''}${draggingKey === `mod:${mod.profileModId}` ? ' library-row-dragging' : ''}${depth > 0 ? ' library-row-nested' : ''}`,
       style: rowStyle,
-      tabIndex: 0, 'data-mod-id': mod.profileModId, 'aria-selected': selected.includes(mod.profileModId),
+      tabIndex: 0, 'data-mod-id': mod.profileModId, 'aria-selected': selectedIdSet.has(mod.profileModId),
       'data-import-new': state.newImportRowId === mod.profileModId || undefined,
       'data-drop-side': dropTarget?.key === `mod:${mod.profileModId}` ? dropTarget.side : undefined,
       onContextMenu: (event: React.MouseEvent) => {
-        if (!selected.includes(mod.profileModId)) {
+        if (!selectedIdSet.has(mod.profileModId)) {
           setSelected([mod.profileModId]);
           lastClickedId.current = mod.profileModId;
         }
@@ -721,8 +770,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           event.preventDefault(); moveWithin(mod, event.key === 'ArrowUp' ? -1 : 1);
         } else if (!event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
           event.preventDefault();
-          const rows = Array.from(event.currentTarget.closest('table')?.querySelectorAll<HTMLTableRowElement>('tr[data-mod-id]') ?? []);
-          rows[rows.indexOf(event.currentTarget) + (event.key === 'ArrowUp' ? -1 : 1)]?.focus();
+          const id = visibleOrderIds[order - 1 + (event.key === 'ArrowUp' ? -1 : 1)];
+          if (id !== undefined) revealMod.current?.(id);
         }
       },
     },
@@ -736,7 +785,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         }, icon('HolderOutlined'))
         : null,
       multiSelect
-        ? h(Antd.Checkbox, { checked: selected.includes(mod.profileModId),
+        ? h(Antd.Checkbox, { checked: selectedIdSet.has(mod.profileModId),
           onClick: (event: React.MouseEvent) => event.stopPropagation(), onChange: () => toggleSelected(mod.profileModId) },
           h('span', { className: 'library-sr-only' }, tr(`选择 ${mod.displayName}`, `Select ${mod.displayName}`)))
         : h('span', { className: 'mod-order' }, order))),
@@ -824,7 +873,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       h('span', { className: 'mod-row-menu' },
         h(Antd.Dropdown, { menu: modMenu(mod), trigger: ['click'] }, h(Antd.Button, { size: 'small', type: 'text', icon: icon('MoreOutlined'), 'aria-label': tr(`${mod.displayName} 操作`, `Actions for ${mod.displayName}`) })))));
   };
-  const renderGroup = (group: GroupSummary, depth: number): ReactElement => {
+  const renderGroup = (group: GroupSummary, depth: number, rowIndex: number): ReactElement => {
     const descendants = new Set<string>([group.groupId]);
     for (let changed = true; changed;) {
       changed = false;
@@ -871,6 +920,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const groupEnabledCount = groupMods.filter(mod => mod.enabled).length;
     return h('tr', {
       key: `group:${group.groupId}`,
+      'aria-rowindex': rowIndex,
       className: `library-group-row${open ? ' is-open' : ''}${draggingKey === `group:${group.groupId}` ? ' library-row-dragging' : ''}`,
       'data-group-id': group.groupId,
       'data-drop-side': dropTarget?.key === `group:${group.groupId}` ? dropTarget.side : undefined,
@@ -888,7 +938,9 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           : null,
         h('button', { type: 'button', className: 'library-group-toggle', 'aria-expanded': open, onClick: () => {
           if (Date.now() < suppressClickUntil.current) return;
-          setExpanded(current => open ? current.filter(id => id !== group.groupId) : [...current, group.groupId]);
+          setExpansion(current => ({ ...current,
+            ids: open ? current.ids.filter(id => id !== group.groupId) : [...current.ids, group.groupId],
+          }));
           if (writable) actions.run(() => actions.expandGroup(group, !open));
         } },
         h('span', { className: `library-chevron${open ? ' is-open' : ''}`, 'aria-hidden': true }, icon('RightOutlined')),
@@ -901,60 +953,84 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         h('span', { className: 'mod-row-menu', onClick: (event: React.MouseEvent) => event.stopPropagation() }, h(Antd.Dropdown, { menu, trigger: ['click'] },
           h(Antd.Button, { type: 'text', size: 'small', icon: icon('MoreOutlined'), 'aria-label': tr(`${group.name} 分组操作`, `Group actions for ${group.name}`) }))))));
   };
-  const sortedItems = [...visibleItems].sort((a, b) => a.sortOrder - b.sortOrder);
-  const sourceOrder = ['modio', 'nexusmods', 'modcat', 'local'];
-  const sources = [...new Set(sortedItems.map(mod => mod.mod.sourceId))].sort((a, b) => {
-    const rankA = sourceOrder.indexOf(a), rankB = sourceOrder.indexOf(b);
-    return (rankA < 0 ? sourceOrder.length : rankA) - (rankB < 0 ? sourceOrder.length : rankB) || a.localeCompare(b);
-  });
-  const collectOrderIds = (): string[] => {
-    if (groupBy === 'source') {
-      return sources.flatMap(source => collapsedSources.includes(source) ? [] : sortedItems.filter(mod => mod.mod.sourceId === source).map(mod => mod.profileModId));
-    }
-    const seen = new Set<string>();
-    const ids: string[] = [];
-    const walk = (parentGroupId?: string): void => {
-      for (const group of state.groups.filter(g => g.parentGroupId === parentGroupId).sort((a, b) => a.sortOrder - b.sortOrder)) {
-        if (seen.has(group.groupId)) continue;
-        seen.add(group.groupId);
-        if (expanded.includes(group.groupId)) walk(group.groupId);
+  const { tableRows, visibleOrderIds } = React.useMemo(() => {
+    const tableRows: LibraryRow[] = [];
+    const visibleOrderIds: string[] = [];
+    if (page !== 'mods') return { tableRows, visibleOrderIds };
+    const ordered = [...visibleItems].sort((a, b) => a.sortOrder - b.sortOrder);
+    const addMods = (mods: readonly ModSummary[], depth: number) => {
+      for (const mod of mods) {
+        visibleOrderIds.push(mod.profileModId);
+        tableRows.push({ key: `mod:${mod.profileModId}`, kind: 'mod', mod, order: visibleOrderIds.length, depth });
       }
-      for (const mod of sortedItems.filter(m => m.groupId === parentGroupId)) ids.push(mod.profileModId);
     };
-    walk();
-    return ids;
-  };
-  const visibleOrderIds = collectOrderIds();
-  let displayOrder = 0;
-  const visited = new Set<string>();
-  const rowsFor = (parentGroupId?: string, depth = 0): ReactElement[] => {
-    const rows: ReactElement[] = [];
-    const childGroups = state.groups.filter(group => group.parentGroupId === parentGroupId).sort((a, b) => a.sortOrder - b.sortOrder);
-    for (const group of childGroups) {
-      if (visited.has(group.groupId)) continue;
-      visited.add(group.groupId);
-      rows.push(renderGroup(group, depth));
-      if (expanded.includes(group.groupId)) rows.push(...rowsFor(group.groupId, depth + 1));
+    const modsByBucket = new Map<string | undefined, ModSummary[]>();
+    for (const mod of ordered) {
+      const key = groupBy === 'profile' ? mod.groupId : mod.mod.sourceId;
+      const bucket = modsByBucket.get(key);
+      if (bucket) bucket.push(mod);
+      else modsByBucket.set(key, [mod]);
     }
-    const directMods = sortedItems.filter(mod => mod.groupId === parentGroupId);
-    if (!parentGroupId && childGroups.length > 0 && directMods.length > 0) {
-      rows.push(h('tr', { key: 'ungrouped-divider', className: 'library-ungrouped-divider' },
+    if (groupBy === 'profile') {
+      const groupsByParent = new Map<string | undefined, GroupSummary[]>();
+      for (const group of state.groups) {
+        const bucket = groupsByParent.get(group.parentGroupId);
+        if (bucket) bucket.push(group);
+        else groupsByParent.set(group.parentGroupId, [group]);
+      }
+      const opened = new Set(expanded), visited = new Set<string>();
+      const walk = (parentId: string | undefined, depth: number) => {
+        const children = groupsByParent.get(parentId);
+        if (children) {
+          children.sort((a, b) => a.sortOrder - b.sortOrder);
+          for (const group of children) {
+            if (visited.has(group.groupId)) continue;
+            visited.add(group.groupId);
+            tableRows.push({ key: `group:${group.groupId}`, kind: 'group', group, depth });
+            if (opened.has(group.groupId)) walk(group.groupId, depth + 1);
+          }
+        }
+        const mods = modsByBucket.get(parentId);
+        if (mods) {
+          if (parentId === undefined && children?.length) {
+            tableRows.push({ key: 'ungrouped-divider', kind: 'divider', count: mods.length });
+          }
+          addMods(mods, depth);
+        }
+      };
+      walk(undefined, 0);
+    } else {
+      const counts = new Map<string, number>();
+      for (const mod of items) counts.set(mod.mod.sourceId, (counts.get(mod.mod.sourceId) ?? 0) + 1);
+      const sources = Array.from(modsByBucket.keys()).filter((source): source is string => source !== undefined).sort((a, b) => {
+        const rankA = sourceOrder.indexOf(a), rankB = sourceOrder.indexOf(b);
+        return (rankA < 0 ? sourceOrder.length : rankA) - (rankB < 0 ? sourceOrder.length : rankB) || a.localeCompare(b);
+      });
+      for (const source of sources) {
+        const mods = modsByBucket.get(source)!;
+        const collapsed = collapsedSources.includes(source);
+        tableRows.push({ key: `source:${source}`, kind: 'source', source, mods, count: counts.get(source) ?? mods.length, collapsed });
+        if (!collapsed) addMods(mods, 1);
+      }
+    }
+    return { tableRows, visibleOrderIds };
+  }, [page, items, visibleItems, state.groups, groupBy, expanded, collapsedSources]);
+  const renderRow = (row: LibraryRow, rowIndex: number): ReactElement => {
+    if (row.kind === 'mod') return renderMod(row.mod, row.order, row.depth, rowIndex);
+    if (row.kind === 'group') return renderGroup(row.group, row.depth, rowIndex);
+    if (row.kind === 'divider') {
+      return h('tr', { key: row.key, className: 'library-ungrouped-divider', 'aria-rowindex': rowIndex },
         h('td', { colSpan: MOD_COLUMNS.length },
           h('div', { className: 'library-ungrouped-inner' },
-            h('span', { className: 'library-ungrouped-pill' }, icon('AppstoreOutlined'), tr(`未分组模组 · ${directMods.length}`, `Ungrouped mods · ${directMods.length}`)),
-            h('span', { className: 'library-ungrouped-line', 'aria-hidden': true })))));
+            h('span', { className: 'library-ungrouped-pill' }, icon('AppstoreOutlined'), tr(`未分组模组 · ${row.count}`, `Ungrouped mods · ${row.count}`)),
+            h('span', { className: 'library-ungrouped-line', 'aria-hidden': true }))));
     }
-    rows.push(...directMods.map(mod => renderMod(mod, ++displayOrder, visibleOrderIds, depth)));
-    return rows;
-  };
-  const tableRows = groupBy === 'profile' ? rowsFor() : sources.flatMap(source => {
-    const mods = sortedItems.filter(mod => mod.mod.sourceId === source);
-    const count = items.filter(mod => mod.mod.sourceId === source).length;
+    const { source, mods, count, collapsed } = row;
     const enabledInSource = mods.filter(mod => mod.enabled).length;
-    const collapsed = collapsedSources.includes(source);
     const menu = sourceGroupMenu(source, mods);
-    return [h('tr', {
-      key: `source:${source}`,
+    return h('tr', {
+      key: row.key,
+      'aria-rowindex': rowIndex,
       className: `library-group-row${!collapsed ? ' is-open' : ''}`,
       title: tr('右键打开来源分组操作菜单', 'Right-click for source group actions'),
       onContextMenu: (event: React.MouseEvent) => openContextMenu(event, menu),
@@ -970,12 +1046,9 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         h('span', { className: 'library-group-summary' }, tr(`${enabledInSource} / ${mods.length} 已启用`, `${enabledInSource} / ${mods.length} enabled`)),
         h('span', { className: 'mod-row-menu', onClick: (event: React.MouseEvent) => event.stopPropagation() },
           h(Antd.Dropdown, { menu, trigger: ['click'] },
-            h(Antd.Button, { type: 'text', size: 'small', icon: icon('MoreOutlined'), 'aria-label': tr(`${sourceDisplayNames[source] ?? source} 分组操作`, `Group actions for ${sourceDisplayNames[source] ?? source}`) })))))),
-      ...(collapsed ? [] : mods.map(mod => renderMod(mod, ++displayOrder, visibleOrderIds, 1)))];
-  });
-  const selectedIds = selected.filter(id => items.some(mod => mod.profileModId === id));
-  const selectedMods = items.filter(mod => selectedIds.includes(mod.profileModId));
-  const allSelected = visibleItems.length > 0 && visibleItems.every(mod => selectedIds.includes(mod.profileModId));
+            h(Antd.Button, { type: 'text', size: 'small', icon: icon('MoreOutlined'), 'aria-label': tr(`${sourceDisplayNames[source] ?? source} 分组操作`, `Group actions for ${sourceDisplayNames[source] ?? source}`) }))))));
+  };
+  const allSelected = visibleItems.length > 0 && visibleItems.every(mod => selectedIdSet.has(mod.profileModId));
   const batchButton = (label: string, name: keyof typeof Icons, action: () => void, danger = false, disabledExtra = false): ReactElement => h(Antd.Button,
     { type: 'text', size: 'small', danger, icon: icon(name), disabled: !writable || !selectedIds.length || disabledExtra, onClick: action }, label);
   const formatByteSize = (bytes?: number): string => {
@@ -1411,8 +1484,9 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       message: state.content.recoveryRequired ? tr('配置需要恢复，内容修改已锁定', 'This profile needs recovery. Editing is locked.') : tr(`后台任务 ${state.content.busyOperationId ?? ''} 正在修改内容`, `Background task ${state.content.busyOperationId ?? ''} is modifying this profile`),
       description: tr('搜索、切换配置和修改所有配置共用的模组名称仍然可用。', 'You can still search, switch profiles, and rename mods across profiles.') }) : null,
     page === 'mods' ? h(FileListArea, {
-      targetRef: fileDrop.listRef, scanning: fileDrop.hover === 'list', newRowId: state.newImportRowId,
+      targetRef: fileDrop.listRef, scanning: fileDrop.hover === 'list',
       scrollKey: `${state.gameId}/${state.profileId}`,
+      restoreReady: state.mods?.profileId === state.profileId,
       initialScrollTop: actions.getScrollTop(`${state.gameId}/${state.profileId}`),
       onScrollTop: actions.setScrollTop,
       className: `library-table-area${items.length > 0 && (multiSelect || selectedIds.length >= 2) ? ' library-table-area--dock-open' : ''}`,
@@ -1424,7 +1498,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       tools: listTools,
     },
         (state.initializing || state.loading) && !tableRows.length ? h('div', { className: 'library-loading', role: 'status' }, h(Antd.Spin, { size: 'small' }), tr(' 加载中…', ' Loading…')) : null,
-        tableRows.length ? h('table', { className: 'library-mod-table', 'aria-label': tr('模组列表', 'Mod list') },
+        tableRows.length ? h('table', { className: 'library-mod-table', 'aria-label': tr('模组列表', 'Mod list'), 'aria-rowcount': tableRows.length + 1 },
           h('colgroup', null, ...MOD_COLUMNS.map(name => h('col', { key: name, className: `library-col-${name}` }))),
           h('thead', null, h('tr', null,
             h('th', { scope: 'col' }, multiSelect
@@ -1454,7 +1528,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
             }, tr('认证', 'Approval'), icon(activeSort === 'approval-desc' ? 'SortDescendingOutlined' : 'SortAscendingOutlined'))),
             h('th', { scope: 'col', className: 'library-th-center' }, tr('启用', 'Enable')),
             h('th', { scope: 'col', 'aria-label': tr('操作', 'Actions') }))),
-          h('tbody', { ref: tableBody }, ...tableRows)) : null,
+          h(LibraryTableBody<LibraryRow>, { rows: tableRows, renderRow, bodyRef: tableBody, revealModRef: revealMod,
+            columnCount: MOD_COLUMNS.length, newModId: state.newImportRowId })) : null,
         !tableRows.length && !state.loading && !state.initializing ? h('div', { className: 'mc-empty-hero' },
           h('div', { className: 'mc-empty-hero-card' },
             h('div', { className: 'mc-empty-hero-orb', 'aria-hidden': true }, icon(!state.games.length ? 'AppstoreAddOutlined' : state.profileId ? 'InboxOutlined' : 'FolderOpenOutlined')),
@@ -1516,7 +1591,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         h(Antd.Button, { size: 'small', type: 'text', icon: icon(allSelected ? 'MinusSquareOutlined' : 'CheckSquareOutlined'),
           onClick: () => setSelected(allSelected ? [] : visibleItems.map(mod => mod.profileModId)) }, allSelected ? tr('取消全选', 'Deselect all') : tr('全选', 'Select all')),
         h(Antd.Button, { size: 'small', type: 'text',
-          onClick: () => setSelected(visibleItems.filter(mod => !selectedIds.includes(mod.profileModId)).map(mod => mod.profileModId)) }, tr('反选', 'Invert selection')),
+          onClick: () => setSelected(visibleItems.filter(mod => !selectedIdSet.has(mod.profileModId)).map(mod => mod.profileModId)) }, tr('反选', 'Invert selection')),
         h('span', { className: 'library-controls-divider', 'aria-hidden': true }),
         batchButton(tr('启用', 'Enable'), 'PlayCircleOutlined', () => actions.run(() => actions.setBatchEnabled(selectedIds, true))),
         batchButton(tr('禁用', 'Disable'), 'PauseCircleOutlined', () => actions.run(() => actions.setBatchEnabled(selectedIds, false))),
@@ -1806,10 +1881,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     dragGhost ? createPortal(
       h('div', {
         className: 'library-drag-ghost',
-        style: { left: dragGhost.x + 14, top: dragGhost.y + 12 },
+        ref: attachDragGhost,
       },
       h('span', { className: 'library-drag-ghost-icon', 'aria-hidden': true }, icon('HolderOutlined')),
-      h('span', { className: 'library-drag-ghost-label' }, dragGhost.label),
+      h('span', { className: 'library-drag-ghost-label' }, dragGhost),
       dropTarget?.side === 'inside' ? h('span', { className: 'library-drag-ghost-hint' }, tr('移入分组', 'Move into group')) : null),
       document.body,
       'library-drag-ghost',

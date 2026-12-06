@@ -675,6 +675,9 @@
 /* The banner scrolls with the rows; controls and column headings stay at the top. */
 [data-module="mintcat.library"] .library-mod-scroll {
   --library-sheet-min: 868px;
+  --library-mod-row-height: 43px;
+  --library-group-row-height: 34px;
+  --library-divider-row-height: 36px;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -749,9 +752,11 @@
 [data-module="mintcat.library"] .library-mod-table th:first-child,
 [data-module="mintcat.library"] .library-mod-table th:last-child { text-align: center; }
 
+[data-module="mintcat.library"] .library-row-spacer > td { padding: 0; border: 0; pointer-events: none; }
+
 [data-module="mintcat.library"] .library-mod-row td {
   position: relative;
-  height: 43px;
+  height: var(--library-mod-row-height);
   padding: 4px 10px;
   border-bottom: 1px solid color-mix(in srgb, var(--library-rule) 42%, transparent);
   color: var(--mc-muted);
@@ -989,7 +994,7 @@
 /* Source and folder headings are continuous bands in the same grid. */
 [data-module="mintcat.library"] .library-group-row td {
   position: relative;
-  height: 34px;
+  height: var(--library-group-row-height);
   padding: 2px 9px;
   border-bottom: 1px solid color-mix(in srgb, var(--library-rule) 70%, transparent);
   background-color: color-mix(in srgb, var(--library-mint) 10%, var(--library-paper));
@@ -1039,7 +1044,8 @@
   color: var(--mc-subtle);
 }
 [data-module="mintcat.library"] .library-ungrouped-divider td {
-  padding: 9px 8px;
+  height: var(--library-divider-row-height);
+  padding: 0 8px;
   background: transparent !important;
   border: 0 !important;
 }
@@ -1995,6 +2001,7 @@
 }
 .library-drag-ghost {
   position: fixed;
+  inset: 0 auto auto 0;
   z-index: 2100;
   pointer-events: none;
   display: inline-flex;
@@ -2082,8 +2089,8 @@
 }
 @media (max-height: 650px) {
   [data-module="mintcat.library"] .library-view-bar { min-height: 42px; padding-block: 3px; }
-  [data-module="mintcat.library"] .library-mod-row td { height: 36px; padding-block: 2px; }
-  [data-module="mintcat.library"] .library-group-row td { height: 30px; }
+  [data-module="mintcat.library"] .library-mod-scroll { --library-mod-row-height: 36px; --library-group-row-height: 32px; }
+  [data-module="mintcat.library"] .library-mod-row td { padding-block: 2px; }
   [data-module="mintcat.library"] .home-footer-bar { padding-block: 3px; }
 }
 .library-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }

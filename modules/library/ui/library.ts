@@ -159,6 +159,21 @@ const warmSnapshots = new WeakMap<UiOnlineModJobs, LibraryWarmSnapshot>();
 
 const TERMINAL_JOB_STATES = new Set(['succeeded', 'failed', 'cancelled', 'recovery-required']);
 
+// Poll results are JSON snapshots. Compare the payload, not only its revision:
+// downloads and write locks can change without editing the profile.
+function samePollSnapshot(before: unknown, after: unknown): boolean {
+  if (before === after) return true;
+  if (!before || !after || typeof before !== 'object' || typeof after !== 'object') return false;
+  if (Array.isArray(before) || Array.isArray(after)) {
+    return Array.isArray(before) && Array.isArray(after) && before.length === after.length
+      && before.every((value, index) => samePollSnapshot(value, after[index]));
+  }
+  const left = before as Record<string, unknown>, right = after as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length
+    && keys.every(key => Object.prototype.hasOwnProperty.call(right, key) && samePollSnapshot(left[key], right[key]));
+}
+
 function onlineAddDownload(snapshot: JobSnapshot): { jobId?: string; errorCode?: string } {
   const result = snapshot.result;
   if (snapshot.command !== 'mods.add' || snapshot.state !== 'succeeded' || !result || typeof result !== 'object') return {};
@@ -260,6 +275,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     checkingUpdates: false, checkingConflicts: false, loadingSubscribed: false, subscribedItems: [],
   };
   let closed = false, epoch = 0, renderGeneration = 0, inventoryGeneration = 0, profileGeneration = 0;
+  let modsLoads = 0;
   let pollPending = false;
   let sweepTimer: number | undefined;
   let feedbackTimer: number | undefined;
@@ -364,17 +380,17 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     const generation = ++receiptGeneration, session = epoch;
     lastReceiptRead = Date.now();
     if (!installationId || !alive()) {
-      update({ receipts: undefined });
+      if (state.receipts) update({ receipts: undefined });
       return;
     }
     try {
       const result = await context.call('install.receipts', { installationId });
       if (alive() && session === epoch && generation === receiptGeneration && installationId === state.installationId) {
-        update({ receipts: result });
+        if (!samePollSnapshot(state.receipts, result)) update({ receipts: result });
       }
     } catch (error) {
       if (alive() && session === epoch && generation === receiptGeneration && installationId === state.installationId) {
-        update({ receipts: undefined });
+        if (state.receipts) update({ receipts: undefined });
         throw error;
       }
     }
@@ -384,6 +400,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     const generation = ++renderGeneration, session = epoch, query = state.query.trim();
     const key = `${profileId}\u0000${query}`;
     if (!silent) update({ loading: true });
+    modsLoads++;
     try {
       let result = force ? undefined : cache.get(key);
       if (!result) {
@@ -407,6 +424,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       if (generation !== renderGeneration || session !== epoch || profileId !== state.profileId || !alive()) return;
       update({ mods: result.mods, groups: result.groups, loading: false });
     } finally {
+      modsLoads--;
       if (generation === renderGeneration && session === epoch && profileId === state.profileId && state.loading) update({ loading: false });
     }
   };
@@ -418,14 +436,14 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       content = await context.call('profiles.contentState', { profileId });
     } catch (error) {
       if (alive() && session === epoch && generation === contentGeneration && profileId === state.profileId) {
-        update({ content: undefined });
+        if (state.content) update({ content: undefined });
         throw error;
       }
       return;
     }
     if (!alive() || session !== epoch || profileId !== state.profileId) return;
     if (generation === contentGeneration) {
-      update({ content });
+      if (!samePollSnapshot(state.content, content)) update({ content });
       if (!state.pending && shouldRefreshLibrary(state.mods?.contentRevision, content)) {
         await loadMods(profileId, true, Boolean(state.mods));
       }
@@ -542,18 +560,36 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     }
     return { profileId: state.profileId, revision: state.mods.contentRevision };
   };
-  const mutate = async (operation: (profileId: string, revision: number) => Promise<unknown>): Promise<void> => {
+  type MutationPatch = Pick<LibraryState, 'mods' | 'groups' | 'content'>;
+  const mutate = async <T>(
+    operation: (profileId: string, revision: number) => Promise<T>,
+    applyResult?: (result: T, revision: number) => MutationPatch | undefined,
+  ): Promise<void> => {
     const { profileId, revision } = writable(), session = epoch;
     if (state.pending) throw new UserFacingError(tr('请等待当前操作完成。', 'Wait for the current operation to finish.'));
+    const snapshot = state.mods;
+    let patch: MutationPatch | undefined;
     update({ pending: true });
-    try { await operation(profileId, revision); }
-    finally {
+    try {
+      const result = await operation(profileId, revision);
+      if (applyResult && alive() && session === epoch && profileId === state.profileId
+        && !modsLoads && state.mods === snapshot) {
+        patch = applyResult(result, revision);
+      }
+    } finally {
       if (alive() && session === epoch && profileId === state.profileId) {
-        try {
-          await Promise.all([loadMods(profileId, true, true), pollContent()]);
-        } finally {
-          if (alive() && session === epoch && profileId === state.profileId) {
-            update({ pending: false, versions: {} });
+        if (patch) {
+          // Keep the loaded rows; cached queries and older content polls still have the old revision.
+          contentGeneration++;
+          invalidate(profileId);
+          update({ ...patch, pending: false });
+        } else {
+          try {
+            await Promise.all([loadMods(profileId, true, true), pollContent()]);
+          } finally {
+            if (alive() && session === epoch && profileId === state.profileId) {
+              update({ pending: false, versions: {} });
+            }
           }
         }
       } else {
@@ -631,7 +667,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const active = deployTarget && state.deployments.get(deployTarget.gameId);
       const watchingApply = command === 'install.apply' && active?.jobId === jobId ? active : undefined;
       if (watchingApply && !TERMINAL_JOB_STATES.has(jobState)) {
-        setDeployment(watchingApply.target.gameId, { ...watchingApply, kind: 'install', command, ...deployJobProgress(pageResult.snapshot, trackedTask.lastEvent) });
+        const next = { ...watchingApply, kind: 'install' as const, command, ...deployJobProgress(pageResult.snapshot, trackedTask.lastEvent) };
+        if (!samePollSnapshot(watchingApply, next)) setDeployment(watchingApply.target.gameId, next);
       }
       if (TERMINAL_JOB_STATES.has(jobState) && !trackedTask.refreshed) {
         if (['install.plan', 'install.apply', 'install.uninstall'].includes(command)) await loadReceipts();
@@ -689,7 +726,10 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         trackedTask.refreshed = true;
       }
     }
-    if (session === epoch) update({ tasks: tasks.filter(task => tracked.has(task.job.jobId)) });
+    if (session === epoch) {
+      const next = tasks.filter(task => tracked.has(task.job.jobId));
+      if (!samePollSnapshot(state.tasks, next)) update({ tasks: next });
+    }
   };
   const poll = async (): Promise<void> => {
     if (pollPending || !alive()) return;
@@ -759,7 +799,18 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     }, crypto.randomUUID())),
     expandGroup: (group, expanded) => mutate((profileId, revision) => context.call('groups.update', {
       profileId, groupId: group.groupId, expectedContentRevision: revision, expanded,
-    }, crypto.randomUUID())),
+    }, crypto.randomUUID()), (updated, revision) => {
+      const { mods, content, groups } = state;
+      // groups.update checks the passed revision and increments it once for an actual change.
+      const nextRevision = revision + 1;
+      if (!mods || !content || !groups.includes(group) || updated.expanded === group.expanded
+        || (content.contentRevision !== revision && content.contentRevision !== nextRevision)) return;
+      return {
+        mods: { ...mods, contentRevision: nextRevision },
+        groups: groups.map(item => item === group ? updated : item),
+        content: { ...content, contentRevision: nextRevision },
+      };
+    }),
     deleteGroup: group => mutate((profileId, revision) => context.call('groups.delete', {
       profileId, groupId: group.groupId, expectedContentRevision: revision,
     }, crypto.randomUUID())),
