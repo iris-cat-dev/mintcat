@@ -255,11 +255,33 @@ impl OsCredentialStore {
 }
 
 #[cfg(target_os = "windows")]
+fn log_windows_vault_write_error(error: keyring::Error) -> BrokerError {
+    let kind = match &error {
+        keyring::Error::NoStorageAccess(_) => "no_storage_access",
+        keyring::Error::PlatformFailure(_) => "platform_failure",
+        keyring::Error::NoEntry => "not_found",
+        keyring::Error::TooLong(_, _) => "too_long",
+        keyring::Error::Invalid(_, _) => "invalid",
+        _ => "other",
+    };
+    let native = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<keyring::windows::Error>());
+    // The desktop exporter omits lines with secret labels. Emit only fixed
+    // categories and numeric codes, never the entry, value, or opaque error.
+    if let Some(code) = native {
+        eprintln!("mintcatd: windows-vault-write-failed kind={kind} win32={}", code.0);
+    } else {
+        eprintln!("mintcatd: windows-vault-write-failed kind={kind}");
+    }
+    BrokerError::CredentialStore
+}
+
+#[cfg(target_os = "windows")]
 impl SecretSlotBackend for OsCredentialStore {
     fn set_slot(&self, key: &str, value: &[u8]) -> Result<(), BrokerError> {
-        self.entry_for_key(key)?
-            .set_secret(value)
-            .map_err(|_| BrokerError::CredentialStore)
+        keyring::Entry::new(&self.service, key)
+            .and_then(|entry| entry.set_secret(value))
+            .map_err(log_windows_vault_write_error)
     }
 
     fn get_slot(&self, key: &str) -> Result<Option<Vec<u8>>, BrokerError> {
