@@ -473,7 +473,9 @@ export class Workbench implements Disposable {
     this.clearNotice();
     this.auxiliary?.disposable?.setOpen(false);
     this.unmountPage();
-    const resolvedRoute = route === legacyGameDirectoriesRoute ? this.resolveGameSettingsRoute() : route;
+    const [routePath, query] = route.split('?', 2);
+    const resolvedRoute = routePath === legacyGameDirectoriesRoute
+      ? this.resolveGameSettingsRoute(new URLSearchParams(query).get('gameId')) : route;
     const page = resolvedRoute === setupRoute ? onboardingPage : this.pages.find(page => page.route === resolvedRoute) ?? this.pages[0];
     this.pageOpened = true;
     this.route = page.route;
@@ -497,11 +499,12 @@ export class Workbench implements Disposable {
       if (this.mounted !== mounted || mounted.controller.signal.aborted) disposable.dispose(); else mounted.disposable = disposable;
     } catch (error) { if (!mounted.controller.signal.aborted) this.pageError(error); }
   }
-  private resolveGameSettingsRoute(): string {
+  private resolveGameSettingsRoute(gameId: string | null): string {
     const gamePages = this.pages.filter(page => page.settingsGroup === 'game' && page.gameId);
     if (!gamePages.length) return legacyGameDirectoriesRoute;
     const savedLibrary = this.session.get<{ gameId?: string }>('mintcat.library/library', 1, {});
-    const matched = savedLibrary.gameId ? gamePages.find(page => page.gameId === savedLibrary.gameId) : undefined;
+    const targetGameId = gameId ?? savedLibrary.gameId;
+    const matched = gamePages.find(page => page.gameId === targetGameId);
     return (matched ?? gamePages[0]).route;
   }
   private async mountUnifiedGameSettings(pageRoot: HTMLElement, mounted: MountedPage, page: Page): Promise<Disposable> {

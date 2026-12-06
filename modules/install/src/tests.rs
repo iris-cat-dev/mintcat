@@ -149,9 +149,11 @@ impl GameInstallAdapter for DrgTestAdapter {
         &self,
         root: &Path,
         variant_id: &str,
-    ) -> Result<mintcat_game_api::ValidatedGameInstallation, String> {
-        let variant = DrgVariant::from_id(variant_id).map_err(|error| error.to_string())?;
-        validate_drg(root, variant).map_err(|error| error.to_string())
+    ) -> Result<mintcat_game_api::ValidatedGameInstallation, InstallError> {
+        let variant = DrgVariant::from_id(variant_id).map_err(|error| InstallError::InvalidRequest(error.to_string()))?;
+        validate_drg(root, variant).map_err(|error| InstallError::Adapter {
+            game_id: DRG_GAME_ID.to_owned(), message: error.to_string(), failed_mod: None,
+        })
     }
 
     fn ensure_stopped(&self, _root: &Path) -> Result<(), String> {
@@ -297,9 +299,11 @@ impl GameInstallAdapter for RogueCoreTestAdapter {
         &self,
         root: &Path,
         variant_id: &str,
-    ) -> Result<mintcat_game_api::ValidatedGameInstallation, String> {
-        let variant = RogueCoreVariant::from_id(variant_id).map_err(|error| error.to_string())?;
-        validate_rc(root, variant).map_err(|error| error.to_string())
+    ) -> Result<mintcat_game_api::ValidatedGameInstallation, InstallError> {
+        let variant = RogueCoreVariant::from_id(variant_id).map_err(|error| InstallError::InvalidRequest(error.to_string()))?;
+        validate_rc(root, variant).map_err(|error| InstallError::Adapter {
+            game_id: ROGUE_CORE_GAME_ID.to_owned(), message: error.to_string(), failed_mod: None,
+        })
     }
 
     fn ensure_stopped(&self, _root: &Path) -> Result<(), String> {

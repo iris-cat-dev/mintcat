@@ -24,7 +24,7 @@ pub trait GameInstallAdapter: Send + Sync {
         &self,
         root: &Path,
         variant_id: &str,
-    ) -> Result<ValidatedGameInstallation, String>;
+    ) -> Result<ValidatedGameInstallation, InstallError>;
 
     fn ensure_stopped(&self, root: &Path) -> Result<(), String>;
 
@@ -136,6 +136,8 @@ pub enum InstallError {
     Job(#[from] mintcat_runtime_jobs::JobError),
     #[error("invalid install request: {0}")]
     InvalidRequest(String),
+    #[error("invalid game installation directory: {reason}")]
+    InvalidGameDirectory { game_id: String, reason: String },
     #[error("mod \"{}\" ({}) is invalid: {reason}", failed_mod.display_name, failed_mod.profile_mod_id)]
     ModInput {
         failed_mod: FailedModContext,

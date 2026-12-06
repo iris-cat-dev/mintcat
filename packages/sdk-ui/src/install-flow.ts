@@ -120,7 +120,7 @@ function formatSnapshotFailure(snapshot: JobSnapshot): string {
 }
 
 export function formatInstallJobProgress(job: JobSnapshot, event?: JobEvent): InstallFlowProgress {
-  if (job.state === 'failed' && job.error?.code === 'GAME_RUNNING') {
+  if (job.state === 'failed' && (job.error?.code === 'GAME_RUNNING' || job.error?.messageKey === 'game.installation.invalid_directory')) {
     return { label: formatSnapshotFailure(job) };
   }
   const labels: Record<JobSnapshot['state'], string> = job.command === 'library.download.apply' ? {
@@ -432,7 +432,7 @@ export async function runOneClickInstall(
   });
   if (!action || action.kind !== 'install-approval' || action.state !== 'pending') {
     const reason = formatSnapshotFailure(snapshot);
-    throw new UserFacingError(tr(`打包模组失败。${reason}`, `Could not prepare mod installation. ${reason}`));
+    throw new UserFacingError(tr(`打包模组失败。${reason}`, `Could not prepare mod installation. ${reason}`), snapshot.error);
   }
 
   const plan = snapshot.result as PlanResultPayload | undefined;

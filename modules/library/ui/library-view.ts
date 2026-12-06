@@ -1211,7 +1211,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
                 onClick: () => actions.dismissTask(task.job.jobId) }, tr('移除记录', 'Dismiss'))))),
       errorInfo ? h('div', { className: `library-task-alert library-task-alert--${st.tone === 'error' ? 'error' : 'warning'}` },
         h('div', { className: 'library-task-alert-title' }, icon('InfoCircleOutlined'), ' ', errorInfo.title),
-        h('p', { className: 'library-task-alert-desc' }, errorInfo.description)) : null,
+        h('p', { className: 'library-task-alert-desc' }, errorInfo.description),
+        errorInfo.gameDirectoryHref ? h(Antd.Button, {
+          size: 'small', href: errorInfo.gameDirectoryHref,
+        }, tr('重新选择目录', 'Choose another folder')) : null) : null,
       task.downloadErrorCode ? h('div', { className: 'library-task-alert' },
         h('div', { className: 'library-task-alert-title' }, icon('InfoCircleOutlined'), tr(' 模组已添加，但未能启动缓存下载', ' Mods were added, but the cache download could not start')),
         h('p', { className: 'library-task-alert-desc' }, tr('请重试下载，或展开下方技术详情查看原因。', 'Retry the download or expand Technical details below for more information.'))) : null,
@@ -1546,7 +1549,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     toolbar ? createPortal(toolbarNode, toolbar, `library-toolbar:${state.generation}`) : toolbarNode,
     needsApply && statusHost ? createPortal(h('span', { className: 'library-unsaved-badge', role: 'status' }, tr('有尚未安装的更改', 'Changes not installed')), statusHost) : null,
     taskStatusNode && statusHost ? createPortal(taskStatusNode, statusHost) : null,
-    showBannerMessage ? h(Antd.Alert, { type: 'info', message: state.message, showIcon: true, closable: true, className: 'library-status' }) : null,
+    showBannerMessage ? typeof state.message === 'string'
+      ? h(Antd.Alert, { type: 'info', title: state.message, showIcon: true, closable: true, className: 'library-status' })
+      : h(Antd.Alert, { type: 'error', title: state.message.title, description: state.message.description, showIcon: true, className: 'library-status',
+        action: h(Antd.Button, { size: 'small', href: state.message.gameDirectoryHref }, tr('重新选择目录', 'Choose another folder')) }) : null,
     page !== 'downloads' && hasPendingDownloadRisk ? h(Antd.Alert, {
       type: 'warning', showIcon: true, className: 'library-status',
       title: tr('有模组下载正在等待风险确认', 'A mod download is awaiting risk confirmation'),

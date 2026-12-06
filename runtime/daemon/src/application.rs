@@ -156,7 +156,13 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
             let adapter=state.install.catalog().current(&input.game_id).map_err(|error|Box::new(mintcat_install::install_app_error(&id,&error)))?;
             tokio::task::spawn_blocking(move || {
                 let _admission=MaintenanceGate::enter_mutation(&state.layout).map_err(|error|failure(&id2,"RESOURCE_BUSY","runtime.maintenance",json!({"message":error.to_string()})))?;
-                let installation=adapter.validate_selected_installation(Path::new(&input.root_path),&input.variant_id).map_err(|message|failure(&id2,"INVALID_ARGUMENT","game.installation",json!({"message":message})))?;
+                let installation = adapter.validate_selected_installation(Path::new(&input.root_path), &input.variant_id).map_err(|error| {
+                    match error {
+                        mintcat_install::InstallError::InvalidGameDirectory { reason, .. } =>
+                            failure(&id2, "INVALID_ARGUMENT", "game.installation.invalid_directory", json!({"reason":reason})),
+                        _ => failure(&id2, "INVALID_ARGUMENT", "game.installation", json!({"message":error.to_string()})),
+                    }
+                })?;
                 library_value(&id2,state.library.register_game(&state.library_authorization,&key,&mintcat_library_service::GameEnrollmentRequest {signed_descriptor:adapter.descriptor().clone(),installation:Some(installation)}))
             }).await.map_err(|error|Box::new(internal_error(&id,error.to_string())))?
         }

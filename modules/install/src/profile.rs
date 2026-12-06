@@ -69,11 +69,9 @@ pub(crate) fn capture_profile(
         .root_path
         .as_ref()
         .filter(|path| !path.trim().is_empty())
-        .ok_or_else(|| {
-            InstallError::InvalidRequest(format!(
-                "installation {} has no resolved root",
-                installation.installation_id
-            ))
+        .ok_or_else(|| InstallError::InvalidGameDirectory {
+            game_id: profile.game_id.clone(),
+            reason: format!("installation {} has no resolved root", installation.installation_id),
         })?
         .clone();
 

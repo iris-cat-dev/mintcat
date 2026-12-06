@@ -1,6 +1,6 @@
 import type { GameInstallationCandidate } from '@mintcat/sdk-ts';
-import type { Disposable, UiContext } from '@mintcat/sdk-ui';
-import { getSharedRuntime, mountReactView, pickLocalPath, tr } from '@mintcat/sdk-ui';
+import type { Disposable, UiContext, UiErrorPresentation } from '@mintcat/sdk-ui';
+import { getSharedRuntime, mountReactView, pickLocalPath, presentUiError, tr } from '@mintcat/sdk-ui';
 import type { ChangeEvent, ReactNode } from 'react';
 import { librarySession, loadAvailableGames, saveTarget, selectedTarget } from './game-inventory';
 import type { AvailableGame } from './game-inventory';
@@ -26,6 +26,7 @@ export async function mountGameDirectories(
   function DirectoryForm({ game, refresh }: { game: AvailableGame; refresh(): Promise<void> }) {
     const [rootPath, setRootPath] = React.useState('');
     const [candidates, setCandidates] = React.useState<GameInstallationCandidate[]>();
+    const [directoryError, setDirectoryError] = React.useState<UiErrorPresentation>();
     const [busy, setBusy] = React.useState(false);
     const [, redraw] = React.useReducer(value => value + 1, 0);
     const { installations } = game;
@@ -44,9 +45,17 @@ export async function mountGameDirectories(
       setCandidates(result.items);
     });
     const register = run(async () => {
-      const { installation } = await context.call('games.register', {
+      setDirectoryError(undefined);
+      const result = await context.call('games.register', {
         gameId: game.gameId, variantId: target.variantId, rootPath: rootPath.trim(),
-      }, crypto.randomUUID());
+      }, crypto.randomUUID()).catch((cause: unknown) => {
+        const error = presentUiError(cause);
+        if (error.kind !== 'game-directory') throw cause;
+        if (!context.signal.aborted) setDirectoryError(error);
+        return undefined;
+      });
+      if (!result) return;
+      const { installation } = result;
       if (context.signal.aborted) return;
       if (!installation || typeof installation !== 'object' || !('installationId' in installation) || typeof installation.installationId !== 'string') {
         throw new Error(tr('目录关联结果不完整，请重新打开游戏设置后重试。', 'Folder linking did not return an installation ID. Reopen Game settings and try again.'));
@@ -54,6 +63,7 @@ export async function mountGameDirectories(
       saveTarget(context, game.gameId, { ...target, installationId: installation.installationId });
       await refresh(); setRootPath(''); setCandidates(undefined); context.notify(tr('游戏安装目录已关联并选中。', 'The game installation folder was linked and selected.'), tr('游戏安装目录已关联', 'Game installation folder linked'));
     });
+    const setDraftPath = (value: string): void => { setDirectoryError(undefined); setRootPath(value); };
     const selectedInstall = installations.find(item => item.installationId === target.installationId);
     return h('section', { className: 'settings-group-card' },
       h('div', { className: 'settings-group-head' }, h('div', null,
@@ -62,7 +72,7 @@ export async function mountGameDirectories(
           ? tr('选择模组管理使用的游戏版本和安装目录，可自动查找或手动指定本地目录。', 'Choose the game variant and installation folder for mod management, or find and link a local folder.')
           : tr('请先安装或启用此游戏的支持插件，再查找或关联游戏安装目录。', 'Install or enable the game support plugin before finding or linking folders.')))),
       row(tr('游戏版本', 'Game variant'), h('select', { className: 'game-settings-control', value: target.variantId, disabled: busy || !game.variants.length, 'aria-label': tr('游戏版本', 'Game variant'),
-        onChange: (e: ChangeEvent<HTMLSelectElement>) => { choose({ variantId: e.target.value }); setCandidates(undefined); } },
+        onChange: (e: ChangeEvent<HTMLSelectElement>) => { choose({ variantId: e.target.value }); setCandidates(undefined); setDirectoryError(undefined); } },
       game.variants.length ? game.variants.map(v => option(v.variantId, v.displayName)) : option('', tr('无可用版本', 'No variants available')))),
       row(tr('已关联目录', 'Linked folders'), h('select', {
         className: 'game-settings-control',
@@ -77,14 +87,15 @@ export async function mountGameDirectories(
         h(Antd.Space, { orientation: 'vertical', style: { width: '100%' } },
           h(Antd.Space.Compact, { style: { width: '100%' } },
             h(Antd.Input, { value: rootPath, disabled: busy, 'aria-label': tr('游戏安装目录', 'Game installation folder'), placeholder: tr('输入游戏安装目录的绝对路径', 'Absolute path to the game installation folder'),
-              onChange: (e: ChangeEvent<HTMLInputElement>) => setRootPath(e.target.value) }),
+              onChange: (e: ChangeEvent<HTMLInputElement>) => setDraftPath(e.target.value) }),
             h(Antd.Button, { icon: h(Icons.FolderOpenOutlined), disabled: busy, onClick: run(async () => {
               const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏安装目录', 'Select a game installation folder') });
-              if (picked) setRootPath(picked);
-            }) }, tr('浏览目录', 'Browse'))),
+              if (picked) setDraftPath(picked);
+            }) }, directoryError ? tr('重新选择目录', 'Choose another folder') : tr('浏览目录', 'Browse'))),
+          directoryError ? h(Antd.Alert, { type: 'error', showIcon: true, title: directoryError.title, description: directoryError.description }) : null,
           candidates?.length ? row(tr('查找到的安装目录', 'Detected installations'), h('select', { className: 'game-settings-control', 'aria-label': tr('查找到的安装目录', 'Detected installations'), disabled: busy,
             value: candidates.findIndex(c => c.rootPath === rootPath && c.variantId === target.variantId),
-            onChange: (e: ChangeEvent<HTMLSelectElement>) => { const candidate = candidates[Number(e.target.value)]; choose({ variantId: candidate.variantId }); setRootPath(candidate.rootPath); } },
+            onChange: (e: ChangeEvent<HTMLSelectElement>) => { const candidate = candidates[Number(e.target.value)]; choose({ variantId: candidate.variantId }); setDraftPath(candidate.rootPath); } },
           h('option', { value: -1, disabled: true }, tr('选择查找到的安装目录', 'Select a detected installation')),
           ...candidates.map((c, i) => option(String(i), `${c.rootPath} · ${game.variants.find(v => v.variantId === c.variantId)?.displayName ?? c.variantId}`))))
             : candidates ? h('p', { className: 'settings-group-subtitle', role: 'status' }, tr('未查找到安装目录，请浏览或手动填写游戏安装目录。', 'No installations found. Browse for the game folder or enter its path.')) : null,

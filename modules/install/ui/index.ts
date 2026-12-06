@@ -21,6 +21,7 @@ import type {
   InstallInputMetadataOverride,
   Json,
   UiContext,
+  UiErrorPresentation,
 } from '@mintcat/sdk-ui';
 
 type TrackedTask = { jobId: string; actionId: string };
@@ -86,7 +87,8 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   let installations: InstallationSummary[] = [];
   let receipts: InstallReceiptSummary[] = [];
   let detectedInputs: Record<string, DetectedInstallInput> = {};
-  let metadataProfileId = '', error = '', status = '', existingJob = '';
+  let metadataProfileId = '', status = '', existingJob = '';
+  let error: string | UiErrorPresentation = '';
   let activeProgress: InstallFlowProgress | undefined;
   const metadata: Record<string, InputMetadata> = {};
   const tracked = saved.jobs;
@@ -108,6 +110,10 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const descriptor = descriptors.find(item => item.gameId === gameId);
     if (descriptor) publishUiSelection({ gameId, gameName: descriptor.displayName, profileId: profileId || undefined });
   };
+  const showJobFailure = (snapshot: JobSnapshot): void => {
+    const failure = snapshot.error ? presentUiError(snapshot.error) : undefined;
+    error = failure?.gameDirectoryHref ? failure : formatInstallJobProgress(snapshot).label;
+  };
   const run = (action: () => Promise<void>): void => {
     if (busy || !active()) return;
     busy = true;
@@ -115,7 +121,13 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     update();
     context.guard(async () => {
       try { await action(); }
-      catch (cause) { if (active()) { error = formatCause(cause); update(); } }
+      catch (cause) {
+        if (active()) {
+          const failure = presentUiError(cause);
+          error = failure.gameDirectoryHref ? failure : formatCause(cause);
+          update();
+        }
+      }
       finally {
         if (active()) {
           busy = false;
@@ -358,7 +370,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       status = tr(`已将「${selected.displayName}」成功安装到游戏目录。`, `Installed “${selected.displayName}” to your game folder.`);
       context.notify(status, tr('安装完成', 'Installation complete'));
     } else if (outcome.finalSnapshot) {
-      error = formatInstallJobProgress(outcome.finalSnapshot).label;
+      showJobFailure(outcome.finalSnapshot);
     }
     update();
   };
@@ -422,7 +434,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       status = tr(`已完成「${selected.displayName}」的独立打包（未写入游戏目录）。`, `Packaged “${selected.displayName}” without modifying the game folder.`);
       context.notify(status, tr('打包完成', 'Packaging complete'));
     } else {
-      error = formatInstallJobProgress(snapshot).label;
+      showJobFailure(snapshot);
     }
     update();
   };
@@ -536,7 +548,13 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
           h('h2', { className: 'mintcat-install-title' }, h(Icons.DeploymentUnitOutlined), h('span', null, tr('安装与打包', 'Install & package'))),
           h('span', { className: 'mintcat-install-subtitle' }, tr('一键将当前配置安装到游戏目录、生成独立模组包，或恢复纯净游戏。', 'Install the current profile in one click, create a standalone mod package, or restore a clean game.'))),
         h(Antd.Button, { icon: h(Icons.ReloadOutlined), disabled: busy, onClick: () => run(async () => { await loadGame(); await poll(); }) }, tr('刷新', 'Refresh'))),
-      error ? h(Antd.Alert, { type: 'error', showIcon: true, closable: true, onClose: () => { error = ''; update(); }, title: error }) : null,
+      error ? h(Antd.Alert, {
+        type: 'error', showIcon: true, closable: true, onClose: () => { error = ''; update(); },
+        title: typeof error === 'string' ? error : error.title,
+        description: typeof error === 'string' ? undefined : error.description,
+        action: typeof error !== 'string' ? h(Antd.Button, { size: 'small', href: error.gameDirectoryHref },
+          tr('重新选择目录', 'Choose another folder')) : null,
+      }) : null,
       status ? h(Antd.Alert, { type: 'success', showIcon: true, role: 'status', title: status }) : h('span', { role: 'status', className: 'mintcat-install-sr-status' }),
       activeProgress ? h('div', { className: 'mintcat-install-progress-banner', role: 'status', 'aria-live': 'polite' },
         h('div', { className: 'mintcat-install-progress-row' },

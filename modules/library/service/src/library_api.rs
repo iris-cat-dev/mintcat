@@ -197,54 +197,59 @@ fn enroll_installation(
     now: i64,
 ) -> Result<crate::GameInstallation, LibraryError> {
     let mut statement = transaction.prepare(
-        "SELECT installation_id, game_id, root_path, state, incarnation_id, created_at_ms, updated_at_ms
-         FROM library_installations WHERE root_path IS NOT NULL ORDER BY installation_id",
+        "SELECT i.installation_id, i.game_id, i.root_path, i.state, i.incarnation_id,
+                i.created_at_ms, i.updated_at_ms, s.value
+         FROM library_installations i LEFT JOIN library_settings s
+         ON s.scope_id = 'enrollment:installation:' || i.installation_id AND s.name = 'validated'
+         WHERE i.root_path IS NOT NULL ORDER BY i.installation_id",
     )?;
-    let rows = statement.query_map([], |r| Ok(crate::GameInstallation {
+    let rows = statement.query_map([], |r| Ok((crate::GameInstallation {
         installation_id:r.get(0)?, game_id:r.get(1)?, root_path:r.get(2)?, state:r.get(3)?,
         incarnation_id:r.get(4)?, created_at_ms:r.get(5)?, updated_at_ms:r.get(6)?,
-    }))?;
+    }, r.get::<_, Option<String>>(7)?)))?;
+    let validated_root = std::path::Path::new(&validated.root_path);
+    let main_pak = validated_root.join(&validated.main_pak_relative_path);
     let mut existing = None;
     for row in rows {
-        let installation = row?;
+        let (installation, retained) = row?;
         let root = std::path::Path::new(installation.root_path.as_deref().unwrap_or(""));
-        let retained: Option<String> = transaction.query_row(
-            "SELECT value FROM library_settings WHERE scope_id = ?1 AND name = 'validated'",
-            [format!("enrollment:installation:{}", installation.installation_id)], |r| r.get(0),
-        ).optional()?;
         let retained: Option<mintcat_game_api::ValidatedGameInstallation> =
             retained.map(|value| serde_json::from_str(&value)).transpose()?;
         let prior_pak = retained.as_ref().map(|value| value.main_pak_relative_path.as_str())
             .unwrap_or(&validated.main_pak_relative_path);
-        let main_pak = std::path::Path::new(&validated.root_path).join(&validated.main_pak_relative_path);
         // The old desktop stored the picked main PAK rather than its installation directory.
         let legacy_main_pak = retained.is_none()
             && installation.installation_id.starts_with("installation:legacy:")
             && same_physical_file(root, &main_pak);
-        let collision = legacy_main_pak
-            || root == std::path::Path::new(&validated.root_path)
-            || root.canonicalize().is_ok_and(|path| path == std::path::Path::new(&validated.root_path))
+        let same_root = root == validated_root
+            || root.canonicalize().is_ok_and(|path| path == validated_root);
+        let collision = legacy_main_pak || same_root
             || same_physical_file(&root.join(prior_pak), &main_pak);
         if collision {
             if existing.is_some() || installation.game_id != validated.game_id {
                 return Err(LibraryError::InvalidRecord("installation physical identity collides with existing enrollment".into()));
             }
-            existing = Some((installation, legacy_main_pak));
+            existing = Some((installation, retained, same_root || legacy_main_pak));
         }
     }
     drop(statement);
-    let installation = if let Some((mut existing, legacy_main_pak)) = existing {
-        let stored: Option<String> = transaction.query_row(
-            "SELECT value FROM library_settings WHERE scope_id = ?1 AND name = 'validated'",
-            [format!("enrollment:installation:{}", existing.installation_id)], |r| r.get(0),
-        ).optional()?;
-        if let Some(stored) = stored {
-            let prior: mintcat_game_api::ValidatedGameInstallation = serde_json::from_str(&stored)?;
-            if prior != *validated {
-                return Err(LibraryError::StaleTarget("existing installation variant or fingerprint differs; explicit migration required".into()));
+    let installation = if let Some((mut existing, retained, matches_root)) = existing {
+        if !matches_root {
+            return Err(LibraryError::InvalidRecord("installation physical identity collides with existing enrollment".into()));
+        }
+        if let Some(prior) = &retained {
+            if prior.root_path != validated.root_path
+                || prior.variant_id != validated.variant_id
+                || prior.main_pak_relative_path != validated.main_pak_relative_path
+                || prior.target != validated.target
+            {
+                return Err(LibraryError::StaleTarget("existing installation root or variant layout differs; explicit migration required".into()));
             }
         }
-        if legacy_main_pak {
+        if existing.root_path.as_deref() != Some(validated.root_path.as_str())
+            || existing.state != "configured"
+            || retained.as_ref() != Some(validated)
+        {
             transaction.execute(
                 "UPDATE library_installations SET root_path = ?2, state = 'configured', updated_at_ms = ?3
                  WHERE installation_id = ?1",
@@ -253,8 +258,6 @@ fn enroll_installation(
             existing.root_path = Some(validated.root_path.clone());
             existing.state = "configured".into();
             existing.updated_at_ms = now;
-        } else if existing.root_path.as_deref() != Some(validated.root_path.as_str()) || existing.state != "configured" {
-            return Err(LibraryError::InvalidRecord("legacy installation alias requires explicit migration".into()));
         }
         existing
     } else {
@@ -272,7 +275,9 @@ fn enroll_installation(
     };
     transaction.execute(
         "INSERT INTO library_settings(scope_id, name, value, created_at_ms, updated_at_ms)
-         VALUES (?1, 'validated', ?2, ?3, ?3) ON CONFLICT(scope_id, name) DO NOTHING",
+         VALUES (?1, 'validated', ?2, ?3, ?3)
+         ON CONFLICT(scope_id, name) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms
+         WHERE library_settings.value <> excluded.value",
         params![format!("enrollment:installation:{}", installation.installation_id), serde_json::to_string(validated)?, now],
     )?;
     Ok(installation)
@@ -359,7 +364,7 @@ mod enrollment_tests {
     }
 
     #[test]
-    fn enrollment_refuses_cross_game_aliases_invalid_metadata_and_changed_physical_identity() {
+    fn enrollment_refuses_cross_game_aliases_and_invalid_metadata() {
         let sandbox = tempfile::tempdir().unwrap();
         let store = store(sandbox.path());
         let authorization = authority();
@@ -375,14 +380,37 @@ mod enrollment_tests {
         let mut invalid = request.clone();
         invalid.installation.as_mut().unwrap().fingerprint = "unverified".into();
         assert!(matches!(store.register_game(&authorization, "invalid", &invalid), Err(LibraryError::InvalidRecord(_))));
-        let mut changed = request.clone();
-        changed.installation.as_mut().unwrap().fingerprint = format!("sha256:{}", "b".repeat(64));
-        assert!(matches!(store.register_game(&authorization, "changed", &changed), Err(LibraryError::StaleTarget(_))));
         let unauthorized = LibraryAuthorization::new("agent", [READ_PERMISSION]);
         assert!(matches!(store.register_game(&unauthorized, "denied", &request), Err(LibraryError::PermissionDenied(_))));
         let snapshot = store.snapshot().unwrap();
         assert_eq!(snapshot.games.iter().map(|g| g.game_id.as_str()).collect::<Vec<_>>(), ["game:fixture"]);
         assert_eq!(snapshot.installations, vec![enrolled.installation.unwrap()]);
+    }
+
+    #[test]
+    fn revalidation_refreshes_a_game_update_without_replacing_the_installation() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let store = store(sandbox.path());
+        let authorization = authority();
+        let root = sandbox.path().join("game");
+        let mut request = request(&root);
+        let original = store.register_game(&authorization, "register", &request).unwrap().installation.unwrap();
+        std::fs::write(root.join("Content/main.pak"), b"updated fixture").unwrap();
+        let validated = request.installation.as_mut().unwrap();
+        validated.fingerprint = format!("sha256:{}", "b".repeat(64));
+        validated.main_pak_size = 15;
+
+        let refreshed = store.register_game(&authorization, "refresh", &request).unwrap().installation.unwrap();
+        assert_eq!(refreshed.installation_id, original.installation_id);
+        assert_eq!(refreshed.incarnation_id, original.incarnation_id);
+        assert_eq!(store.snapshot().unwrap().installations, vec![refreshed]);
+        assert_eq!(store.registered_installation(&authorization, &original.installation_id).unwrap(), *request.installation.as_ref().unwrap());
+
+        let mut other_variant = request.signed_descriptor.variants[0].clone();
+        other_variant.variant_id = "other".into();
+        request.signed_descriptor.variants.push(other_variant);
+        request.installation.as_mut().unwrap().variant_id = "other".into();
+        assert!(matches!(store.register_game(&authorization, "other-variant", &request), Err(LibraryError::StaleTarget(_))));
     }
 
     fn drg_request(root: &Path) -> GameEnrollmentRequest {

@@ -274,9 +274,7 @@ impl InstallService {
         )?;
         let root = Path::new(&stored.plan.profile.root_path);
         adapter.ensure_stopped(root).map_err(FileTransactionError::TargetRunning)?;
-        let installation = adapter
-            .validate_installation(root, &stored.plan.variant_id)
-            .map_err(|message| adapter_error(&stored.plan.profile.game_id, message))?;
+        let installation = adapter.validate_installation(root, &stored.plan.variant_id)?;
         validate_installation_identity(
             &stored.plan.profile,
             &installation,
@@ -581,9 +579,7 @@ impl InstallService {
         let adapter = self.adapters.get(&profile.game_id, &request.module_closure.digest)?;
         let root = Path::new(&profile.root_path);
         adapter.ensure_stopped(root).map_err(FileTransactionError::TargetRunning)?;
-        let installation = adapter
-            .validate_installation(root, &request.variant_id)
-            .map_err(|message| adapter_error(&profile.game_id, message))?;
+        let installation = adapter.validate_installation(root, &request.variant_id)?;
         validate_installation_identity(&profile, &installation, &request.variant_id)?;
         let grants = profile
             .ordered_inputs

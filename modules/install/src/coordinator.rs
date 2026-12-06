@@ -542,12 +542,18 @@ pub fn install_app_error(job_id: &str, error: &InstallError) -> AppError {
     };
     let mut details = serde_json::Map::new();
     details.insert("reason".to_owned(), Value::String(error.to_string()));
+    let message_key = if let InstallError::InvalidGameDirectory { game_id, .. } = error {
+        details.insert("gameId".to_owned(), Value::String(game_id.clone()));
+        "game.installation.invalid_directory"
+    } else {
+        "install.operation.failed"
+    };
     if let Some(failed_mod) = error.failed_mod() {
         if let Ok(value) = serde_json::to_value(failed_mod) {
             details.insert("failedMod".to_owned(), value);
         }
     }
-    AppError { code: code.to_owned(), message_key: "install.operation.failed".to_owned(),
+    AppError { code: code.to_owned(), message_key: message_key.to_owned(),
         details: Value::Object(details), request_id: job_id.to_owned(), job_id: Some(job_id.to_owned()),
         retryable: false, recovery_actions: Vec::new() }
 }

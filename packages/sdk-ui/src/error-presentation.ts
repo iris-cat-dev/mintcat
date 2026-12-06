@@ -15,6 +15,7 @@ export type UiErrorKind =
   | 'cloud-prerequisite'
   | 'game-not-enrolled'
   | 'game-running'
+  | 'game-directory'
   | 'profile-not-found'
   | 'resource-busy'
   | 'permission-denied'
@@ -24,6 +25,7 @@ export interface UiErrorPresentation {
   title: string;
   description: string;
   retryable: boolean;
+  gameDirectoryHref?: string;
   diagnostics: readonly string[];
 }
 interface ErrorPayload { code: string; messageKey: string; requestId?: string; details?: Record<string, unknown>; retryable?: boolean }
@@ -107,7 +109,20 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
   let title = tr('操作未完成', 'Could not complete the operation');
   let description = tr('请稍后重试；如果仍然失败，请展开技术详情并联系支持。', 'Try again later. If the problem persists, expand the technical details and contact support.');
   let retryable = failure?.retryable ?? true;
-  if (code === 'GAME_RUNNING') {
+  let gameDirectoryHref: string | undefined;
+  if (key === 'game.installation.invalid_directory') {
+    kind = 'game-directory';
+    title = tr('游戏安装目录无效', 'Invalid game installation folder');
+    description = tr(
+      '当前路径不是所选游戏版本的安装目录，或游戏已被移动。请重新选择游戏的安装文件夹，不要选择 .pak 文件或其所在的子文件夹，然后点击「验证并关联」。',
+      'The path does not contain the selected game version, or the game has moved. Choose the game’s installation folder, not a .pak file or its subfolder, then click “Verify and link.”',
+    );
+    const gameId = failure?.details?.gameId;
+    if (typeof gameId === 'string') {
+      gameDirectoryHref = `#/mintcat.library/game-directories?gameId=${encodeURIComponent(gameId)}`;
+    }
+    retryable = false;
+  } else if (code === 'GAME_RUNNING') {
     kind = 'resource-busy';
     title = tr('游戏正在运行', 'Game is currently running');
     description = tr('请先完全关闭游戏后再安装或卸载模组。', 'Close the game completely before installing or uninstalling mods.');
@@ -241,7 +256,7 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
     const diagnostic = technicalText(message);
     diagnostics.push(tr(`技术说明：${diagnostic}`, `Technical message: ${diagnostic}`));
   }
-  return { kind, title, description, retryable, diagnostics };
+  return { kind, title, description, retryable, diagnostics, gameDirectoryHref };
 }
 export function renderUiError(target: HTMLElement, error: UiErrorPresentation): void {
   target.classList.add('mc-error-box');
@@ -252,6 +267,12 @@ export function renderUiError(target: HTMLElement, error: UiErrorPresentation): 
   description.className = 'mc-error-description';
   description.textContent = error.description;
   target.replaceChildren(title, description);
+  if (error.gameDirectoryHref) {
+    const link = document.createElement('a');
+    link.href = error.gameDirectoryHref;
+    link.textContent = tr('重新选择目录', 'Choose another folder');
+    target.append(link);
+  }
   if (error.diagnostics.length) {
     const details = document.createElement('details');
     details.className = 'mc-error-details';
@@ -271,7 +292,7 @@ export function renderUiError(target: HTMLElement, error: UiErrorPresentation): 
 }
 export class UserFacingError extends Error {
   readonly userFacing = true;
-  constructor(message: string) {
+  constructor(message: string, readonly appError?: unknown) {
     super(message);
     this.name = 'UserFacingError';
   }

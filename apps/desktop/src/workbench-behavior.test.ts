@@ -481,15 +481,21 @@ describe('bundled workbench pages', () => {
     const session = new SessionStore(localStorage, `mintcat.workbench.session.v1/${encodeURIComponent('/isolated-test')}`);
     session.set('mintcat.library/library', 1, { gameId, profileId: 'pinned', query: '', jobs: [] });
     const calls = vi.mocked(requestApplication);
+    let inventoryGate: Promise<void> | undefined;
     calls.mockImplementation(async (_dir, method, params, key) => {
       switch (method) {
         case 'modules.list': return { generationId: 'games', modules: [{ moduleId: 'mintcat.game.drg', enabled: true,
           game: { gameId, displayName: 'DRG', descriptor: { variants: [{ variantId: 'steam', displayName: 'Steam' }, { variantId: 'other', displayName: '其他版本' }], sourceBindings: [] } } }] };
-        case 'games.list': return { items: [{ gameId, displayName: 'DRG', gameKey: 'drg', active: true, installations: [...installations] }] };
+        case 'games.list':
+          await inventoryGate;
+          return { items: [{ gameId, displayName: 'DRG', gameKey: 'drg', active: true, installations: [...installations] }] };
         case 'games.discover':
           expect(params).toEqual({ gameId, roots: [], includeSteam: true });
           return { items: [{ gameId, variantId: 'other', rootPath: '/new-copy', mainPakPath: '/new-copy/game.pak', confidence: 'layout-match', evidence: [] }] };
         case 'games.register':
+          if ('rootPath' in params && params.rootPath === '/steam/game.pak') {
+            throw { code: 'INVALID_ARGUMENT', messageKey: 'game.installation.invalid_directory', details: { reason: 'not a directory' } };
+          }
           expect(params).toEqual({ gameId, variantId: 'other', rootPath: '/new-copy' }); expect(key).toEqual(expect.any(String));
           installations.push({ installationId: 'new', rootPath: '/new-copy', state: 'configured', incarnationId: 'second' });
           return { gameId, definitionRevision: 1, installation: installations[1] };
@@ -497,12 +503,13 @@ describe('bundled workbench pages', () => {
         case 'mods.list': return { profileId: 'pinned', contentRevision: 1, total: 0, items: [] };
         case 'groups.list': return { profileId: 'pinned', contentRevision: 1, items: [] };
         case 'profiles.contentState': return { profileId: 'pinned', contentRevision: 1, writable: true, recoveryRequired: false, operations: [] };
-        case 'install.receipts': return { items: [] };
+        case 'install.receipts': return { installationId: 'installationId' in params ? params.installationId : undefined, items: [] };
         default: throw new Error(`Unexpected directory settings request ${method}`);
       }
     });
-    history.replaceState(null, '', '#/mintcat.library/game-directories');
     const { root, toolbar } = await open();
+    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(false);
+    await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); });
     expect(location.hash).toBe('#/mintcat.game.drg/settings');
     const settingsNavText = root.querySelector('.settings-sidebar')?.textContent ?? '';
     expect(settingsNavText).toContain('DRG');
@@ -510,14 +517,24 @@ describe('bundled workbench pages', () => {
     expect(root.querySelector('select[aria-label="游戏"]')).toBeNull();
     const select = (label: string) => root.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
     const button = (label: string) => [...root.querySelectorAll('button')].find(item => item.textContent === label)!;
-    expect(calls.mock.calls.some(([, method]) => method === 'profiles.list')).toBe(false);
+    await fillInput(root, '游戏安装目录', '/steam/game.pak');
+    await clickButton(root, '验证并关联');
+    expect(root.querySelector('.settings-group-card [role="alert"]')?.textContent).toContain('游戏安装目录无效');
+    expect(labeledButton(root, '重新选择目录')).toBeDefined();
+    expect(select('已关联目录').value).toBe('original');
+    await fillInput(root, '游戏安装目录', '');
     await React.act(async () => { button('查找安装目录').click(); });
     await React.act(async () => { const choices = select('查找到的安装目录'); choices.value = '0'; choices.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(select('游戏版本').value).toBe('other');
     expect(root.querySelector<HTMLInputElement>('input[aria-label="游戏安装目录"]')!.value).toBe('/new-copy');
     await React.act(async () => { button('验证并关联').click(); });
     expect(select('已关联目录').value).toBe('new');
+    let releaseInventory!: () => void;
+    inventoryGate = new Promise<void>(resolve => { releaseInventory = resolve; });
     await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
+    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(true);
+    await React.act(async () => { releaseInventory(); });
+    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(false);
     expect(toolbar.textContent).toContain('pinned');
     expect(calls.mock.calls.filter(([, method]) => method === 'install.receipts').map(([, , params]) => params)).toContainEqual({ installationId: 'new' });
     await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); });

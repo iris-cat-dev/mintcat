@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs::File, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs::{self, File, Metadata}, io::ErrorKind, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use mintcat_game_api::{
     DeployPrecondition, GameBuildPlan, GameDescriptor, LegacyInstallReport,
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sysinfo::{ProcessesToUpdate, System};
 use tokio::runtime::Handle;
 
-use crate::{AdapterBuildProduct, AdapterBuildRequest, BuildConflict, BuildPurpose, GameInstallAdapter, ModuleClosure};
+use crate::{AdapterBuildProduct, AdapterBuildRequest, BuildConflict, BuildPurpose, GameInstallAdapter, InstallError, ModuleClosure};
 
 /// One exact signed package closure. The supervisor binding is private to this
 /// closure, so changing the active game scope cannot redirect an in-flight job.
@@ -133,8 +133,10 @@ impl WorkerGameAdapter {
         &self,
         root: &Path,
         variant_id: &str,
-    ) -> Result<ValidatedGameInstallation, String> {
-        self.ensure_stopped(root)?;
+    ) -> Result<ValidatedGameInstallation, InstallError> {
+        self.ensure_stopped(root).map_err(|message| InstallError::FileTransaction(
+            mintcat_runtime_file_transactions::FileTransactionError::TargetRunning(message)
+        ))?;
         <Self as GameInstallAdapter>::validate_installation(self, root, variant_id)
     }
     pub fn settings_snapshot(
@@ -201,18 +203,45 @@ impl WorkerGameAdapter {
     }
 }
 
+fn missing_or_wrong_type(path: &Path, metadata: fn(&Metadata) -> bool) -> bool {
+    match fs::metadata(path) {
+        Ok(value) => !metadata(&value),
+        Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
+
 impl GameInstallAdapter for WorkerGameAdapter {
     fn game_id(&self) -> &str { &self.descriptor.game_id }
 
-    fn validate_installation(&self, root: &Path, variant_id: &str) -> Result<ValidatedGameInstallation, String> {
+    fn validate_installation(&self, root: &Path, variant_id: &str) -> Result<ValidatedGameInstallation, InstallError> {
+        let adapter_error = |message| InstallError::Adapter {
+            game_id: self.descriptor.game_id.clone(), message, failed_mod: None,
+        };
+        let directory_error = |path: &Path| InstallError::InvalidGameDirectory {
+            game_id: self.descriptor.game_id.clone(),
+            reason: format!("{} is not a valid installation path for {variant_id}", path.display()),
+        };
         let variant = self.descriptor.variants.iter().find(|variant| variant.variant_id == variant_id)
-            .ok_or_else(|| "selected variant is absent from the signed descriptor".to_owned())?;
-        let installation: ValidatedGameInstallation = self.invoke("installation.validate", json!({"rootPath":root,"variantId":variant_id}), &[])?;
+            .ok_or_else(|| adapter_error("selected variant is absent from the signed descriptor".to_owned()))?;
+        if !root.is_absolute() || missing_or_wrong_type(root, Metadata::is_dir) {
+            return Err(directory_error(root));
+        }
+        let main_pak = root.join(&variant.main_pak_relative_path);
+        if missing_or_wrong_type(&main_pak, Metadata::is_file) {
+            return Err(directory_error(&main_pak));
+        }
+        for relative in [&variant.paks_relative_path, &variant.binaries_relative_path] {
+            let path = root.join(relative);
+            if missing_or_wrong_type(&path, Metadata::is_dir) {
+                return Err(directory_error(&path));
+            }
+        }
+        let installation: ValidatedGameInstallation = self.invoke("installation.validate", json!({"rootPath":root,"variantId":variant_id}), &[]).map_err(adapter_error)?;
         if installation.game_id != self.descriptor.game_id || installation.variant_id != variant_id
             || installation.main_pak_relative_path != variant.main_pak_relative_path
             || installation.target != variant.target
-            || root.canonicalize().map_err(|error| error.to_string())? != Path::new(&installation.root_path) {
-            return Err("native validation returned an installation outside the signed game scope".into());
+            || root.canonicalize().map_err(|error| adapter_error(error.to_string()))? != Path::new(&installation.root_path) {
+            return Err(adapter_error("native validation returned an installation outside the signed game scope".to_owned()));
         }
         Ok(installation)
     }

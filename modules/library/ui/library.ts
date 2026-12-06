@@ -4,7 +4,7 @@ import type {
   ModUpdateCheckItem, ModsListResult, ProfileSummary, ProfilesContentStateResult,
   SourceSearchItem,
 } from '@mintcat/sdk-ts';
-import type { Disposable, UiContext, UiOnlineModJobs } from '@mintcat/sdk-ui';
+import type { Disposable, UiContext, UiErrorPresentation, UiOnlineModJobs } from '@mintcat/sdk-ui';
 import {
   UserFacingError,
   copyTextToClipboard,
@@ -69,7 +69,7 @@ export interface LibraryState {
   gameId: string; profileId: string; installationId: string; variantId: string; query: string;
   mods?: ModsListResult; groups: GroupSummary[]; content?: ProfilesContentStateResult;
   versions: Record<string, ModDetails>;
-  tasks: LibraryTask[]; loading: boolean; initializing?: boolean; pending: boolean; message: string; generation: number;
+  tasks: LibraryTask[]; loading: boolean; initializing?: boolean; pending: boolean; message: string | UiErrorPresentation; generation: number;
   newImportRowId?: string;
   receipts?: InstallReceiptsResult;
   deployments: ReadonlyMap<string, ActiveDeployment>;
@@ -194,7 +194,7 @@ interface LibraryRuntime {
   deployments: ReadonlyMap<string, ActiveDeployment>;
   selection?: DeployTarget;
   selectionEpoch: number;
-  installNotice?: { target: DeployTarget; message: string };
+  installNotice?: { target: DeployTarget; message: LibraryState['message'] };
   view?: { update(patch: Partial<LibraryState>): void; poll(): Promise<void> };
 }
 
@@ -237,8 +237,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   const warmGame = warm?.games.find(item => item.gameId === (saved.gameId || warm.gameId)) ?? warm?.games[0];
   const canUseWarm = Boolean(warm && warmGame);
   const warmTarget = warmGame ? selectedTarget(context, warmGame) : undefined;
+  const preferredInstallationId = warmGame ? gameTargetPreference(context, warmGame.gameId).installationId : '';
   const sameWarmGame = Boolean(canUseWarm && warm && warmGame && warm.gameId === warmGame.gameId);
-  const sameWarmInstall = Boolean(sameWarmGame && warm && warmTarget && warm.installationId === warmTarget.installationId && warm.variantId === warmTarget.variantId);
+  const sameWarmInstall = Boolean(sameWarmGame && warm && warmTarget
+    && (!preferredInstallationId || preferredInstallationId === warmTarget.installationId)
+    && warm.installationId === warmTarget.installationId && warm.variantId === warmTarget.variantId);
   const { deployments, tracked } = runtime;
   let state: LibraryState = canUseWarm && warm && warmGame ? {
     games: warm.games,
@@ -680,6 +683,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
             && apply.contentRevision === state.content?.contentRevision
             && state.receipts?.items[0]?.planHash === apply.planHash && deploymentStatus(state) === 'applied';
           const enabledCount = state.mods?.items.filter(mod => mod.enabled).length;
+          const error = pageResult.snapshot.error ? presentUiError(pageResult.snapshot.error) : undefined;
           setDeployment(target.gameId, undefined, current ? {
             deploySweep: sweep ? jobId : undefined,
             deployFeedback: sweep ? {
@@ -692,7 +696,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
                 : tr('已成功写入游戏目录，现在可以启动游戏。', 'Written to your game folder. Ready to launch.'),
               modCount: enabledCount,
             } : undefined,
-            message: jobState === 'succeeded' ? '' : deployJobProgress(pageResult.snapshot).label,
+            message: error?.gameDirectoryHref ? error : jobState === 'succeeded' ? '' : deployJobProgress(pageResult.snapshot).label,
           } : undefined);
           if (sweep) {
             clearTimeout(sweepTimer);
@@ -1308,7 +1312,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         return (current.installationId === preference.installationId || current.installationId === installationId)
           && (current.variantId === preference.variantId || current.variantId === variantId);
       };
-      const report = (message: string): void => {
+      const report = (message: LibraryState['message']): void => {
         if (!isSelected()) return;
         if (runtime.view) runtime.view.update({ message });
         else runtime.installNotice = { target, message };
@@ -1356,7 +1360,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           report(tr('配置内容或锁定状态已变化，请刷新后重试。', 'The profile contents or lock status have changed. Refresh and try again.'));
         }
       } catch (error) {
-        report(formatUserError(error, 'host'));
+        const failure = presentUiError(error);
+        report(failure.gameDirectoryHref ? failure : formatUserError(error, 'host'));
       } finally {
         if (!handedOff) setDeployment(gameId, undefined);
       }
