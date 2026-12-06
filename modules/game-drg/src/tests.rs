@@ -205,14 +205,30 @@ fn discovers_validates_and_guards_exact_drg_processes() {
 }
 
 #[test]
-fn builds_a_legacy_compatible_mod_pak_from_immutable_inputs() {
+fn builds_a_legacy_compatible_mod_pak_from_a_gbk_zip() {
     let fixture = Fixture::new();
     let (installation, base, base_grant) = fixture.installation_and_base();
     let mod_bytes = pak(&[(
         "FSD/Content/Mods/Example/payload.bin",
         b"representative mod",
     )]);
-    let (mod_artifact, mod_grant) = fixture.blob(&mod_bytes, "application/vnd.unreal.pak");
+    let zip_path = fixture.root.join("legacy.zip");
+    let placeholder = "legacy01.pak";
+    let gbk_name = b"\xc4\xa3\xd7\xe9\xb1\xb8\xb5\xaf.pak";
+    zip(&zip_path, &[(placeholder, &mod_bytes)]);
+    let mut zip_bytes = fs::read(zip_path).unwrap();
+    let names: Vec<_> = zip_bytes
+        .windows(placeholder.len())
+        .enumerate()
+        .filter_map(|(offset, name)| (name == placeholder.as_bytes()).then_some(offset))
+        .collect();
+    assert_eq!(names.len(), 2); // Local and central ZIP headers.
+    for offset in names {
+        zip_bytes[offset..offset + gbk_name.len()].copy_from_slice(gbk_name);
+    }
+    let (mod_artifact, mod_grant) = fixture.blob(&zip_bytes, "application/zip");
+    let mut input = planned_input("mod-a", mod_artifact);
+    input.format = GameInputFormat::Zip;
     let plan = build_plan(
         installation,
         base,
@@ -221,7 +237,7 @@ fn builds_a_legacy_compatible_mod_pak_from_immutable_inputs() {
             ue4ss_enabled: false,
         },
         None,
-        vec![planned_input("mod-a", mod_artifact)],
+        vec![input],
     );
 
     let result = fixture

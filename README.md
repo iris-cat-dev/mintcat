@@ -42,7 +42,7 @@ pnpm dev                 # Native Tauri host + locally signed DRG and Rogue Core
 pnpm --filter @mintcat/desktop-vnext dev  # Browser-only preview; no native RPC.
 ```
 
-On the first native development launch, `pnpm dev` checks the size and SHA-256 of the pinned patches `DRG.zip` 0.9.0 and `RC.zip` 0.11.0 and, on Windows, `UE4SSL.zip` 0.31.0. It uses valid cached archives or the legacy `origin/dev` OSS mirrors (Hangzhou first, Singapore as fallback), then builds and signs both game workers into `dev-games.local/online-v4`. Later starts reuse the signed repository without downloading, and the daemon verifies both releases before activating them.
+On the first native development launch, `pnpm dev` checks the size and SHA-256 of the pinned patches `DRG.zip` 0.9.0 and `RC.zip` 0.11.0 and, on Windows, `UE4SSL.zip` 0.31.0. It uses valid cached archives or the legacy `origin/dev` OSS mirrors (Hangzhou first, Singapore as fallback), then builds and signs both game workers into `dev-games.local/online-v7`. Later starts reuse the signed repository without downloading, and the daemon verifies both releases before activating them.
 
 The automatic development config enables mod.io, ModCat and Nexus Mods for games that bind them. DRG searches use the official game-specific API, `https://g-2475.modapi.io/v1/`, in development and in the default Windows installer. Reusing the generated configuration adds the defaults if `sources` is absent, or replaces only the old `https://api.mod.io/v1/` endpoint, without changing signed release pins. The Online Mods page guides users to the provider's own credential page when authorization is required. Credentials are stored separately in the OS vault; explicit runtime overrides are never modified.
 
@@ -317,7 +317,7 @@ pnpm package --game-config /path/to/runtime.json --output target/my-app-build
 pnpm package --help
 ```
 
-On Windows x64, `pnpm package` builds an unsigned NSIS installer with both DRG and Rogue Core. The default `dev-games.local/online-v4` repository includes the four signed DRG UE4SS deployment files from the pinned `UE4SSL.zip`, and both workers include Oodle decoding. Valid cached archives are reused; only missing or invalid archives are fetched at build time. The package build rejects a default DRG release without UE4SS. Users do not need to download a codec or loader separately.
+On Windows x64, `pnpm package` builds an unsigned NSIS installer with both DRG and Rogue Core. The default `dev-games.local/online-v7` repository includes the four signed DRG UE4SS deployment files from the pinned `UE4SSL.zip`, and both workers include Oodle decoding. Valid cached archives are reused; only missing or invalid archives are fetched at build time. The package build rejects a default DRG release without UE4SS. Users do not need to download a codec or loader separately.
 
 On macOS, the same command builds a builtin-only ad-hoc signed `.app` by default. On either host, `--game-config` selects an explicit schemaVersion=2 repository and reuses its verified packages, trust, policy and source configuration.
 
@@ -355,6 +355,8 @@ A complete GUI bundle contains static Workbench assets, `runtime.json`, its immu
 Shipped CLI/daemon discover the same resource configuration as the desktop: executable siblings for standalone/Windows, `Contents/Resources` in a macOS app, and product resources on Linux. A partial sibling release is an error.
 
 Bundled game pins initialize missing scopes, but replacing the app does not advance existing scopes. Updates use `updates.stage` → `updates.prepare` → `updates.activate` → `updates.confirm`, with expected revision, durable idempotency and human activation approval. Game routes publish atomically after confirmation; historical tasks and receipts keep their old closures. There is no platform/UI activation barrier.
+
+The default Windows build uses the `dev-games.local/online-v7` repository to ship workers that can read legacy ZIP filenames. If an existing DRG scope still reports `ZIP entry name is not UTF-8`, stage `game:drg` from the new signed repository and complete the update with the existing runtime's trust configuration. The original ZIP and cached mod do not need to be repacked or imported again.
 
 Source browsing is separate from binary-download authority. mod.io and Nexus can read with empty `downloadOrigins`, but authenticated operations still need broker-managed credentials. Missing authorization is explicit; users may select another configured, game-bound source. UI diagnostics keep credentials and provider response text out of default messages.
 

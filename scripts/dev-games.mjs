@@ -19,7 +19,8 @@ const games = [
 const { archive: ue4ssArchive } = JSON.parse(readFileSync(new URL('../modules/game-drg/ue4ss-package.json', import.meta.url), 'utf8'));
 const bundleUe4ss = process.platform === 'win32';
 const archives = bundleUe4ss ? [...games, ue4ssArchive] : games;
-const cacheVersion = 4; // Supersede both the patch-only v2 cache and the old full DRG release (sequence 3).
+// Re-sign both workers so default builds do not reuse packages with the old UTF-8-only ZIP reader.
+const cacheVersion = 7;
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -119,7 +120,7 @@ export async function provisionOnlineGames(root, directory) {
     return config;
   }
   const assets = await downloadArchives(archives.map(archive => {
-    for (const cache of ['', 'online-v2', 'online']) {
+    for (const cache of ['', 'online-v6', 'online-v5', 'online-v4', 'online-v2', 'online']) {
       const path = join(directory, cache, archive.file);
       if (existsSync(path)) {
         const bytes = readFileSync(path);
