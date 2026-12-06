@@ -1,3 +1,4 @@
+mod diagnostics;
 mod window_surface;
 
 use std::path::{Path, PathBuf};
@@ -1101,6 +1102,7 @@ pub fn run() {
             detect_legacy_data_directories,
             open_legacy_data_dir,
             rescue_log,
+            diagnostics::export_diagnostics,
             open_external_url,
             data_directories,
             open_data_dir,

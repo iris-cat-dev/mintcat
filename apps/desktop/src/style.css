@@ -990,6 +990,22 @@ button.mc-empty-bento-item:hover {
   overflow-wrap: anywhere;
 }
 
+.mc-diagnostic-export { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.mc-diagnostic-export button {
+  padding: 4px 10px;
+  border: 1px solid var(--mc-border-strong);
+  border-radius: 8px;
+  background: var(--mc-card-bg);
+  color: var(--mc-text);
+  font: inherit;
+  cursor: pointer;
+}
+.mc-diagnostic-export button:hover:not(:disabled) { color: var(--mc-accent); border-color: var(--mc-accent); }
+.mc-diagnostic-export button:disabled { cursor: wait; opacity: .6; }
+.mc-diagnostic-export label { display: inline-flex; align-items: center; gap: 5px; color: var(--mc-muted); font-size: 12px; }
+.mc-diagnostic-export [role="status"] { color: var(--mc-muted); font-size: 12px; overflow-wrap: anywhere; }
+.rescue:has(.rescue-status .mc-diagnostic-export) .controls > .mc-diagnostic-export { display: none; }
+
 .page-error-card {
   max-width: 520px;
   margin: 48px auto;

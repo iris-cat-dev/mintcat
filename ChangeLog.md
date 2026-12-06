@@ -55,6 +55,7 @@
 - 自动生成的开发配置补齐 mod.io、ModCat 和 Nexus Mods 在线来源。未授权时，「在线模组」恢复官方密钥获取入口和保存引导；已有插件签名和手动配置不变。
 - 模组 ZIP 归档扫描与导入（UE4SS 加载器、Unreal Pak 引擎、本地导入）支持非 UTF-8 编码条目名（优先严格 UTF-8，回退 GB18030/GBK、Shift-JIS、EUC-KR、Windows-1252），同时保留路径穿越、NUL 字节、保留文件名与大小写冲突校验，修复中文 Windows 打包模组在 `install.plan` 时报 `ZIP entry name is not UTF-8` 或误判重名冲突的问题。
 - 安装与打包失败时在后台结构化错误（`details.failedMod`）与前端提示卡片/技术详情中明确展示出错模组名称与标识（含游戏适配器错误与配置输入校验错误），便于快速定位问题模组。
+- DRG 兼容包构建失败时，「技术详情」保留底层错误原因和相关资源路径，可区分蓝图序列化、PAK 路径冲突和写入错误，不再只显示 `Failed to write MI_SpawnMods asset` 等外层提示。
 
 ### 首次启动
 

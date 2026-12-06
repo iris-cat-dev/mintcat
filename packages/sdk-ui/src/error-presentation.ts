@@ -1,3 +1,4 @@
+import { createDiagnosticExportControl } from './diagnostic-export';
 import { tr } from './language';
 
 export type UiErrorContext = 'search' | 'bindings' | 'add' | 'host';
@@ -263,6 +264,10 @@ export function renderUiError(target: HTMLElement, error: UiErrorPresentation): 
     details.append(summary, text);
     target.append(details);
   }
+  const diagnostics = createDiagnosticExportControl(() => ({
+    diagnostics: error.diagnostics.length ? error.diagnostics : [error.title, error.description],
+  }));
+  if (diagnostics) target.append(diagnostics);
 }
 export class UserFacingError extends Error {
   readonly userFacing = true;

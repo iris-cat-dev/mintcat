@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import './ui-runtime';
-import { presentUiError, renderUiError, tr } from '@mintcat/sdk-ui';
+import { createDiagnosticExportControl, presentUiError, renderUiError, tr } from '@mintcat/sdk-ui';
 import { mountChrome } from './chrome';
 import { callDaemon, hasNativeDaemonConnector, readDaemonStatus, requestApplication, runDaemonDoctor } from './daemon';
 import type { LegacyDataDirectory } from './onboarding';
@@ -29,6 +29,8 @@ const status = document.createElement('div'); status.role = 'status'; status.cla
 const recoveryActions = document.createElement('div'); recoveryActions.className = 'rescue-recovery-actions';
 const output = document.createElement('pre'); output.className = 'rescue-output';
 const controls = document.createElement('div'); controls.className = 'controls';
+const exportDiagnostics = createDiagnosticExportControl();
+if (exportDiagnostics) controls.append(exportDiagnostics);
 const modules = document.createElement('div'); modules.className = 'rescue-modules';
 rescue.append(summary, description, status, controls, modules, recoveryActions, output);
 shell.append(sidebar, header, surface, footer, rescue); app.append(shell);

@@ -173,11 +173,11 @@ impl PakIntegrator {
                 Ok(_) => {
                     progress.emit(InstallEvent::StatusLog(json_value(json!({ "key": "backend.install.process_mod_success", "name": mod_info.name }))))?;
                 }
-                Err(_) => {
+                Err(error) => {
                     progress.emit(InstallEvent::Error(json_value(
                         json!({ "key": "backend.install.mod_failed", "name": mod_info.name }),
                     )))?;
-                    return Err(anyhow::anyhow!("Mod install failed: {}", mod_info.name));
+                    return Err(error).with_context(|| format!("Mod install failed: {}", mod_info.name));
                 }
             }
         }

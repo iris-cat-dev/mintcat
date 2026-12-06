@@ -5,7 +5,7 @@ import * as Antd from 'antd';
 import * as Icons from '@ant-design/icons';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { bindSharedRuntime, kit, setUiTheme, getUiTheme, getUiLanguage, tr } from '@mintcat/sdk-ui';
+import { bindDiagnosticExporter, bindSharedRuntime, kit, setUiTheme, getUiTheme, getUiLanguage, tr } from '@mintcat/sdk-ui';
 import type { FileDragEvent, PickLocalPathOptions, PickSavePathOptions } from '@mintcat/sdk-ui';
 
 async function openExternalUrl(url: string): Promise<void> {
@@ -92,5 +92,12 @@ bindSharedRuntime({
   launchSteamGame,
   onFileDrag,
 });
+if (isTauri()) {
+  bindDiagnosticExporter((incident, includeDatabases) => invoke<string | null>('export_diagnostics', {
+    title: tr('保存诊断 ZIP', 'Save diagnostic ZIP'),
+    incident: incident ?? null,
+    includeDatabases,
+  }));
+}
 setUiTheme(getUiTheme());
 document.documentElement.lang = getUiLanguage();

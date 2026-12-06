@@ -2,7 +2,8 @@ import type * as React from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import type { MenuProps } from 'antd';
 import type { DownloadOverlay, GroupSummary, ModConflictItem, ModSummary, SourceSearchItem } from '@mintcat/sdk-ts';
-import { getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, tr } from '@mintcat/sdk-ui';
+import { createDiagnosticExportControl, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, tr } from '@mintcat/sdk-ui';
+import type { DiagnosticIncident } from '@mintcat/sdk-ui';
 import {
   canEditProfileContent,
   deploymentStatus,
@@ -64,6 +65,18 @@ type PointerDrag = {
   batchIds?: string[];
   drop?: DragDrop;
 };
+
+function TaskDiagnosticExport({ incident }: { incident: DiagnosticIncident }): ReactElement {
+  const { React } = getSharedRuntime();
+  const latest = React.useRef(incident);
+  React.useLayoutEffect(() => { latest.current = incident; }, [incident]);
+  const mount = React.useCallback((root: HTMLDivElement | null) => {
+    if (!root) return;
+    const control = createDiagnosticExportControl(() => latest.current);
+    if (control) root.replaceChildren(control);
+  }, []);
+  return React.createElement('div', { ref: mount });
+}
 
 function positionDragGhost(node: HTMLDivElement, drag: PointerDrag): void {
   node.style.translate = `${drag.x + 14}px ${drag.y + 12}px`;
@@ -1217,6 +1230,19 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
             h(Antd.Button, { size: 'small', type: 'primary', className: 'glass-primary-action', disabled: !selectionPaths[task.job.jobId]?.trim(),
               onClick: () => actions.run(() => actions.approveSelection(task, selectionPaths[task.job.jobId])) }, tr('确认导入', 'Confirm import')),
             h(Antd.Button, { size: 'small', onClick: () => actions.run(() => actions.rejectSelection(task)) }, tr('取消选择', 'Cancel selection')))) : null,
+      (errorInfo || task.downloadErrorCode || task.job.state === 'failed' || task.job.state === 'recovery-required')
+        ? h(TaskDiagnosticExport, { incident: {
+          command: task.job.command,
+          jobId: task.job.jobId,
+          profileId: task.profileId,
+          state: task.job.state,
+          createdAtMs: createdAtMs > 0 ? createdAtMs : undefined,
+          reason: typeof enrichedJobError?.details?.reason === 'string' ? enrichedJobError.details.reason : undefined,
+          diagnostics: [
+            ...(task.downloadErrorCode ? [task.downloadErrorCode] : []),
+            ...(errorInfo?.diagnostics ?? []),
+          ],
+        } }) : null,
       h('details', { className: 'library-task-details' },
         h('summary', null, tr('查看技术详情（排障用）', 'Technical details (for troubleshooting)')),
         h('pre', null, techLines.join('\n'))));

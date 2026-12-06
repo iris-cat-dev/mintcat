@@ -29,6 +29,9 @@ mintcat-runtime-ipc.workspace = true
 mintcat-runtime-kernel.workspace = true
 mintcat-runtime-release.workspace = true
 mintcat-sdk.workspace = true
+regex = "1"
+rusqlite = { workspace = true, features = ["backup"] }
+serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "=2.9.1", features = ["macos-private-api"] }
 tauri-macros = "=2.5.0"
@@ -36,6 +39,9 @@ tauri-utils = "=2.8.2"
 tauri-runtime = "=2.9.1"
 tauri-runtime-wry = "=2.9.1"
 uuid.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+zip.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -49,5 +55,3 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dw
 
 [dev-dependencies]
 mintcat-daemon = { path = "../../../runtime/daemon" }
-tempfile.workspace = true
-tokio.workspace = true

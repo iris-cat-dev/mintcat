@@ -257,6 +257,43 @@ fn builds_a_legacy_compatible_mod_pak_from_immutable_inputs() {
 }
 
 #[test]
+fn compatibility_build_error_identifies_the_mod_and_its_invalid_asset() {
+    let fixture = Fixture::new();
+    let (installation, base, base_grant) = fixture.installation_and_base();
+    let asset = "FSD/Content/Mods/Example/Broken.uasset";
+    let mod_bytes = pak(&[
+        (asset, b"not an Unreal asset"),
+        ("FSD/Content/Mods/Example/Broken.uexp", b"invalid export"),
+    ]);
+    let (mod_artifact, mod_grant) = fixture.blob(&mod_bytes, "application/vnd.unreal.pak");
+    let plan = build_plan(
+        installation,
+        base,
+        DrgSettings {
+            compression: DrgCompression::None,
+            ue4ss_enabled: false,
+        },
+        None,
+        vec![planned_input("mod-a", mod_artifact)],
+    );
+
+    let error = fixture
+        .builder
+        .build(DrgBuildRequest {
+            plan: &plan,
+            base_game_artifact: &base_grant,
+            inputs: vec![DrgBuildInput {
+                input_id: "mod-a".to_owned(),
+                artifact: &mod_grant,
+            }],
+            patch_package: None,
+        })
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("Mod mod-a") && message.contains(asset), "{message}");
+}
+
+#[test]
 fn settings_are_game_bound_and_deployment_requires_the_signed_patch_plan() {
     let fixture = Fixture::new();
     let (installation, base, _) = fixture.installation_and_base();

@@ -274,7 +274,7 @@ impl<E: UnrealEngineBackend> DrgBuilder<E> {
 
         let integrator =
             PakIntegrator::new(&base_path, settings.compression == DrgCompression::Zlib)
-                .map_err(|error| DrgError::CompatibilityBuild(error.to_string()))?;
+                .map_err(|error| DrgError::CompatibilityBuild(format!("{error:#}")))?;
         integrator
             .install(
                 &SilentProgress,
@@ -283,7 +283,7 @@ impl<E: UnrealEngineBackend> DrgBuilder<E> {
                 None,
                 patch_path.as_deref(),
             )
-            .map_err(|error| DrgError::CompatibilityBuild(error.to_string()))?;
+            .map_err(|error| DrgError::CompatibilityBuild(format!("{error:#}")))?;
 
         verify_staged_file_set(
             &game_root,
