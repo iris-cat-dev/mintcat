@@ -111,6 +111,43 @@ function toolLabel(name?: string): string {
   return TOOL_LABELS[name] ?? TOOL_LABELS[normalized] ?? tr('工具调用', 'Tool call');
 }
 
+type TimelineEntry = Session['timeline'][number];
+type TimelineSegment =
+  | { kind: 'message'; item: TimelineEntry }
+  | { kind: 'tools'; key: string; items: TimelineEntry[] };
+
+function groupTimelineItems(timeline: TimelineEntry[]): TimelineSegment[] {
+  const segments: TimelineSegment[] = [];
+  for (const item of timeline) {
+    if (item.role === 'tool') {
+      const previous = segments[segments.length - 1];
+      if (previous?.kind === 'tools') {
+        previous.items.push(item);
+      } else {
+        segments.push({ kind: 'tools', key: item.id, items: [item] });
+      }
+    } else {
+      segments.push({ kind: 'message', item });
+    }
+  }
+  return segments;
+}
+
+function summarizeToolGroup(items: TimelineEntry[]): string {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const label = toolLabel(item.toolName);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  const entries = [...counts.entries()];
+  const preview = entries
+    .slice(0, 2)
+    .map(([label, count]) => (count > 1 ? `${label} ×${count}` : label))
+    .join(tr('、', ', '));
+  const extra = entries.length > 2 ? tr(` 等 ${entries.length} 种`, ` +${entries.length - 2} more`) : '';
+  return `${preview}${extra}`;
+}
+
 function connectionTestMessage(result: AgentConnectionTestResult): { summary: string; detail?: string } {
   const { message, ok, statusCode, latencyMs } = result;
   const formattedLatency = latencyMs.toLocaleString(getUiLanguage());
@@ -786,14 +823,33 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
               icon: h(Icons.SettingOutlined),
               onClick: () => { viewMode = 'settings'; error = ''; update(); },
             }, tr('配置模型与 API 密钥', 'Configure model & API key'))) : null,
-        ...(session?.timeline ?? []).map(item => {
-          if (item.role === 'tool') {
-            return h('details', { key: item.id, className: 'mintcat-agent-tool-item' },
+        ...groupTimelineItems(session?.timeline ?? []).map(segment => {
+          if (segment.kind === 'tools') {
+            if (segment.items.length === 1) {
+              const item = segment.items[0]!;
+              return h('details', { key: item.id, className: 'mintcat-agent-tool-item' },
+                h('summary', { className: 'mintcat-agent-tool-summary' },
+                  h(Icons.ToolOutlined),
+                  h('span', { className: 'mintcat-agent-tool-name', title: item.toolName }, toolLabel(item.toolName)),
+                  h(Icons.RightOutlined, { className: 'mintcat-agent-tool-chevron', 'aria-hidden': true })),
+                h('pre', { className: 'mintcat-agent-tool-output' }, item.content));
+            }
+            const summaryText = summarizeToolGroup(segment.items);
+            return h('details', { key: `tool-group:${segment.key}`, className: 'mintcat-agent-tool-group' },
               h('summary', { className: 'mintcat-agent-tool-summary' },
                 h(Icons.ToolOutlined),
-                h('span', { className: 'mintcat-agent-tool-name', title: item.toolName }, toolLabel(item.toolName))),
-              h('pre', { className: 'mintcat-agent-tool-output' }, item.content));
+                h('span', { className: 'mintcat-agent-tool-name' }, tr(`已调用 ${segment.items.length} 次工具`, `${segment.items.length} tool calls`)),
+                h('span', { className: 'mintcat-agent-tool-meta', title: summaryText }, summaryText),
+                h(Icons.RightOutlined, { className: 'mintcat-agent-tool-chevron', 'aria-hidden': true })),
+              h('div', { className: 'mintcat-agent-tool-group-list' }, ...segment.items.map((item, index) =>
+                h('details', { key: item.id, className: 'mintcat-agent-tool-subitem' },
+                  h('summary', { className: 'mintcat-agent-tool-summary' },
+                    h('span', { className: 'mintcat-agent-tool-index' }, `${index + 1}.`),
+                    h('span', { className: 'mintcat-agent-tool-name', title: item.toolName }, toolLabel(item.toolName)),
+                    h(Icons.RightOutlined, { className: 'mintcat-agent-tool-chevron', 'aria-hidden': true })),
+                  h('pre', { className: 'mintcat-agent-tool-output' }, item.content)))));
           }
+          const { item } = segment;
           return h('div', { key: item.id, className: `mintcat-agent-message mintcat-agent-message-${item.role}` },
             item.role !== 'user' ? h('div', { className: 'mintcat-agent-message-icon' }, h(Icons.RobotOutlined)) : null,
             h('div', { className: 'mintcat-agent-message-body' },

@@ -151,6 +151,9 @@
   flex-direction: column;
   gap: 10px;
 }
+.mintcat-agent-message-list > * {
+  flex-shrink: 0;
+}
 .mintcat-agent-empty {
   margin: auto 0;
   display: flex;
@@ -230,6 +233,7 @@
 @media (prefers-reduced-motion: reduce) {
   .mintcat-agent-surface .ant-drawer-content-wrapper { transition: none !important; animation: none !important; }
   .mintcat-agent-message { animation: none !important; }
+  .mintcat-agent-tool-chevron { transition: none !important; }
 }
 .mintcat-agent-message-user {
   align-self: flex-end;
@@ -282,7 +286,9 @@
 }
 
 /* Compact Collapsible Tool Call Item */
-.mintcat-agent-tool-item {
+.mintcat-agent-tool-item,
+.mintcat-agent-tool-group {
+  flex-shrink: 0;
   margin-left: 37px;
   border-radius: var(--mc-radius-control, 8px);
   border: 1px solid var(--mc-border);
@@ -299,11 +305,72 @@
   cursor: pointer;
   user-select: none;
   font-weight: 550;
+  list-style: none;
+  transition: background-color .14s ease, color .14s ease;
+}
+.mintcat-agent-tool-summary::-webkit-details-marker {
+  display: none;
+}
+.mintcat-agent-tool-summary:hover {
+  background: color-mix(in srgb, var(--mc-accent) 6%, transparent);
+  color: var(--mc-text);
 }
 .mintcat-agent-tool-name {
+  flex-shrink: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.mintcat-agent-tool-item .mintcat-agent-tool-name,
+.mintcat-agent-tool-subitem .mintcat-agent-tool-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.mintcat-agent-tool-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--mc-subtle, var(--mc-muted));
+}
+.mintcat-agent-tool-chevron {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--mc-subtle, var(--mc-muted));
+  transition: transform .16s ease;
+}
+.mintcat-agent-tool-item[open] > .mintcat-agent-tool-summary .mintcat-agent-tool-chevron,
+.mintcat-agent-tool-group[open] > .mintcat-agent-tool-summary .mintcat-agent-tool-chevron,
+.mintcat-agent-tool-subitem[open] > .mintcat-agent-tool-summary .mintcat-agent-tool-chevron {
+  transform: rotate(90deg);
+}
+.mintcat-agent-tool-group-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--mc-border);
+  background: var(--mc-card-bg);
+}
+.mintcat-agent-tool-subitem {
+  flex-shrink: 0;
+  border-top: 1px solid color-mix(in srgb, var(--mc-border) 65%, transparent);
+}
+.mintcat-agent-tool-subitem:first-child {
+  border-top: 0;
+}
+.mintcat-agent-tool-subitem > .mintcat-agent-tool-summary {
+  padding: 5px 10px;
+  font-weight: 500;
+}
+.mintcat-agent-tool-index {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--mc-subtle, var(--mc-muted));
+  font-variant-numeric: tabular-nums;
 }
 .mintcat-agent-page .ant-card.mintcat-agent-confirmation {
   margin: 2px 0 4px;

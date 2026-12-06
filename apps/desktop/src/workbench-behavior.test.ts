@@ -474,6 +474,43 @@ describe('bundled workbench pages', () => {
       }
     } finally { await React.act(async () => { chrome.dispose(); }); }
   });
+  it('groups consecutive Agent tool timeline items into a single disclosure while keeping isolated calls standalone', async () => {
+    const storage = new SessionStore(localStorage, `mintcat.workbench.session.v1/${encodeURIComponent('/isolated-test')}`);
+    const sessionId = 'agent-session:tools';
+    const configuration = { baseUrl: 'https://example.org/v1', model: 'example' };
+    storage.set('mintcat.feature.agent/conversation', 1, { sessionId, turnJobId: '', ...configuration });
+    const timeline = [
+      { id: 'u1', role: 'user', content: '查一下模组' },
+      { id: 't1', role: 'tool', toolName: 'mods.list', content: '{"items":[]}' },
+      { id: 'a1', role: 'assistant', content: '已查完' },
+      { id: 'u2', role: 'user', content: '批量看详情' },
+      { id: 't2', role: 'tool', toolName: 'mods.list', content: '{"ok":1}' },
+      { id: 't3', role: 'tool', toolName: 'mods.get', content: '{"ok":2}' },
+      { id: 't4', role: 'tool', toolName: 'mods.get', content: '{"ok":3}' },
+      { id: 'e1', role: 'error', content: 'agent turn limit reached' },
+    ];
+    vi.mocked(requestApplication).mockImplementation(async (_dir, method) => {
+      switch (method) {
+        case 'modules.list': return { generationId: 'builtin-services', modules: [] };
+        case 'games.list': return { items: [] };
+        case 'backup.cloud.list': return [];
+        case 'agent.credentials.status': return { credentialConfigured: false };
+        case 'agent.sessions.get': return { sessionId, configuration, target: {}, state: 'failed', revision: 1, timeline, bindings: [] };
+        default: throw new Error(`Unexpected request ${method}`);
+      }
+    });
+    const { root } = await open();
+    await React.act(async () => { navigateUi('robot'); });
+    const panel = root.querySelector('.mintcat-agent-surface')!;
+    const standalone = panel.querySelectorAll('.mintcat-agent-tool-item');
+    const groups = panel.querySelectorAll('.mintcat-agent-tool-group');
+    expect(standalone).toHaveLength(1);
+    expect(standalone[0]!.textContent).toContain('获取模组列表');
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.querySelector('.mintcat-agent-tool-summary')?.textContent).toContain('已调用 3 次工具');
+    expect(groups[0]!.querySelector('.mintcat-agent-tool-meta')?.textContent).toContain('获取模组列表、查看模组详情 ×2');
+    expect(groups[0]!.querySelectorAll('.mintcat-agent-tool-subitem')).toHaveLength(3);
+  });
   it('registers a discovered directory from settings and restores the selected target and profile in Library', async () => {
     const gameId = 'game:drg';
     const installations = [{ installationId: 'original', rootPath: '/steam', state: 'configured', incarnationId: 'first' }];
