@@ -1,5 +1,6 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { getSharedRuntime, getUiLanguage, saveUiLanguage, tr, type UiLanguage } from '@mintcat/sdk-ui';
+import { getClipboardMonitorEnabled, setClipboardMonitorEnabled } from './clipboard-monitor';
 import { getWindowGlassEnabled, setWindowGlassEnabled } from './window-surface';
 
 export function LanguagePreference() {
@@ -43,5 +44,25 @@ export function WindowGlassPreference() {
       checked: supported && enabled, disabled: !supported, onChange: checked => {
         try { setWindowGlassEnabled(checked); setEnabled(checked); }
         catch { void message.error(tr('无法保存窗口材质偏好。', 'Could not save the window blur preference.')); }
+      } }));
+}
+
+export function ClipboardMonitorPreference() {
+  const { React, Antd } = getSharedRuntime();
+  const h = React.createElement;
+  const [enabled, setEnabled] = React.useState(getClipboardMonitorEnabled);
+  const { message } = Antd.App.useApp();
+  const descriptionId = React.useId();
+  if (!isTauri()) return null;
+  const label = tr('复制链接时弹出添加窗口', 'Open Add mods on copy');
+  return h('div', { className: 'settings-flat-row' },
+    h('div', { className: 'settings-flat-row-info' },
+      h('div', { className: 'settings-flat-row-title' }, label),
+      h('div', { id: descriptionId, className: 'settings-flat-row-desc' },
+        tr('复制 mod.io 模组链接时打开添加窗口，确认后才会添加和下载。', 'Open Add mods when you copy mod.io links. Nothing is added or downloaded until you confirm.'))),
+    h(Antd.Switch, { ...{ 'aria-label': label, 'aria-describedby': descriptionId },
+      checked: enabled, onChange: checked => {
+        try { setClipboardMonitorEnabled(checked); setEnabled(checked); }
+        catch { void message.error(tr('无法保存剪贴板监听偏好。', 'Could not save the clipboard preference.')); }
       } }));
 }

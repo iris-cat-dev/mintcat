@@ -35,6 +35,7 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "=2.9.1", features = ["macos-private-api"] }
 tauri-macros = "=2.5.0"
+tauri-plugin-clipboard-manager = "=2.3.2"
 tauri-utils = "=2.8.2"
 tauri-runtime = "=2.9.1"
 tauri-runtime-wry = "=2.9.1"

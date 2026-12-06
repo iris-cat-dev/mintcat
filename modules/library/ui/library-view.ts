@@ -157,6 +157,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const [importTab, setImportTab] = React.useState<ImportTab>('local');
   const [importTargetGroupId, setImportTargetGroupId] = React.useState<string | undefined>(undefined);
   const [urlInput, setUrlInput] = React.useState('');
+  const [clipboardImport, setClipboardImport] = React.useState('');
   const [onlineSubmitting, setOnlineSubmitting] = React.useState(false);
   const [urlReport, setUrlReport] = React.useState<UrlBatchAddReport | undefined>();
   const [subscribedSelected, setSubscribedSelected] = React.useState<string[]>([]);
@@ -346,6 +347,15 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       window.removeEventListener('resize', dismiss);
     };
   }, [contextMenu]);
+  const openImportModal = React.useCallback((tab: ImportTab = 'local', targetGroupId?: string, text = ''): void => {
+    setImportTab(tab);
+    setImportTargetGroupId(targetGroupId);
+    setUrlInput(text);
+    setUrlReport(undefined);
+    setSubscribedSelected([]);
+    setImportModalOpen(true);
+    if (tab === 'subscribed') actions.run(() => actions.loadSubscribed(false));
+  }, [actions]);
   React.useEffect(() => {
     setSelected([]); setMultiSelect(false); setDialog(undefined); setProfilesOpen(false);
     setImportModalOpen(false); setConflictsOpen(false); setContextMenu(undefined);
@@ -356,19 +366,24 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   React.useEffect(() => {
     if (page !== 'mods') return;
     const onOpenImport = (event: Event): void => {
-      const detail = (event as CustomEvent<{ tab?: ImportTab; groupId?: string }>).detail;
-      const nextTab = detail?.tab ?? 'local';
-      setImportTab(nextTab);
-      setImportTargetGroupId(detail?.groupId);
-      setUrlInput('');
-      setUrlReport(undefined);
-      setSubscribedSelected([]);
-      setImportModalOpen(true);
-      if (nextTab === 'subscribed') actions.run(() => actions.loadSubscribed(false));
+      const detail = (event as CustomEvent<{ tab?: ImportTab; groupId?: string; clipboardText?: string }>).detail;
+      if (detail?.clipboardText) {
+        const text = detail.clipboardText;
+        setClipboardImport(current => parseModUrlLines(`${current}\n${text}`).join('\n'));
+      } else openImportModal(detail?.tab, detail?.groupId);
     };
     window.addEventListener('mintcat-open-import-modal', onOpenImport);
     return () => window.removeEventListener('mintcat-open-import-modal', onOpenImport);
-  }, [page]);
+  }, [page, openImportModal]);
+  React.useEffect(() => {
+    // Wait for the initial profile selection, which otherwise closes the dialog.
+    if (!clipboardImport || state.initializing || onlineSubmitting) return;
+    if (importModalOpen) {
+      setImportTab('url');
+      setUrlInput(current => parseModUrlLines(`${current}\n${clipboardImport}`).join('\n'));
+    } else openImportModal('url', undefined, clipboardImport);
+    setClipboardImport('');
+  }, [clipboardImport, state.initializing, onlineSubmitting, importModalOpen, openImportModal]);
   React.useEffect(() => { setCollapsedSources([]); }, [state.gameId]);
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -398,15 +413,6 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     modal.confirm({ title, content, okText: okText ?? tr('确认', 'Confirm'), cancelText: tr('取消', 'Cancel'), onOk: () => new Promise<void>((resolve, reject) => {
       actions.run(async () => { try { await action(); resolve(); } catch (error) { reject(error); throw error; } });
     }) });
-  };
-  const openImportModal = (tab: ImportTab = 'local', targetGroupId?: string): void => {
-    setImportTab(tab);
-    setImportTargetGroupId(targetGroupId);
-    setUrlInput('');
-    setUrlReport(undefined);
-    setSubscribedSelected([]);
-    setImportModalOpen(true);
-    if (tab === 'subscribed') actions.run(() => actions.loadSubscribed(false));
   };
   const openUrlBatchModal = (targetGroupId?: string): void => openImportModal('url', targetGroupId);
   const groupTreeData = React.useMemo<GroupTreeOption[]>(() => {

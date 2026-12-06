@@ -17,7 +17,7 @@ import {
   validateSourceCredentialInput,
 } from '@mintcat/sdk-ui';
 import type { Disposable, GameModuleList, RemoteSourceId, UiContext, UiThemeName } from '@mintcat/sdk-ui';
-import { LanguagePreference, WindowGlassPreference } from './appearance-preferences';
+import { ClipboardMonitorPreference, LanguagePreference, WindowGlassPreference } from './appearance-preferences';
 
 interface ThemeOption {
   id: UiThemeName;
@@ -142,6 +142,7 @@ export function mountAppearanceSettings(root: HTMLElement): Disposable {
       h('section', { className: 'settings-group-card settings-row-list' },
         h(LanguagePreference),
         h(WindowGlassPreference),
+        h(ClipboardMonitorPreference),
         h('div', { className: 'settings-flat-row' },
           h('div', { className: 'settings-flat-row-info' },
             h('div', { className: 'settings-flat-row-title' }, tr('模组列表搜索快捷键', 'Mod list search shortcut')),

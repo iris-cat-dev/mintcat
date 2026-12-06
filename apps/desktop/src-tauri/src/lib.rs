@@ -1117,6 +1117,7 @@ pub fn run() {
         return;
     }
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let runtime =
                 configure_packaged_runtime(app.handle()).map_err(std::io::Error::other)?;

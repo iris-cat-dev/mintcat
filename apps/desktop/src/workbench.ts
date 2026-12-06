@@ -14,6 +14,7 @@ import '../../../modules/install/ui/styles.css';
 import '../../../modules/feature-backup/ui/styles.css';
 import '../../../modules/feature-agent/ui/styles.css';
 import { requestApplication } from './daemon';
+import { monitorModLinks } from './clipboard-monitor';
 import { publishNotification } from './chrome-notifications';
 import { mountAppearanceSettings, mountRuntimeSettings } from './settings-overview';
 import { mountOnboarding, type LegacyDataDirectory, type OnboardingOptions } from './onboarding';
@@ -120,6 +121,7 @@ export class Workbench implements Disposable {
   private refreshing?: Promise<void>;
   private noticeTimer?: number;
   private readonly inventoryTimer?: number;
+  private readonly stopClipboardMonitor: () => void;
   private readonly hashHandler = (): void => { void this.navigate(location.hash.slice(1)); };
   private readonly openSetup = (event: Event): void => {
     const detail = (event as CustomEvent<{ step?: SetupEntry['initialStep']; importMode?: SetupEntry['initialImportMode'] }>).detail;
@@ -188,6 +190,13 @@ export class Workbench implements Disposable {
     window.addEventListener('mintcat-finish-setup', this.finishSetup);
     window.addEventListener('mintcat-ui-render-error', this.renderErrorHandler);
     this.inventoryTimer = window.setInterval(() => { void this.refresh(); }, 10_000);
+    this.stopClipboardMonitor = monitorModLinks(async clipboardText => {
+      if (!this.mounted || this.mounted.dirty || this.route === setupRoute) return false;
+      await this.navigate(libraryRoute);
+      if (this.mounted?.page.route !== libraryRoute) return false;
+      window.dispatchEvent(new CustomEvent('mintcat-open-import-modal', { detail: { clipboardText } }));
+      return true;
+    });
   }
 
   refresh(): Promise<void> {
@@ -570,6 +579,7 @@ export class Workbench implements Disposable {
   dispose(): void {
     if (this.closed) return;
     this.closed = true; this.clearNotice(); this.unmountAuxiliary(); this.unmountPage(); clearInterval(this.inventoryTimer);
+    this.stopClipboardMonitor();
     this.libraryController.abort();
     window.removeEventListener('hashchange', this.hashHandler); window.removeEventListener('beforeunload', this.beforeUnload);
     window.removeEventListener('mintcat-ui-navigate', this.navigationHandler); window.removeEventListener('mintcat-ui-render-error', this.renderErrorHandler);

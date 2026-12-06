@@ -1060,7 +1060,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     async copyModLinks(mods) {
       const urls = [...new Set(mods.map(mod => modSourceUrl(mod)).filter((url): url is string => Boolean(url)))];
       if (!urls.length) throw new UserFacingError(tr('所选模组中没有可复制的在线链接。', 'The selected mods have no online links to copy.'));
-      await copyTextToClipboard(urls.join('\n'));
+      const text = urls.join('\n');
+      if (await copyTextToClipboard(text)) window.dispatchEvent(new CustomEvent('mintcat-mod-links-copied', { detail: text }));
       update({ message: tr(`已复制 ${urls.length} 条模组链接到剪贴板。`, `Copied ${urls.length} mod ${urls.length === 1 ? 'link' : 'links'} to the clipboard.`) });
     },
     async checkUpdates(profileModIds) {
