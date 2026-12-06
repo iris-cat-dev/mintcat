@@ -13,7 +13,7 @@ use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, ModuleLease};
 use mintcat_sdk::WorkerRequest;
 use serde::Deserialize;
 
-use crate::{UnrealEngineBackend, UnrealInput, UnrealInputFormat};
+use crate::{UnrealEngineBackend, UnrealEngineError, UnrealInput, UnrealInputFormat};
 
 
 pub fn prepare<E: UnrealEngineBackend>(
@@ -65,47 +65,52 @@ pub fn prepare<E: UnrealEngineBackend>(
             format,
             content_prefix: None,
         };
+        let loader_request = |format| JsDeploymentRequest {
+            game_id: descriptor.game_id.clone(),
+            owner: format!("{}/loader/{}", descriptor.game_id, input.input_id),
+            mod_id: binding.mod_id.replace(':', "-"),
+            input_id: input.input_id.clone(),
+            artifact: grant,
+            format,
+        };
         match engine.inspect(unreal()) {
             Ok(_) => {
                 paks.push(unreal());
                 if loader_enabled && input.format == GameInputFormat::Zip {
-                    companion_manifests.extend(loader.plan_pak_zip_companions(JsDeploymentRequest {
-                        game_id: descriptor.game_id.clone(),
-                        owner: format!("{}/loader/{}", descriptor.game_id, input.input_id),
-                        mod_id: binding.mod_id.replace(':', "-"),
-                        input_id: input.input_id.clone(),
-                        artifact: grant,
-                        format: JsInputFormat::Zip,
-                    }).map_err(|error| invalid(&error))?);
+                    companion_manifests.extend(
+                        loader
+                            .plan_zip_mods(loader_request(JsInputFormat::Zip))
+                            .map_err(|error| invalid(&error))?,
+                    );
                 }
             }
             Err(pak_error) => {
-                let format = match input.format {
-                    GameInputFormat::Pak => return Err(invalid(&pak_error)),
-                    GameInputFormat::Zip => JsInputFormat::Zip,
-                    GameInputFormat::DirectorySnapshot => JsInputFormat::DirectorySnapshot,
-                };
-                let manifest = loader
-                    .plan_js_mod(JsDeploymentRequest {
-                        game_id: descriptor.game_id.clone(),
-                        owner: format!("{}/loader/{}", descriptor.game_id, input.input_id),
-                        mod_id: binding.mod_id.replace(':', "-"),
-                        input_id: input.input_id.clone(),
-                        artifact: grant,
-                        format,
-                    })
-                    .map_err(|loader_error| {
-                        GameContractError::Invalid(format!(
-                            "invalid game input: {pak_error}; {loader_error}"
-                        ))
-                    })?;
+                let manifests = match (input.format, &pak_error) {
+                    (GameInputFormat::Zip, UnrealEngineError::ZipPakCount { found: 0, .. }) => {
+                        loader.plan_zip_mods(loader_request(JsInputFormat::Zip))
+                    }
+                    (GameInputFormat::DirectorySnapshot, _) => loader
+                        .plan_js_mod(loader_request(JsInputFormat::DirectorySnapshot))
+                        .map(|manifest| vec![manifest]),
+                    _ => return Err(invalid(&pak_error)),
+                }
+                .map_err(|loader_error| {
+                    GameContractError::Invalid(format!(
+                        "invalid game input: {pak_error}; {loader_error}"
+                    ))
+                })?;
+                if manifests.is_empty() {
+                    return Err(GameContractError::Invalid(format!(
+                        "invalid game input: {pak_error}; ZIP has neither a root main.dll nor a js/main.js mod tree"
+                    )));
+                }
                 if !loader_enabled {
                     return Err(GameContractError::Invalid(format!(
                         "input {} requires UE4SS, but it is disabled",
                         input.input_id,
                     )));
                 }
-                companion_manifests.push(manifest);
+                companion_manifests.extend(manifests);
             }
         }
     }

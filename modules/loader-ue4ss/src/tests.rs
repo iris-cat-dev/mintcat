@@ -364,7 +364,7 @@ fn pak_zip_deploys_its_native_and_script_companions_with_separate_approvals() {
         ("js/main.js", b"native loader script"),
     ]);
     let grant = fixture.blob(&archive, "application/zip");
-    let manifests = fixture.loader.plan_pak_zip_companions(JsDeploymentRequest {
+    let manifests = fixture.loader.plan_zip_mods(JsDeploymentRequest {
         game_id: "game:drg".to_owned(),
         owner: "profile".to_owned(),
         mod_id: "mixed".to_owned(),
@@ -630,7 +630,7 @@ fn gbk_encoded_zip_entries_decode_without_failing_and_preserve_traversal_rejecti
     let grant = fixture.blob(&gbk_zip, "application/zip");
     let manifests = fixture
         .loader
-        .plan_pak_zip_companions(JsDeploymentRequest {
+        .plan_zip_mods(JsDeploymentRequest {
             game_id: "game:drg".to_owned(),
             input_id: "profile-mod:legacy:13144".to_owned(),
             owner: "profile-mod:legacy:13144".to_owned(),

@@ -361,12 +361,9 @@ impl MaterializedInputs {
             }
         }
         if pak_entries.len() != 1 {
-            return Err(UnrealEngineError::InvalidInput {
+            return Err(UnrealEngineError::ZipPakCount {
                 input_id: input_id.to_owned(),
-                reason: format!(
-                    "ZIP must contain exactly one PAK payload, found {}",
-                    pak_entries.len()
-                ),
+                found: pak_entries.len(),
             });
         }
         let (entry_index, source_name) = pak_entries.pop().expect("one PAK entry");

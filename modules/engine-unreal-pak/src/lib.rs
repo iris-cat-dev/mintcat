@@ -42,6 +42,8 @@ pub enum UnrealEngineError {
     },
     #[error("invalid Unreal input {input_id}: {reason}")]
     InvalidInput { input_id: String, reason: String },
+    #[error("invalid Unreal input {input_id}: ZIP must contain exactly one PAK payload, found {found}")]
+    ZipPakCount { input_id: String, found: usize },
     #[error("duplicate Unreal input id: {0}")]
     DuplicateInput(String),
     #[error("Unreal input limit exceeded for {input_id}: {limit}")]

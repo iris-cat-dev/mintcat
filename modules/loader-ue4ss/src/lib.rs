@@ -418,9 +418,9 @@ impl Ue4ssLoader {
         })
     }
 
-    /// A PAK-bearing ZIP may also contain the legacy root main.dll or a JS mod tree.
+    /// Plan the root main.dll and/or JS mod tree in a ZIP, independently of any PAK.
     /// Inspect the archive before creating any executable or script deployment entries.
-    pub fn plan_pak_zip_companions(
+    pub fn plan_zip_mods(
         &self,
         request: JsDeploymentRequest<'_>,
     ) -> Result<Vec<DeploymentManifest>, LoaderError> {

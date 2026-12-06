@@ -16,7 +16,7 @@ const runtime = {
 async function cachedRuntime(t, config) {
   const directory = await mkdtemp(join(tmpdir(), 'mintcat-dev-games-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const online = join(directory, 'online-v8');
+  const online = join(directory, 'online-v9');
   await mkdir(online);
   const path = join(online, 'runtime.json');
   const original = JSON.stringify(config);

@@ -195,6 +195,8 @@ cargo test -p mintcat-unreal-pak -p mintcat-engine-unreal-pak
 
 JS ZIPs and directory snapshots publish only the single selected `js/` tree, native inputs must be PE images marked as DLLs, and audio ZIPs must contain exactly one safety-checked PAK. Portable paths, case and parent/file collisions, links, compression ratios, entry sizes, and aggregate sizes are checked before a target is emitted. Manifests contain exact owned files only; receipt-driven file transactions perform uninstall, so shared `ue4ss` or `mods` directories are never deletion targets.
 
+With signed UE4SS resources enabled, DRG and Rogue Core can install ZIPs containing a root `main.dll` without a PAK. MintCat deploys the validated DLL to `ue4ss/mods/<mod-id>/main.dll` and requires native-code approval; other files such as `config.txt` are not copied. A ZIP with one valid PAK can also deploy its root DLL and/or JS tree in the same transaction, with the applicable approvals.
+
 ```shell
 # Exercise signed resource locks, DRG/RC settings, JS/DLL/audio target scopes,
 # archive/path rejection, approval binding, and cross-plan collision handling.
@@ -207,7 +209,7 @@ cargo test -p mintcat-loader-ue4ss
 
 The builder stages immutable grants away from the selected game root, produces the legacy-compatible DRG mod PAK, verifies every planned output through the Unreal engine, and publishes content-addressed artifacts. Deployment requires the signed DRG patch plan, exact per-target preconditions, and native-code approval for the hook DLL. Legacy detection reports only recognized takeover files; audio-name matches and shared loader directories remain foreign.
 
-With UE4SS enabled and present in the signed game bundle, a ZIP containing a PAK can also deploy its root `main.dll` and `js/` mod tree. They are retained in the same install transaction and require the applicable native-code and script approvals. Registering a verified game root reconciles an imported path to the same main PAK without creating a duplicate installation.
+Registering a verified game root reconciles an imported path to the same main PAK without creating a duplicate installation.
 
 DRG installation-path algorithms, Blueprint patches, raw assets, and compatibility PAK integration live in `modules/game-drg/src/integrator`. Rogue Core owns its separate `modules/game-rogue-core/src/integrator`, including the UE 5.6 UE4SS policy. `algorithms/mintcat-integrator-core` contains only shared `common`, `uasset_utils`, progress and validation helpers; it has no game-builder features or game-specific exports. Each game's normal dependency graph excludes the other game.
 

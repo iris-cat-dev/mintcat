@@ -168,6 +168,80 @@ pub(super) fn zip(path: &Path, files: &[(&str, &[u8])]) {
 }
 
 #[test]
+fn native_only_zip_requires_ue4ss_instead_of_a_pak() {
+    use mintcat_engine_unreal_pak::{game_inputs, UnrealEngineLimits, UnrealPakEngine};
+    use mintcat_game_api::{WorkerGameBuildRequest, WorkerInputGrant};
+    use mintcat_loader_ue4ss::Ue4ssSettings;
+    use mintcat_sdk::{WorkerRequest, WorkerRequestKind};
+
+    let fixture = Fixture::new();
+    let (installation, base, base_grant) = fixture.installation_and_base();
+    let mut dll = [0_u8; 88];
+    dll[..2].copy_from_slice(b"MZ");
+    dll[0x3c] = 64;
+    dll[64..68].copy_from_slice(b"PE\0\0");
+    dll[87] = 0x20;
+    let path = fixture._sandbox.path().join("native.zip");
+    zip(&path, &[("main.dll", &dll), ("config.txt", b"settings")]);
+    let (artifact, grant) = fixture.blob(&fs::read(path).unwrap(), "application/zip");
+    let mut input = planned_input("native", artifact);
+    input.format = GameInputFormat::Zip;
+    let plan = build_plan(
+        installation,
+        base,
+        DrgSettings {
+            ue4ss_enabled: false,
+            ..DrgSettings::default()
+        },
+        None,
+        vec![input],
+    );
+    let params = WorkerGameBuildRequest {
+        plan,
+        base_grant_id: base_grant.descriptor.grant_id.clone(),
+        dependencies: Vec::new(),
+        inputs: vec![WorkerInputGrant {
+            input_id: "native".to_owned(),
+            mod_id: "native".to_owned(),
+            grant_id: grant.descriptor.grant_id.clone(),
+        }],
+        patch_package: None,
+        patch_archive_path: None,
+        resources: Vec::new(),
+    };
+    let request = WorkerRequest {
+        id: "native-only-zip".to_owned(),
+        kind: WorkerRequestKind::Invoke,
+        contract_id: None,
+        contract_version: None,
+        method: Some("build.prepare".to_owned()),
+        params: serde_json::Value::Null,
+        grants: vec![base_grant.descriptor.clone(), grant.descriptor.clone()],
+    };
+    let engine = UnrealPakEngine::open(
+        fixture.store.clone(),
+        fixture._sandbox.path().join("engine"),
+        UnrealEngineLimits::default(),
+    )
+    .unwrap();
+    let error = game_inputs::prepare(
+        &request,
+        params,
+        &descriptor(),
+        Ue4ssSettings::deep_rock_galactic(),
+        &engine,
+        &fixture.store,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("native requires UE4SS, but it is disabled"),
+        "{error}"
+    );
+}
+
+#[test]
 fn discovers_validates_and_guards_exact_drg_processes() {
     let fixture = Fixture::new();
     let candidates =
