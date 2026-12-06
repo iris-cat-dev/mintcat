@@ -226,10 +226,10 @@ body {
 
 /* The disclosure button's state is also the layout's source of truth. */
 .app:has(.sidebar-toggle[aria-expanded="false"]) {
-  --mc-rail-width: 76px;
+  --mc-rail-width: 60px;
   & :is(.brand-meta, .sidebar-label) { display: none; }
   & .sidebar-brand { flex-direction: column; justify-content: center; padding-inline: 0; gap: 6px; }
-  & .app-sidebar { padding-inline: 10px; }
+  & .app-sidebar { padding-inline: 8px; }
   & .app-sidebar .ant-menu-item { padding-inline: 0 !important; }
   & .app-sidebar .ant-menu-item-selected::before { content: none; }
   & .sidebar-link { justify-content: center; }

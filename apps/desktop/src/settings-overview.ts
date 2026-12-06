@@ -45,7 +45,7 @@ export const THEME_OPTIONS: readonly ThemeOption[] = [
   },
   {
     id: 'Dark',
-    name: tr('石墨黑', 'Graphite Black'),
+    name: tr('石墨曜黑', 'Graphite Black'),
     desc: tr('深石墨底色，浅玉绿强调色', 'Dark graphite with pale jade accents'),
     windowBg: '#17211e',
     sidebarBg: '#121b18',
@@ -56,7 +56,7 @@ export const THEME_OPTIONS: readonly ThemeOption[] = [
   },
   {
     id: 'Blue',
-    name: tr('青金蓝', 'Lapis Blue'),
+    name: tr('青金雾蓝', 'Lapis Blue'),
     desc: tr('浅雾蓝底色，青金蓝强调色', 'Misty blue with lapis blue accents'),
     windowBg: '#f2f5f6',
     sidebarBg: '#e6ecef',
