@@ -39,6 +39,46 @@ function payload(value: unknown, depth = 0): ErrorPayload | undefined {
   }
   return payload(value.appError, depth + 1) ?? payload(value.error, depth + 1) ?? payload(value.message, depth + 1);
 }
+interface FailedModDetail {
+  displayName: string;
+  profileModId?: string;
+  modId?: string;
+}
+function cleanLabel(value: string): string {
+  return value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 160);
+}
+function failedModFromDetails(details?: Record<string, unknown>): FailedModDetail | undefined {
+  const raw = details?.failedMod;
+  if (!record(raw) || typeof raw.displayName !== 'string') return undefined;
+  const displayName = cleanLabel(raw.displayName);
+  if (!displayName) return undefined;
+  return {
+    displayName,
+    profileModId: typeof raw.profileModId === 'string' ? raw.profileModId : undefined,
+    modId: typeof raw.modId === 'string' ? raw.modId : undefined,
+  };
+}
+function installFailureHint(reason: string, modName?: string): string {
+  const subject = modName ? tr(`模组「${modName}」`, `Mod “${modName}”`) : tr('其中一个模组', 'one of the enabled mods');
+  if (/ZIP entry name is not UTF-8|archive entry path is not UTF-8/i.test(reason)) {
+    return tr(`${subject}的压缩包内包含非 UTF-8 编码文件名，当前版本无法直接解析。请更新或重新打包该模组后再试。`, `${subject} contains non-UTF-8 filenames inside its archive. Repack or update this mod and try again.`);
+  }
+  if (/duplicate or case-colliding|collides with/i.test(reason)) {
+    return tr(`${subject}的压缩包内存在重复或大小写冲突的文件路径，请检查或暂时禁用该模组后重试。`, `${subject} contains duplicate or case-colliding paths inside its archive. Check or disable this mod and try again.`);
+  }
+  if (/Oodle/i.test(reason)) {
+    return tr(`${subject}使用了当前构建不支持的 Oodle 压缩格式，请暂时禁用该模组或更换版本。`, `${subject} uses Oodle compression that is unsupported in this build. Disable it or switch versions.`);
+  }
+  if (/not verified|no verified content binding|no immutable input metadata|blob .* not found|artifact/i.test(reason)) {
+    return tr(`${subject}的本地缓存文件缺失或未完成校验，请重新下载该模组后再安装。`, `${subject} is missing a verified local cache file. Re-download this mod and try installing again.`);
+  }
+  if (/ZIP must contain exactly one PAK|corrupt|invalid archive|invalid ZIP|invalid loader input|invalid Unreal input/i.test(reason)) {
+    return tr(`${subject}的模组文件格式无效或压缩包已损坏，请检查、重新下载或暂时禁用该模组后重试。`, `${subject} has an invalid or corrupted mod archive. Check, re-download, or disable this mod and try again.`);
+  }
+  return modName
+    ? tr(`处理模组「${modName}」时发生错误，可先在列表中暂时禁用或重新下载该模组后再安装；详细原因见下方技术详情。`, `An error occurred while processing mod “${modName}”. Try disabling or re-downloading it before installing again; see Technical details below.`)
+    : tr('安装计划生成或写入未能完成，请检查游戏目录与已启用模组后重试，或展开技术详情查看具体原因。', 'Installation could not complete. Check the game folder and enabled mods, or expand Technical details below.');
+}
 function technicalText(value: string): string {
   // Diagnostics are intentionally allowlisted, not a serialization of details or stack.
   const firstLine = value.split(/[\r\n]/, 1)[0];
@@ -60,12 +100,25 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
   const nativeCode = /^([A-Z][A-Z_]+):\s*[\w.]+$/.exec(ordinary)?.[1];
   const code = failure?.code ?? nativeCode ?? '';
   const reason = typeof failure?.details?.reason === 'string' ? failure.details.reason : '';
+  const failedMod = failedModFromDetails(failure?.details);
   const key = failure?.messageKey ?? '';
   let kind: UiErrorKind = 'generic';
   let title = tr('操作未完成', 'Could not complete the operation');
   let description = tr('请稍后重试；如果仍然失败，请展开技术详情并联系支持。', 'Try again later. If the problem persists, expand the technical details and contact support.');
   let retryable = failure?.retryable ?? true;
-  if (code === 'RECOVERY_REQUIRED' || key === 'source.frozen_configuration_unavailable') {
+  if (code === 'GAME_RUNNING') {
+    kind = 'resource-busy';
+    title = tr('游戏正在运行', 'Game is currently running');
+    description = tr('请先完全关闭游戏后再安装或卸载模组。', 'Close the game completely before installing or uninstalling mods.');
+    retryable = true;
+  } else if (code === 'INSTALL_FAILED') {
+    kind = 'generic';
+    title = failedMod
+      ? tr(`模组「${failedMod.displayName}」处理失败`, `Mod “${failedMod.displayName}” failed`)
+      : tr('模组安装失败', 'Mod installation failed');
+    description = installFailureHint(reason, failedMod?.displayName);
+    retryable = false;
+  } else if (code === 'RECOVERY_REQUIRED' || key === 'source.frozen_configuration_unavailable') {
     kind = 'generic';
     if (key === 'source.frozen_configuration_unavailable' || /snapshot identity mismatch/i.test(reason)) {
       title = tr('旧版未完成任务已失效', 'An unfinished task can no longer resume');
@@ -171,6 +224,10 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
     retryable = false;
   }
   const diagnostics: string[] = [];
+  if (failedMod) {
+    const idSuffix = failedMod.profileModId ? ` (${identifier(failedMod.profileModId)})` : '';
+    diagnostics.push(tr(`出错模组：${failedMod.displayName}${idSuffix}`, `Failed mod: ${failedMod.displayName}${idSuffix}`));
+  }
   if (code) diagnostics.push(tr('错误码：', 'Error code: ') + identifier(code));
   if (failure?.requestId) diagnostics.push(tr('请求标识：', 'Request ID: ') + identifier(failure.requestId));
   if (key) diagnostics.push(tr('消息标识：', 'Message key: ') + identifier(key));

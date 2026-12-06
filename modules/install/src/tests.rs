@@ -1235,3 +1235,41 @@ fn same_physical_game_directory_is_mutually_exclusive_across_installations() {
         ApplyDisposition::Committed
     );
 }
+
+#[test]
+fn adapter_and_app_errors_identify_the_failing_mod_by_display_name() {
+    let fixture = GameFixture::new(FixtureGame::Drg, 1);
+    let snapshot = fixture.plan(0).profile;
+    let target_input = &snapshot.ordered_inputs[0];
+    let raw = format!(
+        "worker returned GAME_ADAPTER_FAILED: game.drg.request_failed (invalid loader input {}: corrupt archive)",
+        target_input.profile_mod_id
+    );
+    let err = crate::service::adapter_error_for_profile(&snapshot, raw);
+    let failed = err.failed_mod().expect("must identify failing mod");
+    assert_eq!(failed.profile_mod_id, target_input.profile_mod_id);
+    assert_eq!(failed.mod_id, target_input.mod_id);
+    assert_eq!(failed.display_name, target_input.input.display_name);
+    assert!(err.to_string().contains(&target_input.input.display_name));
+
+    let app_err = install_app_error("job-err-1", &err);
+    assert_eq!(app_err.code, "INSTALL_FAILED");
+    assert_eq!(
+        app_err.details["failedMod"]["displayName"],
+        serde_json::json!(target_input.input.display_name)
+    );
+    assert_eq!(
+        app_err.details["failedMod"]["profileModId"],
+        serde_json::json!(target_input.profile_mod_id)
+    );
+
+    // Also match compatibility-builder staged filename (e.g. inputs/0.zip).
+    let staged_err = crate::service::adapter_error_for_profile(
+        &snapshot,
+        "DRG compatibility builder failed: failed reading inputs/0.zip".to_owned(),
+    );
+    assert_eq!(
+        staged_err.failed_mod().map(|m| m.display_name.as_str()),
+        Some(target_input.input.display_name.as_str())
+    );
+}

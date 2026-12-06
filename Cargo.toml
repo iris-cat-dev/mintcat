@@ -61,6 +61,7 @@ clap = { version = "4", features = ["derive", "env"] }
 md-5 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 fs2 = "0.4"
+encoding_rs = "0.8"
 ed25519-dalek = "2"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled", "fallible_uint"] }
 futures-util = "0.3"

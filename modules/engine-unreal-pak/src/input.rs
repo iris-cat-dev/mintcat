@@ -302,7 +302,14 @@ impl MaterializedInputs {
                 input_id: input_id.to_owned(),
                 reason,
             })?;
-            let path = checked_portable_path(entry.name(), self.limits.max_path_bytes).map_err(
+            let decoded_name =
+                mintcat_loader_ue4ss::decode_zip_entry_name(entry.name_raw()).map_err(|reason| {
+                    UnrealEngineError::InvalidInput {
+                        input_id: input_id.to_owned(),
+                        reason,
+                    }
+                })?;
+            let path = checked_portable_path(&decoded_name, self.limits.max_path_bytes).map_err(
                 |reason| UnrealEngineError::InvalidInput {
                     input_id: input_id.to_owned(),
                     reason,

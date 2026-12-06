@@ -340,3 +340,50 @@ fn fixture_pak_and_zip_remain_supported() {
             .any(|path| path == "FSD/Content/MintcatFixture/fixture.txt"));
     }
 }
+
+#[test]
+fn gbk_encoded_zip_entries_do_not_collide_or_garble_pak_extraction() {
+    let fixture = Fixture::new();
+    let payload = pak(
+        &[("FSD/Content/GbkAsset.uasset", b"gbk-asset-payload")],
+        PakBuildCodec::None,
+    );
+    // Build a ZIP with pure-ASCII same-length placeholders, then patch both local & central headers
+    // with raw GBK bytes ("说明.txt", "备注.txt", "模组_P.pak") so ZipFile::name_raw() is non-UTF-8.
+    let mut archive = zip_with_entries(&[
+        ("P01X.txt", b"readme 1"),
+        ("P02X.txt", b"readme 2"),
+        ("P03X_P.pak", &payload),
+    ]);
+    for (needle, replacement) in [
+        (&b"P01X.txt"[..], &b"\xcb\xb5\xc3\xf7.txt"[..]),
+        (&b"P02X.txt"[..], &b"\xb1\xb8\xd7\xa2.txt"[..]),
+        (&b"P03X_P.pak"[..], &b"\xc4\xa3\xd7\xe9_P.pak"[..]),
+    ] {
+        let mut replaced = 0;
+        let mut cursor = 0;
+        while cursor + needle.len() <= archive.len() {
+            if &archive[cursor..cursor + needle.len()] == needle {
+                archive[cursor..cursor + needle.len()].copy_from_slice(replacement);
+                replaced += 1;
+                cursor += needle.len();
+            } else {
+                cursor += 1;
+            }
+        }
+        assert!(replaced >= 2);
+    }
+
+    let grant = fixture.grant(&archive);
+    let inspection = fixture
+        .engine
+        .inspect(UnrealInput {
+            input_id: "gbk-mod".to_owned(),
+            artifact: &grant,
+            format: UnrealInputFormat::Zip,
+            content_prefix: None,
+        })
+        .unwrap();
+    assert_eq!(inspection.files, ["FSD/Content/GbkAsset.uasset"]);
+    assert_eq!(inspection.ignored_entries, 2);
+}

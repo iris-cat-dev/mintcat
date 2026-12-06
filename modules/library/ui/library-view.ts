@@ -1118,14 +1118,32 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const cmd = describeCommand(task.job.command);
     const st = describeJobState(task.job.state);
     const isTerminal = terminalStates.includes(task.job.state);
-    const errorInfo = task.job.error ? presentUiError(task.job.error, 'host') : undefined;
+    const enrichedJobError = (() => {
+      const err = task.job.error;
+      if (!err) return undefined;
+      const details = err.details && typeof err.details === 'object' ? err.details as Record<string, unknown> : undefined;
+      if (details?.failedMod) return err;
+      const reasonText = typeof details?.reason === 'string' ? details.reason : '';
+      if (!reasonText) return err;
+      const matched = items.find(mod => reasonText.includes(mod.profileModId) || reasonText.includes(mod.modId));
+      if (!matched) return err;
+      return {
+        ...err,
+        details: {
+          ...(details ?? {}),
+          failedMod: { profileModId: matched.profileModId, modId: matched.modId, displayName: matched.displayName },
+        },
+      };
+    })();
+    const errorInfo = enrichedJobError ? presentUiError(enrichedJobError, 'host') : undefined;
     const isDownload = task.job.command === 'library.download.apply';
     const authorizationUrl = isDownload && task.action?.kind === 'browser-download' && task.action.state === 'pending'
       && typeof task.action.target.authorizationUrl === 'string' ? task.action.target.authorizationUrl : undefined;
+    const profileDisplay = profileLabelOf(task.profileId);
     const techLines = [
       tr(`任务命令：${task.job.command}`, `Command: ${task.job.command}`),
       tr(`任务编号：${task.job.jobId}`, `Task ID: ${task.job.jobId}`),
-      tr(`目标配置：${task.profileId}`, `Target profile: ${task.profileId}`),
+      tr(`目标配置：${profileDisplay !== task.profileId ? `${profileDisplay} (${task.profileId})` : task.profileId}`, `Target profile: ${profileDisplay !== task.profileId ? `${profileDisplay} (${task.profileId})` : task.profileId}`),
       tr(`状态：${task.job.state}`, `State: ${task.job.state}`),
       ...(task.downloadErrorCode ? [tr(`下载错误代码：${task.downloadErrorCode}`, `Download error code: ${task.downloadErrorCode}`)] : []),
       ...(errorInfo?.diagnostics ?? []),
@@ -1139,7 +1157,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               h('span', { className: 'library-task-title' }, cmd.label),
               h(Antd.Tag, { color: st.color, className: 'library-task-tag' }, st.label)),
             h('div', { className: 'library-task-sub' },
-              h('span', null, tr(`目标配置：${profileLabelOf(task.profileId)}`, `Target profile: ${profileLabelOf(task.profileId)}`)),
+              h('span', null, tr(`目标配置：${profileDisplay}`, `Target profile: ${profileDisplay}`)),
               renderTaskTime(createdAtMs)))),
         h('div', { className: 'library-task-actions' },
           !isTerminal

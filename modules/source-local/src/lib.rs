@@ -397,7 +397,8 @@ fn inspect_zip(path: &Path, limits: LocalImportLimits) -> Result<Inspection, Loc
             .by_index(index)
             .map_err(|error| LocalSourceError::InvalidArchive(error.to_string()))?;
         validate_zip_entry_type(&entry)?;
-        let relative = checked_archive_path(entry.name(), limits.max_path_depth)?;
+        let decoded_name = decode_zip_entry_name(entry.name_raw())?;
+        let relative = checked_archive_path(&decoded_name, limits.max_path_depth)?;
         validate_archive_collision(&mut case_paths, &relative, entry.is_dir())?;
         if entry.is_dir() {
             continue;
@@ -497,6 +498,27 @@ fn validate_zip_entry_type<R: Read>(
     Err(LocalSourceError::UnsafePath(
         "archive contains a link or special file".to_owned(),
     ))
+}
+fn decode_zip_entry_name(raw: &[u8]) -> Result<String, LocalSourceError> {
+    if raw.contains(&0) {
+        return Err(LocalSourceError::UnsafePath(
+            "archive entry name contains NUL byte".to_owned(),
+        ));
+    }
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return Ok(utf8.to_owned());
+    }
+    for encoding in [
+        encoding_rs::GB18030,
+        encoding_rs::SHIFT_JIS,
+        encoding_rs::EUC_KR,
+    ] {
+        if let Some(decoded) = encoding.decode_without_bom_handling_and_without_replacement(raw) {
+            return Ok(decoded.into_owned());
+        }
+    }
+    let (decoded, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(raw);
+    Ok(decoded.into_owned())
 }
 
 fn checked_archive_path(value: &str, max_depth: u32) -> Result<String, LocalSourceError> {

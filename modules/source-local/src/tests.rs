@@ -357,6 +357,46 @@ fn valid_zip_is_fully_read_and_executable_content_requires_approval() {
     assert!(imported.risk.requires_approval);
 }
 
+#[test]
+fn gbk_encoded_zip_imports_cleanly_without_false_collisions() {
+    let fixture = fixture(LocalImportLimits::default());
+    let archive = fixture._sandbox.path().join("gbk-mod.zip");
+    write_zip(
+        &archive,
+        &[
+            ("P01X.txt", b"readme 1".to_vec()),
+            ("P02X.txt", b"readme 2".to_vec()),
+            ("P03X/mod.pak", b"pak-bytes".to_vec()),
+        ],
+    );
+    let mut bytes = fs::read(&archive).unwrap();
+    for (needle, replacement) in [
+        (&b"P01X.txt"[..], &b"\xcb\xb5\xc3\xf7.txt"[..]),
+        (&b"P02X.txt"[..], &b"\xb1\xb8\xd7\xa2.txt"[..]),
+        (&b"P03X/mod.pak"[..], &b"\xd6\xd0\xce\xc4/mod.pak"[..]),
+    ] {
+        let mut replaced = 0;
+        let mut cursor = 0;
+        while cursor + needle.len() <= bytes.len() {
+            if &bytes[cursor..cursor + needle.len()] == needle {
+                bytes[cursor..cursor + needle.len()].copy_from_slice(replacement);
+                replaced += 1;
+                cursor += needle.len();
+            } else {
+                cursor += 1;
+            }
+        }
+        assert!(replaced >= 2);
+    }
+    fs::write(&archive, &bytes).unwrap();
+
+    let action = fixture.authorize_file("gbk-mod", &archive);
+    let imported = fixture.local.import_file(&action, "drg").unwrap();
+    assert_eq!(imported.input_kind, LocalInputKind::ZipArchive);
+    assert_eq!(imported.entry_count, 3);
+    assert_eq!(imported.content_kinds, vec![LocalContentKind::Pak]);
+}
+
 fn write_zip(path: &std::path::Path, entries: &[(&str, Vec<u8>)]) {
     let file = File::create(path).unwrap();
     let mut writer = ZipWriter::new(file);

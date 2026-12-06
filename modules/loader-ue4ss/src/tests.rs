@@ -563,3 +563,96 @@ fn bundled_loader_deploys_only_its_signed_files_and_preserves_human_risks() {
     assert!(matches!(build("game:rogue-core", modified), Err(LoaderError::ResourceVerification(_))));
     assert!(matches!(build("game:drg", resource_bindings()), Err(LoaderError::ResourceVerification(_))));
 }
+
+fn replace_bytes_exact(haystack: &mut [u8], needle: &[u8], replacement: &[u8]) {
+    assert_eq!(needle.len(), replacement.len());
+    let mut replaced = 0;
+    let mut cursor = 0;
+    while cursor + needle.len() <= haystack.len() {
+        if &haystack[cursor..cursor + needle.len()] == needle {
+            haystack[cursor..cursor + needle.len()].copy_from_slice(replacement);
+            replaced += 1;
+            cursor += needle.len();
+        } else {
+            cursor += 1;
+        }
+    }
+    assert!(replaced >= 2, "expected local and central directory header entries");
+}
+
+fn raw_name_zip_bytes(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut placeholders = Vec::with_capacity(entries.len());
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (index, (raw_name, content)) in entries.iter().enumerate() {
+        let is_dir = raw_name.ends_with(b"/");
+        let tag = format!("P{index:02}");
+        assert!(raw_name.len() >= tag.len() + usize::from(is_dir));
+        let mut placeholder = tag;
+        while placeholder.len() + usize::from(is_dir) < raw_name.len() {
+            placeholder.push('X');
+        }
+        if is_dir {
+            placeholder.push('/');
+            writer.add_directory(&placeholder, options).unwrap();
+        } else {
+            writer.start_file(&placeholder, options).unwrap();
+            writer.write_all(content).unwrap();
+        }
+        placeholders.push((placeholder.into_bytes(), *raw_name));
+    }
+    let mut bytes = writer.finish().unwrap().into_inner();
+    for (placeholder, raw_name) in placeholders {
+        replace_bytes_exact(&mut bytes, &placeholder, raw_name);
+    }
+    bytes
+}
+
+#[test]
+fn gbk_encoded_zip_entries_decode_without_failing_and_preserve_traversal_rejection() {
+    // GBK bytes: "中文/" = D6 D0 CE C4 2F, "说明.txt" = CB B5 C3 F7 .txt, "备注.txt" = B1 B8 D7 A2 .txt
+    assert_eq!(decode_zip_entry_name(b"\xd6\xd0\xce\xc4/\xcb\xb5\xc3\xf7.txt").unwrap(), "中文/说明.txt");
+    assert_eq!(decode_zip_entry_name("utf8/说明.txt".as_bytes()).unwrap(), "utf8/说明.txt");
+    // Shift-JIS half-width katakana "ﾃｽﾄ.txt" (3 high bytes, invalid UTF-8 and invalid GB18030)
+    assert_eq!(decode_zip_entry_name(b"\xc3\xbd\xc4.txt").unwrap(), "ﾃｽﾄ.txt");
+    // Windows-1252 "café.txt" (0xE9 is invalid UTF-8 and invalid GB18030/Shift-JIS/EUC-KR solo)
+    assert_eq!(decode_zip_entry_name(b"caf\xe9.txt").unwrap(), "café.txt");
+    assert!(decode_zip_entry_name(b"bad\x00name.txt").is_err());
+
+    let fixture = Fixture::new();
+    let gbk_zip = raw_name_zip_bytes(&[
+        (b"\xd6\xd0\xce\xc4/", b""),
+        (b"\xd6\xd0\xce\xc4/\xcb\xb5\xc3\xf7.txt", b"readme 1"),
+        (b"\xd6\xd0\xce\xc4/\xb1\xb8\xd7\xa2.txt", b"readme 2"),
+        (b"\xd6\xd0\xce\xc4/mod.pak", b"pak payload"),
+        (b"\xd6\xd0\xce\xc4/js/main.js", b"console.log('ok');"),
+    ]);
+    let grant = fixture.blob(&gbk_zip, "application/zip");
+    let manifests = fixture
+        .loader
+        .plan_pak_zip_companions(JsDeploymentRequest {
+            game_id: "game:drg".to_owned(),
+            input_id: "profile-mod:legacy:13144".to_owned(),
+            owner: "profile-mod:legacy:13144".to_owned(),
+            mod_id: "gbk-mod".to_owned(),
+            artifact: &grant,
+            format: JsInputFormat::Zip,
+        })
+        .unwrap();
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0].files[0].target_relative_path, "ue4ss/mods/gbk-mod/js/main.js");
+
+    let gbk_traversal = raw_name_zip_bytes(&[(b"../\xcb\xb5\xc3\xf7.js", b"bad")]);
+    let traversal_grant = fixture.blob(&gbk_traversal, "application/zip");
+    assert!(matches!(
+        fixture.loader.plan_js_mod(JsDeploymentRequest {
+            game_id: "game:drg".to_owned(),
+            input_id: "gbk-traversal".to_owned(),
+            owner: "mod:gbk-traversal".to_owned(),
+            mod_id: "gbk-traversal".to_owned(),
+            artifact: &traversal_grant,
+            format: JsInputFormat::Zip,
+        }),
+        Err(LoaderError::InvalidInput { .. })
+    ));
+}
