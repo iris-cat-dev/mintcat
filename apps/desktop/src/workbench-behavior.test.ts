@@ -207,6 +207,10 @@ describe('bundled workbench pages', () => {
     const path = '/previous-install/mintcat.sqlite';
     let refuse = true, state = 'awaiting-approval', revision = 7;
     const actionId = 'legacy-approval', jobId = 'legacy-import', command = 'library.import-legacy';
+    const profileSummaries = [
+      { name: '正式', game: 'Deep Rock Galactic', mods: 16, enabled: 10 },
+      { name: '空配置', game: 'Rogue Core', mods: 0, enabled: 0 },
+    ];
     const calls = vi.mocked(requestApplication);
     const requests = (method: string) => calls.mock.calls.filter(([, actual]) => actual === method);
     calls.mockImplementation(async (_directory, method, params) => {
@@ -216,6 +220,7 @@ describe('bundled workbench pages', () => {
         result: state === 'succeeded' ? {
           alreadyImported: false, counts: { games: 1, profiles: 2, mods: 42, groups: 4 },
           importedCredentials: 0, warnings: ['有一条旧版记录已跳过。'],
+          profileSummaries,
         } : undefined };
       switch (method) {
         case 'modules.list': return { generationId: 'builtins', modules: [] };
@@ -228,7 +233,7 @@ describe('bundled workbench pages', () => {
           events: 'afterSeq' in params && params.afterSeq === 0 ? [{ seq: 1, details: { actionId } }] : [],
           nextAfterSeq: lastSeq, retentionStartSeq: 1, resetRequired: false };
         case 'actions.get': return { actionId, revision, kind: 'backup-owner-import', state: 'pending',
-          target: { method: command, ownerId: 'mintcat.library', sourceDigest: 'sha256:1234567890abcdef' } };
+          target: { method: command, ownerId: 'mintcat.library', sourceDigest: 'sha256:1234567890abcdef', profileSummaries } };
         case 'actions.approve': state = 'running'; return {};
         default: throw new Error(`Unexpected setup request ${method}`);
       }
@@ -268,6 +273,8 @@ describe('bundled workbench pages', () => {
     expect(dialog().textContent).toContain('确认导入旧版数据');
     expect(dialog().textContent).toContain(path);
     expect(dialog().querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+    const expectedProfiles = ['正式Deep Rock Galactic16 个模组 · 10 已启用', '空配置Rogue Core0 个模组 · 0 已启用'];
+    expect([...dialog().querySelectorAll('.mintcat-import-profiles li')].map(row => row.textContent)).toEqual(expectedProfiles);
     expect(requests('actions.approve')).toHaveLength(0);
 
     revision++;
@@ -284,7 +291,7 @@ describe('bundled workbench pages', () => {
     await React.act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     const report = root.querySelector('.mintcat-import-result');
     expect(report?.textContent).toContain('旧版数据导入完成');
-    expect([...report!.querySelectorAll('dl > div')].map(stat => stat.textContent)).toEqual(['游戏1', '配置2', '模组42', '分组4']);
+    expect([...report!.querySelectorAll('.mintcat-import-profiles li')].map(row => row.textContent)).toEqual(expectedProfiles);
     expect(report?.querySelector('details')?.textContent).toContain('有一条旧版记录已跳过。');
     await clickButton(root, '下一步：关联游戏目录');
     expect(location.hash).toBe('#/mintcat.desktop/setup');

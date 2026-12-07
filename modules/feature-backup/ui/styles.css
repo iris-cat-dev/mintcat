@@ -356,6 +356,45 @@
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
+.mintcat-import-profiles {
+  min-width: 0;
+}
+.mintcat-import-profiles .mintcat-import-profiles-title {
+  margin: 0 0 6px;
+  color: inherit;
+  font-weight: 650;
+}
+.mintcat-import-profile-rows {
+  max-height: min(28vh, 16rem);
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--mc-border);
+  border-radius: 8px;
+}
+.mintcat-import-profile-rows li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 12px;
+  padding: 7px 10px;
+}
+.mintcat-import-profile-rows li + li {
+  border-top: 1px solid var(--mc-border);
+}
+.mintcat-import-profile-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mintcat-import-profile-name small {
+  display: block;
+  color: var(--mc-muted);
+}
+.mintcat-import-profile-count {
+  font-variant-numeric: tabular-nums;
+}
 .mintcat-import-result-footer {
   padding-top: 12px;
   border-top: 1px solid var(--mc-border);

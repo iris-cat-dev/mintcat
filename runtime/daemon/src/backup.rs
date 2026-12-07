@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}, sync::Arc};
 
 use mintcat_feature_backup::{BackupBlockers, BackupError, BackupRuntimeState, BackupService, CloudBackupTransport, CloudCredentialProvider, CloudMetadata, MaintenanceGate, MaintenanceMarker, MaintenancePhase, ModuleVersion, PortableOwners, PortableSnapshot};
-use mintcat_library_service::{CredentialVault as LibraryVault, LegacyCredential, LibrarySnapshot};
+use mintcat_library_service::{CredentialVault as LibraryVault, ImportProfileSummary, LegacyCredential, LibrarySnapshot};
 use mintcat_runtime_broker::{CredentialRef, SecretValue};
 use mintcat_runtime_jobs::{request_hash, ActionBinding, ActionSpec, EventUpdate, RegisterJob, ConfirmationPolicy};
 use mintcat_runtime_updates::UpdatePhase;
@@ -21,6 +21,8 @@ struct Target {
     operation_id: String,
     frozen_source: Option<PathBuf>,
     source_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_summaries: Option<Vec<ImportProfileSummary>>,
     library_digest: Option<String>,
     library_revision: Option<u64>,
     owner_epochs: Option<Value>,
@@ -55,7 +57,7 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
     let approved = requires_approval(method);
     let admitted_codec=codec(&state,request_id)?;
     let operation_id = Uuid::new_v4().to_string();
-    let mut target = Target { method: method.into(), params, operation_id, frozen_source: None, source_digest: None, library_digest: None, library_revision:None,owner_epochs:None,module_lock_digest: None,codec_digest:None,lease_id:None };
+    let mut target = Target { method: method.into(), params, operation_id, frozen_source: None, source_digest: None, profile_summaries: None, library_digest: None, library_revision:None,owner_epochs:None,module_lock_digest: None,codec_digest:None,lease_id:None };
     // Freeze the explicitly selected input before asking for approval. Approval is never
     // authority over a pathname whose content can change while a human reads the prompt.
     if approved {
@@ -84,19 +86,22 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
                 mintcat_library_service::LibraryStore::snapshot_legacy_source
             };
             freeze(&source, &frozen).map_err(|e| error(request_id, e.into()))?;
-            target.source_digest = Some(match mintcat_library_service::LibraryStore::legacy_source_digest(&frozen) {
-                Ok(digest) => digest,
+            let (digest, profiles) = match mintcat_library_service::LibraryStore::inspect_legacy_source(&frozen) {
+                Ok(preview) => preview,
                 Err(failure) => {
                     let _ = fs::remove_file(&frozen);
                     return Err(error(request_id, failure.into()));
                 }
-            });
+            };
+            target.source_digest = Some(digest);
+            target.profile_summaries = Some(profiles);
         } else {
             let bytes = fs::read(source).map_err(|e| error(request_id, e.into()))?;
             let (_,decoded)=codec2.decode(&bytes,&runtime.modules).map_err(|e|error(request_id,e))?;
             state.features.validate(&decoded.owners).map_err(|e|error(request_id,e))?;
             if decoded.owners.keys().ne(state.features.snapshot().map_err(|e|error(request_id,e))?.keys()) {return Err(error(request_id,BackupError::Module("portable owner scope mismatch".into())));}
             target.source_digest = Some(digest(&bytes));
+            target.profile_summaries = Some(decoded.library.import_profile_summaries());
             write_new(&frozen, &bytes).map_err(|e| error(request_id, e))?;
         }
         target.frozen_source = Some(frozen);
@@ -204,7 +209,7 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
         let result = tokio::task::spawn_blocking(move || import(&state2, &job2, &target2, &action,admitted_codec)).await
             .map_err(|e| Box::new(super::internal_error(request_id, e.to_string())))??;
         if let Some(result) = result {
-            state.jobs.finish_commit(job_id, result).map_err(|e| Box::new(super::job_error(request_id, e)))?;
+            state.jobs.finish_commit(job_id, import_result(target, result)).map_err(|e| Box::new(super::job_error(request_id, e)))?;
         }
         return Ok(());
     }
@@ -335,6 +340,13 @@ fn import(state: &Arc<DaemonState>, job_id: &str, target: &Target, action_id: &s
         Ok(Some(json!(result)))
     }
 }
+fn import_result(target: &Target, mut result: Value) -> Value {
+    if let Some(profiles) = &target.profile_summaries {
+        result["profileSummaries"] = json!(profiles);
+    }
+    result
+}
+
 fn commit_output(state:&DaemonState,job_id:&str,path:&Path,bytes:&[u8],result:Value)->Result<Value,Box<AppError>> {
     let job=state.jobs.get_job(LOCAL_OWNER_SCOPE,job_id).map_err(|e|Box::new(super::job_error(job_id,e)))?;
     state.jobs.save_checkpoint(job_id,job.last_seq,&mintcat_runtime_jobs::WorkerCheckpoint {
@@ -427,6 +439,7 @@ fn recover(state: &DaemonState, job_id: &str) -> Result<bool, Box<AppError>> {
                 .map(|outcome|json!(outcome.result))
         };
         if let Some(result) = result {
+            let result = import_result(&target, result);
             if marker.as_ref().is_some_and(|marker| marker.owner_id == "mintcat.library" && marker.operation_id.as_deref() == Some(target.operation_id.as_str())) {
                 gate.mark(&MaintenanceMarker { format_version:1,owner_id:"mintcat.library".into(),operation_id:Some(target.operation_id),phase:MaintenancePhase::RestoreCommitted,snapshot_digest:snapshot_digest.clone() }).map_err(|e| error(job_id,e))?;
             }
@@ -499,6 +512,9 @@ fn binding(state: &DaemonState, target: &Target) -> Result<ActionBinding, Backup
     if replaces_library(target) {
         bound_target["replaceExisting"] = Value::Bool(true);
         bound_target["ownerSchemas"] = json!({"mintcat.library":mintcat_feature_backup::LIBRARY_SCHEMA_VERSION});
+    }
+    if let Some(profiles) = &target.profile_summaries {
+        bound_target["profileSummaries"] = json!(profiles);
     }
     let plan_hash = digest_json(&bound_target)?;
     let target_revision = state.library.write_epoch()?;
@@ -762,6 +778,7 @@ mod tests {
                 operation_id: operation_id.clone(),
                 frozen_source: Some(source.clone()),
                 source_digest: Some(source_digest.clone()),
+                profile_summaries: None,
                 library_digest: Some(before_digest.clone()),
                 library_revision: Some(before_epoch),
                 owner_epochs: Some(json!({})),

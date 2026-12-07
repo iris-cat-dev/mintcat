@@ -28,7 +28,7 @@ use thiserror::Error;
 
 pub use model::{
     ContentRefRecord, CredentialRecord, CredentialVault, DownloadOperationItemRecord,
-    DownloadOperationRecord, GameDefinition, GameInstallation, GroupRecord, ImportRunRecord,
+    DownloadOperationRecord, GameDefinition, GameInstallation, GroupRecord, ImportProfileSummary, ImportRunRecord,
     LegacyCredential, LegacyIdMapping, LegacyImportReport, LegacyInstallHint, LibraryBackup,
     LibraryCounts, LibraryMod, LibrarySnapshot, ModContentVersion, MutationResultRecord,
     OperationLeaseRecord, OutboxRecord, ProfileContentBindingRecord, ProfileModRecord,

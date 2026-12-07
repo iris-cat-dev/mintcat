@@ -144,6 +144,10 @@ impl LibraryStore {
     pub fn legacy_source_digest(source: &Path) -> Result<String, LibraryError> {
         crate::legacy::legacy_source_digest(source)
     }
+    /// Read a frozen legacy source once for its approval digest and display-only configuration summary.
+    pub fn inspect_legacy_source(source: &Path) -> Result<(String, Vec<crate::ImportProfileSummary>), LibraryError> {
+        crate::legacy::inspect_legacy_source(source)
+    }
     pub fn snapshot_digest(snapshot: &LibrarySnapshot) -> Result<String, LibraryError> {
         crate::digest::serialized_digest(snapshot)
     }

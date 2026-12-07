@@ -209,8 +209,7 @@ fn import_legacy_bound(
             return Err(missing("user", oauth.user_id));
         }
     }
-    let encoded = serde_json::to_vec(&dump)?;
-    let source_digest = format!("sha256:{:x}", Sha256::digest(encoded));
+    let source_digest = legacy_dump_digest(&dump)?;
     if expected_source_digest.is_some_and(|expected| expected != source_digest) {
         return Err(LibraryError::StaleOperation);
     }
@@ -455,8 +454,22 @@ fn retain_credentials(imported: &mut LibrarySnapshot, previous: Vec<CredentialRe
 }
 
 pub(crate) fn legacy_source_digest(source: &Path) -> Result<String, LibraryError> {
+    legacy_dump_digest(&read_legacy_dump(source)?)
+}
+
+pub(crate) fn inspect_legacy_source(source: &Path) -> Result<(String, Vec<crate::ImportProfileSummary>), LibraryError> {
     let dump = read_legacy_dump(source)?;
-    Ok(format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&dump)?)))
+    let digest = legacy_dump_digest(&dump)?;
+    let profiles = crate::model::summarize_import_profiles(
+        dump.games.iter().map(|game| (game.id, game.display_name.as_str())),
+        legacy_profile_labels(&dump.profiles).map(|(profile, label)| (profile.id, profile.game_id, label)),
+        dump.profile_mods.iter().map(|membership| (membership.profile_id, membership.enabled)),
+    );
+    Ok((digest, profiles))
+}
+
+fn legacy_dump_digest(dump: &LegacyDump) -> Result<String, LibraryError> {
+    Ok(format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(dump)?)))
 }
 
 pub(crate) fn read_legacy_dump(path: &Path) -> Result<LegacyDump, LibraryError> {
@@ -825,6 +838,26 @@ fn cleanup_credentials(
     Ok(())
 }
 
+fn legacy_profile_labels(profiles: &[LegacyProfile]) -> impl Iterator<Item = (&LegacyProfile, &str)> {
+    let mut labels = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for profile in profiles {
+        let label = (profile.game_id, profile.display_name.trim());
+        if !labels.insert(label) {
+            duplicates.insert(label);
+        }
+    }
+    profiles.iter().map(move |profile| {
+        let label = profile.display_name.trim();
+        let name = if label.is_empty() || duplicates.contains(&(profile.game_id, label)) {
+            profile.name.as_str()
+        } else {
+            profile.display_name.as_str()
+        };
+        (profile, name)
+    })
+}
+
 fn build_snapshot(
     dump: &LegacyDump,
     source_digest: &str,
@@ -896,15 +929,7 @@ fn build_snapshot(
     }
 
     let user_ids: HashSet<i64> = dump.users.iter().map(|user| user.id).collect();
-    let mut profile_labels = HashSet::new();
-    let mut duplicate_profile_labels = HashSet::new();
-    for profile in &dump.profiles {
-        let label = (profile.game_id, profile.display_name.trim());
-        if !profile_labels.insert(label) {
-            duplicate_profile_labels.insert(label);
-        }
-    }
-    for profile in &dump.profiles {
+    for (profile, label) in legacy_profile_labels(&dump.profiles) {
         if !user_ids.contains(&profile.user_id) {
             return Err(missing("user", profile.user_id));
         }
@@ -916,13 +941,7 @@ fn build_snapshot(
             game_id,
             owner_scope: OWNER_SCOPE.to_owned(),
             name: profile.name.clone(),
-            display_name: if profile.display_name.trim().is_empty()
-                || duplicate_profile_labels.contains(&(profile.game_id, profile.display_name.trim()))
-            {
-                profile.name.clone()
-            } else {
-                profile.display_name.clone()
-            },
+            display_name: label.to_owned(),
             active: profile.active,
             description: profile.description.clone(),
             revision: 1,

@@ -20,6 +20,7 @@ export interface ConfirmDialogOptions {
   title: string;
   description: string;
   details?: ConfirmDialogDetail[];
+  content?: ReactElement;
   checkbox?: ConfirmDialogCheckbox;
   confirmText?: string;
   cancelText?: string;
@@ -104,6 +105,7 @@ export function openConfirmDialog(options: ConfirmDialogOptions): Promise<Confir
           ...details.map(item => h('div', { key: item.label, className: 'mc-confirm-detail-row' },
             h('dt', null, item.label),
             h('dd', { title: item.value }, item.value)))) : null,
+        options.content,
         options.checkbox ? h('div', { className: 'mc-confirm-checkbox' },
           h(Antd.Checkbox, {
             checked,

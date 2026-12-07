@@ -1,7 +1,7 @@
 import type { ActionRequired, JobRef, JobSnapshot } from '@mintcat/sdk-ts';
 import { getSharedRuntime, mountReactView, openConfirmDialog, presentUiError, tr } from '@mintcat/sdk-ui';
 import type { Disposable, UiContext } from '@mintcat/sdk-ui';
-import { BackupView, isLegacyImportAction, isLegacyReplacementAction, isTerminalJob, legacyReplacementScope, parseLegacyImportReport } from './view';
+import { BackupView, ImportProfileList, isLegacyImportAction, isLegacyReplacementAction, isTerminalJob, legacyReplacementScope, parseLegacyImportReport } from './view';
 import type { BackupModel, PendingRequest, TaskView, TrackedTask } from './view';
 
 export type { BackupModel, TrackedTask, TaskView, PendingRequest, LibraryCountSummary, LegacyImportSummary, PortableRestoreSummary } from './view';
@@ -236,6 +236,7 @@ export function createBackupController(context: UiContext, options?: { legacyPat
           ? tr('将以只读方式读取数据库并导入模组与配置，不会修改原文件或覆盖已有配置。', 'MintCat reads this database in read-only mode to import your mods and profiles. The original file will not be changed, and existing profiles will not be overwritten.')
           : tr('将把该便携备份恢复到当前空模组库。便携备份不包含账号凭据。', 'This portable backup will be restored into the current empty mod library. Portable backups do not contain account credentials.'),
         details: task.targetPath ? [{ label: legacy ? tr('来源文件', 'Source file') : tr('备份文件', 'Backup file'), value: task.targetPath }] : undefined,
+        content: getSharedRuntime().React.createElement(ImportProfileList, { source: action.target }),
         checkbox: legacy ? {
           label: tr('同时导入旧版账号凭据', 'Also import legacy account credentials'),
           hint: tr('默认不导入，之后也可在设置中重新配置。', 'Off by default. You can always set up credentials later in Settings.'),

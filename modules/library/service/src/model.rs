@@ -368,6 +368,52 @@ impl LibrarySnapshot {
             legacy_install_hints: self.legacy_install_hints.len() as u64,
         }
     }
+
+    pub fn import_profile_summaries(&self) -> Vec<ImportProfileSummary> {
+        summarize_import_profiles(
+            self.games.iter().map(|game| (game.game_id.as_str(), game.display_name.as_str())),
+            self.profiles.iter().filter(|profile| profile.deleted_at_ms.is_none())
+                .map(|profile| (profile.profile_id.as_str(), profile.game_id.as_str(), profile.display_name.as_str())),
+            self.profile_mods.iter().map(|membership| (membership.profile_id.as_str(), membership.enabled)),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportProfileSummary {
+    pub name: String,
+    pub game: String,
+    pub mods: u64,
+    pub enabled: u64,
+}
+
+pub(crate) fn summarize_import_profiles<'a, P, G>(
+    games: impl Iterator<Item = (G, &'a str)>,
+    profiles: impl Iterator<Item = (P, G, &'a str)>,
+    memberships: impl Iterator<Item = (P, bool)>,
+) -> Vec<ImportProfileSummary>
+where
+    P: Eq + std::hash::Hash,
+    G: Eq + std::hash::Hash,
+{
+    use std::collections::HashMap;
+    let games: HashMap<_, _> = games.collect();
+    let mut counts = HashMap::<P, (u64, u64)>::new();
+    for (profile, enabled) in memberships {
+        let count = counts.entry(profile).or_default();
+        count.0 += 1;
+        count.1 += u64::from(enabled);
+    }
+    profiles.map(|(id, game, name)| {
+        let (mods, enabled) = counts.remove(&id).unwrap_or_default();
+        ImportProfileSummary {
+            name: name.to_owned(),
+            game: games.get(&game).copied().unwrap_or_default().to_owned(),
+            mods,
+            enabled,
+        }
+    }).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -182,6 +182,33 @@ function JsonDisclosure({ label, value }: { label: string; value: unknown }): Re
     open ? React.createElement('pre', { className: 'mintcat-backup-json' }, JSON.stringify(value, null, 2)) : null);
 }
 
+export function ImportProfileList({ source }: { source: unknown }): ReactElement | null {
+  const summaries = asRecord(source)?.profileSummaries;
+  if (!Array.isArray(summaries)) return null;
+  const profiles = summaries.flatMap(value => {
+    const row = asRecord(value);
+    if (!row) return [];
+    const { name, game, mods, enabled } = row;
+    return typeof name === 'string' && typeof game === 'string' && isCount(mods) && isCount(enabled) && enabled <= mods
+      ? [{ name, game, mods, enabled }] : [];
+  });
+  if (profiles.length !== summaries.length) return null;
+  const { React } = getSharedRuntime();
+  const h = React.createElement;
+  const title = tr('配置内模组', 'Mods by profile');
+  const locale = getUiLanguage();
+  return h('section', { className: 'mintcat-import-profiles', 'aria-label': title },
+    h('p', { className: 'mintcat-import-profiles-title' }, title),
+    profiles.length === 0 ? h('p', null, tr('来源中没有配置', 'No profiles in the source'))
+      : h('ul', { className: 'mintcat-import-profile-rows', role: 'list', tabIndex: 0 },
+        profiles.map(({ name, game, mods, enabled }, index) => h('li', { key: index },
+          h('span', { className: 'mintcat-import-profile-name' }, h('strong', null, name),
+            game ? h('small', null, game) : null),
+          h('span', { className: 'mintcat-import-profile-count' },
+            tr(`${mods.toLocaleString(locale)} 个模组 · ${enabled.toLocaleString(locale)} 已启用`,
+              `${mods.toLocaleString(locale)} ${mods === 1 ? 'mod' : 'mods'} · ${enabled.toLocaleString(locale)} enabled`))))));
+}
+
 type ImportPendingProps = { model: BackupModel; task: TrackedTask; action: ActionRequired };
 
 export function ImportPendingBar({ model, task, action }: ImportPendingProps): ReactElement | null {
@@ -200,6 +227,7 @@ export function ImportPendingBar({ model, task, action }: ImportPendingProps): R
           : legacy ? tr('旧版数据待确认导入', 'Legacy import ready to confirm') : tr('便携备份待确认恢复', 'Portable backup ready to confirm')),
         h('p', null, replacement ? legacyReplacementScope : task.targetPath || (legacy ? legacyImportScope : portableRestoreScope)),
         replacement && task.targetPath ? h('p', null, task.targetPath) : null)),
+    h(ImportProfileList, { source: action.target }),
     h('div', { className: 'mintcat-import-actions' },
       h(Antd.Button, {
         disabled: !!model.busy,
@@ -226,7 +254,7 @@ export function ImportResultCard({ snapshot, footer, replacement }: { snapshot: 
   const h = React.createElement;
   const stats: [string, number][] = counts ? [
     [tr('游戏', 'Games'), counts.games], [tr('配置', 'Profiles'), counts.profiles],
-    [tr('模组', 'Mods'), counts.mods], [tr('分组', 'Groups'), counts.groups],
+    [tr('模组库记录', 'Library mod records'), counts.mods], [tr('分组', 'Groups'), counts.groups],
   ] : [];
   if (report && report.importedCredentials > 0) stats.push([tr('已导入凭据', 'Imported credentials'), report.importedCredentials]);
   return h('section', { className: 'mintcat-import-card mintcat-import-result' },
@@ -240,6 +268,7 @@ export function ImportResultCard({ snapshot, footer, replacement }: { snapshot: 
     stats.length ? h('dl', { className: 'mintcat-import-facts mintcat-import-stats' },
       ...stats.map(([label, count]) => h('div', { key: label },
         h('dt', null, label), h('dd', null, count.toLocaleString(getUiLanguage()))))) : null,
+    h(ImportProfileList, { source: snapshot.result }),
     report?.warnings.length ? h('details', { className: 'mintcat-import-disclosure' },
       h('summary', null, tr(`查看导入警告（${report.warnings.length}）`, `View import warnings (${report.warnings.length})`)),
       h('ul', null, ...report.warnings.map((warning, index) => h('li', { key: index }, localizeImportWarning(warning))))) : null,
