@@ -885,10 +885,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       return context.call('mods.move', { profileId, profileModId: mod.profileModId,
         expectedContentRevision: revision, groupId, position }, crypto.randomUUID());
     }),
-    moveModsBatch: (profileModIds, groupId) => mutate((profileId, revision) => {
-      if (state.query.trim()) throw new UserFacingError(tr('请先清除搜索筛选再批量移动。', 'Clear the search filter before moving multiple mods.'));
-      return context.call('mods.moveBatch', { profileId, profileModIds, expectedContentRevision: revision, groupId }, crypto.randomUUID());
-    }),
+    moveModsBatch: (profileModIds, groupId) => mutate((profileId, revision) =>
+      context.call('mods.moveBatch', { profileId, profileModIds, expectedContentRevision: revision, groupId }, crypto.randomUUID())),
     async sortMods(mode) {
       if (state.query.trim()) throw new UserFacingError(tr('请先清除搜索筛选再排序。', 'Clear the search filter before sorting mods.'));
       const { profileId } = writable(), session = epoch;

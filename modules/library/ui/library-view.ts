@@ -51,7 +51,7 @@ type ContextMenuState = { x: number; y: number; items: NonNullable<MenuProps['it
 type DropSide = 'before' | 'after' | 'inside';
 type DragDrop = { targetKey: string; side: DropSide } & (
   | { kind: 'mod'; groupId?: string; position: number }
-  | { kind: 'batch'; groupId?: string }
+  | { kind: 'membership'; groupId?: string }
   | { kind: 'group'; parentGroupId?: string; position: number }
 );
 type PointerDrag = {
@@ -222,6 +222,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const searchInput = React.useRef<HTMLInputElement>(null);
   const { modal } = Antd.App.useApp();
   const writable = canEditProfileContent(state.content) && !state.pending && !!state.mods;
+  const searching = !!state.query.trim();
+  const canDragMods = writable && (!searching || groupBy === 'profile');
   const items = state.mods?.items ?? [];
   const itemsById = React.useMemo(() => new Map(items.map(mod => [mod.profileModId, mod])), [items]);
   const selectedIds = React.useMemo(() => selected.filter(id => itemsById.has(id)), [selected, itemsById]);
@@ -473,7 +475,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       { key: 'batch-enable', label: tr(`批量启用（${selectedIds.length}）`, `Enable selected (${selectedIds.length})`), icon: icon('PlayCircleOutlined'), disabled: !writable },
       { key: 'batch-disable', label: tr(`批量禁用（${selectedIds.length}）`, `Disable selected (${selectedIds.length})`), icon: icon('PauseCircleOutlined'), disabled: !writable },
       { key: 'batch-update', label: tr(`批量更新（${selectedMods.filter(m => m.mod.sourceId !== 'local').length}）`, `Update selected (${selectedMods.filter(m => m.mod.sourceId !== 'local').length})`), icon: icon('CloudDownloadOutlined'), disabled: !writable || !selectedMods.some(m => m.mod.sourceId !== 'local') },
-      { key: 'batch-move', label: tr(`批量移动到分组（${selectedIds.length}）`, `Move selected to group (${selectedIds.length})`), icon: icon('DragOutlined'), disabled: !writable || !!state.query.trim(), children: groupChoices.map(choice => ({ ...choice, key: `batch-${choice.key}` })) },
+      { key: 'batch-move', label: tr(`批量移动到分组（${selectedIds.length}）`, `Move selected to group (${selectedIds.length})`), icon: icon('DragOutlined'), disabled: !writable, children: groupChoices.map(choice => ({ ...choice, key: `batch-${choice.key}` })) },
       { key: 'batch-copy', label: tr(`批量复制链接（${selectedIds.length}）`, `Copy links for selected mods (${selectedIds.length})`), icon: icon('CopyOutlined'), disabled: !selectedMods.some(m => Boolean(modSourceUrl(m))) },
       { key: 'batch-remove', label: tr(`批量移除（${selectedIds.length}）`, `Remove selected (${selectedIds.length})`), icon: icon('DeleteOutlined'), danger: true, disabled: !writable },
       { type: 'divider' as const },
@@ -501,7 +503,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         { key: 'top', label: tr('置顶', 'Move to top'), icon: icon('VerticalAlignTopOutlined'), disabled: !writable || !!state.query.trim() },
         { key: 'up', label: tr('上移', 'Move up'), icon: icon('ArrowUpOutlined'), disabled: !writable || !!state.query.trim() },
         { key: 'down', label: tr('下移', 'Move down'), icon: icon('ArrowDownOutlined'), disabled: !writable || !!state.query.trim() },
-        ...(isBatchContext ? [] : [{ key: 'move', label: tr('移动到', 'Move to'), icon: icon('DragOutlined'), children: groupChoices, disabled: !writable || !!state.query.trim() }]),
+        ...(isBatchContext ? [] : [{ key: 'move', label: tr('移动到', 'Move to'), icon: icon('DragOutlined'), children: groupChoices, disabled: !writable }]),
         { key: 'remove', label: tr('删除', 'Delete'), icon: icon('DeleteOutlined'), danger: true, disabled: !writable },
       ],
       onClick: ({ key }: { key: string }) => {
@@ -523,7 +525,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         else if (key === 'top') actions.run(() => actions.moveMod(mod, 0, mod.groupId));
         else if (key === 'up') moveWithin(mod, -1);
         else if (key === 'down') moveWithin(mod, 1);
-        else if (key.startsWith('move:')) actions.run(() => actions.moveMod(mod, 0, key.slice(5) || undefined));
+        else if (key.startsWith('move:')) moveSelectedToGroup([mod.profileModId], key.slice(5) || undefined);
       },
     };
   };
@@ -598,7 +600,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     setDropTarget(undefined);
   };
   const beginPointerDrag = (event: React.PointerEvent, key: string, label: string, fromHandle = false): void => {
-    if (!writable || !!state.query.trim() || event.button !== 0) return;
+    if (event.button !== 0 || (key.startsWith('mod:') ? !canDragMods : !writable || searching)) return;
     if (!fromHandle) {
       const target = event.target as HTMLElement | null;
       if (target?.closest('button, a, input, select, textarea, .ant-select, .ant-switch, .ant-checkbox-wrapper, .mod-row-menu')) {
@@ -624,13 +626,15 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       const targetGroup = groupRow && state.groups.find(group => group.groupId === groupRow.dataset.groupId);
       const draggedMod = drag.key.startsWith('mod:') ? itemsById.get(drag.key.slice(4)) : undefined;
       let drop: DragDrop | undefined;
-      if (drag.batchIds) {
-        // Batch moves insert into the folder, not at a row's before/after position.
+      if (drag.batchIds || searching) {
+        // A filtered list cannot provide a full-list insertion position.
+        if (!draggedMod || groupBy !== 'profile') return;
         const groupId = targetGroup ? targetGroup.groupId : targetMod?.groupId;
         const targetKey = targetGroup ? `group:${targetGroup.groupId}` : targetMod && `mod:${targetMod.profileModId}`;
-        if (groupBy === 'profile' && targetKey && drag.batchIds.some(id => itemsById.get(id)?.groupId !== groupId)) {
-          drop = { kind: 'batch', targetKey, side: 'inside', groupId };
-        }
+        const changesGroup = drag.batchIds
+          ? drag.batchIds.some(id => itemsById.get(id)?.groupId !== groupId)
+          : draggedMod.groupId !== groupId;
+        if (targetKey && changesGroup) drop = { kind: 'membership', targetKey, side: 'inside', groupId };
       } else if (targetMod && modRow && draggedMod) {
         const bounds = modRow.getBoundingClientRect();
         const side = event.clientY > bounds.top + bounds.height / 2 ? 'after' : 'before';
@@ -681,13 +685,13 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       finishDrag();
       if (!wasActive) return;
       suppressClickUntil.current = Date.now() + 250;
-      if (!drop || !writable || state.query.trim()) return;
+      if (!drop || !writable) return;
       if (tableBody.current && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
         const rows = tableBody.current.querySelectorAll<HTMLTableRowElement>('tr[data-mod-id], tr[data-group-id]');
         beforeDrop.current = new Map(Array.from(rows, row => [row, row.offsetTop] as const));
       }
-      if (drop.kind === 'batch' && drag.batchIds) {
-        const ids = drag.batchIds;
+      if (drop.kind === 'membership') {
+        const ids = drag.batchIds ?? [dragKey.slice(4)];
         actions.run(() => actions.moveModsBatch(ids, drop.groupId));
       } else if (drop.kind === 'mod') {
         const draggedMod = itemsById.get(dragKey.slice(4));
@@ -715,7 +719,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       window.removeEventListener('keydown', onEscape);
       window.removeEventListener('blur', finishDrag);
     };
-  }, [items, itemsById, state.groups, groupBy, writable, state.query]);
+  }, [items, itemsById, state.groups, groupBy, writable, searching]);
   const sourceDisplayNames: Record<string, string> = {
     modio: 'mod.io',
     nexusmods: 'Nexus Mods',
@@ -812,11 +816,12 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       },
     },
     h('td', { className: 'library-order-cell' }, h('div', { className: 'library-order-wrap' },
-      writable && !state.query.trim()
+      canDragMods
         ? h('span', {
           className: 'library-drag-handle',
-          title: tr('按住拖动排序', 'Drag to reorder'),
-          'aria-label': tr(`拖动排序 ${mod.displayName}`, `Drag to reorder ${mod.displayName}`),
+          title: searching ? tr('按住拖动到其他分组', 'Drag to another group') : tr('按住拖动排序', 'Drag to reorder'),
+          'aria-label': searching ? tr(`移动 ${mod.displayName} 到其他分组`, `Move ${mod.displayName} to another group`)
+            : tr(`拖动排序 ${mod.displayName}`, `Drag to reorder ${mod.displayName}`),
           onPointerDown: (event: React.PointerEvent) => beginPointerDrag(event, `mod:${mod.profileModId}`, mod.displayName, true),
         }, icon('HolderOutlined'))
         : null,
@@ -1706,14 +1711,14 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         batchButton(tr('更新', 'Update'), 'CloudDownloadOutlined', () => actions.run(() => actions.updateMods(selectedMods.filter(m => m.mod.sourceId !== 'local').map(m => m.profileModId))), false, !selectedMods.some(m => m.mod.sourceId !== 'local')),
         h(Antd.Dropdown, {
           trigger: ['click'],
-          disabled: !writable || !selectedIds.length || !!state.query.trim(),
+          disabled: !writable || !selectedIds.length,
           menu: {
             items: groupChoices,
             onClick: ({ key }: { key: string }) => {
               if (key.startsWith('move:')) moveSelectedToGroup(selectedIds, key.slice(5) || undefined);
             },
           },
-        }, h(Antd.Button, { type: 'text', size: 'small', icon: icon('DragOutlined'), disabled: !writable || !selectedIds.length || !!state.query.trim() }, tr('移动到分组', 'Move to group'))),
+        }, h(Antd.Button, { type: 'text', size: 'small', icon: icon('DragOutlined'), disabled: !writable || !selectedIds.length }, tr('移动到分组', 'Move to group'))),
         batchButton(tr('复制链接', 'Copy link'), 'CopyOutlined', () => actions.run(() => actions.copyModLinks(selectedMods)), false, !selectedMods.some(mod => Boolean(modSourceUrl(mod)))),
         batchButton(tr('移除', 'Remove'), 'DeleteOutlined', () => confirm(tr('批量移除模组', 'Remove selected mods'), tr(`从当前配置中移除选中的 ${selectedIds.length} 个模组？`, `Remove ${selectedIds.length} selected ${selectedIds.length === 1 ? 'mod' : 'mods'} from this profile?`), () => actions.removeMods(selectedIds), tr('移除', 'Remove')), true),
         h('span', { className: 'library-controls-divider', 'aria-hidden': true }),
