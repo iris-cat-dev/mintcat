@@ -130,15 +130,51 @@ impl LibraryStore {
         Self::snapshot_sqlite_database(source, target)
     }
     fn snapshot_sqlite_database(source: &Path, target: &Path) -> Result<(), LibraryError> {
-        let input = rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         let reserve = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; reserve.set_permissions(std::fs::Permissions::from_mode(0o600))?; }
         drop(reserve);
+        let result = (|| -> Result<(), LibraryError> {
+            let direct = Self::backup_sqlite_file(
+                source,
+                target,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            );
+            match direct {
+                Ok(()) => {}
+                Err(LibraryError::Sqlite(error))
+                    if crate::legacy::is_readonly_wal_open_error(&error)
+                        && crate::legacy::is_wal_sqlite_file(source) =>
+                {
+                    std::fs::OpenOptions::new().write(true).truncate(true).open(target)?;
+                    let (_temp, staged) = crate::legacy::stage_sqlite_copy(source, target.parent())?;
+                    Self::backup_sqlite_file(
+                        &staged,
+                        target,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )?;
+                }
+                Err(error) => return Err(error),
+            }
+            // Convert the frozen copy back to DELETE journal mode so subsequent
+            // read-only inspections never require WAL shared-memory (-shm) creation.
+            let output = rusqlite::Connection::open(target)?;
+            output.execute_batch("PRAGMA journal_mode = DELETE;")?;
+            drop(output);
+            std::fs::OpenOptions::new().write(true).open(target)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(target);
+        }
+        result
+    }
+    fn backup_sqlite_file(source: &Path, target: &Path, flags: rusqlite::OpenFlags) -> Result<(), LibraryError> {
+        let input = rusqlite::Connection::open_with_flags(source, flags)?;
         let mut output = rusqlite::Connection::open(target)?;
         let backup = rusqlite::backup::Backup::new(&input, &mut output)?;
         backup.run_to_completion(128, Duration::from_millis(10), None)?;
-        drop(backup); drop(output);
-        std::fs::OpenOptions::new().write(true).open(target)?.sync_all()?;
+        drop(backup);
+        drop(output);
         Ok(())
     }
     pub fn legacy_source_digest(source: &Path) -> Result<String, LibraryError> {

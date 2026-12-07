@@ -1236,7 +1236,7 @@ fn walk_v4_tree(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn parse_modio_slug(url: &str) -> Option<String> {
+pub(crate) fn parse_modio_slug(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("https://mod.io/g/")
@@ -1252,7 +1252,7 @@ fn parse_modio_slug(url: &str) -> Option<String> {
     Some(slug.to_owned())
 }
 
-fn slug_to_display_name(slug: &str) -> String {
+pub(crate) fn slug_to_display_name(slug: &str) -> String {
     let words: Vec<String> = slug
         .split('-')
         .filter(|w| !w.is_empty())
@@ -1275,7 +1275,7 @@ fn slug_to_display_name(slug: &str) -> String {
     }
 }
 
-fn parse_local_file_display(raw_path: &str) -> (String, String) {
+pub(crate) fn parse_local_file_display(raw_path: &str) -> (String, String) {
     let file_name = raw_path
         .rsplit(['\\', '/'])
         .find(|s| !s.is_empty())

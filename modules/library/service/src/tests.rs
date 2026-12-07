@@ -2451,3 +2451,195 @@ fn migration_7_frees_soft_deleted_profile_names_and_backfills_cloned_bindings() 
     assert_eq!(cloned_binding.artifact_digest, digest);
     assert_eq!(cloned_binding.operation_id, "op:1");
 }
+
+#[test]
+fn legacy_import_normalizes_empty_mod_names_dash_used_version_and_installed_hash() {
+    let sandbox = tempdir().unwrap();
+    let source = copy_fixture(sandbox.path(), "legacy-edge.sqlite");
+    let long_name = "模".repeat(240);
+    {
+        let conn = Connection::open(&source).unwrap();
+        conn.execute(
+            "INSERT INTO mods(mod_id, platform_id, game_id, name_id, display_name, original_name, url, source_type, tags, approval_status, depend_mod_id, created_at, updated_at)
+             VALUES (10, 0, 1, '', '', '', 'https://mod.io/g/drg/m/sliders-for-encounters#3506167', 'Local', '[]', '', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mods(mod_id, platform_id, game_id, name_id, display_name, original_name, url, source_type, tags, approval_status, depend_mod_id, created_at, updated_at)
+             VALUES (11, 0, 1, '', '   ', '', '', 'Local', '[]', '', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mods(mod_id, platform_id, game_id, name_id, display_name, original_name, url, source_type, tags, approval_status, depend_mod_id, created_at, updated_at)
+             VALUES (12, 0, 1, 'long-mod', ?1, '', 'https://example.invalid/long-mod', 'Local', '[]', '', 0, 1, 1)",
+            [&long_name],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO mod_versions(mod_id, current_version, available_versions, created_at, updated_at)
+             VALUES (10, '-', '[]', 1, 1), (11, '-', '[\"-\"]', 1, 1), (12, '-', '[]', 1, 1);
+             INSERT INTO profile_mods(id, profile_id, mod_id, parent_folder_id, sort_order, is_enabled, used_version, created_at, updated_at)
+             VALUES
+               (10, 1, 10, NULL, 10, 0, '', 1, 1),
+               (11, 1, 11, NULL, 11, 1, '-', 1, 1),
+               (12, 1, 12, NULL, 12, 1, '-', 1, 1);
+             INSERT INTO settings(name, value, created_at, updated_at)
+             VALUES ('game_1_installedHash', 'hash-from-060', 1, 1);",
+        )
+        .unwrap();
+    }
+
+    let store = open_store(sandbox.path());
+    let vault = RecordingVault::default();
+    store.import_legacy(&source, &vault).unwrap();
+    let snapshot = store.snapshot().unwrap();
+
+    let mod_10 = snapshot.mods.iter().find(|m| m.mod_id == "mod:legacy:10").unwrap();
+    let mod_11 = snapshot.mods.iter().find(|m| m.mod_id == "mod:legacy:11").unwrap();
+    let mod_12 = snapshot.mods.iter().find(|m| m.mod_id == "mod:legacy:12").unwrap();
+    assert_eq!(mod_10.display_name, "Sliders For Encounters");
+    assert_eq!(mod_11.display_name, "mod-11");
+    assert_eq!(mod_12.display_name.chars().count(), 200);
+
+    let pm_11 = snapshot.profile_mods.iter().find(|pm| pm.profile_mod_id == "profile-mod:legacy:11").unwrap();
+    assert_eq!(pm_11.used_version, None);
+    assert_eq!(pm_11.selected_version_id, None);
+    assert_eq!(pm_11.version_selection_kind, "auto");
+    assert!(!snapshot.versions.iter().any(|v| v.version_id == "-"));
+
+    let drg_hint = snapshot.legacy_install_hints.iter().find(|h| h.game_id == "game:drg").unwrap();
+    assert_eq!(drg_hint.installed_hash, "hash-from-060");
+    assert!(!snapshot.settings.iter().any(|s| s.name == "installedHash"));
+
+    let authorization = full_authorization("local-user");
+    let listed = store
+        .list_mods(
+            &authorization,
+            &ModsListParams {
+                profile_id: "profile:legacy:1".to_owned(),
+                cursor: None,
+                page_size: 100,
+                query: None,
+                enabled: None,
+                group_id: None,
+                source_id: None,
+            },
+        )
+        .unwrap();
+    assert!(listed.items.iter().all(|item| {
+        let len = item.display_name.chars().count();
+        (1..=200).contains(&len)
+    }));
+
+    // Existing databases that already stored an empty display_name must also satisfy mods.list contract.
+    Connection::open(store.database_path())
+        .unwrap()
+        .execute(
+            "UPDATE library_mods SET display_name = '' WHERE mod_id = 'mod:legacy:10'",
+            [],
+        )
+        .unwrap();
+    let listed_after_empty = store
+        .list_mods(
+            &authorization,
+            &ModsListParams {
+                profile_id: "profile:legacy:1".to_owned(),
+                cursor: None,
+                page_size: 100,
+                query: None,
+                enabled: None,
+                group_id: None,
+                source_id: None,
+            },
+        )
+        .unwrap();
+    let repaired = listed_after_empty
+        .items
+        .iter()
+        .find(|item| item.mod_id == "mod:legacy:10")
+        .unwrap();
+    assert_eq!(repaired.display_name, "Sliders For Encounters");
+}
+
+#[test]
+fn snapshot_legacy_database_converts_wal_to_delete_and_reads_from_readonly_directory() {
+    let sandbox = tempdir().unwrap();
+    let wal_dir = sandbox.path().join("wal-source");
+    fs::create_dir_all(&wal_dir).unwrap();
+    let source = copy_fixture(&wal_dir, "mintcat.sqlite");
+    {
+        let writer = Connection::open(&source).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 BEGIN IMMEDIATE;
+                 INSERT INTO settings(name, value) VALUES ('ro-wal-setting', 'preserved');
+                 COMMIT;",
+            )
+            .unwrap();
+        // Copy main + wal while uncommitted checkpoint keeps the WAL frame in -wal,
+        // simulating a WAL database detached from -shm or placed in a read-only folder.
+        let wal_file = wal_dir.join("mintcat.sqlite-wal");
+        assert!(wal_file.exists());
+        let ro_dir = sandbox.path().join("readonly-wal");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_source = ro_dir.join("mintcat.sqlite");
+        let ro_wal = ro_dir.join("mintcat.sqlite-wal");
+        fs::copy(&source, &ro_source).unwrap();
+        fs::copy(&wal_file, &ro_wal).unwrap();
+        drop(writer);
+
+        // 1. Writable WAL source produces a DELETE-mode frozen file ([1, 1] header).
+        let frozen = sandbox.path().join("frozen-writable.input");
+        crate::LibraryStore::snapshot_legacy_source(&source, &frozen).unwrap();
+        let frozen_header = fs::read(&frozen).unwrap();
+        assert_eq!(&frozen_header[18..20], &[1, 1]);
+        let (digest_val, _) = crate::LibraryStore::inspect_legacy_source(&frozen).unwrap();
+        let store = open_legacy_replacement_store(&sandbox.path().join("writable-store"));
+        store.import_legacy_checked(&frozen, &digest_val, None).unwrap();
+        assert_eq!(
+            store.get_global_setting("ro-wal-setting").unwrap().as_deref(),
+            Some("preserved")
+        );
+
+        // 2. Read-only WAL file inside a read-only directory (no -shm present) still freezes and imports
+        // without mutating the source directory and without losing committed -wal frames.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ro_source, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::set_permissions(&ro_wal, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let ro_frozen = sandbox.path().join("frozen-readonly.input");
+            let snap_res = crate::LibraryStore::snapshot_legacy_database(&ro_source, &ro_frozen);
+            let direct_store = open_store(&sandbox.path().join("direct-ro-store"));
+            let direct_res = direct_store.import_legacy(&ro_source, &RecordingVault::default());
+
+            // Restore permissions before asserting so tempdir cleanup always succeeds.
+            let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&ro_source, fs::Permissions::from_mode(0o644));
+            let _ = fs::set_permissions(&ro_wal, fs::Permissions::from_mode(0o644));
+
+            snap_res.unwrap();
+            direct_res.unwrap();
+            assert!(!ro_dir.join("mintcat.sqlite-shm").exists());
+            let ro_header = fs::read(&ro_frozen).unwrap();
+            assert_eq!(&ro_header[18..20], &[1, 1]);
+            let (ro_digest, _) = crate::LibraryStore::inspect_legacy_source(&ro_frozen).unwrap();
+            let ro_store = open_legacy_replacement_store(&sandbox.path().join("ro-store"));
+            ro_store.import_legacy_checked(&ro_frozen, &ro_digest, None).unwrap();
+            assert_eq!(
+                ro_store.get_global_setting("ro-wal-setting").unwrap().as_deref(),
+                Some("preserved")
+            );
+            assert_eq!(
+                direct_store.get_global_setting("ro-wal-setting").unwrap().as_deref(),
+                Some("preserved")
+            );
+        }
+    }
+}

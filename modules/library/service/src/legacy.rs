@@ -479,8 +479,94 @@ pub(crate) fn read_legacy_dump(path: &Path) -> Result<LegacyDump, LibraryError> 
     read_legacy_database(path)
 }
 
+pub(crate) fn is_wal_sqlite_file(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 20];
+    std::io::Read::read_exact(&mut file, &mut header).is_ok()
+        && &header[..16] == b"SQLite format 3\0"
+        && (header[18] == 2 || header[19] == 2)
+}
+
+pub(crate) fn is_readonly_wal_open_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen)
+    )
+}
+
+pub(crate) fn stage_sqlite_copy(
+    source: &Path,
+    parent: Option<&Path>,
+) -> Result<(tempfile::TempDir, std::path::PathBuf), LibraryError> {
+    let temp = match parent {
+        Some(dir) => tempfile::Builder::new().prefix(".legacy-stage-").tempdir_in(dir)?,
+        None => tempfile::Builder::new().prefix("mintcat-legacy-stage-").tempdir()?,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    let staged = temp.path().join("source.sqlite");
+    std::fs::copy(source, &staged)?;
+    make_writable(&staged)?;
+    let mut wal_name = source.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let source_wal = Path::new(&wal_name);
+    if let Ok(meta) = std::fs::symlink_metadata(source_wal) {
+        if meta.is_file() && !meta.file_type().is_symlink() {
+            let mut staged_wal = staged.as_os_str().to_os_string();
+            staged_wal.push("-wal");
+            let staged_wal_path = Path::new(&staged_wal);
+            std::fs::copy(source_wal, staged_wal_path)?;
+            make_writable(staged_wal_path)?;
+        }
+    }
+    Ok((temp, staged))
+}
+
+fn make_writable(path: &Path) -> Result<(), LibraryError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = std::fs::metadata(path)?.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            std::fs::set_permissions(path, perms)?;
+        }
+    }
+    Ok(())
+}
+
 fn read_legacy_database(path: &Path) -> Result<LegacyDump, LibraryError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match read_legacy_database_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(dump) => Ok(dump),
+        Err(LibraryError::Sqlite(error))
+            if is_readonly_wal_open_error(&error) && is_wal_sqlite_file(path) =>
+        {
+            let (_temp, staged) = stage_sqlite_copy(path, None)?;
+            read_legacy_database_with_flags(
+                &staged,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_legacy_database_with_flags(
+    path: &Path,
+    flags: OpenFlags,
+) -> Result<LegacyDump, LibraryError> {
     let mut connection = Connection::open_with_flags(path, flags)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")?;
@@ -895,7 +981,11 @@ fn build_snapshot(
         snapshot.games.push(GameDefinition {
             game_id: game_id.clone(),
             game_key: game_key.to_owned(),
-            display_name: game.display_name.clone(),
+            display_name: if game.display_name.trim().is_empty() {
+                game_key.to_owned()
+            } else {
+                truncate_chars(&game.display_name, MAX_SUMMARY_DISPLAY_NAME_CHARS)
+            },
             icon: game.icon.clone(),
             active: game.active,
             created_at_ms: legacy_ms(game.created_at),
@@ -940,8 +1030,16 @@ fn build_snapshot(
             profile_id: profile_id.clone(),
             game_id,
             owner_scope: OWNER_SCOPE.to_owned(),
-            name: profile.name.clone(),
-            display_name: label.to_owned(),
+            name: if profile.name.trim().is_empty() {
+                format!("profile-{}", profile.id)
+            } else {
+                truncate_chars(&profile.name, MAX_SUMMARY_DISPLAY_NAME_CHARS)
+            },
+            display_name: if label.trim().is_empty() {
+                format!("profile-{}", profile.id)
+            } else {
+                truncate_chars(label, MAX_SUMMARY_DISPLAY_NAME_CHARS)
+            },
             active: profile.active,
             description: profile.description.clone(),
             revision: 1,
@@ -970,8 +1068,16 @@ fn build_snapshot(
             group_id: group_id.clone(),
             profile_id,
             parent_group_id: None,
-            name: folder.name.clone(),
-            group_type: folder.folder_type.clone(),
+            name: if folder.name.trim().is_empty() {
+                format!("group-{}", folder.id)
+            } else {
+                truncate_chars(&folder.name, MAX_SUMMARY_DISPLAY_NAME_CHARS)
+            },
+            group_type: if folder.folder_type.trim().is_empty() {
+                "custom".to_owned()
+            } else {
+                truncate_chars(&folder.folder_type, 100)
+            },
             sort_order: folder.sort_order,
             expanded: folder.expanded,
             created_at_ms: legacy_ms(folder.created_at),
@@ -1013,7 +1119,14 @@ fn build_snapshot(
             revision: 1,
             incarnation_id: format!("incarnation:{mod_id}"),
             name_id: legacy_mod.name_id.clone(),
-            display_name: legacy_mod.display_name.clone(),
+            display_name: normalize_mod_display_name(
+                &legacy_mod.display_name,
+                &legacy_mod.original_name,
+                &legacy_mod.name_id,
+                &legacy_mod.url,
+                &legacy_mod.cache_path,
+                &format!("mod-{}", legacy_mod.id),
+            ),
             original_name: legacy_mod.original_name.clone(),
             url: legacy_mod.url.clone(),
             tags: legacy_mod.tags.clone(),
@@ -1036,11 +1149,11 @@ fn build_snapshot(
 
     let mut used_versions: HashMap<i64, Vec<String>> = HashMap::new();
     for membership in &dump.profile_mods {
-        if !membership.used_version.trim().is_empty() {
+        if let Some(version) = legacy_version(&membership.used_version) {
             used_versions
                 .entry(membership.mod_id)
                 .or_default()
-                .push(membership.used_version.clone());
+                .push(version);
         }
     }
     for legacy_mod in &dump.mods {
@@ -1056,7 +1169,7 @@ fn build_snapshot(
         }
         let mut seen = HashSet::new();
         for version in versions {
-            if version.trim().is_empty() || !seen.insert(version.clone()) {
+            if version.trim().is_empty() || version.trim() == "-" || !seen.insert(version.clone()) {
                 continue;
             }
             let current = version == legacy_mod.current_version
@@ -1100,6 +1213,7 @@ fn build_snapshot(
         let profile_id = mapped(&profile_ids, "profile", membership.profile_id)?;
         let mod_id = mapped(&mod_ids, "mod", membership.mod_id)?;
         let profile_mod_id = entity_id("profile-mod", membership.id);
+        let pinned_version = legacy_version(&membership.used_version);
         snapshot.profile_mods.push(ProfileModRecord {
             profile_mod_id: profile_mod_id.clone(),
             profile_id,
@@ -1111,13 +1225,13 @@ fn build_snapshot(
             incarnation_id: format!("incarnation:{profile_mod_id}"),
             sort_order: membership.sort_order,
             enabled: membership.enabled,
-            used_version: nonempty(&membership.used_version),
-            version_selection_kind: if membership.used_version.trim().is_empty() {
+            used_version: pinned_version.clone(),
+            version_selection_kind: if pinned_version.is_none() {
                 "auto".to_owned()
             } else {
                 "pinned".to_owned()
             },
-            selected_version_id: nonempty(&membership.used_version),
+            selected_version_id: pinned_version,
             created_at_ms: legacy_ms(membership.created_at),
             updated_at_ms: legacy_ms(membership.updated_at),
         });
@@ -1133,15 +1247,23 @@ fn build_snapshot(
     for setting in &dump.settings {
         if let Some((legacy_game_id, setting_name)) = parse_game_setting(&setting.name) {
             let game_id = mapped(&game_ids, "game", legacy_game_id)?;
-            if setting_name == "installHash" {
-                snapshot.legacy_install_hints.push(LegacyInstallHint {
-                    game_id,
-                    installed_hash: setting.value.clone(),
-                    claim_status: "unverified".to_owned(),
-                });
-                warnings.push(format!(
-                    "legacy installedHash for game {legacy_game_id} was retained only as an unverified hint"
-                ));
+            if matches!(setting_name, "installHash" | "installedHash") {
+                if let Some(existing) = snapshot
+                    .legacy_install_hints
+                    .iter_mut()
+                    .find(|hint| hint.game_id == game_id)
+                {
+                    existing.installed_hash = setting.value.clone();
+                } else {
+                    snapshot.legacy_install_hints.push(LegacyInstallHint {
+                        game_id,
+                        installed_hash: setting.value.clone(),
+                        claim_status: "unverified".to_owned(),
+                    });
+                    warnings.push(format!(
+                        "legacy installedHash for game {legacy_game_id} was retained only as an unverified hint"
+                    ));
+                }
             } else {
                 snapshot.settings.push(SettingRecord {
                     scope_id: game_id,
@@ -1261,6 +1383,66 @@ fn parse_game_setting(name: &str) -> Option<(i64, &str)> {
 
 fn nonempty(value: &str) -> Option<String> {
     (!value.trim().is_empty()).then(|| value.to_owned())
+}
+
+const MAX_SUMMARY_DISPLAY_NAME_CHARS: usize = 200;
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_owned()
+    } else {
+        value.chars().take(max_chars).collect()
+    }
+}
+
+fn fallback_name_from_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(slug) = crate::legacy_archive::parse_modio_slug(trimmed) {
+        let label = crate::legacy_archive::slug_to_display_name(&slug);
+        if !label.trim().is_empty() {
+            return Some(label);
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        let (_, display) = crate::legacy_archive::parse_local_file_display(trimmed);
+        if !display.trim().is_empty() {
+            return Some(display);
+        }
+    }
+    None
+}
+
+pub(crate) fn normalize_mod_display_name(
+    display_name: &str,
+    original_name: &str,
+    name_id: &str,
+    url: &str,
+    cache_path: &str,
+    fallback_id: &str,
+) -> String {
+    let candidate = if !display_name.trim().is_empty() {
+        display_name.to_owned()
+    } else if !original_name.trim().is_empty() {
+        original_name.trim().to_owned()
+    } else if !name_id.trim().is_empty() {
+        name_id.trim().to_owned()
+    } else if let Some(from_url) = fallback_name_from_location(url) {
+        from_url
+    } else if let Some(from_cache) = fallback_name_from_location(cache_path) {
+        from_cache
+    } else {
+        fallback_id.to_owned()
+    };
+    truncate_chars(&candidate, MAX_SUMMARY_DISPLAY_NAME_CHARS)
+}
+
+fn legacy_version(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty() && trimmed != "-").then(|| value.to_owned())
 }
 
 fn legacy_ms(seconds: i64) -> i64 {

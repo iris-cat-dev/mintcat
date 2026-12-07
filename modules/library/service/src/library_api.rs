@@ -3015,10 +3015,21 @@ fn map_mod_summary(row: &rusqlite::Row<'_>) -> Result<ModSummary, rusqlite::Erro
     let online_update_at_ms: i64 = row.get(25)?;
     let created_at_ms: i64 = row.get(26)?;
     let updated_at_ms: i64 = row.get(27)?;
+    let mod_id: String = row.get(2)?;
+    let raw_display_name: String = row.get(6)?;
+    let url: Option<String> = row.get(21)?;
+    let display_name = crate::legacy::normalize_mod_display_name(
+        &raw_display_name,
+        "",
+        "",
+        url.as_deref().unwrap_or(""),
+        "",
+        &mod_id,
+    );
     Ok(ModSummary {
         profile_mod_id: row.get(0)?,
         incarnation_id: row.get(1)?,
-        mod_id: row.get(2)?,
+        mod_id,
         r#mod: ModRef {
             source_id: row.get(3)?,
             remote_game_key: row.get(4)?,
@@ -3026,14 +3037,14 @@ fn map_mod_summary(row: &rusqlite::Row<'_>) -> Result<ModSummary, rusqlite::Erro
             version_id: selected_version_id.clone(),
             remote_file_id: row.get(13)?,
         },
-        display_name: row.get(6)?,
+        display_name,
         tags,
         approval_status: row.get(16)?,
         current_version_id: row.get(17)?,
         current_display_version: row.get(18)?,
         applied_display_version: row.get(19)?,
         applied_artifact_digest: row.get(20)?,
-        url: row.get(21)?,
+        url,
         online_available: Some(row.get(22)?),
         local_missing: Some(row.get(23)?),
         last_update_at_ms: u64::try_from(last_update_at_ms.max(0)).ok(),
