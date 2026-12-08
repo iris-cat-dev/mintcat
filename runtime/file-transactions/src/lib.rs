@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
+
+mod receipts;
+use receipts::*;
 
 mod uninstall;
 
@@ -218,9 +221,11 @@ struct JournalEntry {
     relative_path: String,
     owner: String,
     before_digest: Option<String>,
-    after_digest: String,
+    after_digest: Option<String>,
     after_size: u64,
-    staged_relative_path: String,
+    staged_relative_path: Option<String>,
+    #[serde(default)]
+    retires_path: bool,
     backup_relative_path: Option<String>,
     original_mode: Option<u32>,
     install_mode: Option<u32>,
@@ -246,6 +251,10 @@ struct FileTransactionJournal {
     state: FileTransactionState,
     sequence: u64,
     entries: Vec<JournalEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    preserved_prunes: Vec<PrunedFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pruned_parent_dirs: Vec<String>,
     created_at_ms: i64,
     updated_at_ms: i64,
 }
@@ -263,6 +272,22 @@ pub struct ReceiptFile {
     pub created_parent_dirs: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PruneDisposition {
+    Removed,
+    Restored,
+    Missing,
+    PreservedModified,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PrunedFile {
+    pub relative_path: String,
+    pub disposition: PruneDisposition,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstallReceipt {
@@ -278,6 +303,8 @@ pub struct InstallReceipt {
     pub plan_hash: String,
     pub module_lock_digest: String,
     pub files: Vec<ReceiptFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_files: Vec<PrunedFile>,
     pub committed_at_ms: i64,
 }
 
@@ -406,9 +433,17 @@ impl FileTransactionManager {
             .ensure_stopped(&root)
             .map_err(FileTransactionError::TargetRunning)?;
 
+        let receipts = self.active_receipts_for_installation(&request.installation_id)?;
+        self.validate_receipt_scope(
+            &request.installation_id, &request.owner_scope, &root, &root_identity, &receipts,
+        )?;
+
         let transaction_id = Uuid::new_v4().to_string();
         let receipt_id = transaction_id.clone();
         let target_area = root.join(TARGET_TRANSACTION_DIR).join(&transaction_id);
+        validate_existing_ancestors(&root, Path::new(&format!(
+            "{TARGET_TRANSACTION_DIR}/{transaction_id}/staged/file",
+        )))?;
         let mut pending_area = PendingArea::new(target_area.clone());
         let staged_root = target_area.join("staged");
         let backup_root = target_area.join("backups");
@@ -416,18 +451,16 @@ impl FileTransactionManager {
         create_dir_all(&backup_root)?;
         ensure_same_filesystem(&root, &target_area)?;
 
-        let mut seen = HashSet::with_capacity(request.files.len());
+        let mut desired = HashMap::with_capacity(request.files.len());
         let mut required_bytes = 0_u64;
         for file in &request.files {
             let relative = checked_relative_path(&file.relative_path)?;
             let key = path_identity_key(&relative);
-            if !seen.insert(key) {
-                return Err(FileTransactionError::DuplicateTarget(
-                    file.relative_path.clone(),
-                ));
-            }
             let target = root.join(&relative);
             validate_existing_ancestors(&root, &relative)?;
+            if desired.insert(key, relative).is_some() {
+                return Err(FileTransactionError::DuplicateTarget(file.relative_path.clone()));
+            }
             let old_size = target_metadata(&target)?.map_or(0, |metadata| metadata.len());
             required_bytes = required_bytes
                 .checked_add(file.artifact.descriptor.size)
@@ -468,9 +501,10 @@ impl FileTransactionManager {
                 relative_path: relative_path_string(&relative),
                 owner: file.owner,
                 before_digest,
-                after_digest: digest,
+                after_digest: Some(digest),
                 after_size: size,
-                staged_relative_path: staged_relative,
+                staged_relative_path: Some(staged_relative),
+                retires_path: false,
                 backup_relative_path: backup_relative,
                 original_mode,
                 install_mode: file.install_mode,
@@ -478,6 +512,8 @@ impl FileTransactionManager {
                 state: EntryState::Prepared,
             });
         }
+        let (preserved_prunes, pruned_parent_dirs) =
+            stage_prune(&root, &target_area, &receipts, &desired, &mut entries)?;
         sync_directory(&staged_root)?;
         sync_directory(&target_area)?;
 
@@ -497,6 +533,8 @@ impl FileTransactionManager {
             state: FileTransactionState::Prepared,
             sequence: 0,
             entries,
+            preserved_prunes,
+            pruned_parent_dirs,
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -712,6 +750,7 @@ impl FileTransactionManager {
         if crash_after_mutation == Some(journal.entries.len() * 2 + 1) {
             return Err(FileTransactionError::SimulatedCrash);
         }
+        finish_prune(journal, &root);
         journal.state = FileTransactionState::Committed;
         journal.updated_at_ms = match now_ms() {
             Ok(now) => now,
@@ -811,27 +850,37 @@ impl FileTransactionManager {
                 }
                 fs::rename(&target, &backup).map_err(|source| io_error(&target, source))?;
                 sync_parent(&target)?;
+                sync_parent(&backup)?;
                 mutation += 1;
                 maybe_crash(crash_after_mutation, mutation)?;
                 maybe_request_cancel(cancellation, cancel_after_mutation, mutation);
                 journal.entries[index].state = EntryState::BackupSaved;
                 self.persist_journal(journal)?;
             }
-            let staged = area.join(&entry.staged_relative_path);
-            fs::rename(&staged, &target).map_err(|source| io_error(&target, source))?;
-            set_mode(&target, entry.install_mode)?;
-            sync_file(&target)?;
-            sync_parent(&target)?;
-            mutation += 1;
-            maybe_crash(crash_after_mutation, mutation)?;
-            maybe_request_cancel(cancellation, cancel_after_mutation, mutation);
-            journal.entries[index].state = EntryState::Replaced;
-            self.persist_journal(journal)?;
-            let (digest, size) = hash_file_with_size(&target)?;
-            if digest != entry.after_digest || size != entry.after_size {
+            if let Some(staged_relative) = &entry.staged_relative_path {
+                validate_before_digest(&target, &None, &entry.relative_path)?;
+                let staged = area.join(staged_relative);
+                fs::rename(&staged, &target).map_err(|source| io_error(&target, source))?;
+                set_mode(&target, entry.install_mode)?;
+                sync_file(&target)?;
+                sync_parent(&target)?;
+                sync_parent(&staged)?;
+                mutation += 1;
+                maybe_crash(crash_after_mutation, mutation)?;
+                maybe_request_cancel(cancellation, cancel_after_mutation, mutation);
+                journal.entries[index].state = EntryState::Replaced;
+                self.persist_journal(journal)?;
+            }
+            let verified = if let Some(expected) = &entry.after_digest {
+                let (digest, size) = hash_file_with_size(&target)?;
+                digest == *expected && size == entry.after_size
+            } else {
+                target_metadata(&target)?.is_none()
+            };
+            if !verified {
                 return Err(FileTransactionError::TargetMismatch {
                     path: entry.relative_path.clone(),
-                    reason: "installed bytes failed post-write verification".to_owned(),
+                    reason: "target failed post-write verification".to_owned(),
                 });
             }
             journal.entries[index].state = EntryState::Verified;
@@ -845,17 +894,18 @@ impl FileTransactionManager {
         let area = transaction_area(journal);
         for entry in journal.entries.iter().rev() {
             let relative = checked_relative_path(&entry.relative_path)?;
+            validate_existing_ancestors(&root, &relative)?;
             let target = root.join(&relative);
             let target_digest = existing_file_digest(&target)?;
             match (&entry.before_digest, &entry.backup_relative_path) {
                 (Some(before), Some(backup_relative)) => {
                     let backup = area.join(backup_relative);
-                    if backup.is_file() {
-                        if hash_file(&backup)? != *before {
+                    if let Some(backup_digest) = existing_file_digest(&backup)? {
+                        if backup_digest != *before {
                             return Err(recovery_mismatch(journal, entry, "backup digest changed"));
                         }
                         if let Some(digest) = target_digest.as_deref() {
-                            if digest == entry.after_digest {
+                            if Some(digest) == entry.after_digest.as_deref() {
                                 fs::remove_file(&target)
                                     .map_err(|source| io_error(&target, source))?;
                             } else if digest != before {
@@ -881,7 +931,7 @@ impl FileTransactionManager {
                     }
                 }
                 (None, None) => match target_digest.as_deref() {
-                    Some(digest) if digest == entry.after_digest => {
+                    Some(digest) if Some(digest) == entry.after_digest.as_deref() => {
                         fs::remove_file(&target).map_err(|source| io_error(&target, source))?;
                         sync_parent(&target)?;
                     }
@@ -921,15 +971,14 @@ impl FileTransactionManager {
             &fs::read(&receipt_path).map_err(|source| io_error(&receipt_path, source))?,
         )?;
         let root = PathBuf::from(&journal.root_path);
-        for entry in &receipt.files {
-            let path = root.join(checked_relative_path(&entry.relative_path)?);
-            if hash_file(&path)? != entry.installed_digest {
-                return Err(FileTransactionError::RecoveryRequired {
-                    transaction_id: journal.transaction_id.clone(),
-                    reason: format!("committed target {} changed", entry.relative_path),
-                });
+        for entry in &journal.entries {
+            let relative = checked_relative_path(&entry.relative_path)?;
+            validate_existing_ancestors(&root, &relative)?;
+            if existing_file_digest(&root.join(relative))? != entry.after_digest {
+                return Err(recovery_mismatch(journal, entry, "committed target changed"));
             }
         }
+        finish_prune(journal, &root);
         journal.state = FileTransactionState::Committed;
         journal.updated_at_ms = now_ms()?;
         self.persist_committed(journal, &receipt)?;
@@ -1215,7 +1264,7 @@ fn validate_existing_ancestors(root: &Path, relative: &Path) -> Result<(), FileT
     for component in parent.components() {
         current.push(component.as_os_str());
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if is_link_or_reparse(&metadata) => {
                 return Err(FileTransactionError::TargetMismatch {
                     path: current.display().to_string(),
                     reason: "parent path is a symlink or junction".to_owned(),
@@ -1303,9 +1352,21 @@ fn validate_before_digest(
     Ok(())
 }
 
+fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
 fn target_metadata(path: &Path) -> Result<Option<fs::Metadata>, FileTransactionError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if is_link_or_reparse(&metadata) => {
             Err(FileTransactionError::TargetMismatch {
                 path: path.display().to_string(),
                 reason: "target is a symlink or junction".to_owned(),
@@ -1387,24 +1448,35 @@ fn hash_file_with_size(path: &Path) -> Result<(String, u64), FileTransactionErro
 
 fn build_receipt(journal: &FileTransactionJournal) -> Result<InstallReceipt, FileTransactionError> {
     let root = PathBuf::from(&journal.root_path);
-    let files = journal
-        .entries
-        .iter()
-        .map(|entry| {
-            let metadata = fs::metadata(root.join(&entry.relative_path))
-                .map_err(|source| io_error(root.join(&entry.relative_path), source))?;
-            Ok(ReceiptFile {
+    let mut files = Vec::new();
+    let mut pruned_files = journal.preserved_prunes.clone();
+    for entry in &journal.entries {
+        if entry.retires_path {
+            pruned_files.push(PrunedFile {
                 relative_path: entry.relative_path.clone(),
-                owner: entry.owner.clone(),
-                before_digest: entry.before_digest.clone(),
-                installed_digest: entry.after_digest.clone(),
-                original_mode: entry.original_mode,
-                installed_mode: mode(&metadata),
-                backup_relative_path: entry.backup_relative_path.clone(),
-                created_parent_dirs: entry.created_parent_dirs.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>, FileTransactionError>>()?;
+                disposition: if entry.after_digest.is_some() {
+                    PruneDisposition::Restored
+                } else {
+                    PruneDisposition::Removed
+                },
+            });
+            continue;
+        }
+        let path = root.join(&entry.relative_path);
+        let metadata = fs::metadata(&path).map_err(|source| io_error(&path, source))?;
+        files.push(ReceiptFile {
+            relative_path: entry.relative_path.clone(),
+            owner: entry.owner.clone(),
+            before_digest: entry.before_digest.clone(),
+            installed_digest: entry.after_digest.clone().ok_or_else(|| {
+                recovery_mismatch(journal, entry, "deployed file has no digest")
+            })?,
+            original_mode: entry.original_mode,
+            installed_mode: mode(&metadata),
+            backup_relative_path: entry.backup_relative_path.clone(),
+            created_parent_dirs: entry.created_parent_dirs.clone(),
+        });
+    }
     Ok(InstallReceipt {
         schema_version: 1,
         receipt_id: journal.receipt_id.clone(),
@@ -1418,6 +1490,7 @@ fn build_receipt(journal: &FileTransactionJournal) -> Result<InstallReceipt, Fil
         plan_hash: journal.plan_hash.clone(),
         module_lock_digest: journal.module_lock_digest.clone(),
         files,
+        pruned_files,
         committed_at_ms: now_ms()?,
     })
 }
@@ -1465,7 +1538,14 @@ fn recovery_mismatch(
 fn remove_empty_dirs(root: &Path, directories: &[String]) {
     for directory in directories.iter().rev() {
         if let Ok(relative) = checked_relative_path(directory) {
-            let _ = fs::remove_dir(root.join(relative));
+            // Validate the directory itself as well as its parents; a user may
+            // have replaced one with a link since the receipt was written.
+            if validate_existing_ancestors(root, &relative.join("leaf")).is_ok() {
+                let path = root.join(relative);
+                if fs::remove_dir(&path).is_ok() {
+                    let _ = sync_parent(&path);
+                }
+            }
         }
     }
 }

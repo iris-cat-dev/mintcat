@@ -426,24 +426,13 @@ impl Ue4ssLoader {
     ) -> Result<Vec<DeploymentManifest>, LoaderError> {
         let input_id = &request.input_id;
         let (file, _) = open_grant(request.artifact, input_id, self.limits.max_input_bytes, None)?;
-        let archive_error = |error: zip::result::ZipError| LoaderError::Archive {
-            input_id: input_id.clone(),
-            reason: error.to_string(),
-        };
-        let mut archive = ZipArchive::new(file).map_err(archive_error)?;
-        let entries = scan_zip(&mut archive, input_id, self.limits)?;
+        let (mut archive, entries) = scan_mod_zip(file, input_id, self.limits)?;
+        let (dll, js_root) = zip_mod_entries(input_id, &entries)?;
         let mut manifests = Vec::new();
-        if let Some(dll) = entries.iter().find(|entry| !entry.directory && entry.path.eq_ignore_ascii_case("main.dll")) {
-            let entry = archive.by_index(dll.index).map_err(archive_error)?;
-            let artifact = self.artifacts.publish_blob_reader(
-                &mut entry.take(dll.size.saturating_add(1)), Some(PE_MEDIA_TYPE.to_owned()),
-            )?;
-            if artifact.size != dll.size {
-                return Err(LoaderError::Archive {
-                    input_id: input_id.clone(),
-                    reason: "native entry does not match its declared size".to_owned(),
-                });
-            }
+        if let Some(dll) = dll {
+            let artifact = read_mod_zip_entry(&mut archive, input_id, dll, |payload| {
+                Ok(self.artifacts.publish_blob_reader(payload, Some(PE_MEDIA_TYPE.to_owned()))?)
+            })?;
             let grant = self.artifacts.grant_blob(&artifact)?;
             manifests.push(self.plan_native_mod(NativeDeploymentRequest {
                 game_id: request.game_id.clone(),
@@ -453,13 +442,11 @@ impl Ue4ssLoader {
                 artifact: &grant,
             })?);
         }
-        if entries.iter().any(|entry| !entry.directory
-            && (entry.path == "js/main.js" || entry.path.ends_with("/js/main.js")))
-        {
+        if let Some(root) = js_root {
             validate_identity(&request.game_id, "game_id")?;
             validate_identity(&request.owner, "owner")?;
             let mod_id = checked_component(&request.mod_id).map_err(LoaderError::InvalidRequest)?;
-            let published = self.publish_js_zip_entries(input_id, &mut archive, &entries)?;
+            let published = self.publish_js_zip_entries(input_id, &mut archive, &entries, root)?;
             manifests.push(self.plan_published_js(request, &mod_id, published)?);
         }
         Ok(manifests)
@@ -536,7 +523,13 @@ impl Ue4ssLoader {
             self.limits.max_entry_bytes,
             Some(PE_MEDIA_TYPE.to_owned()),
         )?;
-        archive::validate_pe_dll(&mut file, &request.input_id, self.limits.max_entry_bytes)?;
+        archive::validate_pe_dll(
+            &mut file,
+            artifact.size,
+            &request.input_id,
+            self.limits.max_entry_bytes,
+            |file, offset| file.seek_relative(offset as i64),
+        )?;
         let target =
             checked_deployment_target(&format!("ue4ss/mods/{mod_id}/main.dll"), self.limits)?;
         finish_manifest(DeploymentManifest {
@@ -642,12 +635,9 @@ impl Ue4ssLoader {
     }
 
     fn publish_js_zip(&self, input_id: &str, file: File) -> Result<PublishedJs, LoaderError> {
-        let mut archive = ZipArchive::new(file).map_err(|error| LoaderError::Archive {
-            input_id: input_id.to_owned(),
-            reason: error.to_string(),
-        })?;
-        let entries = scan_zip(&mut archive, input_id, self.limits)?;
-        self.publish_js_zip_entries(input_id, &mut archive, &entries)
+        let (mut archive, entries) = scan_mod_zip(file, input_id, self.limits)?;
+        let root = zip_js_root(input_id, &entries)?.ok_or_else(|| invalid_js_root(input_id, 0))?;
+        self.publish_js_zip_entries(input_id, &mut archive, &entries, root)
     }
 
     fn publish_js_zip_entries(
@@ -655,36 +645,19 @@ impl Ue4ssLoader {
         input_id: &str,
         archive: &mut ZipArchive<File>,
         entries: &[ZipEntry],
+        root: &str,
     ) -> Result<PublishedJs, LoaderError> {
-        let records = entries
-            .iter()
-            .filter(|entry| !entry.directory)
-            .map(|entry| PathRecord {
-                index: entry.index,
-                path: entry.path.clone(),
-                size: entry.size,
-            })
-            .collect::<Vec<_>>();
-        let (selected, ignored) = select_js_files(input_id, records)?;
-        let mut artifacts = Vec::with_capacity(selected.len());
-        for selected in selected {
-            let entry =
-                archive
-                    .by_index(selected.index)
-                    .map_err(|error| LoaderError::Archive {
-                        input_id: input_id.to_owned(),
-                        reason: error.to_string(),
-                    })?;
-            let artifact = self
-                .artifacts
-                .publish_blob_reader(&mut entry.take(selected.size.saturating_add(1)), infer_js_media_type(&selected.tail))?;
-            if artifact.size != selected.size {
-                return Err(LoaderError::Archive {
-                    input_id: input_id.to_owned(),
-                    reason: format!("JS entry {} does not match its declared size", selected.path),
-                });
+        let mut artifacts = Vec::new();
+        let mut ignored = Vec::new();
+        for entry in entries.iter().filter(|entry| !entry.directory) {
+            if let Some(tail) = js_tail(&entry.path, root) {
+                let artifact = read_mod_zip_entry(archive, input_id, entry, |payload| {
+                    Ok(self.artifacts.publish_blob_reader(payload, infer_js_media_type(tail))?)
+                })?;
+                artifacts.push((tail.to_owned(), artifact));
+            } else {
+                ignored.push(entry.path.clone());
             }
-            artifacts.push((selected.tail, artifact));
         }
         Ok(PublishedJs { artifacts, ignored })
     }
@@ -704,20 +677,15 @@ impl Ue4ssLoader {
             },
         )
         .map_err(|error| map_snapshot_error(input_id, error))?;
-        let records = snapshot
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| PathRecord {
-                index,
-                path: entry.relative_path.clone(),
-                size: entry.size,
-            })
-            .collect::<Vec<_>>();
-        let (selected, ignored) = select_js_files(input_id, records)?;
-        let mut artifacts = Vec::with_capacity(selected.len());
-        for selected in selected {
-            let entry = &snapshot.entries[selected.index];
+        let root = find_js_root(input_id, snapshot.entries.iter().map(|entry| entry.relative_path.as_str()))?
+            .ok_or_else(|| invalid_js_root(input_id, 0))?;
+        let mut artifacts = Vec::new();
+        let mut ignored = Vec::new();
+        for entry in &snapshot.entries {
+            let Some(tail) = js_tail(&entry.relative_path, root) else {
+                ignored.push(entry.relative_path.clone());
+                continue;
+            };
             file.seek(SeekFrom::Start(entry.content_offset))
                 .map_err(|source| LoaderError::Io {
                     scope: "seeking JS directory snapshot entry".to_owned(),
@@ -726,17 +694,17 @@ impl Ue4ssLoader {
             let mut payload = Read::by_ref(file).take(entry.size);
             let artifact = self
                 .artifacts
-                .publish_blob_reader(&mut payload, infer_js_media_type(&selected.tail))?;
+                .publish_blob_reader(&mut payload, infer_js_media_type(tail))?;
             if artifact.size != entry.size {
                 return Err(LoaderError::Archive {
                     input_id: input_id.to_owned(),
                     reason: format!(
                         "JS snapshot entry {} ended before its declared size",
-                        selected.path
+                        entry.relative_path
                     ),
                 });
             }
-            artifacts.push((selected.tail, artifact));
+            artifacts.push((tail.to_owned(), artifact));
         }
         Ok(PublishedJs { artifacts, ignored })
     }
@@ -748,76 +716,137 @@ struct PublishedJs {
     ignored: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-struct PathRecord {
-    index: usize,
-    path: String,
-    size: u64,
-}
-
-#[derive(Debug, Clone)]
-struct JsSelection {
-    index: usize,
-    path: String,
-    tail: String,
-    size: u64,
-}
-
-fn select_js_files(
+/// Validate a ZIP's supported UE4SS mod payloads without publishing their contents or
+/// creating deployment targets or approvals. Companion files outside those payloads
+/// are checked for safe paths and bounds, but not decompressed.
+pub fn validate_zip_mods(
     input_id: &str,
-    records: Vec<PathRecord>,
-) -> Result<(Vec<JsSelection>, Vec<String>), LoaderError> {
-    let mut roots = records
-        .iter()
-        .filter_map(|record| {
-            if record.path == "js/main.js" {
-                Some(String::new())
-            } else {
-                record.path.strip_suffix("/js/main.js").map(str::to_owned)
-            }
-        })
-        .collect::<Vec<_>>();
-    roots.sort();
-    roots.dedup();
-    if roots.len() != 1 {
+    artifact: &ArtifactGrant,
+    limits: LoaderLimits,
+) -> Result<(), LoaderError> {
+    validate_limits(limits)?;
+    let (file, _) = open_grant(artifact, input_id, limits.max_input_bytes, None)?;
+    let (mut archive, entries) = scan_mod_zip(file, input_id, limits)?;
+    let (dll, js_root) = zip_mod_entries(input_id, &entries)?;
+    if dll.is_none() && js_root.is_none() {
         return Err(LoaderError::InvalidInput {
             input_id: input_id.to_owned(),
-            reason: format!(
-                "JS input must contain exactly one js/main.js root, found {}",
-                roots.len()
-            ),
+            reason: "ZIP has neither a root main.dll nor a js/main.js mod tree".to_owned(),
         });
     }
-    let prefix = if roots[0].is_empty() {
-        "js/".to_owned()
-    } else {
-        format!("{}/js/", roots[0])
-    };
-    let mut selected = Vec::new();
-    let mut ignored = Vec::new();
-    for record in records {
-        if let Some(tail) = record.path.strip_prefix(&prefix).map(str::to_owned) {
-            if tail.is_empty() {
-                continue;
-            }
-            selected.push(JsSelection {
-                index: record.index,
-                path: record.path,
-                tail,
-                size: record.size,
-            });
-        } else {
-            ignored.push(record.path);
+    if let Some(dll) = dll {
+        read_mod_zip_entry(&mut archive, input_id, dll, |payload| {
+            archive::validate_pe_dll(payload, dll.size, input_id, limits.max_entry_bytes, |payload, offset| {
+                io::copy(&mut payload.by_ref().take(offset), &mut io::sink()).map(|_| ())
+            })?;
+            drain_mod_zip_entry(payload, input_id, dll)
+        })?;
+    }
+    if let Some(root) = js_root {
+        for entry in entries.iter().filter(|entry| !entry.directory && js_tail(&entry.path, root).is_some()) {
+            read_mod_zip_entry(&mut archive, input_id, entry, |payload| {
+                drain_mod_zip_entry(payload, input_id, entry)
+            })?;
         }
     }
-    selected.sort_by(|left, right| {
-        left.tail
-            .to_lowercase()
-            .cmp(&right.tail.to_lowercase())
-            .then_with(|| left.tail.cmp(&right.tail))
+    Ok(())
+}
+
+fn scan_mod_zip(
+    file: File,
+    input_id: &str,
+    limits: LoaderLimits,
+) -> Result<(ZipArchive<File>, Vec<ZipEntry>), LoaderError> {
+    let mut archive = ZipArchive::new(file).map_err(|error| LoaderError::Archive {
+        input_id: input_id.to_owned(),
+        reason: error.to_string(),
+    })?;
+    let entries = scan_zip(&mut archive, input_id, limits)?;
+    Ok((archive, entries))
+}
+
+fn zip_mod_entries<'a>(
+    input_id: &str,
+    entries: &'a [ZipEntry],
+) -> Result<(Option<&'a ZipEntry>, Option<&'a str>), LoaderError> {
+    let dll = entries.iter().find(|entry| !entry.directory && entry.path.eq_ignore_ascii_case("main.dll"));
+    Ok((dll, zip_js_root(input_id, entries)?))
+}
+
+fn zip_js_root<'a>(input_id: &str, entries: &'a [ZipEntry]) -> Result<Option<&'a str>, LoaderError> {
+    find_js_root(
+        input_id,
+        entries.iter().filter(|entry| !entry.directory).map(|entry| entry.path.as_str()),
+    )
+}
+
+fn find_js_root<'a>(
+    input_id: &str,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<Option<&'a str>, LoaderError> {
+    // ZIP and snapshot indexes have already rejected duplicate paths.
+    let mut roots = paths.filter_map(|path| {
+        if path == "js/main.js" {
+            Some("")
+        } else {
+            path.strip_suffix("/js/main.js")
+        }
     });
-    ignored.sort();
-    Ok((selected, ignored))
+    let first = roots.next();
+    let extra = roots.count();
+    if extra != 0 {
+        return Err(invalid_js_root(input_id, extra + 1));
+    }
+    Ok(first)
+}
+
+fn js_tail<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let relative = if root.is_empty() {
+        path
+    } else {
+        path.strip_prefix(root)?.strip_prefix('/')?
+    };
+    relative.strip_prefix("js/").filter(|tail| !tail.is_empty())
+}
+
+fn invalid_js_root(input_id: &str, count: usize) -> LoaderError {
+    LoaderError::InvalidInput {
+        input_id: input_id.to_owned(),
+        reason: format!("JS input must contain exactly one js/main.js root, found {count}"),
+    }
+}
+
+fn read_mod_zip_entry<T>(
+    archive: &mut ZipArchive<File>,
+    input_id: &str,
+    entry: &ZipEntry,
+    read: impl FnOnce(&mut io::Take<zip::read::ZipFile<'_, File>>) -> Result<T, LoaderError>,
+) -> Result<T, LoaderError> {
+    let limit = entry.size.saturating_add(1);
+    let mut payload = archive.by_index(entry.index).map_err(|error| LoaderError::Archive {
+        input_id: input_id.to_owned(),
+        reason: error.to_string(),
+    })?.take(limit);
+    let result = read(&mut payload)?;
+    if limit - payload.limit() != entry.size {
+        return Err(LoaderError::Archive {
+            input_id: input_id.to_owned(),
+            reason: format!("ZIP entry {} does not match its declared size", entry.path),
+        });
+    }
+    Ok(result)
+}
+
+fn drain_mod_zip_entry(
+    payload: &mut impl Read,
+    input_id: &str,
+    entry: &ZipEntry,
+) -> Result<(), LoaderError> {
+    io::copy(payload, &mut io::sink()).map_err(|error| LoaderError::Archive {
+        input_id: input_id.to_owned(),
+        reason: format!("reading ZIP entry {}: {error}", entry.path),
+    })?;
+    Ok(())
 }
 
 fn finish_manifest(mut manifest: DeploymentManifest) -> Result<DeploymentManifest, LoaderError> {

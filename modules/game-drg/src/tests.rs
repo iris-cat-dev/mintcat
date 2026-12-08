@@ -527,3 +527,64 @@ fn patch_archives_and_legacy_takeover_are_strict_and_non_destructive() {
         .iter()
         .any(|file| file.relative_path.contains("third-party")));
 }
+
+#[test]
+fn legacy_ue4ss_detection_reports_entry_points_without_claiming_the_mods() {
+    let root = tempdir().unwrap();
+    let mods = root.path().join("FSD/Binaries/Win64/ue4ss/mods");
+    let foreign = [
+        "旧模组/main.dll",
+        "script mod/js/main.js",
+        "lua/scripts/main.lua",
+        "native/dlls/main.dll",
+        "UE4SSL.JavaScript/js/main.js",
+    ];
+    for entry in foreign.into_iter().chain([
+        "UE4SSL.JavaScript/main.dll",
+        "UE4SSL.JavaScript.Framework/js/main.js",
+        "not-a-mod/main.lua",
+        "not-a-mod/js/helper.js",
+    ]) {
+        let path = mods.join(entry);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fixture").unwrap();
+    }
+    fs::create_dir_all(mods.join("entry-is-a-directory/main.dll")).unwrap();
+
+    let report = detect_legacy_install(root.path(), DrgVariant::Steam).unwrap();
+    assert!(!report.requires_approval);
+    assert_eq!(report.files.len(), foreign.len());
+    for entry in foreign {
+        assert!(report.files.iter().any(|file| {
+            file.relative_path == format!("FSD/Binaries/Win64/ue4ss/mods/{entry}")
+                && file.disposition == LegacyFileDisposition::ForeignPreserved
+        }));
+        assert_eq!(fs::read(mods.join(entry)).unwrap(), b"fixture");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_ue4ss_detection_does_not_follow_links() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    fs::create_dir_all(outside.path().join("real-mod/js")).unwrap();
+    fs::write(outside.path().join("real-mod/main.dll"), b"native").unwrap();
+    fs::write(outside.path().join("real-mod/js/main.js"), b"script").unwrap();
+
+    let loader = root.path().join("FSD/Binaries/Win64/ue4ss");
+    fs::create_dir_all(&loader).unwrap();
+    let mods = loader.join("mods");
+    symlink(outside.path(), &mods).unwrap();
+    assert!(detect_legacy_install(root.path(), DrgVariant::Steam).unwrap().files.is_empty());
+
+    fs::remove_file(&mods).unwrap();
+    fs::create_dir_all(mods.join("linked-js")).unwrap();
+    fs::create_dir_all(mods.join("linked-dll")).unwrap();
+    symlink(outside.path().join("real-mod"), mods.join("linked-mod")).unwrap();
+    symlink(outside.path().join("real-mod/js"), mods.join("linked-js/js")).unwrap();
+    symlink(outside.path().join("real-mod/main.dll"), mods.join("linked-dll/main.dll")).unwrap();
+    assert!(detect_legacy_install(root.path(), DrgVariant::Steam).unwrap().files.is_empty());
+}

@@ -1,12 +1,15 @@
 use std::{fs::File, io::Read};
 
 use anyhow::{bail, ensure, Context, Result};
-use mintcat_engine_unreal_pak::{UnrealEngineLimits, UnrealInput, UnrealInputFormat, UnrealPakEngine};
+use mintcat_engine_unreal_pak::{
+    UnrealEngineError, UnrealEngineLimits, UnrealInput, UnrealInputFormat, UnrealPakEngine,
+};
 use mintcat_feature_backup::MaintenanceGate;
 use mintcat_library_service::{
     LegacyCacheCandidate, LibraryAuthorization, LibraryStore, CONTENT_WRITE_PERMISSION,
     READ_PERMISSION,
 };
+use mintcat_loader_ue4ss::{validate_zip_mods, LoaderLimits};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, TrustStore};
 use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimeLayout};
 use serde::Serialize;
@@ -174,15 +177,115 @@ fn snapshot(
     let grant = artifacts
         .grant_blob(&artifact)
         .context("could not grant the local snapshot")?;
-    let inspection = engine.inspect(UnrealInput {
+    validate_snapshot(engine, UnrealInput {
         input_id: candidate.profile_mod_id.clone(),
         artifact: &grant,
         format,
         content_prefix: None,
     })?;
-    ensure!(
-        !inspection.pak_containers.is_empty() && !inspection.files.is_empty(),
-        "cache file does not contain a non-empty Unreal PAK"
-    );
     Ok((source, grant))
+}
+
+fn validate_snapshot(engine: &UnrealPakEngine, input: UnrealInput<'_>) -> Result<()> {
+    let format = input.format;
+    let artifact = input.artifact;
+    match engine.inspect(input) {
+        Ok(inspection) => ensure!(
+            !inspection.pak_containers.is_empty() && !inspection.files.is_empty(),
+            "cache file does not contain a non-empty Unreal PAK"
+        ),
+        Err(UnrealEngineError::ZipPakCount { input_id, found: 0 })
+            if format == UnrealInputFormat::Zip =>
+        {
+            validate_zip_mods(&input_id, artifact, LoaderLimits::default())?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use mintcat_runtime_kernel::RuntimePaths;
+    use mintcat_unreal_pak::{PakBuildTarget, PakBundleWriter};
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+    use super::*;
+
+    fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (path, bytes) in entries {
+            writer.start_file(*path, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn pak(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer =
+            PakBundleWriter::new(Cursor::new(Vec::new()), &[], &PakBuildTarget::default()).unwrap();
+        for (path, bytes) in files {
+            writer.write_file(path, bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn legacy_cache_inspection_accepts_loader_only_zips_without_relaxing_pak_validation() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let environment = RuntimeEnvironment::Test;
+        let layout = RuntimePaths::new(sandbox.path().join("data"))
+            .unwrap()
+            .initialize(environment)
+            .unwrap();
+        let artifacts =
+            ArtifactStore::from_layout(&layout, environment, "test-target", "1", TrustStore::default())
+                .unwrap();
+        let engine = UnrealPakEngine::open(
+            artifacts.clone(),
+            layout.runtime_dir.join("legacy-cache-inspect"),
+            restore_limits(),
+        )
+        .unwrap();
+
+        // A PE DLL header with a non-empty DOS stub exercises forward-only ZIP reading.
+        let mut dll = [0_u8; 128];
+        dll[..2].copy_from_slice(b"MZ");
+        dll[0x3c..0x40].copy_from_slice(&80_u32.to_le_bytes());
+        dll[80..84].copy_from_slice(b"PE\0\0");
+        dll[102..104].copy_from_slice(&0x2000_u16.to_le_bytes());
+        let script = b"exports.load = () => {};";
+        let wrapped_js = zip(&[("mod/js/main.js", script), ("mod/js/helper.js", b"helper")]);
+        let mut corrupt_js = wrapped_js.clone();
+        let offset = corrupt_js.windows(script.len()).position(|bytes| bytes == script).unwrap();
+        corrupt_js[offset] ^= 0xff;
+
+        let zip_format = UnrealInputFormat::Zip;
+        let pak_format = UnrealInputFormat::Pak;
+        for (label, format, bytes, accepted) in [
+            ("native", zip_format, zip(&[("main.dll", &dll)]), true),
+            ("wrapped JS", zip_format, wrapped_js, true),
+            ("non-empty PAK", pak_format, pak(&[("FSD/Content/Example.uasset", b"data")]), true),
+            ("empty PAK", pak_format, pak(&[]), false),
+            ("no supported mod", zip_format, zip(&[("mod/main.dll", &dll)]), false),
+            ("invalid DLL with JS", zip_format, zip(&[("main.dll", b"not PE"), ("js/main.js", script)]), false),
+            ("two JS roots", zip_format, zip(&[("one/js/main.js", script), ("two/js/main.js", script)]), false),
+            ("invalid ZIP", zip_format, b"not a ZIP".to_vec(), false),
+            ("corrupt JS entry", zip_format, corrupt_js, false),
+            ("malformed PAK with JS", zip_format, zip(&[("mod.pak", b"not a PAK"), ("js/main.js", script)]), false),
+        ] {
+            let blob = artifacts.publish_blob_reader(&mut Cursor::new(bytes), None).unwrap();
+            let grant = artifacts.grant_blob(&blob).unwrap();
+            let result = validate_snapshot(&engine, UnrealInput {
+                input_id: label.to_owned(),
+                artifact: &grant,
+                format,
+                content_prefix: None,
+            });
+            assert_eq!(result.is_ok(), accepted, "{label}: {result:?}");
+        }
+    }
 }

@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read},
     path::{Component, Path},
 };
 
@@ -246,18 +246,13 @@ fn validate_zip_type<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Result<(), S
     }
 }
 
-pub(crate) fn validate_pe_dll(
-    file: &mut File,
+pub(crate) fn validate_pe_dll<R: Read>(
+    reader: &mut R,
+    length: u64,
     input_id: &str,
     max_bytes: u64,
+    skip: impl FnOnce(&mut R, u64) -> io::Result<()>,
 ) -> Result<(), LoaderError> {
-    let length = file
-        .metadata()
-        .map_err(|source| LoaderError::Io {
-            scope: "reading native module metadata".to_owned(),
-            source,
-        })?
-        .len();
     if length == 0 || length > max_bytes {
         return Err(LoaderError::LimitExceeded {
             input_id: input_id.to_owned(),
@@ -265,7 +260,7 @@ pub(crate) fn validate_pe_dll(
         });
     }
     let mut dos = [0_u8; 64];
-    file.read_exact(&mut dos)
+    reader.read_exact(&mut dos)
         .map_err(|_| LoaderError::InvalidInput {
             input_id: input_id.to_owned(),
             reason: "native module is not a complete PE file".to_owned(),
@@ -277,19 +272,18 @@ pub(crate) fn validate_pe_dll(
         });
     }
     let pe_offset = u32::from_le_bytes(dos[0x3c..0x40].try_into().expect("fixed slice")) as u64;
-    if pe_offset > length.saturating_sub(24) {
+    if pe_offset < dos.len() as u64 || pe_offset > length.saturating_sub(24) {
         return Err(LoaderError::InvalidInput {
             input_id: input_id.to_owned(),
             reason: "native module has an invalid PE header offset".to_owned(),
         });
     }
-    file.seek(SeekFrom::Start(pe_offset))
-        .map_err(|source| LoaderError::Io {
-            scope: "seeking native PE header".to_owned(),
-            source,
-        })?;
+    skip(reader, pe_offset - dos.len() as u64).map_err(|source| LoaderError::Io {
+        scope: "seeking native PE header".to_owned(),
+        source,
+    })?;
     let mut header = [0_u8; 24];
-    file.read_exact(&mut header)
+    reader.read_exact(&mut header)
         .map_err(|_| LoaderError::InvalidInput {
             input_id: input_id.to_owned(),
             reason: "native module PE header ended early".to_owned(),
@@ -307,11 +301,6 @@ pub(crate) fn validate_pe_dll(
             reason: "native PE image is not marked as a DLL".to_owned(),
         });
     }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|source| LoaderError::Io {
-            scope: "rewinding native module".to_owned(),
-            source,
-        })?;
     Ok(())
 }
 

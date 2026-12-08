@@ -11,6 +11,7 @@ import {
   prepareInstallInputs,
   presentUiError,
   publishUiSelection,
+  renderPreservedUe4ssModWarning,
   runOneClickInstall,
   runOneClickUninstall,
   tr,
@@ -492,6 +493,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
         ? tr('确认将此待执行任务中的模组写入游戏目录？', 'Install the mods from this pending task into your game folder?')
         : tr('确认移除已安装模组并恢复游戏原状？', 'Remove the installed mods and restore your game folder?'),
       confirmText: isInstall ? tr('确认安装', 'Install') : tr('确认卸载', 'Uninstall'),
+      content: isInstall ? renderPreservedUe4ssModWarning(snapshot.result) : undefined,
       cancelText: tr('取消', 'Cancel'),
       danger: !isInstall,
       signal: context.signal,

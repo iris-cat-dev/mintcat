@@ -176,6 +176,8 @@ VITE_MINTCAT_VNEXT_DATA_DIR=./target/dev-data pnpm --filter @mintcat/desktop-vne
 
 `runtime/file-transactions` commits verified artifact grants without giving game modules raw artifact paths or independent write protocols. It locks the installation by physical root identity, rejects unsafe or aliased target paths, checks the expected old digest, target process, free space, and same-filesystem staging, then persists each backup and replacement step in the kernel journal. A synced `COMMITTED` marker is the commit decision; the receipt index can be rebuilt from the root-local receipt after a process exit.
 
+Reapplying reconciles the full active receipt chain with the requested deployment, so disabled or removed mods do not leave unchanged DLLs, scripts or other separately deployed files behind. The same commit removes stale files originally created by MintCat or restores their original backups. Missing, modified or redirected stale paths are not overwritten. The receipt records each outcome and ends ownership of those paths; later uninstall will not reclaim them. Empty parent directories created by MintCat can be removed after the commit decision. Unmanaged files outside the receipt chain are not pruned.
+
 Recovery rolls an uncommitted apply back only when observed digests still match the journal. Unknown or externally changed bytes enter `recovery-required` instead of being overwritten. Cancellation before apply returns `cancelled`; cancellation after the first filesystem mutation is deferred and the returned result states whether commit completed. Uninstall restores or removes only receipt-owned, unchanged files, preserves modified and foreign files, and reports each category.
 
 ```shell
@@ -272,6 +274,8 @@ In Backup Settings, **Replace current mod library** is separate from the non-ove
 Credential migration is opt-in. Approved secrets go through `CredentialVault`; only opaque keychain references enter Library storage. Configured online sources adopt imported credentials once, without replacing existing credentials. Clearing a source credential does not restore the legacy key.
 
 To recover a migrated Profile's enabled ZIP/PAK files without replacing memberships or re-downloading, stop the daemon and run `mintcatd --data-dir <directory> restore-legacy-cache --profile-id <id> --expected-content-revision <revision>`. Review the candidates, then repeat with `--apply`. The batch is bound only if every missing enabled input matches its recorded version and passes local archive validation. This verifies the captured bytes, not their remote provenance; game deployment still requires a separate plan and approval.
+
+Cache recovery also accepts supported UE4SS ZIP mods with no PAK (a validated root `main.dll` or a single supported `js/main.js` tree). On the first DRG install without an active receipt, the install preview lists unmanaged UE4SS mod entry points it finds. These paths are not automatically taken over or deleted and may still be loaded by the game. With the game closed, move only mod folders you recognize as obsolete outside `ue4ss/mods` if you want to stop loading them.
 
 The legacy `rc` game key becomes canonical `rogue-core` / `game:rogue-core` during import, including linked profiles, Mods, installations, hints and per-game settings. Source-specific remote namespaces remain migration metadata; this is not a permanent game API alias.
 

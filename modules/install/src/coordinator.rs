@@ -1,7 +1,7 @@
-use std::{collections::BTreeMap, sync::{Arc, Mutex, RwLock}};
+use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex, RwLock}};
 
 use mintcat_feature_backup::MaintenanceGate;
-use mintcat_game_api::{canonical_digest, GameBuildProgress, GameDescriptor};
+use mintcat_game_api::{canonical_digest, GameBuildProgress, GameDescriptor, LegacyFileDisposition};
 use mintcat_runtime_file_transactions::{FileCancellation, FileTransactionError};
 use mintcat_runtime_jobs::{
     request_hash, ActionBinding, ActionSpec, ConfirmationPolicy, EventUpdate, JobStore,
@@ -400,6 +400,14 @@ impl InstallCoordinator {
                 } else {
                     let plan = self.service.plan_install(PlanInstallRequest { build: request, expires_in_ms }, cancellation, &report)?;
                     let mut result = serde_json::to_value(&plan)?;
+                    let paths = preserved_ue4ss_mod_entry_points(&plan);
+                    if !paths.is_empty()
+                        && self.service.receipt_summary(&plan.profile.installation_id)?.items.is_empty()
+                    {
+                        // Advisory job output only: keep the durable plan and its hash unchanged.
+                        result.as_object_mut().expect("serialized plan is an object")
+                            .insert("preservedUe4ssModEntryPoints".to_owned(), json!(paths));
+                    }
                     let action = self.jobs.create_action(job_id, ActionSpec {
                         kind: "install-approval".to_owned(), operation_id: plan.plan_id.clone(),
                         target: install_target(&plan), target_revision: plan.profile.profile_revision,
@@ -530,6 +538,26 @@ fn install_binding(plan: &ImmutableInstallPlan) -> ActionBinding {
     ActionBinding { target: install_target(plan), target_revision: plan.profile.profile_revision,
         plan_hash: plan.plan_hash.clone(), module_lock_digest: plan.module_closure.digest.clone() }
 }
+
+fn preserved_ue4ss_mod_entry_points(plan: &ImmutableInstallPlan) -> Vec<&str> {
+    const MODS_PREFIX: &str = "FSD/Binaries/Win64/ue4ss/mods/";
+    if plan.profile.game_id != "game:drg" {
+        return Vec::new();
+    }
+    let mut paths: Vec<_> = plan.legacy_install.files.iter()
+        .filter(|file| file.disposition == LegacyFileDisposition::ForeignPreserved
+            && file.relative_path.starts_with(MODS_PREFIX))
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    if !paths.is_empty() {
+        let deploy_targets: BTreeSet<_> = plan.deploy_plan.files.iter()
+            .map(|file| file.target_relative_path.to_ascii_lowercase())
+            .collect();
+        paths.retain(|path| !deploy_targets.contains(&path.to_ascii_lowercase()));
+    }
+    paths
+}
+
 fn approval_schema() -> Value {
     json!({"type":"object","required":["approved"],"additionalProperties":false,
         "properties":{"approved":{"type":"boolean","const":true}}})

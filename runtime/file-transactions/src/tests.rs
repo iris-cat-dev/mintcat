@@ -110,7 +110,7 @@ impl Fixture {
             .unwrap()
     }
 
-    fn install_files(&self, files: &[(&str, &[u8])]) -> InstallReceipt {
+    fn prepare_files(&self, files: &[(&str, &[u8])]) -> PreparedTransaction {
         let grants: Vec<_> = files.iter().map(|(_, bytes)| self.grant(bytes)).collect();
         let deployment = files.iter().zip(&grants).map(|((path, _), grant)| {
             let existing = self.root.join(path);
@@ -126,10 +126,12 @@ impl Fixture {
                 install_mode: None,
             }
         }).collect();
-        self.manager.commit(
-            self.manager.prepare(self.request(deployment), &stopped).unwrap(),
-            &FileCancellation::default(),
-        ).unwrap().receipt.unwrap()
+        self.manager.prepare(self.request(deployment), &stopped).unwrap()
+    }
+
+    fn install_files(&self, files: &[(&str, &[u8])]) -> InstallReceipt {
+        self.manager.commit(self.prepare_files(files), &FileCancellation::default())
+            .unwrap().receipt.unwrap()
     }
 }
 
@@ -526,6 +528,7 @@ fn uninstall_chain_restores_oldest_original_once_and_rejects_partial_or_wrong_or
     fs::write(fixture.root.join("shared"), b"original").unwrap();
     let oldest = fixture.install_files(&[("shared", b"first"), ("first-only", b"one")]);
     let newest = fixture.install_files(&[("shared", b"second"), ("second-only", b"two")]);
+    assert!(!fixture.root.join("first-only").exists());
     for invalid in [vec![newest.receipt_id.clone()], vec![oldest.receipt_id.clone(), newest.receipt_id.clone()]] {
         assert!(matches!(
             fixture.manager.uninstall_chain(&invalid, &stopped, &FileCancellation::default()),
@@ -537,9 +540,8 @@ fn uninstall_chain_restores_oldest_original_once_and_rejects_partial_or_wrong_or
     let report = fixture.manager.uninstall_chain(&ids, &stopped, &FileCancellation::default()).unwrap();
     assert_eq!(report.processed_receipt_ids, ids);
     assert_eq!(report.restored, ["shared"]);
-    assert_eq!(report.removed, ["second-only", "first-only"]);
+    assert_eq!(report.removed, ["second-only"]);
     assert_eq!(fs::read(fixture.root.join("shared")).unwrap(), b"original");
-    assert!(!fixture.root.join("first-only").exists());
     assert!(!fixture.root.join("second-only").exists());
     assert!(fixture.manager.active_receipts_for_installation("install-1").unwrap().is_empty());
 }
@@ -643,7 +645,7 @@ fn interrupted_multi_receipt_uninstall_keeps_the_whole_newest_install_active() {
     let fixture = Fixture::new();
     fs::write(fixture.root.join("shared"), b"original").unwrap();
     let oldest = fixture.install_files(&[("shared", b"first"), ("old-added", b"old-added")]);
-    let newest = fixture.install_files(&[("shared", b"second"), ("new-added", b"new-added")]);
+    let newest = fixture.install_files(&[("shared", b"second"), ("old-added", b"old-added"), ("new-added", b"new-added")]);
     let ids = vec![newest.receipt_id.clone(), oldest.receipt_id.clone()];
     assert!(matches!(
         fixture.manager.uninstall_chain_internal(&ids, &stopped, &FileCancellation::default(), Some(3), None),
@@ -660,6 +662,110 @@ fn interrupted_multi_receipt_uninstall_keeps_the_whole_newest_install_active() {
     assert_eq!(fs::read(fixture.root.join("shared")).unwrap(), b"original");
     assert!(!fixture.root.join("old-added").exists());
     assert!(!fixture.root.join("new-added").exists());
+}
+
+#[test]
+fn reapply_reconciles_pre_upgrade_receipts_without_reclaiming_pruned_paths() {
+    const V1: &str = "ue4ss/mods/v1/main.dll";
+    const V2: &str = "ue4ss/mods/v2/main.dll";
+    const ORIGINAL: &str = "original";
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join(ORIGINAL), b"external original").unwrap();
+    let first = fixture.install_files(&[
+        ("pack", b"first"), (V1, b"v1"), (ORIGINAL, b"managed"),
+        ("modified", b"managed"), ("missing", b"managed"),
+    ]);
+    // On upgrade, an older write-only apply may already have dropped the old paths
+    // from the head receipt without touching them on disk.
+    let mut old_apply = fixture.prepare_files(&[("pack", b"second")]);
+    old_apply.journal.entries.retain(|entry| !entry.retires_path);
+    old_apply.journal.preserved_prunes.clear();
+    old_apply.journal.pruned_parent_dirs.clear();
+    fixture.manager.persist_journal(&mut old_apply.journal).unwrap();
+    let second = fixture.manager.commit(old_apply, &FileCancellation::default())
+        .unwrap().receipt.unwrap();
+    fs::write(fixture.root.join("modified"), b"user changes").unwrap();
+    fs::remove_file(fixture.root.join("missing")).unwrap();
+
+    let third = fixture.install_files(&[("pack", b"third"), (V2, b"v2")]);
+    assert!(!fixture.root.join(V1).parent().unwrap().exists());
+    assert_eq!(fs::read(fixture.root.join(V2)).unwrap(), b"v2");
+    assert_eq!(fs::read(fixture.root.join(ORIGINAL)).unwrap(), b"external original");
+    assert_eq!(fs::read(fixture.root.join("modified")).unwrap(), b"user changes");
+    assert!(!fixture.root.join("missing").exists());
+    let dispositions: std::collections::BTreeMap<_, _> = third.pruned_files.iter()
+        .map(|file| (file.relative_path.as_str(), file.disposition)).collect();
+    assert_eq!(dispositions, [
+        (V1, PruneDisposition::Removed),
+        (ORIGINAL, PruneDisposition::Restored),
+        ("modified", PruneDisposition::PreservedModified),
+        ("missing", PruneDisposition::Missing),
+    ].into());
+
+    // A later reinstall takes a new original, even if the path was owned before.
+    fs::write(fixture.root.join(ORIGINAL), b"new external original").unwrap();
+    let fourth = fixture.install_files(&[("pack", b"fourth"), (V2, b"v2"), (ORIGINAL, b"installed again")]);
+    // Manually added files with the same digest must not revive retired ownership.
+    fs::create_dir_all(fixture.root.join(V1).parent().unwrap()).unwrap();
+    fs::write(fixture.root.join(V1), b"v1").unwrap();
+    fs::write(fixture.root.join("modified"), b"managed").unwrap();
+    let ids = [fourth, third, second, first].map(|receipt| receipt.receipt_id);
+    fixture.manager.uninstall_chain(&ids, &stopped, &FileCancellation::default()).unwrap();
+    assert_eq!(fs::read(fixture.root.join(ORIGINAL)).unwrap(), b"new external original");
+    assert_eq!(fs::read(fixture.root.join(V1)).unwrap(), b"v1");
+    assert_eq!(fs::read(fixture.root.join("modified")).unwrap(), b"managed");
+    assert!(!fixture.root.join(V2).exists());
+}
+
+#[test]
+fn reapply_recovers_writes_and_prunes_to_the_same_commit_decision() {
+    for crash in [1, 2, 3, 4, 7] {
+        let fixture = Fixture::new();
+        fs::write(fixture.root.join("overwritten"), b"external original").unwrap();
+        let previous = fixture.install_files(&[("overwritten", b"old deployed"), ("mods/stale/main.dll", b"stale")]);
+        let prepared = fixture.prepare_files(&[("mods/new/main.dll", b"new")]);
+        assert!(matches!(fixture.manager.commit_with_crash(prepared, crash), Err(FileTransactionError::SimulatedCrash)));
+        let manager = fixture.reopen_manager();
+        let reports = manager.recover_incomplete(&stopped).unwrap();
+        let active = manager.active_receipts_for_installation("install-1").unwrap();
+        if crash == 7 {
+            assert_eq!(reports[0].disposition, RecoveryDisposition::RecoveredCommitted);
+            assert_eq!(active, [reports[0].receipt.clone().unwrap(), previous]);
+            assert_eq!(fs::read(fixture.root.join("overwritten")).unwrap(), b"external original");
+            assert_eq!(fs::read(fixture.root.join("mods/new/main.dll")).unwrap(), b"new");
+            assert!(!fixture.root.join("mods/stale").exists());
+        } else {
+            assert_eq!(reports[0].disposition, RecoveryDisposition::RolledBack);
+            assert_eq!(active, [previous]);
+            assert_eq!(fs::read(fixture.root.join("overwritten")).unwrap(), b"old deployed");
+            assert_eq!(fs::read(fixture.root.join("mods/stale/main.dll")).unwrap(), b"stale");
+            assert!(!fixture.root.join("mods/new").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reapply_preserves_a_stale_path_redirected_outside_the_game() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let first = fixture.install_files(&[("mods/old/main.dll", b"installed")]);
+    let outside = fixture._sandbox.path().join("other-mod");
+    let old_mod = fixture.root.join("mods/old");
+    fs::rename(&old_mod, &outside).unwrap();
+    symlink(&outside, &old_mod).unwrap();
+
+    let second = fixture.install_files(&[("new.dll", b"new")]);
+    assert_eq!(second.pruned_files, [PrunedFile {
+        relative_path: "mods/old/main.dll".to_owned(),
+        disposition: PruneDisposition::PreservedModified,
+    }]);
+    fixture.manager.uninstall_chain(
+        &[second.receipt_id, first.receipt_id], &stopped, &FileCancellation::default(),
+    ).unwrap();
+    assert_eq!(fs::read_link(&old_mod).unwrap(), outside);
+    assert_eq!(fs::read(outside.join("main.dll")).unwrap(), b"installed");
 }
 
 #[test]

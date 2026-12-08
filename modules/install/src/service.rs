@@ -797,19 +797,28 @@ fn validate_takeover_preconditions(
         .map(|file| (file.target_relative_path.to_ascii_lowercase(), file))
         .collect::<BTreeMap<_, _>>();
     for candidate in &legacy.files {
-        if candidate.disposition != LegacyFileDisposition::TakeoverRequired {
+        let path = candidate.relative_path.to_ascii_lowercase();
+        let file = deploy_by_path.get(&path);
+        if candidate.disposition == LegacyFileDisposition::ForeignPreserved {
+            if path.starts_with("fsd/binaries/win64/ue4ss/mods/") {
+                if let Some(file) = file {
+                    if matches!(&file.precondition, DeployPrecondition::Digest(digest) if *digest != file.artifact.digest) {
+                        return Err(InstallError::InvalidRequest(format!(
+                            "unmanaged UE4SS entry {} conflicts with the new deployment; back up and move it out of the mods folder before retrying",
+                            candidate.relative_path
+                        )));
+                    }
+                }
+            }
             continue;
         }
-        let file = deploy_by_path
-            .get(&candidate.relative_path.to_ascii_lowercase())
-            .ok_or_else(|| {
-                InstallError::InvalidRequest(format!(
-                    "legacy takeover target {} is absent from the DeployPlan",
-                    candidate.relative_path
-                ))
-            })?;
-        if !matches!(&file.precondition, DeployPrecondition::Digest(digest) if valid_digest(digest))
-        {
+        let file = file.ok_or_else(|| {
+            InstallError::InvalidRequest(format!(
+                "legacy takeover target {} is absent from the DeployPlan",
+                candidate.relative_path
+            ))
+        })?;
+        if !matches!(&file.precondition, DeployPrecondition::Digest(digest) if valid_digest(digest)) {
             return Err(InstallError::InvalidRequest(format!(
                 "legacy takeover target {} is not bound to its current digest",
                 candidate.relative_path

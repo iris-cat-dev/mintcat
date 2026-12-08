@@ -628,11 +628,14 @@ describe('bundled workbench pages', () => {
     expect(root.textContent).not.toContain('尚未设置游戏安装目录');
     expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(false);
   });
-  it.each(['committed', 'failed', 'cancelled', 'legacy-takeover-denied', 'legacy-takeover-approved', 'switched', 'other-receipt', 'navigated', 'slow-packaging'])('installs in one click without extra confirmation unless taking over legacy files: %s', async outcome => {
+  it.each(['committed', 'failed', 'cancelled', 'legacy-takeover-denied', 'legacy-takeover-approved', 'foreign-mod-denied', 'foreign-mod-approved', 'switched', 'other-receipt', 'navigated', 'slow-packaging'])('installs in one click unless legacy takeover or unmanaged UE4SS mods need review: %s', async outcome => {
     const gameId = 'game:drg', installationId = 'i', variantId = 'steam', planHash = 'sha256:plan';
     const profiles = ['p', 'q'].map(profileId => ({ profileId, gameId, displayName: profileId, name: profileId,
       active: profileId === 'p', revision: 1, contentRevision: 1, incarnationId: profileId, description: '' }));
     const requiresTakeover = outcome.startsWith('legacy-takeover-');
+    const warnsAboutForeign = outcome.startsWith('foreign-mod-') || outcome === 'legacy-takeover-approved';
+    const denied = outcome === 'legacy-takeover-denied' || outcome === 'foreign-mod-denied';
+    const legacyEntryPoint = 'FSD/Binaries/Win64/ue4ss/mods/旧模组/js/main.js';
     let approved = false, finished = false;
     const delayedPackaging = outcome === 'navigated' || outcome === 'slow-packaging';
     let packedUnits = delayedPackaging ? 2 : 5;
@@ -667,7 +670,10 @@ describe('bundled workbench pages', () => {
           const jobId = planning ? 'plan-job' : 'apply-job';
           return { snapshot: { jobId, command: planning ? 'install.plan' : 'install.apply', state, generationId: 'g', lastSeq: seq,
             ...jobTimes,
-            result: planning ? { planId: 'plan', planHash, ...(requiresTakeover ? { requiredApprovals: ['legacy-install-takeover'] } : {}) } : finished ? { disposition: 'committed', planHash } : undefined },
+            result: planning ? { planId: 'plan', planHash,
+              ...(requiresTakeover ? { requiredApprovals: ['legacy-install-takeover'] } : {}),
+              ...(warnsAboutForeign ? { preservedUe4ssModEntryPoints: [legacyEntryPoint] } : {}),
+            } : finished ? { disposition: 'committed', planHash } : undefined },
             events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state,
               ...(packing ? packedUnits === 4 ? { messageKey: 'install.pack.verify' } : {
                 messageKey: packedUnits === 2 ? 'install.pack.scan' : 'install.pack.merge',
@@ -727,11 +733,18 @@ describe('bundled workbench pages', () => {
       packedUnits = 5;
       await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
     }
-    if (requiresTakeover) {
+    if (requiresTakeover || warnsAboutForeign) {
       const dialog = document.querySelector('[role="dialog"]')!;
-      expect(dialog.textContent).toContain('检测到现有模组文件');
-      await clickButton(dialog, outcome === 'legacy-takeover-denied' ? '取消' : '接管并安装');
-      if (outcome === 'legacy-takeover-denied') {
+      expect(approved).toBe(false);
+      if (requiresTakeover) expect(dialog.textContent).toContain('检测到现有模组文件');
+      if (warnsAboutForeign) {
+        expect(dialog.textContent).toContain('检测到未接管的 UE4SS 模组');
+        expect(dialog.textContent).toContain('原样保留');
+        expect(dialog.textContent).toContain('手动将该模组目录移到 ue4ss/mods 之外备份');
+        expect(dialog.textContent).toContain(legacyEntryPoint);
+      }
+      await clickButton(dialog, denied ? '取消' : requiresTakeover ? '接管并安装' : '继续安装');
+      if (denied) {
         expect(calls.mock.calls.some(([, method]) => method === 'actions.reject')).toBe(true);
         expect(calls.mock.calls.some(([, method]) => method === 'install.apply')).toBe(false);
         expect(button().classList.contains('library-deploy-sweep')).toBe(false);

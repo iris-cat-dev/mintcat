@@ -6,10 +6,11 @@ import type {
   JobSnapshot,
   ProfilesContentStateResult,
 } from '@mintcat/sdk-ts';
+import type { ReactElement } from 'react';
 import { openConfirmDialog } from './confirm-dialog';
 import { UserFacingError, presentUiError } from './error-presentation';
 import { tr } from './language';
-import type { Json, UiContext } from './index';
+import { getSharedRuntime, type Json, type UiContext } from './index';
 
 type InstallCommandContext = Pick<UiContext, 'call' | 'request' | 'signal'>;
 
@@ -93,6 +94,7 @@ interface PlanResultPayload {
   planId?: string;
   planHash?: string;
   requiredApprovals?: string[];
+  preservedUe4ssModEntryPoints?: string[];
 }
 
 const TERMINAL_JOB_STATES: Record<string, true> = {
@@ -109,6 +111,27 @@ const ONLINE_DOWNLOAD_SOURCES: Record<string, true> = {
 };
 
 const LEGACY_TAKEOVER_APPROVAL = 'legacy-install-takeover';
+
+export function renderPreservedUe4ssModWarning(result: unknown): ReactElement | undefined {
+  const paths = (result as PlanResultPayload | undefined)?.preservedUe4ssModEntryPoints;
+  if (!Array.isArray(paths)) return undefined;
+  const entryPoints = paths.filter(path => typeof path === 'string' && path.length > 0);
+  if (!entryPoints.length) return undefined;
+  const { React, Antd } = getSharedRuntime();
+  const h = React.createElement;
+  return h(Antd.Alert, {
+    type: 'warning',
+    showIcon: true,
+    title: tr('检测到未接管的 UE4SS 模组', 'Unmanaged UE4SS mods detected'),
+    description: h('div', null,
+      h('p', null, tr(
+        'MintCat 会原样保留以下路径，对应模组仍可能被游戏加载。如果确认某个目录是已不再使用的旧模组，请关闭游戏后，手动将该模组目录移到 ue4ss/mods 之外备份；不要移动整个 mods 目录。',
+        'MintCat will leave these paths untouched, and the game may still load these mods. If you recognize a mod you no longer use, close the game and move that mod’s folder outside ue4ss/mods as a backup. Do not move the entire mods folder.',
+      )),
+      h('ul', { style: { maxHeight: '8rem', overflow: 'auto', overflowWrap: 'anywhere', paddingInlineStart: '1.25rem' } },
+        ...entryPoints.map(path => h('li', { key: path }, h('code', null, path))))),
+  });
+}
 
 function formatSnapshotFailure(snapshot: JobSnapshot): string {
   if (snapshot.error) {
@@ -541,18 +564,22 @@ export async function runOneClickInstall(
 
   const needsLegacyTakeoverConfirm = Array.isArray(plan.requiredApprovals)
     && plan.requiredApprovals.includes(LEGACY_TAKEOVER_APPROVAL);
-  if (needsLegacyTakeoverConfirm) {
+  const preservedWarning = renderPreservedUe4ssModWarning(plan);
+  if (needsLegacyTakeoverConfirm || preservedWarning) {
     const { confirmed } = await openConfirmDialog({
-      title: tr('检测到现有模组文件', 'Existing mod files detected'),
-      description: tr(
-        `游戏目录中已存在非 MintCat 管理的旧版模组文件。继续安装配置「${profileDisplayName}」将接管并替换这些文件。`,
-        `This game folder already has mod files not managed by MintCat. Installing “${profileDisplayName}” will take over and replace them.`,
-      ),
+      title: needsLegacyTakeoverConfirm
+        ? tr('检测到现有模组文件', 'Existing mod files detected')
+        : tr('确认安装模组到游戏', 'Install mods to game folder?'),
+      description: needsLegacyTakeoverConfirm ? tr(
+        `继续安装配置「${profileDisplayName}」将接管并替换安装计划中已识别的旧版文件。`,
+        `Installing “${profileDisplayName}” will take over and replace the legacy files identified in the install plan.`,
+      ) : tr(`是否继续安装配置「${profileDisplayName}」？`, `Continue installing “${profileDisplayName}”?`),
       details: [
         { label: tr('配置', 'Profile'), value: profileDisplayName },
         { label: tr('启用模组', 'Enabled mods'), value: tr(`${items.length} 个`, String(items.length)) },
       ],
-      confirmText: tr('接管并安装', 'Take over & install'),
+      content: preservedWarning,
+      confirmText: needsLegacyTakeoverConfirm ? tr('接管并安装', 'Take over & install') : tr('继续安装', 'Continue installation'),
       cancelText: tr('取消', 'Cancel'),
       signal: context.signal,
     });
@@ -563,7 +590,7 @@ export async function runOneClickInstall(
       await context.call('actions.reject', {
         actionId: action.actionId,
         expectedRevision: action.revision,
-        reason: confirmed ? '配置内容变化或目标已切换' : '用户取消接管安装',
+        reason: confirmed ? '配置内容变化或目标已切换' : '用户取消安装',
       }, crypto.randomUUID()).catch(() => undefined);
       onPlanFinished?.(planJob.jobId);
       if (!confirmed) return { outcome: 'cancelled' };

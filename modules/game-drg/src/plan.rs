@@ -325,8 +325,7 @@ pub fn detect_legacy_install(
         "FSD/Binaries/Win64/dwmapi.dll",
         "FSD/Binaries/Win64/ue4ss/UE4SS-settings.ini",
     ] {
-        let path = root.join(relative);
-        if path.is_file() {
+        if legacy_file_type(root, relative)?.is_some_and(|kind| kind.is_file()) {
             files.push(LegacyFileCandidate {
                 relative_path: relative.to_owned(),
                 disposition: LegacyFileDisposition::TakeoverRequired,
@@ -337,7 +336,7 @@ pub fn detect_legacy_install(
         }
     }
     let paks = root.join(PAKS_PATH);
-    if paks.is_dir() {
+    if legacy_file_type(root, PAKS_PATH)?.is_some_and(|kind| kind.is_dir()) {
         let mut entries = fs::read_dir(&paks)
             .map_err(|source| DrgError::Io {
                 scope: format!("reading legacy DRG PAK directory {}", paks.display()),
@@ -369,6 +368,7 @@ pub fn detect_legacy_install(
             }
         }
     }
+    detect_legacy_ue4ss_mods(root, &mut files)?;
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(LegacyInstallReport {
         game_id: DRG_GAME_ID.to_owned(),
@@ -378,6 +378,86 @@ pub fn detect_legacy_install(
             .any(|file| file.disposition == LegacyFileDisposition::TakeoverRequired),
         files,
     })
+}
+
+fn detect_legacy_ue4ss_mods(
+    root: &Path,
+    files: &mut Vec<LegacyFileCandidate>,
+) -> Result<(), DrgError> {
+    const MODS_RELATIVE: &str = "FSD/Binaries/Win64/ue4ss/mods";
+    if !legacy_file_type(root, MODS_RELATIVE)?.is_some_and(|kind| kind.is_dir()) {
+        return Ok(());
+    }
+    let mods = root.join(MODS_RELATIVE);
+    let scan_error = |source| DrgError::Io {
+        scope: format!("reading legacy DRG UE4SS mods directory {}", mods.display()),
+        source,
+    };
+    for entry in fs::read_dir(&mods).map_err(scan_error)? {
+        let entry = entry.map_err(scan_error)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !legacy_file_type(&mods, name)?.is_some_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let mod_dir = entry.path();
+        for entry_point in ["main.dll", "js/main.js", "scripts/main.lua", "dlls/main.dll"] {
+            // The stock UE4SSL resource binds exactly these two entry points.
+            // They are loader files, not leftover profile mods. An unrelated
+            // entry point in either directory still needs to be reported.
+            if (name.eq_ignore_ascii_case("UE4SSL.JavaScript") && entry_point == "main.dll")
+                || (name.eq_ignore_ascii_case("UE4SSL.JavaScript.Framework")
+                    && entry_point == "js/main.js")
+            {
+                continue;
+            }
+            if legacy_file_type(&mod_dir, entry_point)?.is_some_and(|kind| kind.is_file()) {
+                files.push(LegacyFileCandidate {
+                    relative_path: format!("{MODS_RELATIVE}/{name}/{entry_point}"),
+                    disposition: LegacyFileDisposition::ForeignPreserved,
+                    reason: "UE4SS mod entry point; legacy Mintcat ownership is unverified"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+// Check every component, not just the leaf: a real file below a symlinked
+// `mods` or `js` directory is not evidence about this game installation.
+fn legacy_file_type(root: &Path, relative: &str) -> Result<Option<fs::FileType>, DrgError> {
+    let mut path = root.to_path_buf();
+    let mut components = Path::new(relative).components();
+    loop {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(DrgError::Io {
+                    scope: format!("inspecting legacy DRG path {}", path.display()),
+                    source,
+                });
+            }
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Ok(None);
+            }
+        }
+        let kind = metadata.file_type();
+        if kind.is_symlink() {
+            return Ok(None);
+        }
+        match components.next() {
+            Some(component) if kind.is_dir() => path.push(component),
+            Some(_) => return Ok(None),
+            None => return Ok(Some(kind)),
+        }
+    }
 }
 
 fn find_precondition(

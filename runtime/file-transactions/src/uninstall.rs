@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -181,21 +180,7 @@ impl FileTransactionManager {
         if receipts.iter().map(|receipt| &receipt.receipt_id).ne(receipt_ids.iter()) {
             return Err(FileTransactionError::InvalidRequest("receipt chain is not the exact newest-first active chain".to_owned()));
         }
-        for receipt in &receipts {
-            if receipt.installation_id != first.installation_id || receipt.owner_scope != first.owner_scope
-                || receipt.root_identity != identity || physical_root_identity(Path::new(&receipt.root_path))? != identity {
-                return Err(FileTransactionError::InvalidRequest("receipt chain ownership or physical root differs".to_owned()));
-            }
-        }
-        let connection = self.database.connection()?;
-        let foreign_owner: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM install_receipts WHERE root_identity = ?1 AND state = 'active' AND installation_id != ?2)",
-            params![identity, first.installation_id], |row| row.get(0),
-        )?;
-        drop(connection);
-        if foreign_owner {
-            return Err(FileTransactionError::InvalidRequest("root has active receipts from another installation".to_owned()));
-        }
+        self.validate_receipt_scope(&first.installation_id, &first.owner_scope, &root, &identity, &receipts)?;
         process_guard.ensure_stopped(&root).map_err(FileTransactionError::TargetRunning)?;
         let cancelled = || UninstallChainReport {
             processed_receipt_ids: Vec::new(), disposition: UninstallDisposition::Cancelled,
@@ -204,28 +189,7 @@ impl FileTransactionManager {
         };
         if cancellation.is_requested() { return Ok(cancelled()); }
 
-        // Each path is processed once, from the current newest bytes to the oldest original.
-        let mut targets: Vec<(&ReceiptFile, &ReceiptFile, &InstallReceipt)> = Vec::new();
-        let mut by_path: HashMap<String, usize> = HashMap::new();
-        for receipt in &receipts {
-            let mut seen = HashSet::new();
-            for file in &receipt.files {
-                let relative = checked_relative_path(&file.relative_path)?;
-                let key = path_identity_key(&relative);
-                if !seen.insert(key.clone()) { return Err(FileTransactionError::DuplicateTarget(file.relative_path.clone())); }
-                if let Some(&index) = by_path.get(&key) {
-                    let (_, oldest, _) = targets[index];
-                    if oldest.relative_path != file.relative_path || oldest.owner != file.owner {
-                        return Err(FileTransactionError::DuplicateTarget(file.relative_path.clone()));
-                    }
-                    targets[index].1 = file;
-                    targets[index].2 = receipt;
-                } else {
-                    by_path.insert(key, targets.len());
-                    targets.push((file, file, receipt));
-                }
-            }
-        }
+        let targets = tracked_files(&receipts)?;
         let transaction_id = Uuid::new_v4().to_string();
         let area = root.join(TARGET_TRANSACTION_DIR).join(&transaction_id);
         validate_existing_ancestors(&root, Path::new(&format!("{TARGET_TRANSACTION_DIR}/{transaction_id}/staged/file")))?;
@@ -233,42 +197,18 @@ impl FileTransactionManager {
         create_dir_all(&area.join("staged"))?;
         create_dir_all(&area.join("saved"))?;
         ensure_same_filesystem(&root, &area)?;
-        let mut required = 0_u64;
         let mut entries = Vec::with_capacity(targets.len());
-        for (index, (newest, oldest, source_receipt)) in targets.iter().enumerate() {
-            let relative = checked_relative_path(&newest.relative_path)?;
-            validate_existing_ancestors(&root, &relative)?;
-            let before = snapshot(&root.join(&relative))?;
+        for (index, file) in targets.iter().enumerate() {
+            let newest = file.newest;
+            validate_existing_ancestors(&root, &file.relative)?;
+            let before = snapshot(&root.join(&file.relative))?;
             let mutate = matches!(&before, Snapshot::File { digest, .. } if digest == &newest.installed_digest);
             let staged_relative_path = format!("staged/{index:08}");
             let desired = if mutate {
-                if let Some(digest) = &oldest.before_digest {
-                    let backup_relative = oldest.backup_relative_path.as_ref().ok_or_else(|| {
-                        FileTransactionError::InvalidRequest("original digest has no owned backup".to_owned())
-                    })?;
-                    let transaction_relative = checked_relative_path(&source_receipt.transaction_id)?;
-                    let backup_relative = checked_relative_path(backup_relative)?;
-                    let backup = root.join(TARGET_TRANSACTION_DIR).join(transaction_relative).join(backup_relative);
-                    let backup_root = root.join(TARGET_TRANSACTION_DIR);
-                    validate_existing_ancestors(&backup_root, backup.strip_prefix(&backup_root).map_err(|_| FileTransactionError::InvalidPath(backup.display().to_string()))?)?;
-                    if !matches!(snapshot(&backup)?, Snapshot::File { digest: actual, .. } if actual == *digest) {
-                        return Err(FileTransactionError::RecoveryRequired {
-                            transaction_id: source_receipt.transaction_id.clone(),
-                            reason: format!("owned backup for {} is missing or changed", oldest.relative_path),
-                        });
-                    }
-                    let size = fs::metadata(&backup).map_err(|source| io_error(&backup, source))?.len();
-                    required = required.checked_add(size).ok_or_else(|| FileTransactionError::InvalidRequest("staging size overflow".to_owned()))?;
-                    let available = fs2::available_space(&root).map_err(|source| io_error(&root, source))?;
-                    if available < required { return Err(FileTransactionError::InsufficientSpace { required, available }); }
-                    let staged = area.join(&staged_relative_path);
-                    let mut input = File::open(&backup).map_err(|source| io_error(&backup, source))?;
-                    let (actual, _) = copy_and_hash(&mut input, &staged)?;
-                    if actual != *digest { return Err(FileTransactionError::TargetMismatch { path: oldest.relative_path.clone(), reason: "owned backup changed during staging".to_owned() }); }
-                    set_mode(&staged, oldest.original_mode)?;
-                    sync_file(&staged)?;
-                    Snapshot::File { digest: digest.clone(), mode: oldest.original_mode }
-                } else { Snapshot::Missing }
+                match stage_original(&root, file, &area.join(&staged_relative_path))? {
+                    Some((digest, _)) => Snapshot::File { digest, mode: file.oldest.original_mode },
+                    None => Snapshot::Missing,
+                }
             } else { before.clone() };
             entries.push(UninstallEntry { relative_path: newest.relative_path.clone(), before, desired, mutate,
                 staged_relative_path, saved_relative_path: format!("saved/{index:08}"), phase: Phase::Prepared });
@@ -540,7 +480,7 @@ fn snapshot(path: &Path) -> Result<Snapshot, FileTransactionError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Snapshot::Missing),
         Err(source) => return Err(io_error(path, source)),
     };
-    if metadata.is_file() && !metadata.file_type().is_symlink() {
+    if metadata.is_file() && !is_link_or_reparse(&metadata) {
         return Ok(Snapshot::File { digest: hash_file(path)?, mode: mode(&metadata) });
     }
     let link = if metadata.file_type().is_symlink() {
