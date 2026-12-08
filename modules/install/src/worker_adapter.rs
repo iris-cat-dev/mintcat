@@ -7,7 +7,7 @@ use mintcat_game_api::{
     GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION,
 };
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, ModuleLease};
-use mintcat_runtime_supervisor::{Invocation, ModuleSupervisor};
+use mintcat_runtime_supervisor::{Invocation, ModuleSupervisor, SupervisorError, WorkerOutputs};
 use mintcat_sdk::{ArtifactGrantDescriptor, ArtifactRef, ScopedProviderBinding};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -189,21 +189,11 @@ impl WorkerGameAdapter {
     }
 
     fn invoke<T: DeserializeOwned>(&self, method: &str, params: Value, grants: &[ArtifactGrant]) -> Result<T, String> {
-        self.invoke_observed(method, params, grants, None)
-    }
-
-    fn invoke_observed<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: Value,
-        grants: &[ArtifactGrant],
-        progress: Option<&(dyn Fn(Value) + Sync)>,
-    ) -> Result<T, String> {
-        let value = self.handle.block_on(self.supervisor.invoke_with_progress(Invocation {
+        let value = self.handle.block_on(self.supervisor.invoke(Invocation {
             scope_id: &self.scope, contract_id: GAME_ADAPTER_CONTRACT_ID,
             contract_version: GAME_ADAPTER_CONTRACT_VERSION, method, params, grants,
             deadline: Duration::from_secs(60 * 30),
-        }, progress)).map_err(|error| error.to_string())?;
+        })).map_err(|error| error.to_string())?;
         serde_json::from_value(value).map_err(|error| error.to_string())
     }
 
@@ -226,15 +216,13 @@ impl WorkerGameAdapter {
         Ok(package)
     }
 
-    fn adopt_output(&self, artifact: &ArtifactRef, descriptor: &ArtifactGrantDescriptor) -> Result<(), String> {
+    fn adopt_output(outputs: &WorkerOutputs<'_>, artifact: &ArtifactRef, descriptor: &ArtifactGrantDescriptor) -> Result<(), SupervisorError> {
         if !artifact.verified || descriptor.digest != artifact.digest || descriptor.size != artifact.size {
-            return Err("worker output descriptor differs from the built artifact".to_owned());
+            return Err(SupervisorError::InvalidOutput("worker output descriptor differs from the built artifact".to_owned()));
         }
-        let grant = self.supervisor.grant_output(&self.scope, GAME_ADAPTER_CONTRACT_ID,
-            GAME_ADAPTER_CONTRACT_VERSION, descriptor).map_err(|error| error.to_string())?;
-        let published = self.artifacts.adopt_verified_grant(&grant).map_err(|error| error.to_string())?;
+        let published = outputs.adopt(descriptor)?;
         if published.digest != artifact.digest || published.size != artifact.size || !published.verified {
-            return Err("worker output changed before host publication".to_owned());
+            return Err(SupervisorError::InvalidOutput("worker output changed before host publication".to_owned()));
         }
         Ok(())
     }
@@ -360,29 +348,48 @@ impl GameInstallAdapter for WorkerGameAdapter {
                 mod_id: input.mod_id.clone(),
             }).collect(), patch_package, patch_archive_path, resources,
         }).map_err(|error| error.to_string())?;
-        let preparation: WorkerGamePreparationResponse =
-            self.invoke_observed("build.prepare", params.clone(), &grants, Some(&worker_progress))?;
+        let invocation = |method, params| Invocation {
+            scope_id: &self.scope, contract_id: GAME_ADAPTER_CONTRACT_ID,
+            contract_version: GAME_ADAPTER_CONTRACT_VERSION, method, params, grants: &grants,
+            deadline: Duration::from_secs(60 * 30),
+        };
+        let (companion_manifests, conflicts) = self.handle.block_on(self.supervisor.invoke_game_build(
+            invocation("build.prepare", params.clone()), Some(&worker_progress), |value, outputs| {
+                if request.cancellation.is_requested() {
+                    return Err(SupervisorError::BuildCancelled);
+                }
+                let preparation: WorkerGamePreparationResponse = serde_json::from_value(value)
+                    .map_err(|error| SupervisorError::InvalidOutput(error.to_string()))?;
+                let prepared_grants: BTreeMap<_, _> = preparation.grants.iter()
+                    .map(|grant| (grant.digest.as_str(), grant)).collect();
+                for file in preparation.companion_manifests.iter().flat_map(|manifest| &manifest.files) {
+                    let grant = prepared_grants.get(file.artifact.digest.as_str())
+                        .ok_or_else(|| SupervisorError::InvalidOutput("prepared deployment artifact has no authenticated grant".to_owned()))?;
+                    Self::adopt_output(outputs, &file.artifact, grant)?;
+                }
+                let conflicts = preparation.conflicts.into_iter().map(|conflict| BuildConflict {
+                    relative_path: conflict.relative_path, winner_input_id: conflict.winner_input_id,
+                    shadowed_input_ids: conflict.shadowed_input_ids,
+                }).collect();
+                Ok((preparation.companion_manifests, conflicts))
+            },
+        )).map_err(|error| error.to_string())?;
         report(GameBuildProgress::Prepare);
-        let prepared_grants: BTreeMap<_, _> = preparation.grants.iter()
-            .map(|grant| (grant.digest.as_str(), grant)).collect();
-        for file in preparation.companion_manifests.iter().flat_map(|manifest| &manifest.files) {
-            let grant = prepared_grants.get(file.artifact.digest.as_str())
-                .ok_or_else(|| "prepared deployment artifact has no authenticated grant".to_owned())?;
-            self.adopt_output(&file.artifact, grant)?;
-        }
-        let companion_manifests = preparation.companion_manifests;
-        let conflicts = preparation.conflicts.into_iter().map(|conflict| BuildConflict {
-            relative_path: conflict.relative_path, winner_input_id: conflict.winner_input_id,
-            shadowed_input_ids: conflict.shadowed_input_ids,
-        }).collect();
-        let exported: WorkerGameBuildResponse =
-            self.invoke_observed("build.execute", params, &grants, Some(&worker_progress))?;
+        if request.cancellation.is_requested() { return Err("build was cancelled".to_owned()); }
+        let outputs: Vec<_> = self.handle.block_on(self.supervisor.invoke_game_build(
+            invocation("build.execute", params), Some(&worker_progress), |value, outputs| {
+                if request.cancellation.is_requested() {
+                    return Err(SupervisorError::BuildCancelled);
+                }
+                let exported: WorkerGameBuildResponse = serde_json::from_value(value)
+                    .map_err(|error| SupervisorError::InvalidOutput(error.to_string()))?;
+                exported.outputs.into_iter().map(|exported| {
+                    Self::adopt_output(outputs, &exported.output.artifact, &exported.grant)?;
+                    Ok(exported.output)
+                }).collect()
+            },
+        )).map_err(|error| error.to_string())?;
         report(GameBuildProgress::Publish);
-        let mut outputs = Vec::with_capacity(exported.outputs.len());
-        for exported in exported.outputs {
-            self.adopt_output(&exported.output.artifact, &exported.grant)?;
-            outputs.push(exported.output);
-        }
         let deploy_plan = if request.purpose == BuildPurpose::Install {
             report(GameBuildProgress::Plan);
             let mut preconditions = BTreeMap::new();

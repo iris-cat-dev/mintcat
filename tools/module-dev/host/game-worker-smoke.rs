@@ -1,7 +1,7 @@
 //! TEST-ONLY host for smoke-games.mjs. Uses the production supervisor/SDK and signed
 //! package grants, but only isolated synthetic PAKs and non-installable marker ZIPs.
 //! Built in the runner's temporary workspace; not a product binary or a game worker.
-use std::{fs, io::Cursor, path::Path, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{fs, io::{Cursor, ErrorKind, Read}, path::Path, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 use anyhow::{ensure, Context, Result};
 use mintcat_game_api::{
@@ -12,7 +12,7 @@ use mintcat_game_api::{
 use mintcat_integrator_core::uasset_utils::asset_registry::{AssetRegistry, Writable};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore};
 use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
-use mintcat_runtime_release::{load_trust_root, read_json, verify_package, VerificationPolicy};
+use mintcat_runtime_release::{load_trust_root, read_json, sha256, verify_package, VerificationPolicy};
 use mintcat_runtime_supervisor::{Invocation, ModuleSupervisor, SupervisorError};
 use mintcat_sdk::ScopedProviderBinding;
 use mintcat_unreal_pak::{PakBuildTarget, PakBundleWriter};
@@ -45,13 +45,16 @@ async fn main() -> Result<()> {
         contract_version: GAME_ADAPTER_CONTRACT_VERSION,
         provider_module_id: record.manifest.id.clone(), provider_digest: record.digest.clone(),
     }).await?;
-    let result = exercise(&supervisor, &store, scope, &record.digest, &record.manifest.contributes["games"][0], &proof).await;
+    let workspace = runtime.join("worker-workspaces").join(&instance);
+    let result = exercise(&supervisor, &store, scope, &record.digest, &record.manifest.contributes["games"][0],
+        &proof, &workspace).await;
     // Always drain our own worker, including after a failed assertion.
     let drained = supervisor.drain_binding(scope, GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION).await;
     let mut evidence = result?;
     drained?;
+    ensure_absent(&workspace)?;
     evidence["instanceId"] = json!(instance);
-    evidence["shutdown"] = json!("PASS supervisor drain");
+    evidence["shutdown"] = json!("PASS supervisor drain removed instance workspace");
     fs::write(proof.join("worker-proof.json"), serde_json::to_vec_pretty(&evidence)?)?;
     println!("PASS {scope}: actual signed worker built a synthetic mod PAK with live progress; marker-only patch rejected");
     Ok(())
@@ -59,14 +62,52 @@ async fn main() -> Result<()> {
 
 async fn invoke(supervisor: &ModuleSupervisor, scope: &str, method: &str, params: Value,
     grants: &[ArtifactGrant]) -> std::result::Result<Value, SupervisorError> {
-    supervisor.invoke(Invocation {
+    supervisor.invoke(invocation(scope, method, params, grants)).await
+}
+
+fn invocation<'a>(scope: &'a str, method: &'a str, params: Value, grants: &'a [ArtifactGrant]) -> Invocation<'a> {
+    Invocation {
         scope_id: scope, contract_id: GAME_ADAPTER_CONTRACT_ID,
         contract_version: GAME_ADAPTER_CONTRACT_VERSION, method, params, grants,
         deadline: Duration::from_secs(30),
-    }).await
+    }
 }
 
-fn rejected(result: std::result::Result<Value, SupervisorError>, code: &str, message: &str) -> Result<Value> {
+async fn reject_build(supervisor: &ModuleSupervisor, call: Invocation<'_>, workspace: &Path,
+    code: &str, message: &str) -> Result<Value> {
+    let result = supervisor.invoke_game_build(call, None, |_, _| Ok(())).await;
+    ensure_clean_build_workspace(workspace)?;
+    rejected(result, code, message)
+}
+
+fn ensure_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
+        Ok(_) => anyhow::bail!("private worker data remains at {}", path.display()),
+    }
+}
+
+fn ensure_clean_build_workspace(workspace: &Path) -> Result<()> {
+    ensure_absent(&workspace.join("build"))?;
+    ensure!(fs::read_dir(workspace.join("state/artifacts/blobs/sha256"))?.next().is_none(),
+        "private worker blob directory is not empty");
+    ensure!(fs::read_dir(workspace.join("state/artifacts/staging"))?.next().is_none(),
+        "private worker artifact staging directory is not empty");
+    Ok(())
+}
+
+fn check_preparation(value: Value) -> std::result::Result<(), SupervisorError> {
+    let prepared: WorkerGamePreparationResponse = serde_json::from_value(value)
+        .map_err(|error| SupervisorError::InvalidOutput(error.to_string()))?;
+    if !(prepared.conflicts.is_empty() && prepared.companion_manifests.is_empty() && prepared.grants.is_empty()) {
+        return Err(SupervisorError::InvalidOutput(
+            "unexpected outputs from single-PAK inspection with UE4SS disabled".into()));
+    }
+    Ok(())
+}
+
+fn rejected(result: std::result::Result<(), SupervisorError>, code: &str, message: &str) -> Result<Value> {
     match result {
         Err(SupervisorError::WorkerApplication { code: actual, message_key, details }) => {
             ensure!(actual == code && details["message"].as_str().is_some_and(|detail| detail.contains(message)),
@@ -84,7 +125,7 @@ fn pak(path: &str, bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &str,
-    digest: &str, signed_descriptor: &Value, proof: &Path) -> Result<Value> {
+    digest: &str, signed_descriptor: &Value, proof: &Path, workspace: &Path) -> Result<Value> {
     let described = invoke(supervisor, scope, "describe", json!({}), &[]).await?;
     ensure!(&described == signed_descriptor, "actual worker descriptor differs from its signed game manifest");
     let descriptor: GameDescriptor = serde_json::from_value(described)?;
@@ -135,24 +176,25 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
             grant_id:grants[1].descriptor.grant_id.clone(), mod_id:"TEST-ONLY".into() }],
         patch_package: Some(package), patch_archive_path: Some(archive), resources: Vec::new(),
     };
-    let prepared: WorkerGamePreparationResponse = serde_json::from_value(invoke(supervisor, scope,
-        "build.prepare", serde_json::to_value(&params)?, &grants).await?)?;
-    ensure!(prepared.conflicts.is_empty() && prepared.companion_manifests.is_empty() && prepared.grants.is_empty(),
-        "unexpected outputs from single-PAK inspection with UE4SS disabled");
-    let unauthorized_input = rejected(invoke(supervisor, scope, "build.prepare",
-        serde_json::to_value(&params)?, &grants[..1]).await, "GAME_ADAPTER_FAILED", "was not found")?;
+    supervisor.invoke_game_build(invocation(scope, "build.prepare", serde_json::to_value(&params)?, &grants),
+        None, |value, _| check_preparation(value)).await?;
+    ensure_clean_build_workspace(workspace)?;
+    let unauthorized_input = reject_build(supervisor, invocation(scope, "build.prepare",
+        serde_json::to_value(&params)?, &grants[..1]), workspace, "GAME_ADAPTER_FAILED", "was not found").await?;
     let mut forged = params.clone();
     let signature = &mut forged.patch_package.as_mut().context("fixture patch absent")?.signature.signature;
     let replacement = if signature.starts_with('A') { "B" } else { "A" };
     signature.replace_range(0..1, replacement);
-    let forged_signature = rejected(invoke(supervisor, scope, "build.execute", serde_json::to_value(forged)?, &grants).await,
-        "ARTIFACT_UNAVAILABLE", "module signature verification failed")?;
+    let forged_signature = reject_build(supervisor, invocation(scope, "build.execute",
+        serde_json::to_value(forged)?, &grants), workspace, "ARTIFACT_UNAVAILABLE", "module signature verification failed").await?;
     let mut wrong_archive = params.clone();
     wrong_archive.patch_archive_path = Some("resources/NOT-SIGNED.zip".into());
-    let unsigned_archive = rejected(invoke(supervisor, scope, "build.execute", serde_json::to_value(wrong_archive)?, &grants).await,
-        "INVALID_ARGUMENT", "patch signed identity or archive differs from plan")?;
-    let marker_rejection = rejected(invoke(supervisor, scope, "build.execute", serde_json::to_value(&params)?, &grants).await,
-        "GAME_ADAPTER_FAILED", "undeclared patch resource path TEST-ONLY-NOT-INSTALLABLE.txt")?;
+    let unsigned_archive = reject_build(supervisor, invocation(scope, "build.execute",
+        serde_json::to_value(wrong_archive)?, &grants), workspace,
+        "INVALID_ARGUMENT", "patch signed identity or archive differs from plan").await?;
+    let marker_rejection = reject_build(supervisor, invocation(scope, "build.execute",
+        serde_json::to_value(&params)?, &grants), workspace,
+        "GAME_ADAPTER_FAILED", "undeclared patch resource path TEST-ONLY-NOT-INSTALLABLE.txt").await?;
 
     let patchless_plan: GameBuildPlan = serde_json::from_value(invoke(supervisor, scope, "build.plan", json!({
         "installation":installation, "profileRevision":1, "moduleLockDigest":digest, "settings":settings,
@@ -165,31 +207,42 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
     let report = |progress| {
         stages.lock().unwrap().push(serde_json::from_value::<GameBuildProgress>(progress).unwrap());
     };
-    let observe = |method| Invocation {
-        scope_id: scope, contract_id: GAME_ADAPTER_CONTRACT_ID,
-        contract_version: GAME_ADAPTER_CONTRACT_VERSION, method, params: serde_json::to_value(&pack).unwrap(),
-        grants: &grants, deadline: Duration::from_secs(30),
-    };
-    supervisor.invoke_with_progress(observe("build.prepare"), Some(&report)).await?;
-    let built: WorkerGameBuildResponse = serde_json::from_value(
-        supervisor.invoke_with_progress(observe("build.execute"), Some(&report)).await?,
-    )?;
+    let pack_params = serde_json::to_value(&pack)?;
+    supervisor.invoke_game_build(invocation(scope, "build.prepare", pack_params.clone(), &grants),
+        Some(&report), |value, _| check_preparation(value)).await?;
+    ensure_clean_build_workspace(workspace)?;
+    let adopted = supervisor.invoke_game_build(invocation(scope, "build.execute", pack_params, &grants),
+        Some(&report), |value, outputs| {
+            let built: WorkerGameBuildResponse = serde_json::from_value(value)
+                .map_err(|error| SupervisorError::InvalidOutput(error.to_string()))?;
+            let [output]: [_; 1] = built.outputs.try_into()
+                .map_err(|_| SupervisorError::InvalidOutput("synthetic mod did not produce exactly one PAK".into()))?;
+            let artifact = output.output.artifact;
+            if !artifact.verified || output.grant.digest != artifact.digest || output.grant.size != artifact.size {
+                return Err(SupervisorError::InvalidOutput("pack output descriptor differs from its artifact".into()));
+            }
+            let mut adopted = outputs.adopt(&output.grant)?;
+            if !adopted.verified || adopted.digest != artifact.digest || adopted.size != artifact.size {
+                return Err(SupervisorError::InvalidOutput("pack output does not match its verified artifact".into()));
+            }
+            adopted.media_type = artifact.media_type;
+            Ok(adopted)
+        }).await?;
+    ensure_clean_build_workspace(workspace)?;
     let stages = stages.into_inner()?;
     use GameBuildProgress::*;
     ensure!(stages == [Scan(0), Conflicts, Materialize(0), Game, Merge(0), Write, Verify],
         "unexpected pack progress reported by {scope}: {stages:?}");
-    let [output] = built.outputs.as_slice() else {
-        anyhow::bail!("synthetic mod did not produce exactly one PAK");
-    };
-    let grant = supervisor.grant_output(scope, GAME_ADAPTER_CONTRACT_ID,
-        GAME_ADAPTER_CONTRACT_VERSION, &output.grant)?;
-    let adopted = store.adopt_verified_grant(&grant)?;
-    ensure!(adopted.verified && adopted.digest == output.output.artifact.digest
-        && adopted.size == output.output.artifact.size,
-        "pack output does not match its verified artifact");
+    let mut bytes = Vec::new();
+    store.grant_blob(&adopted)?.open_read()?.read_to_end(&mut bytes)?;
+    ensure!(!bytes.is_empty() && bytes.len() as u64 == adopted.size && sha256(&bytes) == adopted.digest,
+        "persisted pack bytes do not match the adopted artifact");
     let other_scope = if scope == "game:drg" { "game:rogue-core" } else { "game:drg" };
     ensure!(matches!(invoke(supervisor, other_scope, "describe", json!({}), &[]).await,
         Err(SupervisorError::ProviderUnavailable { .. })), "game provider escaped its activated scope");
+    ensure!(matches!(supervisor.invoke_game_build(invocation(other_scope, "build.execute", json!({}), &[]),
+        None, |_, _| Ok(())).await, Err(SupervisorError::ProviderUnavailable { .. })),
+        "scoped build escaped its activated game scope");
     Ok(json!({
         "testOnly":true, "gameId":scope, "moduleDigest":digest,
         "protocol":"PASS production supervisor validates handshake, manifest identity and health",
@@ -199,7 +252,8 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
         "preparation":"PASS actual worker build.prepare inspects authorized synthetic PAK input; signed patch context transported",
         "unauthorizedInput":unauthorized_input, "forgedResourceSignature":forged_signature,
         "unsignedArchivePath":unsigned_archive, "nonInstallableMarkerArchive":marker_rejection,
-        "packOnlyProgress":stages, "packOnlyOutput":output.output.artifact,
+        "packOnlyProgress":stages, "packOnlyOutput":adopted,
+        "workspaceCleanup":"PASS build staging and private blobs cleared; persisted pack digest verified",
         "scopeIsolation":"PASS unbound other-game invocation denied",
         "realGameInstallInputs":"UNAVAILABLE: licensed game data, authentic integration archives, optional UE4SS assets",
         "deployment":"NOT ATTEMPTED; marker archive rejected and pack-only output stayed outside game files"

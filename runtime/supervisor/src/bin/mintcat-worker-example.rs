@@ -75,6 +75,18 @@ async fn handle(request: WorkerRequest, broker: WorkerBroker) -> Result<Value, B
             Ok(json!({ "sum": sum }))
         }
         "artifact.sha256" => hash_granted_artifact(&request).await,
+        "build.execute" => {
+            // Leave scratch behind before exercising a failed or interrupted exchange.
+            let root = std::path::PathBuf::from(std::env::var_os(WORKER_WORKSPACE_ENV).unwrap());
+            let build = root.join("build");
+            tokio::fs::create_dir_all(&build).await.unwrap();
+            tokio::fs::write(build.join("partial.pak"), b"unfinished pack").await.unwrap();
+            match request.params["outcome"].as_str() {
+                Some("wait") => std::future::pending().await,
+                Some("crash") => std::process::exit(42),
+                _ => Err(worker_app_error(&request.id, "BUILD_FAILED", "fixture.build.failed", json!({}))),
+            }
+        }
         "process.crash" => std::process::exit(41),
         _ => Err(worker_app_error(
             &request.id,

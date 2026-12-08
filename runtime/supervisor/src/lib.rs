@@ -13,7 +13,7 @@ use std::{
 use mintcat_runtime_artifacts::{ArtifactError, ArtifactGrant, ArtifactStore, ModuleLease};
 use mintcat_sdk::{
     read_worker_message, write_worker_message, AppError, ScopedProviderBinding, WorkerHello,
-    WorkerHostHello, WorkerProtocolError, WorkerRequest, WorkerRequestKind, WorkerResponse,
+    ArtifactRef, WorkerHostHello, WorkerProtocolError, WorkerRequest, WorkerRequestKind, WorkerResponse,
     WorkerOutbound, WorkerBrokerRequest, ArtifactGrantDescriptor,
     WORKER_INSTANCE_ID_ENV, WORKER_MODULE_DIGEST_ENV, WORKER_MODULE_ID_ENV,
     WORKER_MODULE_VERSION_ENV, WORKER_PROTOCOL_VERSION, WORKER_PROVIDES_ENV, WORKER_WORKSPACE_ENV,
@@ -21,11 +21,17 @@ use mintcat_sdk::{
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::{
-    process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex as AsyncMutex,
+    process::{ChildStdin, ChildStdout, Command},
+    sync::{Mutex as AsyncMutex, Notify},
     time,
 };
 use uuid::Uuid;
+
+mod child;
+mod workspace;
+
+use child::WorkerProcess;
+use workspace::WorkerWorkspace;
 
 pub const WORKER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WORKER_HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,10 +54,14 @@ pub enum SupervisorError {
     HandshakeTimeout,
     #[error("worker request exceeded its deadline")]
     RequestTimeout,
+    #[error("worker build was cancelled")]
+    BuildCancelled,
     #[error("worker drain exceeded its deadline")]
     DrainTimeout,
     #[error("provider binding is invalid: {0}")]
     InvalidBinding(String),
+    #[error("worker output is invalid: {0}")]
+    InvalidOutput(String),
     #[error("required contract {contract_id}@{version_range} has no binding in scope {scope_id}")]
     UnsatisfiedRequirement {
         scope_id: String,
@@ -167,6 +177,9 @@ struct RegistryState {
 struct SupervisorInner {
     artifacts: ArtifactStore,
     generation_id: String,
+    runtime_dir: PathBuf,
+    #[cfg(windows)]
+    worker_job: child::WorkerJob,
     logs_dir: PathBuf,
     registry: Mutex<RegistryState>,
     mutations: AsyncMutex<()>,
@@ -185,16 +198,48 @@ struct WorkerInstance {
     module_digest: String,
     log_path: PathBuf,
     workspace: PathBuf,
-    lifecycle: AtomicU8,
+    lifecycle: Arc<AtomicU8>,
     active_requests: AtomicUsize,
+    stop: Arc<Notify>,
     connection: AsyncMutex<WorkerConnection>,
     _module_lease: ModuleLease,
 }
 
 struct WorkerConnection {
-    child: Child,
+    process: WorkerProcess,
     input: ChildStdin,
     output: ChildStdout,
+}
+
+// A cancelled exchange may have consumed only part of a frame. Kill the worker
+// rather than letting another call read that exchange's reply or reuse its scratch.
+struct WorkerExchange<'a> {
+    connection: &'a mut WorkerConnection,
+    lifecycle: &'a AtomicU8,
+    complete: bool,
+}
+
+impl Drop for WorkerExchange<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.lifecycle.store(STATE_CRASHED, Ordering::Release);
+            self.connection.process.request_stop();
+        }
+    }
+}
+
+/// Authenticates and publishes output while the producing workspace is still leased.
+/// Only references in the durable host store can leave the response consumer.
+pub struct WorkerOutputs<'a> {
+    artifacts: &'a ArtifactStore,
+    workspace: &'a Path,
+}
+
+impl WorkerOutputs<'_> {
+    pub fn adopt(&self, descriptor: &ArtifactGrantDescriptor) -> Result<ArtifactRef, SupervisorError> {
+        let grant = self.artifacts.grant_produced(self.workspace, descriptor)?;
+        Ok(self.artifacts.adopt_verified_grant(&grant)?)
+    }
 }
 
 struct BrokerContext<'a> {
@@ -231,6 +276,9 @@ impl ModuleSupervisor {
             inner: Arc::new(SupervisorInner {
                 artifacts,
                 generation_id: generation_id.into(),
+                runtime_dir: runtime_dir.to_owned(),
+                #[cfg(windows)]
+                worker_job: child::WorkerJob::new()?,
                 logs_dir,
                 registry: Mutex::new(RegistryState::default()),
                 mutations: AsyncMutex::new(()),
@@ -243,22 +291,9 @@ impl ModuleSupervisor {
         &self.inner.artifacts
     }
 
-    pub fn grant_output(
-        &self,
-        scope_id: &str,
-        contract_id: &str,
-        contract_version: u64,
-        descriptor: &ArtifactGrantDescriptor,
-    ) -> Result<ArtifactGrant, SupervisorError> {
-        let registry = self.inner.registry.lock().expect("module registry poisoned");
-        let key = ProviderKey {
-            scope_id: scope_id.to_owned(), contract_id: contract_id.to_owned(), contract_version,
-        };
-        let instance_id = registry.bindings.get(&key).ok_or_else(|| SupervisorError::ProviderUnavailable {
-            scope_id: scope_id.to_owned(), contract_id: contract_id.to_owned(), contract_version,
-        })?;
-        let instance = registry.instances.get(instance_id).expect("binding instance exists");
-        Ok(self.inner.artifacts.grant_produced(&instance.workspace, descriptor)?)
+    /// Reclaims abandoned per-instance workspaces, including those left by previous versions.
+    pub fn sweep_worker_workspaces(runtime_dir: &Path) -> Result<bool, SupervisorError> {
+        Ok(workspace::sweep_abandoned(runtime_dir)?)
     }
 
     pub fn register_host_service(
@@ -380,14 +415,30 @@ impl ModuleSupervisor {
     }
 
     pub async fn invoke(&self, invocation: Invocation<'_>) -> Result<Value, SupervisorError> {
-        self.invoke_with_progress(invocation, None).await
+        self.invoke_response(invocation, None, false, |value, _| Ok(value)).await
     }
 
-    pub async fn invoke_with_progress(
+    /// Consumes a game build response before releasing the connection or deleting its scratch.
+    /// Application failures also discard scratch; a lost exchange reaps the entire worker.
+    pub async fn invoke_game_build<T>(
         &self,
         invocation: Invocation<'_>,
         progress: Option<&ProgressObserver<'_>>,
-    ) -> Result<Value, SupervisorError> {
+        consume: impl FnOnce(Value, &WorkerOutputs<'_>) -> Result<T, SupervisorError> + Send,
+    ) -> Result<T, SupervisorError> {
+        if !matches!(invocation.method, "build.prepare" | "build.execute") {
+            return Err(SupervisorError::InvalidBinding("expected a game build invocation".into()));
+        }
+        self.invoke_response(invocation, progress, true, consume).await
+    }
+
+    async fn invoke_response<T>(
+        &self,
+        invocation: Invocation<'_>,
+        progress: Option<&ProgressObserver<'_>>,
+        clean_build: bool,
+        consume: impl FnOnce(Value, &WorkerOutputs<'_>) -> Result<T, SupervisorError> + Send,
+    ) -> Result<T, SupervisorError> {
         let Invocation {
             scope_id,
             contract_id,
@@ -397,6 +448,9 @@ impl ModuleSupervisor {
             grants,
             deadline,
         } = invocation;
+        if !clean_build && matches!(method, "build.prepare" | "build.execute") {
+            return Err(SupervisorError::InvalidBinding("game build output must be consumed before cleanup".into()));
+        }
         let key = ProviderKey {
             scope_id: scope_id.to_owned(),
             contract_id: contract_id.to_owned(),
@@ -435,11 +489,15 @@ impl ModuleSupervisor {
         };
         instance
             .invoke(
-                contract_id,
-                contract_version,
-                method,
-                params,
-                grants,
+                WorkerRequest {
+                    id: Uuid::new_v4().to_string(),
+                    kind: WorkerRequestKind::Invoke,
+                    contract_id: Some(contract_id.to_owned()),
+                    contract_version: Some(contract_version),
+                    method: Some(method.to_owned()),
+                    params,
+                    grants: grants.iter().map(|grant| grant.descriptor.clone()).collect(),
+                },
                 deadline,
                 Some(&BrokerContext {
                     artifacts: &self.inner.artifacts,
@@ -450,6 +508,9 @@ impl ModuleSupervisor {
                     host_services: &self.inner.host_services,
                     progress,
                 }),
+                &self.inner.artifacts,
+                clean_build,
+                consume,
             )
             .await
     }
@@ -488,18 +549,10 @@ impl ModuleSupervisor {
             }
             registry
                 .instances
-                .get(&instance_id)
+                .remove(&instance_id)
                 .expect("binding references a registered instance")
-                .clone()
         };
-        let result = instance.drain().await;
-        self.inner
-            .registry
-            .lock()
-            .expect("module registry poisoned")
-            .instances
-            .remove(&instance.instance_id);
-        result
+        instance.drain().await
     }
 
     pub async fn shutdown_all(&self) -> Result<(), SupervisorError> {
@@ -560,20 +613,18 @@ impl ModuleSupervisor {
                 params: json!({}), grants: Vec::new(),
             };
             let mut connection = instance.connection.lock().await;
-            let result = call_worker(&instance.instance_id, &mut connection, &request, WORKER_HEALTH_TIMEOUT).await;
-            match result {
-                Ok(value) if value.get("status").and_then(Value::as_str) == Some("healthy") => {}
-                Ok(_) => {
-                    instance.lifecycle.store(STATE_CRASHED, Ordering::Release);
-                    terminate(&mut connection.child).await;
-                    return Err(SupervisorError::HandshakeMismatch { instance_id: instance.instance_id.clone(), message: "read-only health response was not healthy".into() });
-                }
-                Err(error) => {
-                    instance.lifecycle.store(STATE_CRASHED, Ordering::Release);
-                    terminate(&mut connection.child).await;
-                    return Err(error);
-                }
+            let mut exchange = WorkerExchange {
+                connection: &mut connection, lifecycle: &instance.lifecycle, complete: false,
+            };
+            let result = call_worker(&instance.instance_id, exchange.connection, &request, WORKER_HEALTH_TIMEOUT).await
+                .and_then(|value| require_healthy(&instance.instance_id, value));
+            exchange.complete = result.is_ok();
+            drop(exchange);
+            if result.is_ok() {
+                continue;
             }
+            let _ = connection.process.wait().await;
+            result?;
         }
         Ok(())
     }
@@ -622,16 +673,15 @@ impl ModuleSupervisor {
         entry: &str,
     ) -> Result<WorkerInstance, SupervisorError> {
         let module = lease.module();
-        let instance_id = Uuid::new_v4().to_string();
+        let uuid = Uuid::new_v4();
+        let instance_id = uuid.to_string();
         let executable = module.entry_path(entry)?;
         let log_path = self
             .inner
             .logs_dir
             .join(format!("{instance_id}.stderr.log"));
-        let workspace = self.inner.logs_dir.parent().expect("logs directory has parent")
-            .join("worker-workspaces").join(&instance_id);
-        fs::create_dir_all(&workspace)?;
-        let workspace = fs::canonicalize(workspace)?;
+        let workspace = WorkerWorkspace::create(&self.inner.runtime_dir, uuid)?;
+        let workspace_path = workspace.path().to_owned();
         let stderr = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -646,7 +696,7 @@ impl ModuleSupervisor {
             .env(WORKER_MODULE_VERSION_ENV, &module.manifest.version)
             .env(WORKER_MODULE_DIGEST_ENV, &module.digest)
             .env(WORKER_PROVIDES_ENV, provides_json)
-            .env(WORKER_WORKSPACE_ENV, &workspace)
+            .env(WORKER_WORKSPACE_ENV, &workspace_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr))
@@ -654,83 +704,68 @@ impl ModuleSupervisor {
         // The detached Windows daemon has no console; do not allocate one for a worker.
         #[cfg(windows)]
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        workspace.configure_child(&mut command)?;
         let mut child = command.spawn()?;
+        #[cfg(windows)]
+        if let Err(error) = self.inner.worker_job.attach(&child) {
+            let _ = child.start_kill();
+            if child.wait().await.is_err() {
+                workspace.leave_for_sweep();
+            }
+            return Err(error.into());
+        }
         let input = child.stdin.take().expect("piped worker stdin is available");
         let output = child
             .stdout
             .take()
             .expect("piped worker stdout is available");
+        let lifecycle = Arc::new(AtomicU8::new(STATE_ACTIVE));
         let mut connection = WorkerConnection {
-            child,
+            process: WorkerProcess::new(child, workspace, lifecycle.clone()),
             input,
             output,
         };
 
-        let hello = match time::timeout(
-            WORKER_HANDSHAKE_TIMEOUT,
-            read_worker_message::<_, WorkerHello>(&mut connection.output),
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(_) => {
-                terminate(&mut connection.child).await;
-                return Err(SupervisorError::HandshakeTimeout);
+        let ready = async {
+            let hello = time::timeout(
+                WORKER_HANDSHAKE_TIMEOUT,
+                read_worker_message::<_, WorkerHello>(&mut connection.output),
+            )
+            .await
+            .map_err(|_| SupervisorError::HandshakeTimeout)??;
+            let mismatch = handshake_mismatch(
+                &hello, &instance_id, &module.manifest.id, &module.manifest.version,
+                &module.digest, &module.manifest.provides,
+            );
+            write_worker_message(
+                &mut connection.input,
+                &WorkerHostHello {
+                    protocol_version: WORKER_PROTOCOL_VERSION,
+                    generation_id: self.inner.generation_id.clone(),
+                    accepted: mismatch.is_none(),
+                    error: mismatch.clone(),
+                },
+            )
+            .await?;
+            if let Some(message) = mismatch {
+                return Err(SupervisorError::HandshakeMismatch { instance_id: instance_id.clone(), message });
             }
-        };
-        let mismatch = handshake_mismatch(
-            &hello,
-            &instance_id,
-            &module.manifest.id,
-            &module.manifest.version,
-            &module.digest,
-            &module.manifest.provides,
-        );
-        let accepted = mismatch.is_none();
-        write_worker_message(
-            &mut connection.input,
-            &WorkerHostHello {
-                protocol_version: WORKER_PROTOCOL_VERSION,
-                generation_id: self.inner.generation_id.clone(),
-                accepted,
-                error: mismatch.clone(),
-            },
-        )
-        .await?;
-        if let Some(message) = mismatch {
-            terminate(&mut connection.child).await;
-            return Err(SupervisorError::HandshakeMismatch {
-                instance_id,
-                message,
-            });
-        }
-
-        let health = WorkerRequest {
-            id: Uuid::new_v4().to_string(),
-            kind: WorkerRequestKind::Health,
-            contract_id: None,
-            contract_version: None,
-            method: None,
-            params: json!({}),
-            grants: Vec::new(),
-        };
-        let response = call_worker(
-            &instance_id,
-            &mut connection,
-            &health,
-            WORKER_HEALTH_TIMEOUT,
-        )
-        .await?;
-        if !response
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|status| status == "healthy")
-        {
-            terminate(&mut connection.child).await;
-            return Err(SupervisorError::HandshakeMismatch {
-                instance_id,
-                message: "health response was not healthy".to_owned(),
-            });
+            let health = WorkerRequest {
+                id: Uuid::new_v4().to_string(),
+                kind: WorkerRequestKind::Health,
+                contract_id: None,
+                contract_version: None,
+                method: None,
+                params: json!({}),
+                grants: Vec::new(),
+            };
+            let response = call_worker(&instance_id, &mut connection, &health, WORKER_HEALTH_TIMEOUT).await?;
+            require_healthy(&instance_id, response)
+        }.await;
+        if let Err(error) = ready {
+            let _ = connection.process.stop().await;
+            return Err(error);
         }
 
         Ok(WorkerInstance {
@@ -739,8 +774,9 @@ impl ModuleSupervisor {
             module_version: module.manifest.version.clone(),
             module_digest: module.digest.clone(),
             log_path,
-            workspace,
-            lifecycle: AtomicU8::new(STATE_ACTIVE),
+            workspace: workspace_path,
+            lifecycle,
+            stop: connection.process.stop_signal(),
             active_requests: AtomicUsize::new(0),
             connection: AsyncMutex::new(connection),
             _module_lease: lease,
@@ -771,16 +807,15 @@ impl WorkerInstance {
         }
     }
 
-    async fn invoke(
+    async fn invoke<T>(
         &self,
-        contract_id: &str,
-        contract_version: u64,
-        method: &str,
-        params: Value,
-        grants: &[ArtifactGrant],
+        request: WorkerRequest,
         deadline: Duration,
         broker: Option<&BrokerContext<'_>>,
-    ) -> Result<Value, SupervisorError> {
+        artifacts: &ArtifactStore,
+        clean_build: bool,
+        consume: impl FnOnce(Value, &WorkerOutputs<'_>) -> Result<T, SupervisorError> + Send,
+    ) -> Result<T, SupervisorError> {
         if self.lifecycle() != InstanceLifecycle::Active {
             return Err(SupervisorError::InstanceUnavailable(
                 self.instance_id.clone(),
@@ -790,33 +825,37 @@ impl WorkerInstance {
         let _active = ActiveRequest {
             count: &self.active_requests,
         };
-        if self.lifecycle() != InstanceLifecycle::Active {
-            return Err(SupervisorError::InstanceUnavailable(
-                self.instance_id.clone(),
-            ));
-        }
-        let request = WorkerRequest {
-            id: Uuid::new_v4().to_string(),
-            kind: WorkerRequestKind::Invoke,
-            contract_id: Some(contract_id.to_owned()),
-            contract_version: Some(contract_version),
-            method: Some(method.to_owned()),
-            params,
-            grants: grants
-                .iter()
-                .map(|grant| grant.descriptor.clone())
-                .collect(),
-        };
         let mut connection = self.connection.lock().await;
-        match call_worker_broker(&self.instance_id, &mut connection, &request, deadline, broker).await {
-            Ok(result) => Ok(result),
-            Err(error @ SupervisorError::WorkerApplication { .. }) => Err(error),
-            Err(error) => {
-                self.lifecycle.store(STATE_CRASHED, Ordering::Release);
-                terminate(&mut connection.child).await;
-                Err(error)
+        let workspace = connection.process.workspace.clone();
+        let workspace_guard = workspace.lock().await;
+        let workspace = workspace_guard.as_ref()
+            .filter(|_| self.lifecycle() == InstanceLifecycle::Active)
+            .ok_or_else(|| SupervisorError::InstanceUnavailable(self.instance_id.clone()))?;
+        let mut exchange = WorkerExchange {
+            connection: &mut connection, lifecycle: &self.lifecycle, complete: false,
+        };
+        let response = match call_worker_broker(&self.instance_id, exchange.connection, &request, deadline, broker).await {
+            Err(error) if !matches!(error, SupervisorError::WorkerApplication { .. }) => {
+                drop(exchange);
+                drop(workspace_guard);
+                let _ = connection.process.wait().await;
+                return Err(error);
+            }
+            response => response,
+        };
+        let result = response.and_then(|value| consume(value, &WorkerOutputs { artifacts, workspace: workspace.path() }));
+        let cleanup = if clean_build { workspace.clean_game_build() } else { Ok(()) };
+        exchange.complete = cleanup.is_ok();
+        drop(exchange);
+        drop(workspace_guard);
+        if let Err(error) = cleanup {
+            // Retire a worker if its scratch cannot be cleared in place.
+            eprintln!("mintcat worker {} build cleanup: {error}", self.instance_id);
+            if let Err(reap) = connection.process.wait().await {
+                return result.and(Err(reap.into()));
             }
         }
+        result
     }
 
     async fn drain(&self) -> Result<(), SupervisorError> {
@@ -825,16 +864,16 @@ impl WorkerInstance {
             return Ok(());
         }
         if previous == STATE_CRASHED {
-            let mut connection = self.connection.lock().await;
-            terminate(&mut connection.child).await;
+            let result = self.connection.lock().await.process.stop().await;
             self.lifecycle.store(STATE_STOPPED, Ordering::Release);
-            return Ok(());
+            return Ok(result?);
         }
         let deadline = time::Instant::now() + WORKER_DRAIN_TIMEOUT;
         while self.active_requests.load(Ordering::Acquire) != 0 {
             if time::Instant::now() >= deadline {
+                self.stop.notify_one();
                 let mut connection = self.connection.lock().await;
-                terminate(&mut connection.child).await;
+                let _ = connection.process.stop().await;
                 self.lifecycle.store(STATE_STOPPED, Ordering::Release);
                 return Err(SupervisorError::DrainTimeout);
             }
@@ -850,26 +889,25 @@ impl WorkerInstance {
             grants: Vec::new(),
         };
         let mut connection = self.connection.lock().await;
-        if let Err(error) = call_worker(
-            &self.instance_id,
-            &mut connection,
-            &request,
-            WORKER_HEALTH_TIMEOUT,
-        )
-        .await
-        {
-            terminate(&mut connection.child).await;
-            self.lifecycle.store(STATE_STOPPED, Ordering::Release);
-            return Err(error);
-        }
-        match time::timeout(WORKER_HEALTH_TIMEOUT, connection.child.wait()).await {
-            Ok(result) => {
-                result?;
+        let mut exchange = WorkerExchange {
+            connection: &mut connection, lifecycle: &self.lifecycle, complete: false,
+        };
+        let result = call_worker(
+            &self.instance_id, exchange.connection, &request, WORKER_HEALTH_TIMEOUT,
+        ).await;
+        exchange.complete = result.is_ok();
+        drop(exchange);
+        let reaped = if result.is_ok() {
+            match time::timeout(WORKER_HEALTH_TIMEOUT, connection.process.wait()).await {
+                Ok(result) => result,
+                Err(_) => connection.process.stop().await,
             }
-            Err(_) => terminate(&mut connection.child).await,
-        }
+        } else {
+            connection.process.wait().await
+        };
         self.lifecycle.store(STATE_STOPPED, Ordering::Release);
-        Ok(())
+        result?;
+        Ok(reaped?)
     }
 }
 
@@ -889,7 +927,7 @@ async fn call_worker_broker(
     deadline: Duration,
     broker: Option<&BrokerContext<'_>>,
 ) -> Result<Value, SupervisorError> {
-    if let Some(status) = connection.child.try_wait()? {
+    if let Some(status) = connection.process.status() {
         return Err(SupervisorError::WorkerExited {
             instance_id: instance_id.to_owned(),
             status: format!(" with status {status}"),
@@ -1020,17 +1058,16 @@ async fn dispatch_engine_callback(
     let descriptors = callback.grant_ids.iter().map(|id| {
         allowed.get(id).cloned().ok_or_else(|| SupervisorError::InvalidBinding("callback names an ungranted artifact".into()))
     }).collect::<Result<Vec<_>, _>>()?;
-    let envelope = WorkerRequest {
-        id: callback.id, kind: WorkerRequestKind::Invoke, contract_id: Some(callback.contract_id.clone()),
-        contract_version: Some(callback.contract_version), method: Some(callback.method.clone()),
-        params: callback.params.clone(), grants: descriptors,
+    let request = WorkerRequest {
+        id: Uuid::new_v4().to_string(), kind: WorkerRequestKind::Invoke,
+        contract_id: Some(callback.contract_id), contract_version: Some(callback.contract_version),
+        method: Some(callback.method.clone()), params: callback.params, grants: descriptors,
     };
-    let grants = envelope.grants.iter().map(|descriptor| {
-        ArtifactGrant::from_worker_request(&envelope, &descriptor.grant_id)
-    }).collect::<Result<Vec<_>, _>>()?;
+    for descriptor in &request.grants {
+        ArtifactGrant::from_worker_request(&request, &descriptor.grant_id)?;
+    }
     let mut result = Box::pin(engine.invoke(
-        &callback.contract_id, callback.contract_version, &callback.method,
-        callback.params, &grants, deadline, None,
+        request, deadline, None, context.artifacts, false, |value, _| Ok(value),
     )).await?;
     if callback.method == "build" {
         let descriptor: ArtifactGrantDescriptor = serde_json::from_value(result.get("grant")
@@ -1082,11 +1119,15 @@ fn version_matches(version_range: &str, version: u64) -> bool {
             .is_ok_and(|required| required == version)
 }
 
-async fn terminate(child: &mut Child) {
-    if child.try_wait().ok().flatten().is_none() {
-        let _ = child.kill().await;
+fn require_healthy(instance_id: &str, response: Value) -> Result<(), SupervisorError> {
+    if response.get("status").and_then(Value::as_str) == Some("healthy") {
+        Ok(())
+    } else {
+        Err(SupervisorError::HandshakeMismatch {
+            instance_id: instance_id.to_owned(),
+            message: "health response was not healthy".to_owned(),
+        })
     }
-    let _ = child.wait().await;
 }
 
 #[cfg(test)]

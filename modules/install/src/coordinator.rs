@@ -93,10 +93,15 @@ impl GameCatalog {
 
     pub async fn shutdown(&self) -> Result<(), InstallError> {
         let supervisors = std::mem::take(&mut *self.supervisors.write().expect("game supervisors poisoned"));
+        let mut first_error = None;
         for supervisor in supervisors.into_values() {
-            supervisor.shutdown_all().await.map_err(|error| InstallError::InvalidRequest(error.to_string()))?;
+            if let Err(error) = supervisor.shutdown_all().await {
+                if first_error.is_none() {
+                    first_error = Some(InstallError::InvalidRequest(error.to_string()));
+                }
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 

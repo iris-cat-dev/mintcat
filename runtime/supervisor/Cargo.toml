@@ -13,6 +13,7 @@ path = "src/bin/mintcat-worker-example.rs"
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+fs2.workspace = true
 mintcat-runtime-artifacts.workspace = true
 mintcat-sdk.workspace = true
 serde_json.workspace = true
@@ -21,8 +22,17 @@ tokio.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 base64.workspace = true

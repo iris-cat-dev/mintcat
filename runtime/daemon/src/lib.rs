@@ -83,6 +83,7 @@ pub enum DaemonError {
 pub struct BoundDaemon {
     server: IpcServer,
     state: Arc<DaemonState>,
+    workspace_sweep_pending: bool,
 }
 
 struct DaemonState {
@@ -155,6 +156,7 @@ impl BoundDaemon {
     ) -> Result<Self, DaemonError> {
         let layout = paths.initialize(environment)?;
         let server = IpcServer::bind(paths)?;
+        let workspace_sweep_pending = worker_workspace_sweep_pending(&layout.runtime_dir);
         let generation_id = server.ready().generation_id;
         let database = KernelDatabase::open(&layout)?;
         let jobs = JobStore::open(database.clone(), &generation_id, 256)?;
@@ -246,7 +248,7 @@ impl BoundDaemon {
             backup_startup_blocked: std::sync::atomic::AtomicBool::new(false), recovered,
         });
         state.features.bind_state(&state).map_err(|error| DaemonError::Composition(format!("{}: {}", error.code, error.message_key)))?;
-        Ok(Self { server, state })
+        Ok(Self { server, state, workspace_sweep_pending })
     }
 
     pub fn ready(&self) -> ServerReady {
@@ -289,6 +291,20 @@ impl BoundDaemon {
         Shutdown: Future<Output = ()> + Send,
     {
         self.state.features.bind_executor().map_err(|error| DaemonError::Composition(format!("{}: {}", error.code, error.message_key)))?;
+        // A child from a crashed daemon can still own a workspace lock. Revisit
+        // old workspaces off the request path; the sweeper skips live workers.
+        let workspace_sweep = self.workspace_sweep_pending.then(|| {
+            let runtime_dir = self.state.layout.runtime_dir.clone();
+            tokio::spawn(async move {
+                for seconds in [1, 4, 15, 60, 300, 900, 900] {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    let dir = runtime_dir.clone();
+                    if !tokio::task::spawn_blocking(move || worker_workspace_sweep_pending(&dir)).await.unwrap_or(false) {
+                        break;
+                    }
+                }
+            })
+        });
         let (ready, waiting) = tokio::sync::watch::channel(false);
         let startup_state = Arc::clone(&self.state);
         let initialize = tokio::spawn(async move {
@@ -329,19 +345,36 @@ impl BoundDaemon {
             shutdown,
         );
         let (startup_result, server_result) = tokio::join!(initialize, serve);
+        if let Some(sweep) = workspace_sweep {
+            sweep.abort();
+        }
         let feature_result = self.state.features.shutdown().await
             .map_err(|error| DaemonError::Composition(format!("{}: {}", error.code, error.message_key)));
+        let game_result = self.state.install.catalog().shutdown().await
+            .map_err(|error| DaemonError::Composition(error.to_string()));
         let supervisor_result = self.state.supervisor.shutdown_all().await;
         let update_result = match &self.state.updates {
             Some(updates) => updates.shutdown().await.map_err(|error| DaemonError::Composition(error.to_string())),
             None => Ok(()),
         };
+        worker_workspace_sweep_pending(&self.state.layout.runtime_dir);
         startup_result.map_err(|error| DaemonError::Composition(format!("startup task failed: {error}")))?;
         server_result?;
         feature_result?;
+        game_result?;
         supervisor_result?;
         update_result?;
         Ok(())
+    }
+}
+
+fn worker_workspace_sweep_pending(runtime_dir: &Path) -> bool {
+    match ModuleSupervisor::sweep_worker_workspaces(runtime_dir) {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!("mintcatd worker workspace cleanup: {error}");
+            true
+        }
     }
 }
 

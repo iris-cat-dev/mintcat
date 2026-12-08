@@ -15,6 +15,7 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tempfile::tempdir;
 
+use uuid::Uuid;
 const CONTRACT: &str = "fixture.compute";
 
 #[tokio::test]
@@ -45,6 +46,9 @@ async fn executes_real_worker_computation_and_artifact_grants_across_versions() 
         .activate(binding("scope-b", &second.digest))
         .await
         .unwrap();
+    let workspaces = layout.runtime_dir.join("worker-workspaces");
+    let first_workspace = workspaces.join(&first_instance);
+    let second_workspace = workspaces.join(&second_instance);
     assert_ne!(first_instance, second_instance);
 
     let sum = supervisor
@@ -120,6 +124,8 @@ async fn executes_real_worker_computation_and_artifact_grants_across_versions() 
         crash,
         Err(SupervisorError::Protocol(_)) | Err(SupervisorError::WorkerExited { .. })
     ));
+    assert!(!first_workspace.exists(), "crashed worker left its workspace");
+    assert!(second_workspace.is_dir(), "crash cleanup removed its live sibling");
     let snapshots = supervisor.snapshots();
     assert_eq!(snapshots.len(), 2);
     assert!(snapshots.iter().any(|instance| {
@@ -164,6 +170,7 @@ async fn executes_real_worker_computation_and_artifact_grants_across_versions() 
         .drain_binding("scope-b", CONTRACT, 1)
         .await
         .unwrap();
+    assert!(!second_workspace.exists(), "drained worker left its workspace");
     let gc = artifacts.collect_garbage(&HashSet::new()).unwrap();
     assert!(gc.removed.contains(&format!("module:{}", first.digest)));
     assert!(gc.removed.contains(&format!("module:{}", second.digest)));
@@ -173,6 +180,75 @@ async fn executes_real_worker_computation_and_artifact_grants_across_versions() 
         let log = fs::read_to_string(snapshot.log_path).unwrap();
         assert!(log.contains("starting module fixture.worker@"));
     }
+}
+
+#[tokio::test]
+async fn build_scratch_is_reclaimed_after_error_timeout_and_cancelled_exchange() {
+    let sandbox = tempdir().unwrap();
+    let layout = RuntimePaths::new(sandbox.path().join("data"))
+        .unwrap().initialize(RuntimeEnvironment::Test).unwrap();
+    let key = SigningKey::from_bytes(&[79; 32]);
+    let mut trust = TrustStore::default();
+    trust.trust_production_key("mintcat.test", "fixture", key.verifying_key());
+    let target = target_lexicon::HOST.to_string();
+    let artifacts = ArtifactStore::from_layout(&layout, RuntimeEnvironment::Test, &target, "1", trust).unwrap();
+    let module = publish_worker(&artifacts, sandbox.path(), &key, &target, "1.0.0");
+    let supervisor = ModuleSupervisor::new(artifacts, "worker-cleanup", &layout.runtime_dir).unwrap();
+    let root = layout.runtime_dir.join("worker-workspaces");
+    let first = supervisor.activate(binding("scope", &module.digest)).await.unwrap();
+    let active = root.join(&first);
+    // Seed an old version's abandoned directory while this instance is live.
+    let stale = root.join(Uuid::new_v4().to_string());
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("orphaned.pak"), b"old bytes").unwrap();
+    assert!(ModuleSupervisor::sweep_worker_workspaces(&layout.runtime_dir).unwrap());
+    assert!(!stale.exists());
+    assert!(active.is_dir());
+
+    let invoke = |outcome, deadline| Invocation {
+        scope_id: "scope", contract_id: CONTRACT, contract_version: 1, method: "build.execute",
+        params: json!({"outcome": outcome}), grants: &[], deadline,
+    };
+    let app_error = supervisor.invoke_game_build(
+        invoke("error", Duration::from_secs(5)), None, |value, _| Ok(value),
+    ).await.unwrap_err();
+    assert!(matches!(app_error, SupervisorError::WorkerApplication { .. }));
+    assert!(active.is_dir() && !active.join("build").exists());
+
+    let timeout = supervisor.invoke_game_build(
+        invoke("wait", Duration::from_millis(300)), None, |value, _| Ok(value),
+    ).await.unwrap_err();
+    assert!(matches!(timeout, SupervisorError::RequestTimeout));
+    assert!(!active.exists(), "timeout returned before reaping workspace");
+    supervisor.drain_binding("scope", CONTRACT, 1).await.unwrap();
+
+    let second = supervisor.activate(binding("scope", &module.digest)).await.unwrap();
+    let active = root.join(second);
+    let run = supervisor.clone();
+    let cancelled = tokio::spawn(async move {
+        run.invoke_game_build(invoke("wait", Duration::from_secs(15)), None, |value, _| Ok(value)).await
+    });
+    wait_for_path(&active.join("build/partial.pak"), true).await;
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    wait_for_path(&active, false).await;
+    supervisor.drain_binding("scope", CONTRACT, 1).await.unwrap();
+
+    let third = supervisor.activate(binding("scope", &module.digest)).await.unwrap();
+    let crashed = supervisor.invoke_game_build(
+        invoke("crash", Duration::from_secs(5)), None, |value, _| Ok(value),
+    ).await;
+    assert!(matches!(crashed, Err(SupervisorError::Protocol(_) | SupervisorError::WorkerExited { .. })));
+    assert!(!root.join(third).exists(), "crash left partial build data");
+    supervisor.shutdown_all().await.unwrap();
+}
+
+async fn wait_for_path(path: &Path, present: bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while path.exists() != present {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("unexpected path state: {}", path.display()));
 }
 
 fn binding(scope: &str, digest: &str) -> ScopedProviderBinding {
