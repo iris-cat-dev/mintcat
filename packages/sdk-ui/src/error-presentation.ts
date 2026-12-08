@@ -129,10 +129,23 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host')
     retryable = true;
   } else if (code === 'INSTALL_FAILED') {
     kind = 'generic';
-    title = failedMod
-      ? tr(`模组「${failedMod.displayName}」处理失败`, `Mod “${failedMod.displayName}” failed`)
-      : tr('模组安装失败', 'Mod installation failed');
-    description = installFailureHint(reason, failedMod?.displayName);
+    // DRG workers can report the mod name in the error chain without a structured failedMod.
+    const assetPathFailure = /(?:Mod install failed: ([^\r\n]+?): Failed to process pak for mod: \1: )?Failed to populate asset registry for: "[^\r\n]*": failed to get game path\)*$/.exec(reason);
+    if (assetPathFailure) {
+      const modName = failedMod?.displayName ?? (assetPathFailure[1] && cleanLabel(assetPathFailure[1]));
+      title = modName
+        ? tr(`模组「${modName}」的包内路径有误`, `Mod “${modName}” has an invalid path inside its package`)
+        : tr('模组包内的文件路径有误', 'Invalid file path inside a mod package');
+      description = tr(
+        'MintCat 无法识别模组包内的部分文件，不需要修改游戏安装目录。请换用修正版，或暂时禁用这个模组后重新安装其他模组。',
+        'MintCat could not recognize some files inside the mod package. You don’t need to change the game installation folder. Use a fixed version, or temporarily disable this mod and install the others.',
+      );
+    } else {
+      title = failedMod
+        ? tr(`模组「${failedMod.displayName}」处理失败`, `Mod “${failedMod.displayName}” failed`)
+        : tr('模组安装失败', 'Mod installation failed');
+      description = installFailureHint(reason, failedMod?.displayName);
+    }
     retryable = false;
   } else if (code === 'RECOVERY_REQUIRED' || key === 'source.frozen_configuration_unavailable') {
     kind = 'generic';

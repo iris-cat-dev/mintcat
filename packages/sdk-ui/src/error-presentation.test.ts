@@ -114,4 +114,19 @@ describe('human error presentation boundaries', () => {
     expect(error.description).not.toContain('worker');
     expect(error.diagnostics[0]).toBe('出错模组：中文测试模组 (profile-mod:legacy:13144)');
   });
+  it('identifies the broken mod package from the DRG error even without failedMod metadata', () => {
+    const modName = '超频自用修改';
+    const assetPath = 'FSD/WeaponsNTools/Autocannon/Overclocks/OC_Autocannon_MortarProjectiles_U.uasset';
+    const error = presentUiError({
+      code: 'INSTALL_FAILED',
+      messageKey: 'install.operation.failed',
+      details: {
+        reason: `game adapter game:drg failed: worker returned GAME_ADAPTER_FAILED: game.drg.request_failed (DRG compatibility builder failed: Mod install failed: ${modName}: Failed to process pak for mod: ${modName}: Failed to populate asset registry for: "${assetPath}": failed to get game path)`,
+      },
+    });
+    expect(error.title).toContain(`模组「${modName}」的包内路径`);
+    expect(error.description).toContain('暂时禁用这个模组');
+    expect(error.gameDirectoryHref).toBeUndefined();
+    expect(error.diagnostics.join('\n')).toContain(assetPath);
+  });
 });
