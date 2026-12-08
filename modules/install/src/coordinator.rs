@@ -24,7 +24,6 @@ type GameVersions = BTreeMap<String, BTreeMap<String, Arc<WorkerGameAdapter>>>;
 
 #[derive(Clone)]
 pub struct GameCatalog {
-    supervisor: ModuleSupervisor,
     adapters: GameAdapterRegistry,
     pinned: Arc<RwLock<GameVersions>>,
     current: Arc<RwLock<BTreeMap<String, Arc<WorkerGameAdapter>>>>,
@@ -32,8 +31,8 @@ pub struct GameCatalog {
 }
 
 impl GameCatalog {
-    pub fn new(supervisor: ModuleSupervisor, adapters: GameAdapterRegistry) -> Self {
-        Self { supervisor, adapters, pinned: Arc::default(), current: Arc::default(), supervisors: Arc::default() }
+    pub fn new(adapters: GameAdapterRegistry) -> Self {
+        Self { adapters, pinned: Arc::default(), current: Arc::default(), supervisors: Arc::default() }
     }
 
     pub async fn pin_using(&self, supervisor: ModuleSupervisor, game_id: &str, game_digest: &str, closure: ModuleClosure) -> Result<Arc<WorkerGameAdapter>, InstallError> {
@@ -68,27 +67,6 @@ impl GameCatalog {
     pub fn descriptors(&self) -> Vec<GameDescriptor> {
         self.current.read().expect("game catalog poisoned").values()
             .map(|adapter| adapter.descriptor().clone()).collect()
-    }
-
-    async fn restore_closure(&self, request: &BuildRequest) -> Result<(), InstallError> {
-        if self.pinned.read().expect("game catalog poisoned").get(&request.settings.game_id)
-            .is_some_and(|versions| versions.contains_key(&request.module_closure.digest)) {
-            return Ok(());
-        }
-        let mut game_digest = None;
-        for entry in &request.module_closure.entries {
-            let package = self.supervisor.artifacts().acquire_module(&entry.package_digest)?;
-            if package.module().manifest.contributes.get("games").and_then(Value::as_array)
-                .is_some_and(|games| games.iter().any(|game| game.get("gameId").and_then(Value::as_str)
-                    == Some(request.settings.game_id.as_str()))) {
-                if game_digest.replace(entry.package_digest.clone()).is_some() {
-                    return Err(InstallError::InvalidRequest("closure has multiple adapters for one game".to_owned()));
-                }
-            }
-        }
-        let game_digest = game_digest.ok_or_else(|| InstallError::AdapterUnavailable(request.settings.game_id.clone()))?;
-        self.pin_using(self.supervisor.clone(), &request.settings.game_id, &game_digest, request.module_closure.clone()).await?;
-        Ok(())
     }
 
     pub async fn shutdown(&self) -> Result<(), InstallError> {
@@ -208,19 +186,15 @@ impl InstallCoordinator {
 
     pub async fn recover(&self, records: &[RecoveryRecord]) -> Result<(), InstallError> {
         for request in self.service.active_receipt_build_requests()? {
-            if let Err(error) = self.catalog.restore_closure(&request).await {
+            if let Err(error) = self.restore_closure(&request).await {
                 eprintln!("receipt closure {} remains fenced: {error}", request.module_closure.digest);
             }
         }
         let mut recoverable = Vec::new();
         for record in records.iter().filter(|record| is_install_command(&record.snapshot.command)) {
             let target = target_from_record(&self.jobs, &self.owner, &record.snapshot.job_id)?;
-            let request = match target {
-                InstallJobTarget::Build { request, .. } => request,
-                InstallJobTarget::Apply { params } => self.service.recovery_build_request(&params.plan_id)?,
-                InstallJobTarget::Uninstall { request } => self.service.recovery_build_request_for_receipt(&request.receipt_id)?,
-            };
-            if let Err(error) = self.catalog.restore_closure(&request).await {
+            let request = self.build_request(&target)?;
+            if let Err(error) = self.restore_closure(&request).await {
                 let mut event = EventUpdate::state("install-recovery-fenced",
                     if record.snapshot.state == JobState::AwaitingApproval {
                         JobState::AwaitingApproval
@@ -250,6 +224,37 @@ impl InstallCoordinator {
             }
         }
         self.service.release_recovered_content_guards()?;
+        Ok(())
+    }
+
+    async fn restore_closure(&self, request: &BuildRequest) -> Result<(), InstallError> {
+        let closure = &request.module_closure;
+        let game_id = &request.settings.game_id;
+        if self.catalog.pinned.read().expect("game catalog poisoned").get(game_id)
+            .is_some_and(|versions| versions.contains_key(&closure.digest)) {
+            return Ok(());
+        }
+        closure.verify()?;
+        let updates = self.updates.as_ref().ok_or_else(|| InstallError::AdapterUnavailable(game_id.clone()))?;
+        let digests: Vec<_> = closure.entries.iter().map(|entry| entry.package_digest.clone()).collect();
+        let store = updates.artifact_store_for_digests(&digests)
+            .map_err(|error| InstallError::InvalidRequest(error.to_string()))?;
+        let mut game_digest = None;
+        for entry in &closure.entries {
+            let package = store.acquire_module(&entry.package_digest)?;
+            let manifest = &package.module().manifest;
+            if manifest.id != entry.module_id || manifest.version != entry.version {
+                return Err(InstallError::InvalidRequest("durable install closure identity differs from its exact signed bytes".into()));
+            }
+            if manifest.provides.iter().any(|contract| contract.contract_id == mintcat_game_api::GAME_ADAPTER_CONTRACT_ID)
+                && game_digest.replace(&entry.package_digest).is_some() {
+                return Err(InstallError::InvalidRequest("durable install closure has multiple game adapters".into()));
+            }
+        }
+        let digest = game_digest.ok_or_else(|| InstallError::AdapterUnavailable(game_id.clone()))?;
+        let supervisor = ModuleSupervisor::new(store, self.jobs.generation_id(), &self.layout.runtime_dir)
+            .map_err(|error| InstallError::InvalidRequest(error.to_string()))?;
+        self.catalog.pin_using(supervisor, game_id, digest, closure.clone()).await?;
         Ok(())
     }
 

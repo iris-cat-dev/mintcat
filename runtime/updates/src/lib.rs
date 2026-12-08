@@ -170,14 +170,24 @@ impl UpdatesCoordinator {
             let artifacts = self.generation_store(&operation.generation)?;
             for record in operation.generation.targets.signed.packages.values() {
                 let path = repository.package_path(&record.digest)?;
-                require(mintcat_runtime_release::verify_package(&path, &root, &self.inner.policy)? == *record, "package differs from exact signed closure")?;
-                let installed = artifacts.publish_module(&path.join("payload"), &record.manifest, &record.signature)?;
-                require(installed.digest == record.digest, "installed package digest mismatch")?;
+                self.import_local_package(&artifacts, &root, record, &path)?;
             }
             self.phase(&operation.operation_id, UpdatePhase::Staged)
         })();
         if let Err(error) = &result { self.reject(&operation.operation_id, error)?; }
         result
+    }
+    fn import_local_package(
+        &self,
+        artifacts: &ArtifactStore,
+        root: &mintcat_runtime_release::TrustedRoot,
+        record: &mintcat_runtime_release::PackageRecord,
+        path: &std::path::Path,
+    ) -> Result<mintcat_runtime_artifacts::InstalledModule> {
+        require(mintcat_runtime_release::verify_package(path, root, &self.inner.policy)? == *record, "package differs from exact signed closure")?;
+        let installed = artifacts.publish_module(&path.join("payload"), &record.manifest, &record.signature)?;
+        require(installed.digest == record.digest, "installed package digest mismatch")?;
+        Ok(installed)
     }
     async fn start_generation(&self, generation: &ScopeGeneration) -> Result<ModuleSupervisor> {
         self.verify_offline(generation)?;

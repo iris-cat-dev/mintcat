@@ -374,6 +374,8 @@ Shipped CLI/daemon discover the same resource configuration as the desktop: exec
 
 On startup after an app upgrade, the daemon initializes missing game scopes and advances every installed bundled game scope to a newer same-channel release pinned by the app. It uses the existing signature and readiness checks, does not downgrade a scope or switch its channel, and defers an upgrade while an unfinished job uses its current release. Historical tasks and receipts keep their original closures. A replacement bundle with an unrelated trust root does not authorize an automatic upgrade.
 
+If an already confirmed plugin is missing from the local cache, startup can restore the exact signed package from the installed app's baseline. Missing older plugin versions referenced by install receipts do not hide current plugins or delete the receipts; operations that need those historical versions remain blocked until the original signed packages are available.
+
 Custom runtime configurations and updates from a separate repository still use `updates.stage` → `updates.prepare` → `updates.activate` → `updates.confirm` with expected revision, durable idempotency and human activation approval. For legacy ZIP filenames, the default Windows build bundles compatible DRG and Rogue Core workers; upgrading the app does not require repacking or re-importing existing mods.
 
 Source browsing is separate from binary-download authority. mod.io and Nexus can read with empty `downloadOrigins`, but authenticated operations still need broker-managed credentials. Missing authorization is explicit; users may select another configured, game-bound source. UI diagnostics keep credentials and provider response text out of default messages.

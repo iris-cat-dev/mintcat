@@ -176,7 +176,19 @@ async fn provision_games(configuration: &RuntimeConfiguration, updates: &Updates
 
 
 pub(super) async fn bootstrap(state: &Arc<DaemonState>) -> Result<()> {
-    if let Some(updates) = &state.updates { updates.recover_startup_readonly().await.map_err(message)?; }
+    if let (Some(updates), Some(configuration)) = (&state.updates, &state.configuration) {
+        // Use shipped packages only to restore exact, previously admitted bytes.
+        let repository = if configuration.bundled && configuration.repository_path.is_dir() {
+            match LocalRepository::open(&configuration.repository_path) {
+                Ok(repository) => Some(repository),
+                Err(error) => {
+                    eprintln!("mintcatd bundled game repository unavailable for cache recovery: {error}");
+                    None
+                }
+            }
+        } else { None };
+        updates.recover_startup_readonly(repository.as_ref()).await.map_err(message)?;
+    }
     let cloned = state.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || super::backup::startup_recover(&cloned)).await.map_err(message)? {
         state.backup_startup_blocked.store(error.code == "RECOVERY_REQUIRED", std::sync::atomic::Ordering::Release);
@@ -194,7 +206,6 @@ pub(super) async fn bootstrap(state: &Arc<DaemonState>) -> Result<()> {
         super::replay_library_outbox(&cloned.library, &cloned.jobs).map_err(message)?;
         Ok(())
     }).await.map_err(message)??;
-    restore_install_closures(state).await?;
     state.install.recover(&state.recovered).await.map_err(message)?;
     super::sources::restore(state).await?;
     super::sources::collect_obsolete(state).await?;
@@ -264,43 +275,6 @@ pub(super) async fn refresh(state: &Arc<DaemonState>) -> Result<()> {
     super::sources::adopt_legacy_credentials(state, &base)?;
     let configuration = super::sources::merge_credential_overrides(state, base)?;
     super::sources::publish(state, environment, descriptors, configuration).await?;
-    Ok(())
-}
-
-async fn restore_install_closures(state: &Arc<DaemonState>) -> Result<()> {
-    let mut requests = state.install.service().active_receipt_build_requests().map_err(message)?;
-    for record in &state.recovered {
-        let target = state.jobs.get_job_target(LOCAL_OWNER_SCOPE, &record.snapshot.job_id).map_err(message)?;
-        if let Some(request) = target.get("request").filter(|_| matches!(record.snapshot.command.as_str(), "install.plan" | "mods.pack")) {
-            requests.push(serde_json::from_value(request.clone()).map_err(message)?);
-        } else if record.snapshot.command == "install.apply" {
-            let plan = target["params"]["planId"].as_str().ok_or("persisted apply target has no planId")?;
-            requests.push(state.install.service().recovery_build_request(plan).map_err(message)?);
-        } else if record.snapshot.command == "install.uninstall" {
-            let receipt = target["request"]["receiptId"].as_str().ok_or("persisted uninstall target has no receiptId")?;
-            requests.push(state.install.service().recovery_build_request_for_receipt(receipt).map_err(message)?);
-        }
-    }
-    if requests.is_empty() { return Ok(()); }
-    let updates = state.updates.as_ref().ok_or("durable install recovery requires its original signed package authority; provision the historical trust configuration")?;
-    for request in requests {
-        request.module_closure.verify().map_err(message)?;
-        let digests: Vec<_> = request.module_closure.entries.iter().map(|entry| entry.package_digest.clone()).collect();
-        let store = updates.artifact_store_for_digests(&digests).map_err(message)?;
-        let mut game = None;
-        for entry in &request.module_closure.entries {
-            let package = store.acquire_module(&entry.package_digest).map_err(message)?;
-            if package.module().manifest.id != entry.module_id || package.module().manifest.version != entry.version {
-                return Err("durable install closure identity differs from its exact signed bytes".into());
-            }
-            if package.module().manifest.provides.iter().any(|contract| contract.contract_id == mintcat_game_api::GAME_ADAPTER_CONTRACT_ID) {
-                if game.replace(entry.package_digest.clone()).is_some() { return Err("durable install closure has multiple game adapters".into()); }
-            }
-        }
-        let digest = game.ok_or("durable install closure has no game adapter")?;
-        let supervisor = mintcat_runtime_supervisor::ModuleSupervisor::new(store, &state.generation_id, &state.layout.runtime_dir).map_err(message)?;
-        state.install.catalog().pin_using(supervisor, &request.settings.game_id, &digest, request.module_closure.clone()).await.map_err(message)?;
-    }
     Ok(())
 }
 

@@ -105,6 +105,41 @@ async fn repaired_artifact_io_failure_can_retry_the_same_signed_release() {
     assert_eq!(f.artifacts.load_module(&record.digest).unwrap().manifest, record.manifest);
 }
 
+#[tokio::test]
+async fn bundled_package_restores_confirmed_scope_after_cache_loss_and_failed_rollback() {
+    let f = Fixture::new().await;
+    let scope = "game:drg";
+    let (source, old) = f.package(scope, 1, b"old installed package", None, false);
+    f.publish(scope, 1, old.clone(), source);
+    f.install(scope).await;
+    let (source, current) = f.package(scope, 2, b"bundled package", None, false);
+    f.publish(scope, 2, current.clone(), source);
+    let active = f.install(scope).await;
+    f.updates.shutdown().await.unwrap();
+    for record in [&old, &current] {
+        let cached = f.artifacts.load_module(&record.digest).unwrap();
+        fs::rename(cached.root, f.sandbox.path().join(&record.digest[7..])).unwrap();
+    }
+
+    let failed = f.restarted();
+    let error = failed.rollback(&active.operation_id, "offline startup").await.unwrap_err();
+    assert!(matches!(error, UpdateError::Artifact(mintcat_runtime_artifacts::ArtifactError::NotFound(digest)) if digest == old.digest));
+    assert_eq!(failed.operation(&active.operation_id).unwrap().phase, UpdatePhase::RecoveryRequired);
+
+    let restarted = f.restarted();
+    restarted.recover_startup_readonly(Some(&f.repository)).await.unwrap();
+    restarted.finish_startup_recovery().await.unwrap();
+    let inventory = restarted.module_inventory().unwrap();
+    assert_eq!(inventory.modules.iter().map(|module| &module.digest).collect::<Vec<_>>(), [&current.digest]);
+    assert_eq!(restarted.environment().unwrap().scopes[scope].revision, active.generation.revision);
+    assert_eq!(restarted.operation(&active.operation_id).unwrap().phase, UpdatePhase::Confirmed);
+
+    let (source, next) = f.package(scope, 3, b"next update", None, false);
+    f.publish(scope, 3, next, source);
+    restarted.stage_local(&f.repository, scope, "stable", active.generation.revision, 100).await.unwrap();
+    restarted.shutdown().await.unwrap();
+}
+
 
 #[tokio::test]
 async fn real_failed_worker_ready_is_quarantined_before_publication() {

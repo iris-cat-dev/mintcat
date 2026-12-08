@@ -218,7 +218,7 @@ impl BoundDaemon {
             }
         };
         let adapters = GameAdapterRegistry::default();
-        let catalog = GameCatalog::new(supervisor.clone(), adapters.clone());
+        let catalog = GameCatalog::new(adapters.clone());
         let transactions = FileTransactionManager::open(database.clone(), layout.state_dir.join("file-transactions"))
             .map_err(|error| DaemonError::Composition(error.to_string()))?;
         let service = InstallService::open(

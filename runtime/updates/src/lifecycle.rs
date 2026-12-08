@@ -56,6 +56,9 @@ impl UpdatesCoordinator {
         result
     }
     pub(super) fn verify_offline(&self, generation: &ScopeGeneration) -> Result<()> {
+        self.verify_offline_with_repository(generation, None)
+    }
+    fn verify_offline_with_repository(&self, generation: &ScopeGeneration, repository: Option<&LocalRepository>) -> Result<()> {
         // Confirmed startup intentionally does not require fresh network timestamp/expiry.
         // Signature, the exact authenticated committed root, and every installed byte apply.
         if self
@@ -86,7 +89,14 @@ impl UpdatesCoordinator {
         root.verify("targets", &generation.targets)?;
         for (digest, record) in &generation.targets.signed.packages {
             require(record.manifest.target == self.inner.policy.target && record.manifest.host_api == self.inner.policy.host_api, "historical package must match this host target and framed API")?;
-            let installed = artifacts.load_module(digest)?;
+            let installed = match artifacts.load_module(digest) {
+                Err(error @ ArtifactError::NotFound(_)) if repository.is_some() => {
+                    let path = repository.expect("checked repository").package_path(digest)?;
+                    if !path.try_exists()? { return Err(error.into()); }
+                    self.import_local_package(&artifacts, &root, record, &path)?
+                }
+                outcome => outcome?,
+            };
             require(installed.manifest == record.manifest && installed.signature == record.signature, "offline installed package differs from persisted signed record")?;
             root.verify_package_signature(&installed.manifest, &installed.signature, &mintcat_runtime_artifacts::module_manifest_signing_digest(&installed.manifest)?)?;
         }
@@ -99,7 +109,7 @@ impl UpdatesCoordinator {
     }
     /// Pending game activation rolls back using exact committed packages. Builtin
     /// databases are outside game release ownership and are never migrated here.
-    pub async fn recover_startup_readonly(&self) -> Result<()> {
+    pub async fn recover_startup_readonly(&self, repository: Option<&LocalRepository>) -> Result<()> {
         self.inner.recovered.store(false, Ordering::Release);
         self.inner.startup_readonly.store(true, Ordering::Release);
         require(self.read_state()?.recovery_required.is_none(), "unfinished historical owner migration requires original-application recovery")?;
@@ -126,11 +136,12 @@ impl UpdatesCoordinator {
         let mut join_set = tokio::task::JoinSet::new();
         for (scope, generation) in environment.scopes {
             let coordinator = self.clone();
-            let revoked = revoked.clone();
+            let withdrawn = generation.targets.signed.packages.keys().any(|digest| revoked.contains(digest));
+            let repository = if withdrawn { None } else { repository.cloned() };
             join_set.spawn(async move {
                 let coordinator_verify = coordinator.clone();
                 let generation_verify = generation.clone();
-                let verified = tokio::task::spawn_blocking(move || coordinator_verify.verify_offline(&generation_verify))
+                let verified = tokio::task::spawn_blocking(move || coordinator_verify.verify_offline_with_repository(&generation_verify, repository.as_ref()))
                     .await
                     .map_err(|error| UpdateError::Blocked(format!("offline startup verification panicked: {error}")))
                     .and_then(|outcome| outcome);
@@ -138,7 +149,7 @@ impl UpdatesCoordinator {
                     Ok(()) => {
                         // Never relaunch withdrawn code on restart. In the live runtime its
                         // already-running, needed consumers retain their immutable realm.
-                        if generation.digests().iter().any(|digest| revoked.contains(digest)) {
+                        if withdrawn {
                             Ok(None)
                         } else {
                             coordinator.start_generation(&generation).await.map(Some)
@@ -158,7 +169,20 @@ impl UpdatesCoordinator {
             match outcome {
                 Ok(Some(supervisor)) => {
                     self.inner.supervisors.lock().expect("supervisor registry poisoned").insert(generation.generation_id.clone(), supervisor);
-                    self.change("confirmed-scope-ready", |state| { state.scope_blockers.remove(&scope); Ok(()) })?;
+                    self.change("confirmed-scope-ready", |state| {
+                        state.scope_blockers.remove(&scope);
+                        // If rollback could not load its predecessor but this exact confirmed
+                        // generation is healthy, it is still committed. Game rollback never
+                        // changes owner data; do not leave a failed intent blocking upgrades.
+                        for op in state.operations.values_mut().filter(|op| {
+                            op.generation.generation_id == generation.generation_id && op.generation.confirmed
+                                && op.phase == UpdatePhase::RecoveryRequired && op.failure.is_some()
+                                && op.backups.is_empty() && op.drained.is_empty() && op.migrated.is_empty()
+                        }) {
+                            op.phase = UpdatePhase::Confirmed;
+                        }
+                        Ok(())
+                    })?;
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -181,7 +205,7 @@ impl UpdatesCoordinator {
         self.inner.recovered.store(true, Ordering::Release); Ok(())
     }
     pub async fn recover_startup(&self) -> Result<()> {
-        self.recover_startup_readonly().await?;
+        self.recover_startup_readonly(None).await?;
         self.finish_startup_recovery().await
     }
     pub fn admit_mutation(&self, scope: &str, generation_id: &str) -> Result<MaintenanceAdmission> {
