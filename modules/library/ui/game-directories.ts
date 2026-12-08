@@ -10,6 +10,11 @@ export interface GameDirectoriesOptions {
   embedded?: boolean;
 }
 
+export function displayGamePath(path: string): string {
+  // Simplify drive and UNC paths for display only; keep the canonical path for registration.
+  return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
+}
+
 export async function mountGameDirectories(
   root: HTMLElement,
   context: UiContext,
@@ -24,13 +29,18 @@ export async function mountGameDirectories(
   const option = (value: string, label: string) => h('option', { value, key: value }, label);
 
   function DirectoryForm({ game, refresh }: { game: AvailableGame; refresh(): Promise<void> }) {
-    const [rootPath, setRootPath] = React.useState('');
+    const [draft, setDraft] = React.useState({ path: '', text: '' });
+    const rootPath = draft.path;
     const [candidates, setCandidates] = React.useState<GameInstallationCandidate[]>();
     const [directoryError, setDirectoryError] = React.useState<UiErrorPresentation>();
     const [busy, setBusy] = React.useState(false);
     const [, redraw] = React.useReducer(value => value + 1, 0);
     const { installations } = game;
     const target = selectedTarget(context, game);
+    const setDraftPath = (path: string, text = path): void => {
+      setDirectoryError(undefined);
+      setDraft({ path, text });
+    };
     const choose = (patch: Partial<typeof target>): void => {
       saveTarget(context, game.gameId, { ...target, ...patch }); redraw();
     };
@@ -61,9 +71,8 @@ export async function mountGameDirectories(
         throw new Error(tr('目录关联结果不完整，请重新打开游戏设置后重试。', 'Folder linking did not return an installation ID. Reopen Game settings and try again.'));
       }
       saveTarget(context, game.gameId, { ...target, installationId: installation.installationId });
-      await refresh(); setRootPath(''); setCandidates(undefined); context.notify(tr('游戏安装目录已关联并选中。', 'The game installation folder was linked and selected.'), tr('游戏安装目录已关联', 'Game installation folder linked'));
+      await refresh(); setDraftPath(''); setCandidates(undefined); context.notify(tr('游戏安装目录已关联并选中。', 'The game installation folder was linked and selected.'), tr('游戏安装目录已关联', 'Game installation folder linked'));
     });
-    const setDraftPath = (value: string): void => { setDirectoryError(undefined); setRootPath(value); };
     const selectedInstall = installations.find(item => item.installationId === target.installationId);
     return h('section', { className: 'settings-group-card' },
       h('div', { className: 'settings-group-head' }, h('div', null,
@@ -77,27 +86,27 @@ export async function mountGameDirectories(
       row(tr('已关联目录', 'Linked folders'), h('select', {
         className: 'game-settings-control',
         value: target.installationId,
-        title: selectedInstall?.rootPath ?? selectedInstall?.installationId,
+        title: selectedInstall && displayGamePath(selectedInstall.rootPath ?? selectedInstall.installationId),
         disabled: busy || !installations.length,
         'aria-label': tr('已关联目录', 'Linked folders'),
         onChange: (e: ChangeEvent<HTMLSelectElement>) => choose({ installationId: e.target.value }),
       },
-      installations.length ? installations.map(i => option(i.installationId, i.rootPath ?? i.installationId)) : option('', tr('尚未关联游戏安装目录', 'No linked folders')))),
+      installations.length ? installations.map(i => option(i.installationId, displayGamePath(i.rootPath ?? i.installationId))) : option('', tr('尚未关联游戏安装目录', 'No linked folders')))),
       game.variants.length ? h('div', { className: 'settings-card-divider' },
         h(Antd.Space, { orientation: 'vertical', style: { width: '100%' } },
           h(Antd.Space.Compact, { style: { width: '100%' } },
-            h(Antd.Input, { value: rootPath, disabled: busy, 'aria-label': tr('游戏安装目录', 'Game installation folder'), placeholder: tr('输入游戏安装目录的绝对路径', 'Absolute path to the game installation folder'),
+            h(Antd.Input, { value: draft.text, disabled: busy, 'aria-label': tr('游戏安装目录', 'Game installation folder'), placeholder: tr('输入游戏安装目录的绝对路径', 'Absolute path to the game installation folder'),
               onChange: (e: ChangeEvent<HTMLInputElement>) => setDraftPath(e.target.value) }),
             h(Antd.Button, { icon: h(Icons.FolderOpenOutlined), disabled: busy, onClick: run(async () => {
               const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏安装目录', 'Select a game installation folder') });
-              if (picked) setDraftPath(picked);
+              if (picked) setDraftPath(picked, displayGamePath(picked));
             }) }, directoryError ? tr('重新选择目录', 'Choose another folder') : tr('浏览目录', 'Browse'))),
           directoryError ? h(Antd.Alert, { type: 'error', showIcon: true, title: directoryError.title, description: directoryError.description }) : null,
           candidates?.length ? row(tr('查找到的安装目录', 'Detected installations'), h('select', { className: 'game-settings-control', 'aria-label': tr('查找到的安装目录', 'Detected installations'), disabled: busy,
             value: candidates.findIndex(c => c.rootPath === rootPath && c.variantId === target.variantId),
-            onChange: (e: ChangeEvent<HTMLSelectElement>) => { const candidate = candidates[Number(e.target.value)]; choose({ variantId: candidate.variantId }); setDraftPath(candidate.rootPath); } },
+            onChange: (e: ChangeEvent<HTMLSelectElement>) => { const candidate = candidates[Number(e.target.value)]; choose({ variantId: candidate.variantId }); setDraftPath(candidate.rootPath, displayGamePath(candidate.rootPath)); } },
           h('option', { value: -1, disabled: true }, tr('选择查找到的安装目录', 'Select a detected installation')),
-          ...candidates.map((c, i) => option(String(i), `${c.rootPath} · ${game.variants.find(v => v.variantId === c.variantId)?.displayName ?? c.variantId}`))))
+          ...candidates.map((c, i) => option(String(i), `${displayGamePath(c.rootPath)} · ${game.variants.find(v => v.variantId === c.variantId)?.displayName ?? c.variantId}`))))
             : candidates ? h('p', { className: 'settings-group-subtitle', role: 'status' }, tr('未查找到安装目录，请浏览或手动填写游戏安装目录。', 'No installations found. Browse for the game folder or enter its path.')) : null,
           h(Antd.Space, { wrap: true }, h(Antd.Button, { disabled: busy, onClick: discover }, tr('查找安装目录', 'Find installations')),
             h(Antd.Button, { type: 'primary', className: 'glass-primary-action', disabled: busy || !rootPath.trim(), onClick: register }, tr('验证并关联', 'Verify and link'))))) : null);

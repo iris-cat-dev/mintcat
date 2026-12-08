@@ -6,7 +6,7 @@ import {
   createBackupController, formatBytes, formatDate, ImportPendingBar, ImportResultCard, isCompletedLegacyImport,
   parsePortableRestoreReport,
 } from '../../../modules/feature-backup/ui';
-import { librarySession, loadAvailableGames, saveTarget, selectedTarget, type AvailableGame } from '../../../modules/library/ui';
+import { displayGamePath, librarySession, loadAvailableGames, saveTarget, selectedTarget, type AvailableGame } from '../../../modules/library/ui';
 import { BrandEmblem } from './chrome';
 import { THEME_OPTIONS } from './settings-overview';
 import './onboarding.css';
@@ -58,11 +58,6 @@ function localizeGameVariantName(variantId: string, displayName?: string): strin
     return tr('Steam 正式版', 'Steam release');
   }
   return raw || variantId;
-}
-
-function displayGamePath(path: string): string {
-  // Simplify drive and UNC paths for display only; keep the canonical path for registration.
-  return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
 }
 
 export function mountOnboarding(root: HTMLElement, backup: UiContext, library: UiContext, options: OnboardingOptions): Disposable {

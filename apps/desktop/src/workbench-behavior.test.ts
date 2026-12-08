@@ -520,7 +520,10 @@ describe('bundled workbench pages', () => {
   });
   it('registers a discovered directory from settings and restores the selected target and profile in Library', async () => {
     const gameId = 'game:drg';
-    const installations = [{ installationId: 'original', rootPath: '/steam', state: 'configured', incarnationId: 'first' }];
+    const steamPath = String.raw`D:\SteamLibrary\steamapps\common\Deep Rock Galactic`;
+    const networkPath = String.raw`\\server\games\Deep Rock Galactic`;
+    const discoveredPath = String.raw`\\?\UNC\server\games\Deep Rock Galactic`;
+    const installations = [{ installationId: 'original', rootPath: '\\\\?\\' + steamPath, state: 'configured', incarnationId: 'first' }];
     const profiles = ['active', 'pinned'].map(profileId => ({ profileId, gameId, displayName: profileId, name: profileId, active: profileId === 'active', revision: 1, contentRevision: 1, incarnationId: profileId, description: '' }));
     const session = new SessionStore(localStorage, `mintcat.workbench.session.v1/${encodeURIComponent('/isolated-test')}`);
     session.set('mintcat.library/library', 1, { gameId, profileId: 'pinned', query: '', jobs: [] });
@@ -535,13 +538,13 @@ describe('bundled workbench pages', () => {
           return { items: [{ gameId, displayName: 'DRG', gameKey: 'drg', active: true, installations: [...installations] }] };
         case 'games.discover':
           expect(params).toEqual({ gameId, roots: [], includeSteam: true });
-          return { items: [{ gameId, variantId: 'other', rootPath: '/new-copy', mainPakPath: '/new-copy/game.pak', confidence: 'layout-match', evidence: [] }] };
+          return { items: [{ gameId, variantId: 'other', rootPath: discoveredPath, mainPakPath: String.raw`${discoveredPath}\game.pak`, confidence: 'layout-match', evidence: [] }] };
         case 'games.register':
           if ('rootPath' in params && params.rootPath === '/steam/game.pak') {
             throw { code: 'INVALID_ARGUMENT', messageKey: 'game.installation.invalid_directory', details: { reason: 'not a directory' } };
           }
-          expect(params).toEqual({ gameId, variantId: 'other', rootPath: '/new-copy' }); expect(key).toEqual(expect.any(String));
-          installations.push({ installationId: 'new', rootPath: '/new-copy', state: 'configured', incarnationId: 'second' });
+          expect(params).toEqual({ gameId, variantId: 'other', rootPath: discoveredPath }); expect(key).toEqual(expect.any(String));
+          installations.push({ installationId: 'new', rootPath: discoveredPath, state: 'configured', incarnationId: 'second' });
           return { gameId, definitionRevision: 1, installation: installations[1] };
         case 'profiles.list': return { items: profiles };
         case 'mods.list': return { profileId: 'pinned', contentRevision: 1, total: 0, items: [] };
@@ -566,13 +569,18 @@ describe('bundled workbench pages', () => {
     expect(root.querySelector('.settings-group-card [role="alert"]')?.textContent).toContain('游戏安装目录无效');
     expect(labeledButton(root, '重新选择目录')).toBeDefined();
     expect(select('已关联目录').value).toBe('original');
+    expect(select('已关联目录').selectedOptions[0]?.textContent).toBe(steamPath);
+    expect(select('已关联目录').title).toBe(steamPath);
     await fillInput(root, '游戏安装目录', '');
     await React.act(async () => { button('查找安装目录').click(); });
+    expect(select('查找到的安装目录').options[1]?.textContent).toBe(`${networkPath} · 其他版本`);
     await React.act(async () => { const choices = select('查找到的安装目录'); choices.value = '0'; choices.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(select('游戏版本').value).toBe('other');
-    expect(root.querySelector<HTMLInputElement>('input[aria-label="游戏安装目录"]')!.value).toBe('/new-copy');
+    expect(select('查找到的安装目录').value).toBe('0');
+    expect(root.querySelector<HTMLInputElement>('input[aria-label="游戏安装目录"]')!.value).toBe(networkPath);
     await React.act(async () => { button('验证并关联').click(); });
     expect(select('已关联目录').value).toBe('new');
+    expect(select('已关联目录').selectedOptions[0]?.textContent).toBe(networkPath);
     let releaseInventory!: () => void;
     inventoryGate = new Promise<void>(resolve => { releaseInventory = resolve; });
     await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
