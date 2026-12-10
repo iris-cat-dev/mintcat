@@ -7,6 +7,7 @@ MintCat manages Deep Rock Galactic and Rogue Core Mods with a standalone Rust da
 
 # Features
 ## 1. Mod Management:
+- In the Mod Library, press `Ctrl+K` on Windows or Linux, or `⌘K` on macOS, to focus the list search box.
 - Add mods from mod.io
 - With the desktop workbench open, copying one or more mod.io mod-page links opens **Add mods → From links** and fills in the URLs. Nothing is added or downloaded until you confirm. Turn this off under **Settings → Appearance → Open Add mods on copy**.
 - Add mods from local files

@@ -2,7 +2,7 @@ import type * as React from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import type { MenuProps } from 'antd';
 import type { DownloadOverlay, GroupSummary, ModConflictItem, ModSummary, SourceSearchItem } from '@mintcat/sdk-ts';
-import { createDiagnosticExportControl, formatInstallProgressDetail, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, tr } from '@mintcat/sdk-ui';
+import { createDiagnosticExportControl, formatInstallProgressDetail, getSearchShortcutLabel, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, tr } from '@mintcat/sdk-ui';
 import type { DiagnosticIncident } from '@mintcat/sdk-ui';
 import {
   canEditProfileContent,
@@ -1461,7 +1461,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           h('label', { className: 'library-search' }, icon('SearchOutlined'),
             h('input', { ref: searchInput, type: 'search', 'aria-label': tr('搜索模组', 'Search mods'), placeholder: tr('搜索当前列表…', 'Search this list…'), value: state.query,
               onChange: (event: React.ChangeEvent<HTMLInputElement>) => actions.search(event.target.value) }),
-            h('kbd', { 'aria-hidden': true }, '⌘K')),
+            h('kbd', { 'aria-hidden': true }, getSearchShortcutLabel())),
           h(Antd.Button, {
             type: 'text', size: 'small', className: 'library-tool-icon', icon: icon('FilterOutlined'),
             title: filterLabel, 'aria-label': filterLabel, 'aria-expanded': facetsOpen,

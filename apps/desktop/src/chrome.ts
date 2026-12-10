@@ -1,4 +1,4 @@
-import { getSharedRuntime, getUiTheme, mountReactView, navigateUi, openExternalUrl, setUiTheme, tr } from '@mintcat/sdk-ui';
+import { getSearchShortcutLabel, getSharedRuntime, getUiTheme, mountReactView, navigateUi, openExternalUrl, setUiTheme, tr } from '@mintcat/sdk-ui';
 import type { Disposable, UiNavigationIcon, UiSelection } from '@mintcat/sdk-ui';
 import type { ReactElement } from 'react';
 import type { AgentIndicatorStatus } from '../../../modules/feature-agent/ui';
@@ -133,7 +133,7 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
             h(Antd.Button, { className: 'chrome-game', icon: h(Icons.AppstoreOutlined), disabled: !available('home'), onClick: () => navigateUi('home') }, game?.displayName ?? tr('选择游戏', 'Select game')),
             h(Antd.Button, { className: 'chrome-search', icon: h(Icons.SearchOutlined), disabled: !available('search'), onClick: () => navigateUi('search') },
               h('span', { className: 'chrome-search-placeholder' }, tr('搜索在线模组、作者或描述…', 'Search mods, authors, or descriptions…')),
-              h('kbd', { className: 'chrome-search-kbd', 'aria-hidden': true }, '⌘K')))),
+              h('kbd', { className: 'chrome-search-kbd', 'aria-hidden': true }, getSearchShortcutLabel())))),
       h('div', { className: 'chrome-utilities', role: 'group', 'aria-label': isOnboarding ? tr('引导工具', 'Setup tools') : tr('工作台工具', 'Workbench tools') },
         !isOnboarding && h(Antd.Button, { type: 'text', className: `chrome-agent-btn${agent.unread ? ' chrome-agent-btn--unread' : ''}`, 'aria-label': agentLabel, title: agentLabel,
           'aria-expanded': agent.open, 'aria-controls': agent.open ? 'mintcat-agent-drawer' : undefined,

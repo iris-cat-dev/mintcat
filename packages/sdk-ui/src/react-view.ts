@@ -202,3 +202,7 @@ export function publishUiSelection(selection: UiSelection): void {
 export function navigateUi(icon: UiNavigationIcon): void {
   window.dispatchEvent(new CustomEvent<UiNavigationIcon>('mintcat-ui-navigate', { detail: icon }));
 }
+export function getSearchShortcutLabel(): string {
+  const platform = document.documentElement.dataset.windowPlatform ?? navigator.platform;
+  return /^mac/i.test(platform) ? '⌘K' : 'Ctrl+K';
+}

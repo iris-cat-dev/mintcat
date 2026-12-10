@@ -1,6 +1,6 @@
 export { mountGameSettings } from './game-settings';
 export type { GameUiDescriptor, GameModuleList, GameSettingsMountOptions } from './game-settings';
-export { getLastUiSelection, getUiTheme, isDarkUiTheme, mountReactView, navigateUi, publishUiSelection, setUiTheme, subscribeUiSelection } from './react-view';
+export { getLastUiSelection, getSearchShortcutLabel, getUiTheme, isDarkUiTheme, mountReactView, navigateUi, publishUiSelection, setUiTheme, subscribeUiSelection } from './react-view';
 export type { UiNavigationIcon, UiSelection, UiThemeName } from './react-view';
 export { openConfirmDialog } from './confirm-dialog';
 export type { ConfirmDialogCheckbox, ConfirmDialogDetail, ConfirmDialogOptions, ConfirmDialogResult } from './confirm-dialog';

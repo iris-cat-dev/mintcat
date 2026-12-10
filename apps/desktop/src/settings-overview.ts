@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { ReactNode } from 'react';
 import {
   copyTextToClipboard,
+  getSearchShortcutLabel,
   getSharedRuntime,
   getSourceAuthGuide,
   getSourceDisplayName,
@@ -149,7 +150,7 @@ export function mountAppearanceSettings(root: HTMLElement): Disposable {
           h('div', { className: 'settings-flat-row-info' },
             h('div', { className: 'settings-flat-row-title' }, tr('模组列表搜索快捷键', 'Mod list search shortcut')),
             h('div', { className: 'settings-flat-row-desc' }, tr('在模组管理或在线模组页面按下快捷键即可立即聚焦搜索输入框。', 'Press this shortcut on the Mod Library or Browse mods page to focus the search box.'))),
-          h('kbd', { className: 'settings-kbd-badge' }, '⌘ / Ctrl + K'))));
+          h('kbd', { className: 'settings-kbd-badge' }, getSearchShortcutLabel()))));
   }
 
   return mountReactView(root, h(AppearanceView));
