@@ -305,6 +305,8 @@ pnpm cli --data-dir ./target/dev-data --environment development api games.list -
 
 `mintcat` connects to standalone `mintcatd`; the desktop need not be running. Builtin services require no signed baseline. Game plugins use an explicit schemaVersion=2 `runtime.json` containing game scopes, repository/trust/policy and source configuration.
 
+On Windows, double-clicking `mintcat.exe` in File Explorer opens the desktop if `mintcat-desktop-vnext.exe` is beside it. Terminal invocations and headless packages retain the CLI behavior.
+
 ```shell
 pnpm build:cli
 pnpm cli --help

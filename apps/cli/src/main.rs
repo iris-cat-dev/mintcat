@@ -1,5 +1,7 @@
 mod catalog;
 mod jobs;
+#[cfg(windows)]
+mod windows_launch;
 
 use std::{io::{self, Read, Write}, path::{Path, PathBuf}, process::ExitCode};
 
@@ -39,10 +41,26 @@ fn application_error(error: AppError) -> anyhow::Error {
     failure(&code, serde_json::to_value(error).expect("AppError is serializable"))
 }
 
+fn main() -> ExitCode {
+    let args = std::env::args_os();
+    #[cfg(windows)]
+    if args.len() == 1 {
+        match windows_launch::open_desktop_from_explorer() {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("mintcat: {error:#}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    run_cli(args)
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run_cli(args: std::env::ArgsOs) -> ExitCode {
     let command = cli();
-    let args: Vec<_> = std::env::args_os().collect();
+    let args: Vec<_> = args.collect();
     let machine = args.iter().any(|arg| arg == "--json" || arg == "--events")
         || args.windows(2).any(|pair| pair[0] == "jobs" && pair[1] == "watch");
     let matches = match command.try_get_matches_from(args) {

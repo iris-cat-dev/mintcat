@@ -3,6 +3,7 @@
 - Windows 安装包默认内置已验证签名的 Deep Rock Galactic 和 Rogue Core 游戏插件。
 - Windows 新增 `npm run package:headless`，一键生成默认包含 DRG 和 Rogue Core 签名插件、不含桌面 UI 的本地 CLI ZIP。
 - Windows 安装器使用与桌面程序相同的 MintCat 应用图标。
+- Windows 在资源管理器中双击 `mintcat.exe` 会打开主窗口；终端调用和纯 CLI 包的行为不变。
 - 修复 Windows 安装包缺少 Tauri 安装类型标记和 Rust 条件编译警告；桌面生产构建移除仅供 React Server Components 使用的依赖指令，并拆分过大的 JavaScript 块。
 - 应用 `version` 固定为三段数字（`x.x.x`）；侧栏从独立的发布渠道和子版本字段拼出 `v1.0.0-beta.1`。
 - Windows NSIS 安装包文件名带发布渠道和子版本（如 `MintCat_1.0.0-beta.1_x64-setup.exe`），安装器内部版本仍为 `1.0.0`。
