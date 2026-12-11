@@ -269,6 +269,8 @@ pub struct PlannedGameInput {
     pub format: GameInputFormat,
     pub artifact: ArtifactRef,
     pub audio_only_hint: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync_to_room: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

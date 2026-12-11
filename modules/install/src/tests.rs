@@ -188,6 +188,11 @@ impl GameInstallAdapter for DrgTestAdapter {
             .grant_blob(&base)
             .map_err(|error| error.to_string())?;
         let inputs = request.profile.planned_inputs();
+        if request.purpose == BuildPurpose::Install && inputs.is_empty()
+            && DrgSettings::from_snapshot(request.settings).map_err(|error| error.to_string())?.ue4ss_enabled
+        {
+            return receiver_test_product(&self.store, request, base);
+        }
         let pack_plan = create_drg_build_plan(DrgBuildPlanRequest {
             installation: request.installation.clone(),
             profile_revision: request.profile.profile_revision,
@@ -196,6 +201,7 @@ impl GameInstallAdapter for DrgTestAdapter {
             base_game_artifact: base.clone(),
             patch_resource_lock_digest: None,
             ordered_inputs: inputs.clone(),
+            room_sync_receiver_only: false,
         })
         .map_err(|error| error.to_string())?;
         let grants = request
@@ -235,6 +241,7 @@ impl GameInstallAdapter for DrgTestAdapter {
             base_game_artifact: base,
             patch_resource_lock_digest: Some(request.module_closure.digest.clone()),
             ordered_inputs: inputs,
+            room_sync_receiver_only: false,
         })
         .map_err(|error| error.to_string())?;
         let mut by_path = built
@@ -281,6 +288,81 @@ impl GameInstallAdapter for DrgTestAdapter {
             companion_manifests: Vec::new(),
         })
     }
+}
+
+fn receiver_test_product(
+    store: &ArtifactStore,
+    request: AdapterBuildRequest<'_>,
+    base: ArtifactRef,
+) -> Result<AdapterBuildProduct, String> {
+    use mintcat_loader_ue4ss::{
+        ApprovalRequirement, DeploymentContentKind, DeploymentFile, DeploymentManifest, DeploymentRisk,
+        ResourceLock, DRG_PAKSYNC_ORDERED_RESOURCE_VERSION, DRG_PAKSYNC_RESOURCE_ID,
+    };
+
+    let plan = create_drg_build_plan(DrgBuildPlanRequest {
+        installation: request.installation.clone(),
+        profile_revision: request.profile.profile_revision,
+        module_lock_digest: request.module_closure.digest.clone(),
+        settings: request.settings.clone(),
+        base_game_artifact: base,
+        patch_resource_lock_digest: None,
+        ordered_inputs: Vec::new(),
+        room_sync_receiver_only: true,
+    }).map_err(|error| error.to_string())?;
+    let file = |path: &str, bytes: &[u8], owner: &str, executable, content_kind| DeploymentFile {
+        target_relative_path: format!("FSD/Binaries/Win64/{path}"),
+        artifact: publish(store, bytes),
+        owner: owner.into(),
+        content_kind,
+        executable,
+    };
+    let manifest = |resource_id: &str, version: &str, files: Vec<DeploymentFile>| {
+        let lock = ResourceLock {
+            resource_id: resource_id.into(),
+            version: version.into(),
+            package_digest: request.module_closure.entries[0].package_digest.clone(),
+            publisher: "test".into(),
+            signing_key_id: "test".into(),
+        };
+        let approval_requirements = files.iter().filter(|file| file.executable).map(|file| ApprovalRequirement {
+            risk: DeploymentRisk::ExecutableResource,
+            target_relative_path: file.target_relative_path.clone(),
+            artifact_digest: file.artifact.digest.clone(),
+            signed_resource: Some(lock.clone()),
+        }).collect();
+        DeploymentManifest {
+            schema_version: 1,
+            game_id: DRG_GAME_ID.into(),
+            resource_locks: vec![lock],
+            files,
+            approval_requirements,
+            ignored_inputs: Vec::new(),
+        }
+    };
+    let room_file = |path: &str, bytes: &[u8], executable, kind| {
+        file(path, bytes, "game:drg/room-pak-sync", executable, kind)
+    };
+    let companions = vec![
+        manifest("resource.ue4ss", "3.0.0", vec![file(
+            "UE4SS.dll", b"test loader", "game:drg/loader-resource", true, DeploymentContentKind::SignedResource,
+        )]),
+        manifest(DRG_PAKSYNC_RESOURCE_ID, DRG_PAKSYNC_ORDERED_RESOURCE_VERSION, vec![
+            room_file("ue4ss/mods/UE4SSL.PakSync/main.dll", b"paksync", true, DeploymentContentKind::SignedResource),
+            room_file("ue4ss/mods/UE4SSL.PakSync/paksync-room.exe", b"helper", true, DeploymentContentKind::SignedResource),
+            room_file("ue4ss/mods/UE4SSL.PakSync/enabled.txt", b"", false, DeploymentContentKind::SignedResource),
+            room_file("ue4ss/mods/UE4SSL.PakSync/config/paksync.ini", b"managed_paks=true", false, DeploymentContentKind::SignedResource),
+            room_file("ue4ss/mods/UE4SSL.PakSync/paks/mintcat-paks.txt", b"", false, DeploymentContentKind::RoomPakInventory),
+        ]),
+    ];
+    let preconditions = group_preconditions(companions.iter().flat_map(|manifest| &manifest.files)
+        .map(|file| (file.target_relative_path.clone(), DeployPrecondition::Absent))).map_err(|error| error.to_string())?;
+    let deploy_plan = create_drg_deploy_plan(&plan, Vec::new(), companions.clone(), preconditions)
+        .map_err(|error| error.to_string())?;
+    Ok(AdapterBuildProduct {
+        build_plan: plan, outputs: Vec::new(), deploy_plan: Some(deploy_plan),
+        conflicts: Vec::new(), companion_manifests: companions,
+    })
 }
 
 struct RogueCoreTestAdapter {
@@ -621,6 +703,54 @@ impl GameFixture {
     }
 }
 
+#[test]
+fn profile_build_snapshot_carries_room_sync_only_for_enabled_inputs() {
+    use mintcat_sdk::ModsSetRoomSyncParams;
+
+    let fixture = GameFixture::new(FixtureGame::Drg, 1);
+    let mut build = fixture.request(0);
+    let auth = LibraryAuthorization::new(OWNER, [CONTENT_WRITE_PERMISSION.to_owned()]);
+    let initial = crate::profile::capture_profile(&fixture.library.snapshot().unwrap(), &build).unwrap();
+    let json = serde_json::to_value(&initial).unwrap();
+    assert!(json["orderedInputs"][0]["input"].get("syncToRoom").is_none());
+    let round_trip = serde_json::from_value(json).unwrap();
+    crate::profile::verify_profile_snapshot(&round_trip).unwrap();
+    let mut tampered = serde_json::to_value(&round_trip).unwrap();
+    tampered["orderedInputs"][0]["input"]["syncToRoom"] = serde_json::json!(true);
+    assert!(crate::profile::verify_profile_snapshot(&serde_json::from_value(tampered).unwrap()).is_err());
+
+    let id = build.input_metadata[0].profile_mod_id.clone();
+    let params = ModsSetRoomSyncParams {
+        profile_id: build.profile_id.clone(),
+        profile_mod_id: id.clone(),
+        expected_content_revision: build.expected_content_revision,
+        sync_to_room: true,
+    };
+    let changed = fixture.library.set_mod_room_sync(&auth, "enable-room-sync", &params).unwrap();
+    let library = fixture.library.snapshot().unwrap();
+    assert!(matches!(crate::profile::capture_profile(&library, &build), Err(InstallError::ProfileChanged { .. })));
+    build.expected_content_revision = changed.content_revision;
+    let opted_in = crate::profile::capture_profile(&library, &build).unwrap();
+    assert!(opted_in.ordered_inputs[0].input.sync_to_room);
+    assert!(!opted_in.ordered_inputs[1].input.sync_to_room);
+    assert_ne!(opted_in.digest, initial.digest);
+
+    let disabled = fixture.library.set_profile_mod_enabled(&auth, &SetProfileModEnabled {
+        idempotency_key: "disable-room-sync-mod".into(),
+        profile_id: build.profile_id.clone(),
+        profile_mod_id: id.clone(),
+        expected_content_revision: changed.content_revision,
+        enabled: false,
+    }).unwrap();
+    build.expected_content_revision = disabled.content_revision;
+    build.input_metadata.retain(|input| input.profile_mod_id != id);
+    let library = fixture.library.snapshot().unwrap();
+    assert!(library.profile_mods.iter().any(|row| row.profile_mod_id == id && !row.enabled && row.sync_to_room));
+    let captured = crate::profile::capture_profile(&library, &build).unwrap();
+    assert_eq!(captured.ordered_inputs.len(), 1);
+    assert!(!captured.ordered_inputs[0].input.sync_to_room);
+}
+
 fn library_snapshot(
     game: FixtureGame,
     root: &Path,
@@ -733,6 +863,7 @@ fn library_snapshot(
                 incarnation_id: format!("profile-mod-incarnation:{index}:{suffix}"),
                 sort_order: order,
                 enabled: true,
+                sync_to_room: false,
                 used_version: Some(version_id.clone()),
                 version_selection_kind: "auto".to_owned(),
                 selected_version_id: None,
@@ -992,6 +1123,66 @@ fn drg_pack_install_and_uninstall_run_without_a_gui_and_report_first_wins() {
     assert!(cleared.items.is_empty());
     assert!(cleared.deployed_profile.is_none());
     assert!(uninstalled.foreign_files_untouched);
+}
+
+#[test]
+fn drg_receiver_apply_prunes_receipt_owned_integration_and_preserves_manual_files() {
+    const HOOK: &str = "FSD/Binaries/Win64/x3daudio1_7.dll";
+    const LEGACY: &str = "FSD/Content/Paks/mods_P.pak";
+    const XBOX: &str = "FSD/Content/Paks/FSD-WinGDK_Mods.pak";
+    const MANUAL: &[u8] = b"unmanaged";
+    for had_receipt in [true, false] {
+        let fixture = GameFixture::new(FixtureGame::Drg, 1);
+        let apply = |plan: &ImmutableInstallPlan| {
+            fixture.service.apply(&plan.plan_id, &plan.plan_hash, &GameFixture::approval(plan), &FileCancellation::default())
+                .unwrap().receipt.unwrap()
+        };
+        if had_receipt {
+            apply(&fixture.plan(0));
+        } else {
+            fs::write(fixture.root.join(&fixture.output_path), MANUAL).unwrap();
+            fs::write(fixture.root.join(HOOK), MANUAL).unwrap();
+        }
+        assert!(fixture.root.join(&fixture.output_path).is_file());
+        assert!(fixture.root.join(HOOK).is_file());
+        for target in [LEGACY, XBOX] {
+            fs::write(fixture.root.join(target), MANUAL).unwrap();
+        }
+
+        let mut build = fixture.request(0);
+        build.settings = DrgSettings::default().snapshot(1).unwrap();
+        let authorization = LibraryAuthorization::new(OWNER, [CONTENT_WRITE_PERMISSION]);
+        for input in build.input_metadata.drain(..) {
+            let updated = fixture.library.set_profile_mod_enabled(&authorization, &SetProfileModEnabled {
+                idempotency_key: format!("disable-{}", input.profile_mod_id),
+                profile_id: build.profile_id.clone(),
+                profile_mod_id: input.profile_mod_id,
+                expected_content_revision: build.expected_content_revision,
+                enabled: false,
+            }).unwrap();
+            build.expected_content_revision = updated.content_revision;
+        }
+        let plan = fixture.service.plan_install(PlanInstallRequest { build, expires_in_ms: 60_000 },
+            &FileCancellation::default(), &|_, _| {}).unwrap();
+        assert!(plan.profile.ordered_inputs.is_empty());
+        assert!(plan.build_plan.outputs.is_empty());
+        assert!(!plan.required_approvals.contains("legacy-install-takeover"));
+        let receipt = apply(&plan);
+        assert!(fixture.root.join("FSD/Binaries/Win64/ue4ss/mods/UE4SSL.PakSync/main.dll").is_file());
+        assert_eq!(fs::read(fixture.root.join("FSD/Binaries/Win64/ue4ss/mods/UE4SSL.PakSync/paksync-room.exe")).unwrap(), b"helper");
+        for target in [fixture.output_path.as_str(), HOOK] {
+            if had_receipt {
+                assert!(!fixture.root.join(target).exists());
+                assert!(receipt.pruned_files.iter().any(|file| file.relative_path == target
+                    && file.disposition == mintcat_runtime_file_transactions::PruneDisposition::Removed));
+            } else {
+                assert_eq!(fs::read(fixture.root.join(target)).unwrap(), MANUAL);
+            }
+        }
+        for target in [LEGACY, XBOX] {
+            assert_eq!(fs::read(fixture.root.join(target)).unwrap(), MANUAL);
+        }
+    }
 }
 
 #[test]

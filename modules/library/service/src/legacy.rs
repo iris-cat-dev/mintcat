@@ -1225,6 +1225,7 @@ fn build_snapshot(
             incarnation_id: format!("incarnation:{profile_mod_id}"),
             sort_order: membership.sort_order,
             enabled: membership.enabled,
+            sync_to_room: false,
             used_version: pinned_version.clone(),
             version_selection_kind: if pinned_version.is_none() {
                 "auto".to_owned()

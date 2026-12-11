@@ -464,6 +464,7 @@ fn seed_snapshot(
         incarnation_id: format!("incarnation:{profile_mod_id}"),
         sort_order: 0,
         enabled: true,
+        sync_to_room: false,
         used_version: Some("v1".to_owned()),
         version_selection_kind: "pinned".to_owned(),
         selected_version_id: Some("v1".to_owned()),

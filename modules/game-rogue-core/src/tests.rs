@@ -114,6 +114,7 @@ fn input(id: &str, artifact: ArtifactRef) -> PlannedGameInput {
         format: GameInputFormat::Pak,
         artifact,
         audio_only_hint: false,
+        sync_to_room: false,
     }
 }
 

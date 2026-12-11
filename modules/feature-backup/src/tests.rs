@@ -153,6 +153,13 @@ fn schema_four_archive_restores_complete_legacy_data_and_owner_settings_into_sch
     let (manifest, decoded) = BackupCodec.decode(&bytes, &settings_state().unwrap().modules).unwrap();
     assert_eq!(manifest.owner_schemas["mintcat.library"], 4);
     assert_eq!(decoded, expected);
+    let schema_seven = rewrite_archive(&bytes, |archive| {
+        archive.manifest.owner_schemas.insert("mintcat.library".into(), 7);
+        archive.manifest.module_versions.get_mut("mintcat.library").unwrap().schema_version = 7;
+    });
+    let (_, decoded) = BackupCodec.decode(&schema_seven, &settings_state().unwrap().modules).unwrap();
+    assert!(decoded.library.profile_mods.iter().all(|row| !row.sync_to_room));
+    assert_eq!(decoded, expected);
     assert!(manifest.module_versions.contains_key("mintcat.source.modio"));
     assert!(!settings_state().unwrap().modules.contains_key("mintcat.source.modio"));
     assert!(!settings_state().unwrap().modules.contains_key("mintcat.ui.search"));

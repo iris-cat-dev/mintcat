@@ -20,6 +20,14 @@ enum Command {
         #[arg(long)] patch_archive: Option<PathBuf>,
         /// Embed the pinned Windows UE4SSL ZIP as signed DRG or Rogue Core deployment resources.
         #[arg(long)] ue4ss_archive: Option<PathBuf>,
+        /// Bundle a reviewed UE4SSL.PakSync DLL and helper in a Windows DRG package.
+        #[arg(long, requires_all = ["ue4ss_archive", "paksync_sha256", "paksync_helper", "paksync_helper_sha256"])] paksync_dll: Option<PathBuf>,
+        /// SHA-256 of the reviewed PakSync DLL, before it enters the signed payload.
+        #[arg(long, requires = "paksync_dll")] paksync_sha256: Option<String>,
+        /// Reviewed local paksync-room.exe, installed next to the DLL.
+        #[arg(long, requires = "paksync_dll")] paksync_helper: Option<PathBuf>,
+        /// SHA-256 of the reviewed helper, before it enters the signed payload.
+        #[arg(long, requires = "paksync_dll")] paksync_helper_sha256: Option<String>,
     },
     #[command(subcommand)]
     Release(mintcat_release::Command),
@@ -36,8 +44,10 @@ enum Command {
 fn main() {
     let result: Result<(), Box<dyn std::error::Error>> = match Cli::parse().command {
         Command::Check { directory, target } => project::check(&directory, target.as_deref()),
-        Command::Pack { directory, target, key, output, patch_archive, ue4ss_archive } => project::pack(
+        Command::Pack { directory, target, key, output, patch_archive, ue4ss_archive, paksync_dll, paksync_sha256, paksync_helper, paksync_helper_sha256 } => project::pack(
             &directory, target.as_deref(), &key, &output, patch_archive.as_deref(), ue4ss_archive.as_deref(),
+            paksync_dll.as_deref().zip(paksync_sha256.as_deref())
+                .zip(paksync_helper.as_deref().zip(paksync_helper_sha256.as_deref())),
         ),
         Command::Release(command) => mintcat_release::execute(command).map_err(Into::into),
         Command::Stage { manifest } => stage::stage(&manifest),

@@ -10,6 +10,7 @@ use mintcat_game_api::{
     GameOutputRole, GameSettingsSnapshot, LegacyFileDisposition, PlannedGameInput, RunningProcess,
 };
 use mintcat_integrator_core::uasset_utils::asset_registry::{AssetRegistry, Writable};
+use mintcat_loader_ue4ss::DRG_PAKSYNC_ORDERED_RESOURCE_VERSION;
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, TrustStore};
 use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
 use mintcat_sdk::ArtifactRef;
@@ -23,6 +24,9 @@ use crate::{
     builder::validate_patch_archive,
     descriptor::{STEAM_MAIN_PAK, STEAM_MOD_PAK},
 };
+
+const TEST_PAKSYNC_KEY_ID: &str = "test-room-pak-sync";
+const TEST_PAKSYNC_SIGNER: [u8; 32] = [37; 32];
 
 struct Fixture {
     _sandbox: TempDir,
@@ -38,12 +42,18 @@ impl Fixture {
             .unwrap()
             .initialize(RuntimeEnvironment::Test)
             .unwrap();
+        let mut trust = TrustStore::default();
+        trust.trust_production_key(
+            "mintcat.official",
+            TEST_PAKSYNC_KEY_ID,
+            ed25519_dalek::SigningKey::from_bytes(&TEST_PAKSYNC_SIGNER).verifying_key(),
+        );
         let store = ArtifactStore::from_layout(
             &layout,
             RuntimeEnvironment::Test,
             "x86_64-pc-windows-msvc",
             "1",
-            TrustStore::default(),
+            trust,
         )
         .unwrap();
         let root = sandbox.path().join("game");
@@ -113,6 +123,7 @@ fn planned_input(id: &str, artifact: ArtifactRef) -> PlannedGameInput {
         format: GameInputFormat::Pak,
         artifact,
         audio_only_hint: false,
+        sync_to_room: false,
     }
 }
 
@@ -131,6 +142,7 @@ fn build_plan(
         base_game_artifact: base,
         patch_resource_lock_digest: patch,
         ordered_inputs: inputs,
+        room_sync_receiver_only: false,
     })
     .unwrap()
 }
@@ -240,6 +252,334 @@ fn native_only_zip_requires_ue4ss_instead_of_a_pak() {
             .contains("native requires UE4SS, but it is disabled"),
         "{error}"
     );
+}
+
+fn signed_room_package(fixture: &Fixture, paksync_version: Option<&str>) -> mintcat_runtime_artifacts::WorkerModuleGrant {
+    signed_room_package_with_helper(fixture, paksync_version, None)
+}
+
+fn signed_room_package_with_helper(
+    fixture: &Fixture,
+    paksync_version: Option<&str>,
+    helper_target: Option<&str>,
+) -> mintcat_runtime_artifacts::WorkerModuleGrant {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    use mintcat_runtime_artifacts::module_signing_digest;
+    use mintcat_sdk::{ModuleFile, ModuleSignature, SignatureAlgorithm};
+    use sha2::{Digest as _, Sha256};
+
+    let root = fixture._sandbox.path().join(format!("loader-package-{}-{}", paksync_version.unwrap_or("only"), helper_target.unwrap_or("no-helper")));
+    fs::create_dir(&root).unwrap();
+    let add = |name: &str, bytes: &[u8], executable| {
+        fs::write(root.join(name), bytes).unwrap();
+        ModuleFile {
+            path: name.into(),
+            size: bytes.len() as u64,
+            sha256: format!("sha256:{:x}", Sha256::digest(bytes)),
+            executable,
+        }
+    };
+    let mut manifest = crate::descriptor::module_manifest(
+        "x86_64-pc-windows-msvc", "1", add("worker.exe", b"test signer worker", true),
+    );
+    manifest.files.push(add("loader.dll", b"test signed UE4SS", true));
+    let mut resources = vec![json!({
+        "resourceId":"resource.ue4ss", "version":"3.0.0", "deploymentBindings":[
+            {"packagePath":"loader.dll", "targetRelativePath":"UE4SS.dll"}
+        ]
+    })];
+    if let Some(version) = paksync_version {
+        const HELPER: &[u8] = b"test signed PakSync helper";
+        let mut config = "managed_paks=true\r\n".to_owned();
+        if helper_target.is_some() {
+            config.push_str(&format!("helper_sha256={:x}\r\n", Sha256::digest(HELPER)));
+            manifest.files.push(add("paksync-room.exe", HELPER, true));
+        }
+        manifest.files.extend([
+            add("paksync.dll", b"test signed PakSync", true),
+            add("enabled.txt", b"", false),
+            add("paksync.ini", config.as_bytes(), false),
+        ]);
+        let mut deployment_bindings = vec![
+            json!({"packagePath":"paksync.dll", "targetRelativePath":"ue4ss/mods/UE4SSL.PakSync/main.dll"}),
+            json!({"packagePath":"enabled.txt", "targetRelativePath":"ue4ss/mods/UE4SSL.PakSync/enabled.txt"}),
+            json!({"packagePath":"paksync.ini", "targetRelativePath":"ue4ss/mods/UE4SSL.PakSync/config/paksync.ini"}),
+        ];
+        if let Some(target) = helper_target {
+            deployment_bindings.push(json!({
+                "packagePath":"paksync-room.exe", "targetRelativePath":format!("ue4ss/mods/UE4SSL.PakSync/{target}"),
+            }));
+        }
+        resources.push(json!({
+            "resourceId":"resource.drg.paksync", "version":version, "deploymentBindings":deployment_bindings,
+        }));
+    }
+    manifest.contributes["bundledResources"] = json!(resources);
+    let digest = module_signing_digest(&root, &manifest).unwrap();
+    let signature = ModuleSignature {
+        schema_version: 1,
+        publisher: manifest.publisher.clone(),
+        key_id: TEST_PAKSYNC_KEY_ID.into(),
+        algorithm: SignatureAlgorithm::Ed25519,
+        signature: STANDARD.encode(SigningKey::from_bytes(&TEST_PAKSYNC_SIGNER).sign(&digest).to_bytes()),
+    };
+    let package = fixture.store.publish_module(&root, &manifest, &signature).unwrap();
+    let lease = fixture.store.acquire_module(&package.digest).unwrap();
+    fixture.store.module_worker_grant(&lease).unwrap()
+}
+
+#[test]
+fn room_sync_prepares_only_selected_integrated_paks_and_an_empty_receiver_inventory() {
+    use mintcat_engine_unreal_pak::{game_inputs, UnrealEngineLimits, UnrealPakEngine};
+    use mintcat_game_api::{WorkerGameBuildRequest, WorkerInputGrant};
+    use mintcat_loader_ue4ss::{DeploymentContentKind, DeploymentRisk, Ue4ssSettings, DRG_PAKSYNC_RESOURCE_ID};
+    use mintcat_sdk::{WorkerRequest, WorkerRequestKind, DIRECTORY_SNAPSHOT_MAGIC};
+
+    const TARGET: &str = "FSD/Binaries/Win64/ue4ss/mods/UE4SSL.PakSync/paks";
+    let fixture = Fixture::new();
+    let (installation, base, base_grant) = fixture.installation_and_base();
+    let package = signed_room_package(&fixture, Some("1.1.0"));
+    let raw = pak(&[("FSD/Content/Raw.txt", b"room raw")]);
+    let zip_pak = pak(&[("FSD/Content/Zip.txt", b"first integrated ZIP PAK")]);
+    let directory_pak = pak(&[("FSD/Content/Directory.txt", b"second directory PAK")]);
+    let zip_path = fixture._sandbox.path().join("archive.zip");
+    zip(&zip_path, &[("z-ignored.pak", b"not integrated"), ("A-first.pak", &zip_pak), ("js/main.js", b"// local only")]);
+    let js_only = fixture._sandbox.path().join("scripts.zip");
+    zip(&js_only, &[("js/main.js", b"// script-only host mod")]);
+    let mut snapshot = DIRECTORY_SNAPSHOT_MAGIC.to_vec();
+    let entries: [(&str, &[u8]); 3] = [
+        ("pak/raw-copy.PAK", &raw),
+        ("pak/second.pak", &directory_pak),
+        ("pak/subdir/ignored.pak", b"not integrated"),
+    ];
+    snapshot.extend_from_slice(&(entries.len() as u64).to_be_bytes());
+    for (path, bytes) in entries {
+        snapshot.extend_from_slice(&(path.len() as u32).to_be_bytes());
+        snapshot.extend_from_slice(path.as_bytes());
+        snapshot.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        snapshot.extend_from_slice(bytes);
+    }
+    let (mut inputs, grants): (Vec<_>, Vec<_>) = [
+        ("raw", GameInputFormat::Pak, raw, true),
+        ("zip", GameInputFormat::Zip, fs::read(zip_path).unwrap(), true),
+        ("snapshot", GameInputFormat::DirectorySnapshot, snapshot, true),
+        ("scripts", GameInputFormat::Zip, fs::read(js_only).unwrap(), false),
+    ].into_iter().map(|(name, format, bytes, sync_to_room)| {
+        let (artifact, grant) = fixture.blob(&bytes, "application/octet-stream");
+        let mut input = planned_input(name, artifact);
+        input.format = format;
+        input.sync_to_room = sync_to_room;
+        (input, grant)
+    }).unzip();
+    inputs[0].display_name = "自定义难度\t组合".into();
+    let raw_digest = inputs[0].artifact.digest.clone();
+    let engine = UnrealPakEngine::open(
+        fixture.store.clone(), fixture._sandbox.path().join("engine"), UnrealEngineLimits::default(),
+    ).unwrap();
+    let request = WorkerRequest {
+        id: "room-pak-sync".into(),
+        kind: WorkerRequestKind::Invoke,
+        contract_id: None,
+        contract_version: None,
+        method: Some("build.prepare".into()),
+        params: serde_json::Value::Null,
+        grants: grants.iter().map(|grant| grant.descriptor.clone()).collect(),
+    };
+    let prepare = |inputs: &[PlannedGameInput], resources| {
+        let params = WorkerGameBuildRequest {
+            plan: build_plan(installation.clone(), base.clone(), DrgSettings::default(), None, inputs.to_vec()),
+            base_grant_id: base_grant.descriptor.grant_id.clone(),
+            dependencies: Vec::new(),
+            inputs: inputs.iter().zip(&grants).map(|(input, grant)| WorkerInputGrant {
+                input_id: input.input_id.clone(),
+                mod_id: input.input_id.clone(),
+                grant_id: grant.descriptor.grant_id.clone(),
+            }).collect(),
+            patch_package: None,
+            patch_archive_path: None,
+            resources,
+        };
+        game_inputs::prepare(&request, params, &descriptor(), Ue4ssSettings::deep_rock_galactic(), &engine, &fixture.store, &|_| {})
+    };
+    let selected = prepare(&inputs, vec![package.clone()]).unwrap();
+    let room = selected.companion_manifests.iter()
+        .find(|manifest| manifest.resource_locks.iter().any(|lock| lock.resource_id == DRG_PAKSYNC_RESOURCE_ID)).unwrap();
+    let mut digests = [
+        (raw_digest.clone(), "自定义难度 组合.pak"),
+        (fixture.blob(&zip_pak, "application/vnd.unreal.pak").0.digest, "A-first.pak"),
+        (fixture.blob(&directory_pak, "application/vnd.unreal.pak").0.digest, "second.pak"),
+    ];
+    digests.sort_unstable();
+    let paks: Vec<_> = room.files.iter().filter(|file| file.content_kind == DeploymentContentKind::RoomPak).collect();
+    assert_eq!(paks.len(), digests.len());
+    assert!(selected.companion_manifests.iter().flat_map(|manifest| &manifest.files)
+        .any(|file| file.content_kind == DeploymentContentKind::Script && !file.target_relative_path.starts_with(TARGET)));
+    let mut inventory = String::new();
+    let mut digest_only_inventory = String::new();
+    for (file, (digest, label)) in paks.into_iter().zip(digests) {
+        let hex = digest.strip_prefix("sha256:").unwrap();
+        inventory.push_str(hex);
+        inventory.push('\t');
+        inventory.push_str(label);
+        inventory.push('\n');
+        digest_only_inventory.push_str(hex);
+        digest_only_inventory.push('\n');
+        assert_eq!(file.target_relative_path, format!("{TARGET}/mintcat-{hex}.pak"));
+        assert_eq!(file.artifact.digest, digest);
+        assert!(!file.executable);
+    }
+    let read_inventory = |manifest: &mintcat_loader_ue4ss::DeploymentManifest| {
+        let file = manifest.files.iter().find(|file| file.content_kind == DeploymentContentKind::RoomPakInventory).unwrap();
+        assert_eq!(file.target_relative_path, format!("{TARGET}/mintcat-paks.txt"));
+        let grant = fixture.store.grant_blob(&file.artifact).unwrap();
+        fs::read_to_string(grant.descriptor.path).unwrap()
+    };
+    assert_eq!(read_inventory(room), inventory);
+    let digest_only = prepare(&inputs, vec![signed_room_package(&fixture, Some("1.0.0"))]).unwrap();
+    let digest_only_room = digest_only.companion_manifests.iter()
+        .find(|manifest| manifest.resource_locks.iter().any(|lock| lock.resource_id == DRG_PAKSYNC_RESOURCE_ID)).unwrap();
+    assert_eq!(read_inventory(digest_only_room), digest_only_inventory);
+    let missing_helper = signed_room_package(&fixture, Some("1.2.0"));
+    assert!(prepare(&inputs, vec![missing_helper]).is_err());
+    let wrong_target = signed_room_package_with_helper(&fixture, Some(DRG_PAKSYNC_ORDERED_RESOURCE_VERSION), Some("unrelated.exe"));
+    assert!(prepare(&inputs, vec![wrong_target]).is_err());
+    let ordered_package = signed_room_package_with_helper(&fixture, Some(DRG_PAKSYNC_ORDERED_RESOURCE_VERSION), Some("paksync-room.exe"));
+    let ordered = prepare(&inputs, vec![ordered_package]).unwrap();
+    let ordered_room = ordered.companion_manifests.iter()
+        .find(|manifest| manifest.resource_locks.iter().any(|lock| lock.resource_id == DRG_PAKSYNC_RESOURCE_ID)).unwrap();
+    let ordered_digests = [
+        (raw_digest.as_str(), "自定义难度 组合.pak"),
+        (&fixture.blob(&zip_pak, "application/vnd.unreal.pak").0.digest, "A-first.pak"),
+        (&fixture.blob(&directory_pak, "application/vnd.unreal.pak").0.digest, "second.pak"),
+    ];
+    let mut ordered_inventory = "#paksync-order-v1\n".to_owned();
+    for (digest, label) in ordered_digests {
+        ordered_inventory.push_str(&format!("{}\t{label}\n", digest.strip_prefix("sha256:").unwrap()));
+    }
+    assert_eq!(read_inventory(ordered_room), ordered_inventory);
+    assert_eq!(ordered_room.approval_requirements.len(), 2);
+    assert!(ordered_room.approval_requirements.iter().any(|approval|
+        approval.target_relative_path.ends_with("/paksync-room.exe")
+            && approval.risk == DeploymentRisk::ExecutableResource));
+    assert_eq!(room.approval_requirements.len(), 1);
+    assert_eq!(room.approval_requirements[0].risk, DeploymentRisk::ExecutableResource);
+    assert!(!selected.grants.iter().any(|grant| grant.digest == raw_digest));
+    assert!(prepare(&inputs, Vec::new()).unwrap_err().to_string().contains("signed UE4SS resource"));
+    let legacy_package = signed_room_package(&fixture, None);
+    assert!(prepare(&inputs, vec![legacy_package.clone()]).unwrap_err().to_string().contains(DRG_PAKSYNC_RESOURCE_ID));
+    inputs[3].sync_to_room = true;
+    assert!(prepare(&inputs, vec![package.clone()]).unwrap_err().to_string().contains("ZIP has no integrated PAK payload"));
+
+    for input in &mut inputs {
+        input.sync_to_room = false;
+    }
+    let receiver = prepare(&inputs, vec![package]).unwrap();
+    let room = receiver.companion_manifests.iter()
+        .find(|manifest| manifest.resource_locks.iter().any(|lock| lock.resource_id == DRG_PAKSYNC_RESOURCE_ID)).unwrap();
+    assert_eq!(room.files.len(), 4);
+    assert_eq!(read_inventory(room), "");
+    let legacy = prepare(&inputs, vec![legacy_package]).unwrap();
+    assert!(legacy.companion_manifests.iter().flat_map(|manifest| &manifest.resource_locks)
+        .all(|lock| lock.resource_id != DRG_PAKSYNC_RESOURCE_ID));
+}
+
+#[test]
+fn empty_steam_receiver_builds_and_deploys_only_the_current_signed_loader() {
+    use mintcat_engine_unreal_pak::{UnrealEngineLimits, UnrealPakEngine};
+    use mintcat_game_api::{GameBuildStep, WorkerGameBuildRequest};
+    use mintcat_loader_ue4ss::DeploymentContentKind;
+    use mintcat_sdk::{WorkerRequest, WorkerRequestKind};
+
+    let fixture = Fixture::new();
+    let (installation, base, base_grant) = fixture.installation_and_base();
+    let request = DrgBuildPlanRequest {
+        installation,
+        profile_revision: 19,
+        module_lock_digest: "sha256:module-lock".into(),
+        settings: DrgSettings::default().snapshot(7).unwrap(),
+        base_game_artifact: base.clone(),
+        patch_resource_lock_digest: None,
+        ordered_inputs: Vec::new(),
+        room_sync_receiver_only: true,
+    };
+    let mut ineligible = request.clone();
+    ineligible.installation.variant_id = DrgVariant::Xbox.id().into();
+    assert!(create_build_plan(ineligible).is_err());
+    let mut ineligible = request.clone();
+    ineligible.settings = DrgSettings { ue4ss_enabled: false, ..DrgSettings::default() }.snapshot(7).unwrap();
+    assert!(create_build_plan(ineligible).is_err());
+    let mut ineligible = request.clone();
+    ineligible.ordered_inputs.push(planned_input("enabled", base));
+    assert!(create_build_plan(ineligible).is_err());
+    let mut integrated = request.clone();
+    integrated.room_sync_receiver_only = false;
+    assert_eq!(create_build_plan(integrated.clone()).unwrap().outputs[0].role, GameOutputRole::ModPak);
+    integrated.patch_resource_lock_digest = Some(format!("sha256:{:064x}", 9));
+    assert_eq!(create_build_plan(integrated).unwrap().outputs[1].role, GameOutputRole::HookDll);
+    let plan = create_build_plan(request).unwrap();
+    assert!(matches!(&plan.steps[..], [GameBuildStep::LoaderPlan { .. }]));
+    assert!(plan.outputs.is_empty());
+    assert!(create_deploy_plan(&plan, Vec::new(), Vec::new(), BTreeMap::new()).is_err());
+
+    let request = WorkerRequest {
+        id: "receiver-only".into(),
+        kind: WorkerRequestKind::Invoke,
+        contract_id: None,
+        contract_version: None,
+        method: None,
+        params: serde_json::Value::Null,
+        grants: vec![base_grant.descriptor.clone()],
+    };
+    let mut params = WorkerGameBuildRequest {
+        plan: plan.clone(),
+        base_grant_id: base_grant.descriptor.grant_id.clone(),
+        dependencies: Vec::new(),
+        inputs: Vec::new(),
+        patch_package: None,
+        patch_archive_path: None,
+        resources: Vec::new(),
+    };
+    let engine = UnrealPakEngine::open(
+        fixture.store.clone(), fixture._sandbox.path().join("receiver-engine"), UnrealEngineLimits::default(),
+    ).unwrap();
+    for version in [None, Some("1.0.0")] {
+        params.resources = vec![signed_room_package(&fixture, version)];
+        assert!(worker_execution::prepare(&request, params.clone(), &engine, &fixture.store, &|_| {}).is_err());
+    }
+    params.resources = vec![signed_room_package(&fixture, Some("1.1.0"))];
+    assert!(worker_execution::prepare(&request, params.clone(), &engine, &fixture.store, &|_| {}).is_ok());
+    params.resources = vec![signed_room_package_with_helper(
+        &fixture, Some(DRG_PAKSYNC_ORDERED_RESOURCE_VERSION), Some("paksync-room.exe"),
+    )];
+    let prepared = worker_execution::prepare(&request, params.clone(), &engine, &fixture.store, &|_| {}).unwrap();
+    assert!(prepared.conflicts.is_empty());
+    let inventory = prepared.companion_manifests.iter().flat_map(|manifest| &manifest.files)
+        .find(|file| file.content_kind == DeploymentContentKind::RoomPakInventory).unwrap();
+    assert_eq!(inventory.artifact.size, 0);
+    let mut unauthorized = prepared.companion_manifests.clone();
+    unauthorized[1].approval_requirements.retain(|approval| !approval.target_relative_path.ends_with("/paksync-room.exe"));
+    assert!(crate::plan::validate_receiver_manifests(&unauthorized).is_err());
+    let mut extra_program = prepared.companion_manifests.clone();
+    let mut executable = extra_program[1].files.iter().find(|file| file.executable).unwrap().clone();
+    executable.target_relative_path = "FSD/Binaries/Win64/ue4ss/mods/UE4SSL.PakSync/extra.exe".into();
+    extra_program[1].files.push(executable);
+    assert!(crate::plan::validate_receiver_manifests(&extra_program).is_err());
+    let executed = worker_execution::execute(&request, params, &fixture.builder, &fixture.store, &|stage| {
+        panic!("receiver-only does not run an integration build: {stage:?}");
+    }).unwrap();
+    assert!(executed.outputs.is_empty());
+    let preconditions = group_preconditions(prepared.companion_manifests.iter()
+        .flat_map(|manifest| &manifest.files).map(|file| (file.target_relative_path.clone(), DeployPrecondition::Absent))
+    ).unwrap();
+    let deployment = create_deploy_plan(&plan, Vec::new(), prepared.companion_manifests, preconditions).unwrap();
+    assert!(deployment.files.iter().all(|file| file.target_relative_path.starts_with("FSD/Binaries/Win64/")
+        && !file.target_relative_path.ends_with("/x3daudio1_7.dll")));
+    assert!(deployment.files.iter().any(|file| file.target_relative_path.ends_with("/UE4SS.dll")));
+    assert!(deployment.files.iter().any(|file| file.target_relative_path.ends_with("/UE4SSL.PakSync/main.dll")
+        && file.approval_kinds == ["executable-resource"]));
+    assert!(deployment.files.iter().any(|file| file.target_relative_path.ends_with("/UE4SSL.PakSync/paksync-room.exe")
+        && file.approval_kinds == ["executable-resource"]));
 }
 
 #[test]
@@ -415,6 +755,7 @@ fn settings_are_game_bound_and_deployment_requires_the_signed_patch_plan() {
         base_game_artifact: base.clone(),
         patch_resource_lock_digest: None,
         ordered_inputs: Vec::new(),
+        room_sync_receiver_only: false,
     });
     assert!(cross_game.is_err());
 

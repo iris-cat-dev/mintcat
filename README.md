@@ -168,6 +168,8 @@ The desktop keeps revision-keyed Library rows separate from `profiles.contentSta
 
 Checkboxes, batch actions, drag/drop, action menus, keyboard moves/removal, and version selection consume the same backend-owned `writable` capability. Profile switching, search, task inspection, cancellation, and shared-name editing remain available while content is busy. A completed content revision invalidates the query cache; the UI never promotes a pending version before the fenced Library commit.
 
+`mods.setRoomSync` changes the room PAK sync preference for one DRG Profile membership using the same content-revision check and write gate. Room sync is off by default; a successful change makes the current deployment out of date. The preference survives disabling the mod, cloning the Profile, and backup/restore. Disabled mods are never included in the build inputs.
+
 ```shell
 pnpm test
 VITE_MINTCAT_VNEXT_DATA_DIR=./target/dev-data pnpm --filter @mintcat/desktop-vnext build
@@ -228,6 +230,22 @@ DRG installation-path algorithms, Blueprint patches, raw assets, and compatibili
 # signed-patch boundaries, deploy planning, and non-destructive legacy takeover.
 cargo test -p mintcat-game-drg
 ```
+
+### DRG Steam room PAK sync
+
+In **Mod Library**, check **Room sync** on each mod you want to share, leave the mod enabled, and click **Install mods** before starting DRG. The selection is per profile and off by default. Reinstall with the checkbox cleared to stop sharing that mod. Host mods still load from the normal MintCat installation; the room inventory does not add a second copy to the host's game PAK directory.
+
+Both the host and joining players need a compatible Windows Steam build, UE4SS enabled, and a DRG game package containing signed `resource.drg.paksync`. Update and **Install mods** again on both sides to use the new chooser and publish filenames instead of the old `mintcat.pak` label. Guests who only receive room PAKs can install an empty Steam profile with UE4SS enabled: current packages install just the receiver, without a local integration PAK.
+
+On join, the guest can filter by filename and choose individual PAKs. Only checked PAKs are verified for the room; uncheck everything to join without PAKs, or cancel. On the supported DRG build, the 1.2 receiver checks which asset versions are already loaded before opening the destination map. New and matching assets can join without a restart. If another version is already loaded or the source cannot be proved, skip those PAKs or choose **Restart and enable** for the remaining selection. A missing required dependency or a corrupt PAK cannot be fixed by restarting.
+
+If the original room can be verified, PakSync tries to return to it once after the restart, using the already verified cache. Leaving a restarted room returns to a normal game process; a hot-joined room instead unmounts its temporary PAKs. Neither path deletes the download cache. Older game builds without a verified asset or startup interface cannot use the new restart path.
+
+The black-and-gold **Room Mod Sync** window has no Windows frame. Drag its header to move it and its bottom-right grip to resize it. Click a checkbox or use Space on the focused list row to toggle it. The minimize button and **Later** keep the window's choices; Esc and **Cancel join** abort the join. Only PAKs are shared, and skipping a dependency can prevent a mod from working.
+
+Select required dependency PAKs explicitly. Native DLLs, scripts, local saves, and settings are not sent; a mod's own network replication still governs its runtime data. Players without PakSync receive no PAKs through it. DRG can still label a modded room **Mod Enabled** through its own multiplayer rules. PakSync does not hide that label, change the selected save, or convert an existing sandbox save. This feature does not hot-replace objects already loaded in a running mission, and is not available on the Xbox variant.
+
+To provision the 1.2 receiver in a local Windows DRG package, build the reviewed `UE4SSL.PakSync` plugin with `cargo ue4ssl-package --mod UE4SSL.PakSync --profile release` in `UE4SS.Lite`. Set `MINTCAT_PAKSYNC_DLL` and `MINTCAT_PAKSYNC_HELPER` to the absolute paths of `main.dll` and `paksync-room.exe` in `ue4ss/mods/UE4SSL.PakSync`, and set `MINTCAT_PAKSYNC_SHA256` and `MINTCAT_PAKSYNC_HELPER_SHA256` to their independently reviewed SHA-256 digests before running `pnpm dev` or `pnpm package`. The equivalent `mintcat-module pack` flags are `--ue4ss-archive`, `--paksync-dll`, `--paksync-sha256`, `--paksync-helper`, and `--paksync-helper-sha256`, alongside the usual DRG signing and patch arguments. The helper is part of the signed receiver and is never downloaded from a room. Older signed receiver packages remain supported; bundles without a PakSync resource do not show the Room sync column.
 
 ### vNext Rogue Core adapter
 

@@ -198,6 +198,16 @@ impl LibraryStore {
         self.advance_epoch()?;
         self.owner.set_mod_enabled(authorization, idempotency_key, request)
     }
+    pub fn set_mod_room_sync(
+    &self,
+    authorization: &LibraryAuthorization,
+    idempotency_key: &str,
+    request: &ModsSetRoomSyncParams,
+) -> Result<LibraryMutationResult, LibraryError> {
+        let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
+        self.advance_epoch()?;
+        self.owner.set_mod_room_sync(authorization, idempotency_key, request)
+    }
     pub fn set_mods_enabled_batch(
     &self,
     authorization: &LibraryAuthorization,

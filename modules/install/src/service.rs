@@ -12,6 +12,7 @@ use mintcat_library_service::{
     LibraryAuthorization, LibraryError, LibraryStore, ProfileContentGuard,
     CONTENT_WRITE_PERMISSION, READ_PERMISSION,
 };
+use mintcat_loader_ue4ss::{DRG_PAKSYNC_RESOURCE_ID, supports_drg_paksync_receiver};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore};
 use mintcat_runtime_file_transactions::{
     CommitDisposition, DeployFile, DeployRequest, ExpectedTarget, FileCancellation,
@@ -156,7 +157,7 @@ impl InstallService {
             &executed.profile.game_id, &request.build.module_closure.digest,
         )?;
         let root = Path::new(&executed.profile.root_path);
-        let legacy_install = adapter
+        let mut legacy_install = adapter
             .detect_legacy_install(root, &request.build.variant_id)
             .map_err(|message| adapter_error(&executed.profile.game_id, message))?;
         validate_legacy_report(
@@ -172,6 +173,28 @@ impl InstallService {
         let active_receipts = self
             .transactions
             .active_receipts_for_installation(&executed.profile.installation_id)?;
+        // A receiver-only install does not take over legacy integration paths.
+        // On reapply the transaction separately prunes exact receipt-owned bytes.
+        let build_plan = &executed.product.build_plan;
+        if active_receipts.is_empty()
+            && build_plan.game_id == "game:drg"
+            && build_plan.variant_id == "steam"
+            && build_plan.ordered_inputs.is_empty()
+            && build_plan.outputs.is_empty()
+            && executed.product.companion_manifests.iter().flat_map(|manifest| &manifest.resource_locks)
+                .any(|lock| lock.resource_id == DRG_PAKSYNC_RESOURCE_ID && supports_drg_paksync_receiver(&lock.version))
+        {
+            for candidate in &mut legacy_install.files {
+                if candidate.disposition == LegacyFileDisposition::TakeoverRequired
+                    && !deploy_plan.files.iter().any(|file| file.target_relative_path.eq_ignore_ascii_case(&candidate.relative_path))
+                {
+                    candidate.disposition = LegacyFileDisposition::ForeignPreserved;
+                    candidate.reason = "outside the Room Pak Sync receiver deployment; ownership is unverified".into();
+                }
+            }
+            legacy_install.requires_approval = legacy_install.files.iter()
+                .any(|file| file.disposition == LegacyFileDisposition::TakeoverRequired);
+        }
         validate_takeover_preconditions(&legacy_install, &deploy_plan, active_receipts.is_empty())?;
         let mut required_approvals = deploy_plan
             .files

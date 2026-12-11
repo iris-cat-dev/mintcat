@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use mintcat_engine_unreal_pak::{game_inputs, UnrealEngineLimits, UnrealPakEngine};
+use mintcat_engine_unreal_pak::{UnrealEngineLimits, UnrealPakEngine};
 use mintcat_game_api::{
     RunningProcess, WorkerGameBuildRequest, WorkerGameDeployRequest, GAME_ADAPTER_CONTRACT_ID,
     GAME_ADAPTER_CONTRACT_VERSION,
@@ -77,11 +77,8 @@ async fn handle(
             let engine = UnrealPakEngine::open(store.clone(), staging.join("unreal"), UnrealEngineLimits::default())?;
             let report = |progress| broker.blocking_report_progress(progress);
             if request.method.as_deref() == Some("build.prepare") {
-                return game_inputs::prepare(
-                    &request, params, &descriptor(),
-                    mintcat_loader_ue4ss::Ue4ssSettings::deep_rock_galactic(), &engine, &store, &report,
-                ).and_then(|result| serde_json::to_value(result).map_err(Into::into))
-                    .map_err(DrgError::from);
+                let result = mintcat_game_drg::worker_execution::prepare(&request, params, &engine, &store, &report)?;
+                return serde_json::to_value(result).map_err(DrgError::from);
             }
             let builder = DrgBuilder::open_with_engine(
                 store.clone(), staging, DrgBuildLimits::default(), engine,

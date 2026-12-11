@@ -490,6 +490,32 @@
       "agentExposed": true
     },
     {
+      "method": "mods.setRoomSync",
+      "contractVersion": 1,
+      "paramsSchema": "#/$defs/ModsSetRoomSyncParams",
+      "resultSchema": "#/$defs/LibraryMutationResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "library.content.write",
+      "idempotency": "required",
+      "confirmation": "none",
+      "errorCodes": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "CONFLICT",
+        "RESOURCE_BUSY",
+        "REVISION_CONFLICT",
+        "PERMISSION_DENIED",
+        "INCOMPATIBLE_CONTRACT"
+      ],
+      "summary": "Set room PAK sync consent for one explicit DRG profile membership.",
+      "cli": [
+        "mods",
+        "set-room-sync"
+      ],
+      "agentExposed": false
+    },
+    {
       "method": "mods.setEnabledBatch",
       "contractVersion": 1,
       "paramsSchema": "#/$defs/ModsSetEnabledBatchParams",

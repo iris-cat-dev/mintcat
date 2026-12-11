@@ -130,6 +130,12 @@
               "versionRange": ">=3,<4",
               "optional": true,
               "purpose": "UE4SS loader selected by the per-game settings snapshot"
+            },
+            {
+              "resourceId": "resource.drg.paksync",
+              "versionRange": ">=1,<2",
+              "optional": true,
+              "purpose": "signed DRG Steam Room Pak Sync plugin"
             }
           ],
           "capabilities": [

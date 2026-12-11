@@ -1,5 +1,5 @@
 use super::*;
-use mintcat_game_api::{GameDescriptor, GAME_ADAPTER_CONTRACT_ID};
+use mintcat_game_api::{bundled_resources, GameDescriptor, GAME_ADAPTER_CONTRACT_ID};
 use mintcat_runtime_release::PackageRecord;
 
 pub(crate) fn signed_game(record: &PackageRecord) -> Result<Option<GameInventory>> {
@@ -11,5 +11,9 @@ pub(crate) fn signed_game(record: &PackageRecord) -> Result<Option<GameInventory
     let value = &games[0];
     let descriptor: GameDescriptor = serde_json::from_value(value.clone())?;
     descriptor.validate().map_err(|e| UpdateError::Blocked(format!("signed game descriptor invalid: {e}")))?;
-    Ok(Some(GameInventory { game_id: descriptor.game_id, display_name: descriptor.display_name, descriptor: value.clone() }))
+    let mut bundled_resource_ids: Vec<_> = bundled_resources(&record.manifest)
+        .map_err(|e| UpdateError::Blocked(format!("signed game resources invalid: {e}")))?
+        .into_iter().map(|resource| resource.resource_id).collect();
+    bundled_resource_ids.sort_unstable();
+    Ok(Some(GameInventory { game_id: descriptor.game_id, display_name: descriptor.display_name, descriptor: value.clone(), bundled_resource_ids }))
 }

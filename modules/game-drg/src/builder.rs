@@ -24,7 +24,7 @@ use zip::ZipArchive;
 use crate::{
     descriptor::{descriptor, DRG_PATCH_RESOURCE_ID},
     integrator::pak_integrator::PakIntegrator,
-    plan::{DrgCompression, DrgSettings},
+    plan::{is_room_sync_receiver_only, DrgCompression, DrgSettings},
     DrgError, DrgVariant, DRG_GAME_ID,
 };
 
@@ -150,6 +150,32 @@ impl<E: UnrealEngineBackend> DrgBuilder<E> {
         report: &dyn Fn(GameBuildProgress),
     ) -> Result<DrgBuildResult, DrgError> {
         validate_plan(request.plan)?;
+        if is_room_sync_receiver_only(request.plan)? {
+            if !request.inputs.is_empty() || request.patch_package.is_some() {
+                return Err(DrgError::InvalidRequest(
+                    "DRG Room Pak Sync receiver cannot use input or patch grants".into(),
+                ));
+            }
+            validate_grant(
+                request.base_game_artifact,
+                &request.plan.game_fingerprint,
+                request.base_game_artifact.descriptor.size,
+                "base-game",
+                self.limits.max_base_pak_bytes,
+            )?;
+            return Ok(DrgBuildResult {
+                outputs: Vec::new(),
+                manifest: DrgBuildManifest {
+                    schema_version: 1,
+                    plan_hash: request.plan.plan_hash.clone(),
+                    base_game_digest: request.plan.game_fingerprint.clone(),
+                    patch_package_digest: None,
+                    ordered_input_digests: Vec::new(),
+                    outputs: Vec::new(),
+                    pak_metadata: BTreeMap::new(),
+                },
+            });
+        }
         let settings = DrgSettings::from_snapshot(&request.plan.settings)?;
         let variant = DrgVariant::from_id(&request.plan.variant_id)?;
         let (expected_base, expected_patch) = patch_step(request.plan)?;

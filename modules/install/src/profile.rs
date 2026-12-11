@@ -221,6 +221,7 @@ pub(crate) fn capture_profile(
                 format: item_metadata.format,
                 artifact,
                 audio_only_hint: item_metadata.audio_only_hint,
+                sync_to_room: item.sync_to_room,
             },
         });
     }

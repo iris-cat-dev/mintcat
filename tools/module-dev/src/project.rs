@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs, io::{self, Cursor, Read}, path::{Path, PathBuf}, process::Command};
+use std::{collections::BTreeSet, fs, io::{self, Cursor, Read, Write}, path::{Path, PathBuf}, process::Command};
 use mintcat_runtime_artifacts::module_signing_digest;
 use mintcat_runtime_release::{key_id, read_json, read_signing_key, validate_game_manifest, VerificationPolicy};
 use mintcat_sdk::{ModuleFile, ModuleManifest};
@@ -142,7 +142,58 @@ fn add_ue4ss(path: &Path, payload: &Path, manifest: &mut ModuleManifest) -> Resu
     Ok(())
 }
 
-fn build(directory: &Path, target: Option<&str>, patch_archive: Option<&Path>, ue4ss_archive: Option<&Path>) -> Result<(Project, tempfile::TempDir)> {
+type PakSyncInputs<'a> = ((&'a Path, &'a str), (&'a Path, &'a str));
+
+fn read_reviewed_pe(path: &Path, sha256: &str, label: &str) -> Result<Vec<u8>> {
+    const MAX_PE_BYTES: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(MAX_PE_BYTES + 1).read_to_end(&mut bytes)?;
+    if !bytes.starts_with(b"MZ") || bytes.len() as u64 > MAX_PE_BYTES
+        || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(sha256)
+    {
+        return Err(format!("PakSync {label} does not match the reviewed SHA-256 or PE file limits").into());
+    }
+    Ok(bytes)
+}
+
+fn add_paksync(
+    ((dll_path, dll_sha), (helper_path, helper_sha)): PakSyncInputs<'_>,
+    payload: &Path,
+    manifest: &mut ModuleManifest,
+) -> Result<()> {
+    if manifest.contributes["scopeId"] != "game:drg" || manifest.target != "x86_64-pc-windows-msvc" {
+        return Err("PakSync requires the Windows x64 Deep Rock Galactic package".into());
+    }
+    let dll = read_reviewed_pe(dll_path, dll_sha, "DLL")?;
+    let helper = read_reviewed_pe(helper_path, helper_sha, "helper")?;
+    let config = format!(
+        "dry_run=false\nenable_detours=true\nmanaged_paks=true\nhost_manifest_timeout_ms=60000\nhelper_sha256={}\n",
+        helper_sha.to_ascii_lowercase(),
+    );
+
+    let mut bindings = Vec::new();
+    for (name, bytes) in [
+        ("main.dll", dll.as_slice()),
+        ("paksync-room.exe", helper.as_slice()),
+        ("enabled.txt", &[]),
+        ("config/paksync.ini", config.as_bytes()),
+    ] {
+        let target = format!("ue4ss/mods/UE4SSL.PakSync/{name}");
+        let package_path = format!("resources/paksync/{target}");
+        let destination = payload.join(&package_path);
+        fs::create_dir_all(destination.parent().ok_or("PakSync resource parent is absent")?)?;
+        fs::OpenOptions::new().write(true).create_new(true).open(destination)?.write_all(bytes)?;
+        bindings.push(json!({"packagePath": package_path, "targetRelativePath": target}));
+    }
+    manifest.contributes["bundledResources"].as_array_mut().ok_or("bundledResources must be an array")?
+        .push(json!({"resourceId": "resource.drg.paksync", "version": "1.2.0", "deploymentBindings": bindings}));
+    Ok(())
+}
+
+fn build(
+    directory: &Path, target: Option<&str>, patch_archive: Option<&Path>,
+    ue4ss_archive: Option<&Path>, paksync: Option<PakSyncInputs<'_>>,
+) -> Result<(Project, tempfile::TempDir)> {
     let directory = directory.canonicalize()?;
     let manifest_path = directory.join("Cargo.toml");
     let mut project: Project = read_json(&directory.join("module-project.json"))?;
@@ -199,6 +250,11 @@ fn build(directory: &Path, target: Option<&str>, patch_archive: Option<&Path>, u
     }
     if let Some(archive) = ue4ss_archive {
         add_ue4ss(archive, payload.path(), &mut project.manifest)?;
+    }
+    if let Some(inputs) = paksync {
+        add_paksync(inputs, payload.path(), &mut project.manifest)?;
+    }
+    if ue4ss_archive.is_some() || paksync.is_some() {
         executables = executable_paths(&mut project.manifest, &worker)?;
     }
     let executable = format!("{}{}", project.worker_binary, if windows { ".exe" } else { "" });
@@ -214,16 +270,16 @@ fn build(directory: &Path, target: Option<&str>, patch_archive: Option<&Path>, u
 }
 
 pub fn check(directory: &Path, target: Option<&str>) -> Result<()> {
-    let (project, _payload) = build(directory, target, None, None)?;
+    let (project, _payload) = build(directory, target, None, None, None)?;
     println!("{}", serde_json::to_string_pretty(&json!({"game": project.manifest, "policy": project.policy, "status": "validated-build-and-payload"}))?);
     Ok(())
 }
 
 pub fn pack(
     directory: &Path, target: Option<&str>, key: &Path, output: &Path,
-    patch_archive: Option<&Path>, ue4ss_archive: Option<&Path>,
+    patch_archive: Option<&Path>, ue4ss_archive: Option<&Path>, paksync: Option<PakSyncInputs<'_>>,
 ) -> Result<()> {
-    let (project, payload) = build(directory, target, patch_archive, ue4ss_archive)?;
+    let (project, payload) = build(directory, target, patch_archive, ue4ss_archive, paksync)?;
     mintcat_runtime_artifacts::validate_production_origin(&project.manifest)?;
     let key = read_signing_key(key)?;
     let record = mintcat_runtime_release::pack(payload.path(), project.manifest, &key_id(&key.verifying_key()), &key, &project.policy, output)?;

@@ -4,6 +4,7 @@ use std::{
 };
 
 use mintcat_game_api::{build_plan_hash, canonical_digest, GameDeployPlan};
+use mintcat_loader_ue4ss::DeploymentManifest;
 use mintcat_runtime_artifacts::ArtifactStore;
 use mintcat_sdk::ArtifactRef;
 use serde::Serialize;
@@ -122,7 +123,7 @@ pub(crate) fn validate_build_product(
             ));
         }
         (BuildPurpose::Install, Some(deploy)) => {
-            validate_deploy_plan(deploy, plan, &product.outputs)?;
+            validate_deploy_plan(deploy, plan, &product.outputs, &product.companion_manifests)?;
         }
         (BuildPurpose::Install, None) => {
             return Err(InstallError::InvalidRequest(
@@ -138,6 +139,7 @@ fn validate_deploy_plan(
     deploy: &GameDeployPlan,
     plan: &mintcat_game_api::GameBuildPlan,
     outputs: &[mintcat_game_api::BuiltGameOutput],
+    companions: &[DeploymentManifest],
 ) -> Result<(), InstallError> {
     deploy.validate()?;
     if deploy.game_id != plan.game_id
@@ -151,19 +153,19 @@ fn validate_deploy_plan(
             "DeployPlan identity differs from its BuildPlan".to_owned(),
         ));
     }
-    let deployed = deploy
+    let mut deployed = deploy
         .files
         .iter()
         .map(|file| (file.target_relative_path.to_ascii_lowercase(), file))
         .collect::<BTreeMap<_, _>>();
-    if deployed.len() != deploy.files.len() {
+    if deployed.len() != outputs.len() + companions.iter().map(|manifest| manifest.files.len()).sum::<usize>() {
         return Err(InstallError::InvalidRequest(
-            "DeployPlan contains duplicate targets".to_owned(),
+            "DeployPlan target count differs from built outputs and prepared companion files".to_owned(),
         ));
     }
     for output in outputs {
         let file = deployed
-            .get(&output.target_relative_path.to_ascii_lowercase())
+            .remove(&output.target_relative_path.to_ascii_lowercase())
             .ok_or_else(|| {
                 InstallError::InvalidRequest(format!(
                     "DeployPlan omits built output {}",
@@ -178,6 +180,31 @@ fn validate_deploy_plan(
                 "DeployPlan changed built output {}",
                 output.target_relative_path
             )));
+        }
+    }
+    for manifest in companions {
+        for prepared in &manifest.files {
+            let file = deployed
+                .remove(&prepared.target_relative_path.to_ascii_lowercase())
+                .ok_or_else(|| InstallError::InvalidRequest(format!(
+                    "DeployPlan omits prepared companion {}", prepared.target_relative_path
+                )))?;
+            let approval_kinds = manifest.approval_requirements.iter()
+                .filter(|approval| approval.target_relative_path == prepared.target_relative_path)
+                .map(|approval| serde_json::to_value(&approval.risk).expect("approval risk serializes"))
+                .collect::<Vec<_>>();
+            if file.target_relative_path != prepared.target_relative_path
+                || file.artifact != prepared.artifact
+                || file.owner != prepared.owner
+                || file.executable != prepared.executable
+                || file.approval_kinds.len() != approval_kinds.len()
+                || file.approval_kinds.iter().zip(approval_kinds)
+                    .any(|(kind, expected)| expected.as_str() != Some(kind.as_str()))
+            {
+                return Err(InstallError::InvalidRequest(format!(
+                    "DeployPlan changed prepared companion {}", prepared.target_relative_path
+                )));
+            }
         }
     }
     Ok(())

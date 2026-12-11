@@ -214,7 +214,7 @@ impl UnrealPakEngine {
     ) -> Result<Vec<FileConflict>, UnrealEngineError> {
         let workspace = self.workspace()?;
         let materialized = MaterializedInputs::open(inputs, self.limits, workspace.path())?;
-        Ok(resolve_winners(&materialized).1)
+        Ok(resolve_claims(&materialized).filter_map(|(_, conflict)| conflict).collect())
     }
 
     pub fn build(
@@ -239,7 +239,12 @@ impl UnrealPakEngine {
                 reason: "Oodle-compressed input is inspectable but this build module has no approved Oodle codec".to_owned(),
             });
         }
-        let (winner_indices, conflicts) = resolve_winners(&materialized);
+        let mut winner_indices = Vec::new();
+        let mut conflicts = Vec::new();
+        for (winner, conflict) in resolve_claims(&materialized) {
+            winner_indices.push(winner);
+            conflicts.extend(conflict);
+        }
 
         let output_path = workspace.path().join("output.pak");
         let output = File::create(&output_path)
@@ -404,15 +409,15 @@ impl UnrealPakEngine {
     }
 }
 
-fn resolve_winners(materialized: &MaterializedInputs) -> (Vec<usize>, Vec<FileConflict>) {
+fn resolve_claims(materialized: &MaterializedInputs) -> impl Iterator<Item = (usize, Option<FileConflict>)> + '_ {
     struct Claim {
         winner: usize,
         shadowed: Vec<String>,
     }
 
-    let mut claims = BTreeMap::<String, Claim>::new();
+    let mut claims = BTreeMap::<&str, Claim>::new();
     for (index, candidate) in materialized.candidates.iter().enumerate() {
-        match claims.get_mut(&candidate.key) {
+        match claims.get_mut(candidate.key.as_str()) {
             Some(claim) => {
                 let winner_id = &materialized.candidates[claim.winner].input_id;
                 if &candidate.input_id != winner_id && !claim.shadowed.contains(&candidate.input_id)
@@ -422,7 +427,7 @@ fn resolve_winners(materialized: &MaterializedInputs) -> (Vec<usize>, Vec<FileCo
             }
             None => {
                 claims.insert(
-                    candidate.key.clone(),
+                    &candidate.key,
                     Claim {
                         winner: index,
                         shadowed: Vec::new(),
@@ -431,23 +436,15 @@ fn resolve_winners(materialized: &MaterializedInputs) -> (Vec<usize>, Vec<FileCo
             }
         }
     }
-    let winners = claims
-        .values()
-        .map(|claim| claim.winner)
-        .collect::<Vec<_>>();
-    let conflicts = claims
-        .into_values()
-        .filter(|claim| !claim.shadowed.is_empty())
-        .map(|claim| {
-            let winner = &materialized.candidates[claim.winner];
-            FileConflict {
-                relative_path: winner.relative_path.clone(),
-                winner_input_id: winner.input_id.clone(),
-                shadowed_input_ids: claim.shadowed,
-            }
-        })
-        .collect();
-    (winners, conflicts)
+    claims.into_values().map(move |claim| {
+        let winner = &materialized.candidates[claim.winner];
+        let conflict = (!claim.shadowed.is_empty()).then(|| FileConflict {
+            relative_path: winner.relative_path.clone(),
+            winner_input_id: winner.input_id.clone(),
+            shadowed_input_ids: claim.shadowed,
+        });
+        (claim.winner, conflict)
+    })
 }
 
 fn verify_path(

@@ -10,7 +10,9 @@ use mintcat_game_api::{
     LegacyFileDisposition, LegacyInstallReport, PlannedGameInput, PlannedGameOutput,
     ValidatedGameInstallation, GAME_PLAN_SCHEMA_VERSION,
 };
-use mintcat_loader_ue4ss::DeploymentManifest;
+use mintcat_loader_ue4ss::{
+    DeploymentContentKind, DeploymentManifest, is_empty_drg_paksync_receiver,
+};
 use mintcat_sdk::ArtifactRef;
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +85,8 @@ pub struct DrgBuildPlanRequest {
     pub base_game_artifact: ArtifactRef,
     pub patch_resource_lock_digest: Option<String>,
     pub ordered_inputs: Vec<PlannedGameInput>,
+    #[serde(default)]
+    pub room_sync_receiver_only: bool,
 }
 
 pub fn create_build_plan(request: DrgBuildPlanRequest) -> Result<GameBuildPlan, DrgError> {
@@ -93,6 +97,13 @@ pub fn create_build_plan(request: DrgBuildPlanRequest) -> Result<GameBuildPlan, 
     }
     let variant = DrgVariant::from_id(&request.installation.variant_id)?;
     let settings = DrgSettings::from_snapshot(&request.settings)?;
+    if request.room_sync_receiver_only
+        && (variant != DrgVariant::Steam || !settings.ue4ss_enabled || !request.ordered_inputs.is_empty())
+    {
+        return Err(DrgError::InvalidRequest(
+            "Room Pak Sync receiver-only installation requires DRG Steam, enabled UE4SS, and no enabled inputs".into(),
+        ));
+    }
     if !request.base_game_artifact.verified
         || request.base_game_artifact.digest != request.installation.fingerprint
         || request.base_game_artifact.size != request.installation.main_pak_size
@@ -109,6 +120,11 @@ pub fn create_build_plan(request: DrgBuildPlanRequest) -> Result<GameBuildPlan, 
     let patch_resource_lock_digest = request
         .patch_resource_lock_digest
         .filter(|digest| !digest.trim().is_empty());
+    if request.room_sync_receiver_only && patch_resource_lock_digest.is_some() {
+        return Err(DrgError::InvalidRequest(
+            "DRG Room Pak Sync receiver cannot request a signed patch resource".into(),
+        ));
+    }
     let mut input_ids = BTreeSet::new();
     for input in &request.ordered_inputs {
         if input.input_id.trim().is_empty() || !input_ids.insert(input.input_id.clone()) {
@@ -129,6 +145,20 @@ pub fn create_build_plan(request: DrgBuildPlanRequest) -> Result<GameBuildPlan, 
                 input.input_id, input.remote_game_key
             )));
         }
+        if input.sync_to_room {
+            if variant != DrgVariant::Steam {
+                return Err(DrgError::InvalidRequest("Room Pak Sync is only supported on DRG Steam".into()));
+            }
+            if !settings.ue4ss_enabled {
+                return Err(DrgError::InvalidRequest("Room Pak Sync requires UE4SS to be enabled".into()));
+            }
+            if input.audio_only_hint {
+                return Err(DrgError::InvalidInput {
+                    input_id: input.input_id.clone(),
+                    reason: "Room Pak Sync does not support audio-only mods".into(),
+                });
+            }
+        }
     }
     let variant_descriptor = descriptor()
         .variants
@@ -140,40 +170,44 @@ pub fn create_build_plan(request: DrgBuildPlanRequest) -> Result<GameBuildPlan, 
         .iter()
         .map(|input| input.input_id.clone())
         .collect::<Vec<_>>();
-    let mut steps = vec![
-        GameBuildStep::InspectInputs {
-            input_ids: ordered_ids.clone(),
-        },
-        GameBuildStep::GamePatch {
-            patch_contract_version: u32::from(patch_resource_lock_digest.is_some()),
-            base_game_artifact: request.base_game_artifact,
-            resource_lock_digest: patch_resource_lock_digest.clone(),
-        },
-        GameBuildStep::UnrealPakBuild {
-            input_ids: ordered_ids.clone(),
-            content_prefix: "FSD".to_owned(),
-            version: 11,
-            compression: settings.compression.as_str().to_owned(),
-        },
-    ];
+    let mut steps = Vec::new();
+    let mut outputs = Vec::new();
+    if !request.room_sync_receiver_only {
+        steps.extend([
+            GameBuildStep::InspectInputs {
+                input_ids: ordered_ids.clone(),
+            },
+            GameBuildStep::GamePatch {
+                patch_contract_version: u32::from(patch_resource_lock_digest.is_some()),
+                base_game_artifact: request.base_game_artifact,
+                resource_lock_digest: patch_resource_lock_digest.clone(),
+            },
+            GameBuildStep::UnrealPakBuild {
+                input_ids: ordered_ids.clone(),
+                content_prefix: "FSD".to_owned(),
+                version: 11,
+                compression: settings.compression.as_str().to_owned(),
+            },
+        ]);
+        outputs.push(PlannedGameOutput {
+            role: GameOutputRole::ModPak,
+            target_relative_path: variant_descriptor.mod_pak_relative_path,
+            owner: "game:drg/integration".to_owned(),
+            executable: false,
+        });
+        if patch_resource_lock_digest.is_some() {
+            outputs.push(PlannedGameOutput {
+                role: GameOutputRole::HookDll,
+                target_relative_path: format!("{BINARIES_PATH}/x3daudio1_7.dll"),
+                owner: "game:drg/patch-resource".to_owned(),
+                executable: true,
+            });
+        }
+    }
     if settings.ue4ss_enabled {
         steps.push(GameBuildStep::LoaderPlan {
             input_ids: ordered_ids,
             loader_id: "mintcat.loader.ue4ss".to_owned(),
-        });
-    }
-    let mut outputs = vec![PlannedGameOutput {
-        role: GameOutputRole::ModPak,
-        target_relative_path: variant_descriptor.mod_pak_relative_path,
-        owner: "game:drg/integration".to_owned(),
-        executable: false,
-    }];
-    if patch_resource_lock_digest.is_some() {
-        outputs.push(PlannedGameOutput {
-            role: GameOutputRole::HookDll,
-            target_relative_path: format!("{BINARIES_PATH}/x3daudio1_7.dll"),
-            owner: "game:drg/patch-resource".to_owned(),
-            executable: true,
         });
     }
     let game_pak_stem = match variant {
@@ -219,6 +253,55 @@ pub fn create_build_plan(request: DrgBuildPlanRequest) -> Result<GameBuildPlan, 
     Ok(plan)
 }
 
+pub(crate) fn is_room_sync_receiver_only(plan: &GameBuildPlan) -> Result<bool, DrgError> {
+    if !matches!(&plan.steps[..], [GameBuildStep::LoaderPlan { input_ids, loader_id }]
+        if input_ids.is_empty() && loader_id == "mintcat.loader.ue4ss")
+    {
+        return Ok(false);
+    }
+    if plan.variant_id != DrgVariant::Steam.id()
+        || !DrgSettings::from_snapshot(&plan.settings)?.ue4ss_enabled
+        || !plan.ordered_inputs.is_empty()
+        || !plan.outputs.is_empty()
+    {
+        return Err(DrgError::InvalidRequest(
+            "invalid DRG Room Pak Sync receiver-only build plan".into(),
+        ));
+    }
+    Ok(true)
+}
+
+pub(crate) fn validate_receiver_manifests(manifests: &[DeploymentManifest]) -> Result<(), DrgError> {
+    let [ue4ss, paksync] = manifests else {
+        return Err(DrgError::InvalidRequest(
+            "DRG Room Pak Sync receiver requires signed UE4SS and PakSync deployments".into(),
+        ));
+    };
+    if !matches!(ue4ss.resource_locks.as_slice(), [lock] if lock.resource_id == "resource.ue4ss")
+        || ue4ss.files.is_empty()
+        || !is_empty_drg_paksync_receiver(paksync, BINARIES_PATH)
+    {
+        return Err(DrgError::InvalidRequest(
+            "DRG Room Pak Sync receiver requires signed UE4SS, receiver-capable PakSync, and an empty Pak inventory".into(),
+        ));
+    }
+    for (manifest, owner) in [(ue4ss, "game:drg/loader-resource"), (paksync, "game:drg/room-pak-sync")] {
+        for file in &manifest.files {
+            let relative = file.target_relative_path.strip_prefix(BINARIES_PATH).and_then(|path| path.strip_prefix('/'));
+            if file.owner != owner
+                || relative.is_none_or(|path| path.eq_ignore_ascii_case("x3daudio1_7.dll"))
+                || !matches!(file.content_kind, DeploymentContentKind::SignedResource
+                    | DeploymentContentKind::GeneratedSettings | DeploymentContentKind::RoomPakInventory)
+            {
+                return Err(DrgError::InvalidRequest(
+                    "DRG Room Pak Sync receiver deployment contains a non-loader file".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn create_deploy_plan(
     build_plan: &GameBuildPlan,
     built_outputs: Vec<BuiltGameOutput>,
@@ -240,7 +323,14 @@ pub fn create_deploy_plan(
             }
         )
     });
-    if !deployable_patch {
+    if is_room_sync_receiver_only(build_plan)? {
+        if !built_outputs.is_empty() {
+            return Err(DrgError::InvalidRequest(
+                "DRG Room Pak Sync receiver cannot deploy integrated outputs".into(),
+            ));
+        }
+        validate_receiver_manifests(&loader_manifests)?;
+    } else if !deployable_patch {
         return Err(DrgError::InvalidRequest(
             "pack-only DRG build plan cannot become a deployment plan without a signed patch resource"
                 .to_owned(),

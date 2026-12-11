@@ -19,11 +19,11 @@ use crate::{
         MutationResultRecord, OperationLeaseRecord, OutboxRecord, ProfileContentBindingRecord,
         ProfileModRecord, ProfileRecord, SettingRecord, GLOBAL_SETTING_SCOPE,
     },
-    schema::{MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7},
+    schema::{MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7, MIGRATION_8},
     LibraryError,
 };
 
-const CURRENT_SCHEMA_VERSION: u32 = 7;
+const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 #[derive(Clone)]
 pub struct OwnerStore {
@@ -160,6 +160,17 @@ impl OwnerStore {
             let restore_fk = connection.execute_batch("PRAGMA foreign_keys = ON;");
             migrated?;
             restore_fk?;
+            version = 7;
+        }
+        if version == 7 {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(MIGRATION_8)?;
+            transaction.execute(
+                "INSERT INTO library_schema(version, applied_at_ms)
+                 VALUES (8, CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
+                [],
+            )?;
+            transaction.commit()?;
         }
         Ok(Self {
             path,
@@ -346,6 +357,16 @@ pub(crate) fn validate_snapshot(snapshot: &LibrarySnapshot) -> Result<(), Librar
                     "invalid artifact digest {digest}"
                 )));
             }
+        }
+    }
+    let mut opted_in = snapshot.profile_mods.iter().filter(|record| record.sync_to_room).peekable();
+    if opted_in.peek().is_some() {
+        let drg_profiles: std::collections::HashSet<_> = snapshot.profiles.iter()
+            .filter(|profile| profile.game_id == "game:drg")
+            .map(|profile| profile.profile_id.as_str())
+            .collect();
+        if opted_in.any(|record| !drg_profiles.contains(record.profile_id.as_str())) {
+            return Err(LibraryError::InvalidRecord("room PAK sync is only supported for DRG profiles".into()));
         }
     }
     Ok(())
@@ -600,7 +621,7 @@ fn query_profile_mods(
     let mut statement = transaction.prepare(
         "SELECT profile_mod_id, profile_id, mod_id, group_id, incarnation_id, sort_order,
                 enabled, used_version, version_selection_kind, selected_version_id,
-                created_at_ms, updated_at_ms
+                created_at_ms, updated_at_ms, sync_to_room
          FROM library_profile_mods ORDER BY profile_id, sort_order, profile_mod_id",
     )?;
     {
@@ -618,6 +639,7 @@ fn query_profile_mods(
                 selected_version_id: row.get(9)?,
                 created_at_ms: row.get(10)?,
                 updated_at_ms: row.get(11)?,
+                sync_to_room: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1040,8 +1062,8 @@ pub(crate) fn insert_snapshot(
             "INSERT INTO library_profile_mods(
                profile_mod_id, profile_id, mod_id, group_id, incarnation_id, sort_order,
                enabled, used_version, version_selection_kind, selected_version_id,
-               created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+               created_at_ms, updated_at_ms, sync_to_room
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 record.profile_mod_id,
                 record.profile_id,
@@ -1054,7 +1076,8 @@ pub(crate) fn insert_snapshot(
                 record.version_selection_kind,
                 record.selected_version_id,
                 record.created_at_ms,
-                record.updated_at_ms
+                record.updated_at_ms,
+                record.sync_to_room,
             ],
         )?;
     }

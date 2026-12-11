@@ -22,6 +22,65 @@ pub use archive::decode_zip_entry_name;
 pub use settings::Ue4ssSettings;
 
 const UE4SS_SETTINGS_TARGET: &str = "ue4ss/UE4SS-settings.ini";
+pub const DRG_PAKSYNC_RESOURCE_ID: &str = "resource.drg.paksync";
+pub const DRG_PAKSYNC_ORDERED_RESOURCE_VERSION: &str = "1.2.0";
+const PAKSYNC_PAKS_TARGET: &str = "ue4ss/mods/UE4SSL.PakSync/paks";
+const PAKSYNC_CONFIG_TARGET: &str = "ue4ss/mods/UE4SSL.PakSync/config/paksync.ini";
+const PAKSYNC_ENABLE_TARGET: &str = "ue4ss/mods/UE4SSL.PakSync/enabled.txt";
+const PAKSYNC_DLL_TARGET: &str = "ue4ss/mods/UE4SSL.PakSync/main.dll";
+const PAKSYNC_HELPER_TARGET: &str = "ue4ss/mods/UE4SSL.PakSync/paksync-room.exe";
+const PAKSYNC_INVENTORY_TARGET: &str = "ue4ss/mods/UE4SSL.PakSync/paks/mintcat-paks.txt";
+
+pub fn supports_drg_paksync_receiver(version: &str) -> bool {
+    matches!(RoomPakInventoryFormat::for_resource_version(version),
+        Some(RoomPakInventoryFormat::Named | RoomPakInventoryFormat::Ordered))
+}
+
+fn paksync_signed_targets(format: RoomPakInventoryFormat) -> &'static [(&'static str, bool)] {
+    const LEGACY: &[(&str, bool)] = &[
+        (PAKSYNC_CONFIG_TARGET, false), (PAKSYNC_ENABLE_TARGET, false), (PAKSYNC_DLL_TARGET, true),
+    ];
+    const ORDERED: &[(&str, bool)] = &[
+        (PAKSYNC_CONFIG_TARGET, false), (PAKSYNC_ENABLE_TARGET, false), (PAKSYNC_DLL_TARGET, true),
+        (PAKSYNC_HELPER_TARGET, true),
+    ];
+    if format == RoomPakInventoryFormat::Ordered { ORDERED } else { LEGACY }
+}
+
+/// Checks the exact receiver files and executable authorizations after path prefixing.
+pub fn is_empty_drg_paksync_receiver(manifest: &DeploymentManifest, prefix: &str) -> bool {
+    let [lock] = manifest.resource_locks.as_slice() else { return false };
+    if lock.resource_id != DRG_PAKSYNC_RESOURCE_ID || !supports_drg_paksync_receiver(&lock.version) {
+        return false;
+    }
+    let Some(format) = RoomPakInventoryFormat::for_resource_version(&lock.version) else { return false };
+    let targets = paksync_signed_targets(format);
+    let relative = |file: &DeploymentFile, target: &str| {
+        file.target_relative_path.strip_prefix(prefix).and_then(|path| path.strip_prefix('/')) == Some(target)
+    };
+    manifest.files.len() == targets.len() + 1
+        && manifest.approval_requirements.len() == targets.iter().filter(|(_, executable)| *executable).count()
+        && manifest.files.iter().filter(|file| {
+            relative(file, PAKSYNC_INVENTORY_TARGET)
+                && file.content_kind == DeploymentContentKind::RoomPakInventory
+                && file.artifact.verified && !file.executable && file.artifact.size == 0
+                && file.artifact.digest == "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }).count() == 1
+        && targets.iter().all(|&(target, executable)| {
+            manifest.files.iter().filter(|file| {
+                relative(file, target) && file.content_kind == DeploymentContentKind::SignedResource
+                    && file.artifact.verified && file.executable == executable
+                    && (!executable || manifest.approval_requirements.iter().filter(|approval| {
+                        approval.target_relative_path == file.target_relative_path
+                            && approval.artifact_digest == file.artifact.digest
+                            && approval.risk == DeploymentRisk::ExecutableResource
+                            && approval.signed_resource.as_ref() == Some(lock)
+                    }).count() == 1)
+            }).count() == 1
+        })
+}
+// Display text travels separately from the legacy wire/cache filename.
+const MAX_ROOM_PAK_LABEL_BYTES: usize = 192;
 const PAK_MEDIA_TYPE: &str = "application/vnd.unreal.pak";
 const PE_MEDIA_TYPE: &str = "application/vnd.microsoft.portable-executable";
 const JAVASCRIPT_MEDIA_TYPE: &str = "text/javascript";
@@ -83,6 +142,8 @@ pub enum DeploymentContentKind {
     Script,
     NativeDll,
     AudioPak,
+    RoomPak,
+    RoomPakInventory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -224,6 +285,49 @@ pub struct AudioDeploymentRequest<'a> {
     pub paks_directory: String,
 }
 
+pub struct RoomPakInput {
+    pub artifact: ArtifactRef,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomPakInventoryFormat {
+    DigestOnly,
+    Named,
+    Ordered,
+}
+
+impl RoomPakInventoryFormat {
+    fn for_resource_version(version: &str) -> Option<Self> {
+        match version {
+            "1.0.0" => Some(Self::DigestOnly),
+            "1.1.0" => Some(Self::Named),
+            DRG_PAKSYNC_ORDERED_RESOURCE_VERSION => Some(Self::Ordered),
+            _ => None,
+        }
+    }
+}
+
+fn room_pak_label(name: &str, digest: &str) -> String {
+    let name = name.trim();
+    let stem = name.rsplit_once('.').filter(|(_, ext)| ext.eq_ignore_ascii_case("pak"))
+        .map_or(name, |(stem, _)| stem);
+    let mut label = String::new();
+    for ch in stem.chars() {
+        let ch = if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { ' ' } else { ch };
+        if label.len() + ch.len_utf8() > MAX_ROOM_PAK_LABEL_BYTES - ".pak".len() {
+            break;
+        }
+        label.push(ch);
+    }
+    label.truncate(label.trim_end().len());
+    if label.trim_start().is_empty() {
+        label = format!("Pak {}", &digest[..12]);
+    }
+    label.push_str(".pak");
+    label
+}
+
 #[derive(Clone)]
 pub struct Ue4ssLoader {
     artifacts: ArtifactStore,
@@ -240,6 +344,148 @@ impl Ue4ssLoader {
         &self,
         request: ResourceDeploymentRequest<'_>,
     ) -> Result<DeploymentManifest, LoaderError> {
+        let bundled = find_bundled_resource(request.package, "resource.ue4ss")?;
+        self.plan_signed_resource(request, "resource.ue4ss", bundled.as_ref())
+    }
+
+    pub fn plan_drg_room_pak_sync(
+        &self,
+        package: &ModuleLease,
+        paks: impl IntoIterator<Item = RoomPakInput>,
+    ) -> Result<DeploymentManifest, LoaderError> {
+        const OWNER: &str = "game:drg/room-pak-sync";
+        let resource = find_bundled_resource(package, DRG_PAKSYNC_RESOURCE_ID)?
+            .ok_or_else(|| LoaderError::ResourceVerification("package has no signed DRG PakSync resource".into()))?;
+        let mut targets = resource.deployment_bindings.iter()
+            .map(|binding| binding.target_relative_path.as_str()).collect::<Vec<_>>();
+        targets.sort_unstable();
+        let inventory_format = RoomPakInventoryFormat::for_resource_version(&resource.version)
+            .ok_or_else(|| LoaderError::ResourceVerification(
+                "unsupported signed DRG PakSync resource version".into(),
+            ))?;
+        let expected_targets = paksync_signed_targets(inventory_format);
+        if !targets.into_iter().eq(expected_targets.iter().map(|&(target, _)| target)) {
+            return Err(LoaderError::ResourceVerification(
+                "signed DRG PakSync bindings do not match the resource version".into(),
+            ));
+        }
+        let mut manifest = self.plan_signed_resource(
+            ResourceDeploymentRequest {
+                game_id: "game:drg".into(),
+                owner: OWNER.into(),
+                package,
+                files: resource.deployment_bindings.clone(),
+                settings: Ue4ssSettings::default(),
+            },
+            DRG_PAKSYNC_RESOURCE_ID,
+            Some(&resource),
+        )?;
+        let mut managed_config = false;
+        let helper_digest = manifest.files.iter().find(|file| file.target_relative_path == PAKSYNC_HELPER_TARGET)
+            .and_then(|file| file.artifact.digest.strip_prefix("sha256:"));
+        for file in &manifest.files {
+            if !expected_targets.iter().any(|&(target, executable)| {
+                file.target_relative_path == target && file.executable == executable
+            }) {
+                return Err(LoaderError::ResourceVerification(
+                    "signed DRG PakSync executable flags do not match its bindings".into(),
+                ));
+            }
+            if file.target_relative_path == PAKSYNC_CONFIG_TARGET {
+                let mut contents = String::new();
+                self.artifacts.grant_blob(&file.artifact)?.open_read()?.take(4097)
+                    .read_to_string(&mut contents).map_err(|source| LoaderError::Io {
+                        scope: "reading signed PakSync settings".into(),
+                        source,
+                    })?;
+                managed_config = contents.len() <= 4096
+                    && contents.split_once("managed_paks=").and_then(|(_, rest)| rest.lines().next()) == Some("true");
+                if inventory_format == RoomPakInventoryFormat::Ordered {
+                    let mut pins = contents.lines().filter_map(|line| {
+                        let (key, value) = line.split_once('=')?;
+                        key.trim().eq_ignore_ascii_case("helper_sha256").then_some(value)
+                    });
+                    if helper_digest.is_none() || pins.next() != helper_digest || pins.next().is_some() {
+                        return Err(LoaderError::ResourceVerification(
+                            "signed DRG PakSync config must pin the signed helper SHA-256".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if !managed_config {
+            return Err(LoaderError::ResourceVerification(
+                "signed DRG PakSync config must enable managed_paks=true".into(),
+            ));
+        }
+
+        self.append_room_pak_inventory(
+            &mut manifest.files,
+            OWNER,
+            inventory_format,
+            paks,
+        )?;
+        finish_manifest(manifest)
+    }
+
+    fn append_room_pak_inventory(
+        &self,
+        files: &mut Vec<DeploymentFile>,
+        owner: &str,
+        format: RoomPakInventoryFormat,
+        paks: impl IntoIterator<Item = RoomPakInput>,
+    ) -> Result<(), LoaderError> {
+        let mut paks_by_digest = BTreeMap::new();
+        for (index, RoomPakInput { artifact, name }) in paks.into_iter().enumerate() {
+            let digest = artifact.digest.strip_prefix("sha256:").filter(|hex| {
+                hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            }).ok_or_else(|| LoaderError::InvalidRequest("Room Pak Sync requires a canonical SHA-256 PAK digest".into()))?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = paks_by_digest.entry(digest.to_owned()) {
+                let label = if format == RoomPakInventoryFormat::DigestOnly {
+                    String::new()
+                } else {
+                    room_pak_label(&name, entry.key())
+                };
+                entry.insert((index, artifact, label));
+            }
+        }
+        let mut inventory = Vec::new();
+        let mut paks: Vec<_> = paks_by_digest.into_iter().collect();
+        if format == RoomPakInventoryFormat::Ordered && !paks.is_empty() {
+            paks.sort_unstable_by_key(|(_, (index, _, _))| *index);
+            inventory.extend_from_slice(b"#paksync-order-v1\n");
+        }
+        for (digest, (_, artifact, label)) in paks {
+            inventory.extend_from_slice(digest.as_bytes());
+            if format != RoomPakInventoryFormat::DigestOnly {
+                inventory.push(b'\t');
+                inventory.extend_from_slice(label.as_bytes());
+            }
+            inventory.push(b'\n');
+            files.push(DeploymentFile {
+                target_relative_path: format!("{PAKSYNC_PAKS_TARGET}/mintcat-{digest}.pak"),
+                artifact,
+                owner: owner.into(),
+                content_kind: DeploymentContentKind::RoomPak,
+                executable: false,
+            });
+        }
+        files.push(DeploymentFile {
+            target_relative_path: PAKSYNC_INVENTORY_TARGET.into(),
+            artifact: self.artifacts.publish_blob_reader(&mut Cursor::new(inventory), infer_media_type("inventory.txt"))?,
+            owner: owner.into(),
+            content_kind: DeploymentContentKind::RoomPakInventory,
+            executable: false,
+        });
+        Ok(())
+    }
+
+    fn plan_signed_resource(
+        &self,
+        request: ResourceDeploymentRequest<'_>,
+        resource_id: &str,
+        bundled: Option<&BundledResource>,
+    ) -> Result<DeploymentManifest, LoaderError> {
         validate_identity(&request.game_id, "game_id")?;
         validate_identity(&request.owner, "owner")?;
         if request.files.is_empty() {
@@ -248,22 +494,13 @@ impl Ue4ssLoader {
             ));
         }
         let package = request.package.module();
-        let bundled: Vec<BundledResource> = package.manifest.contributes.get("bundledResources")
-            .cloned().map(serde_json::from_value).transpose()
-            .map_err(|error| LoaderError::ResourceVerification(error.to_string()))?
-            .unwrap_or_default();
-        let mut resources = bundled.into_iter().filter(|resource| resource.resource_id == "resource.ue4ss");
-        let bundled = resources.next();
-        if resources.next().is_some() {
-            return Err(LoaderError::ResourceVerification("duplicate bundled UE4SS resource".into()));
-        }
-        if let Some(resource) = &bundled {
+        if let Some(resource) = bundled {
             if resource.archive_path.is_some() || resource.deployment_bindings != request.files
                 || package.manifest.contributes.get("scopeId").and_then(serde_json::Value::as_str) != Some(request.game_id.as_str()) {
-                return Err(LoaderError::ResourceVerification("UE4SS deployment differs from the signed game resource bindings".into()));
+                return Err(LoaderError::ResourceVerification(format!("{resource_id} deployment differs from the signed game resource bindings")));
             }
-        } else if package.manifest.id != "resource.ue4ss" {
-            return Err(LoaderError::ResourceVerification("package has no signed UE4SS resource identity".into()));
+        } else if package.manifest.id != resource_id {
+            return Err(LoaderError::ResourceVerification(format!("package has no signed {resource_id} resource identity")));
         }
         let lock = ResourceLock {
             resource_id: bundled.as_ref().map_or_else(|| package.manifest.id.clone(), |resource| resource.resource_id.clone()),
@@ -456,6 +693,14 @@ impl Ue4ssLoader {
         &self,
         request: JsDeploymentRequest<'_>,
     ) -> Result<DeploymentManifest, LoaderError> {
+        let input_id = request.input_id.clone();
+        self.plan_optional_js_mod(request)?.ok_or_else(|| invalid_js_root(&input_id, 0))
+    }
+
+    pub fn plan_optional_js_mod(
+        &self,
+        request: JsDeploymentRequest<'_>,
+    ) -> Result<Option<DeploymentManifest>, LoaderError> {
         validate_identity(&request.game_id, "game_id")?;
         validate_identity(&request.owner, "owner")?;
         let mod_id = checked_component(&request.mod_id).map_err(LoaderError::InvalidRequest)?;
@@ -466,12 +711,12 @@ impl Ue4ssLoader {
             None,
         )?;
         let published = match request.format {
-            JsInputFormat::Zip => self.publish_js_zip(&request.input_id, file)?,
+            JsInputFormat::Zip => Some(self.publish_js_zip(&request.input_id, file)?),
             JsInputFormat::DirectorySnapshot => {
                 self.publish_js_snapshot(&request.input_id, &mut file)?
             }
         };
-        self.plan_published_js(request, &mod_id, published)
+        published.map(|published| self.plan_published_js(request, &mod_id, published)).transpose()
     }
 
     fn plan_published_js(
@@ -666,7 +911,7 @@ impl Ue4ssLoader {
         &self,
         input_id: &str,
         file: &mut File,
-    ) -> Result<PublishedJs, LoaderError> {
+    ) -> Result<Option<PublishedJs>, LoaderError> {
         let snapshot = read_directory_snapshot_index(
             file,
             DirectorySnapshotLimits {
@@ -677,8 +922,9 @@ impl Ue4ssLoader {
             },
         )
         .map_err(|error| map_snapshot_error(input_id, error))?;
-        let root = find_js_root(input_id, snapshot.entries.iter().map(|entry| entry.relative_path.as_str()))?
-            .ok_or_else(|| invalid_js_root(input_id, 0))?;
+        let Some(root) = find_js_root(input_id, snapshot.entries.iter().map(|entry| entry.relative_path.as_str()))? else {
+            return Ok(None);
+        };
         let mut artifacts = Vec::new();
         let mut ignored = Vec::new();
         for entry in &snapshot.entries {
@@ -706,8 +952,24 @@ impl Ue4ssLoader {
             }
             artifacts.push((tail.to_owned(), artifact));
         }
-        Ok(PublishedJs { artifacts, ignored })
+        Ok(Some(PublishedJs { artifacts, ignored }))
     }
+}
+
+fn find_bundled_resource(
+    package: &ModuleLease,
+    resource_id: &str,
+) -> Result<Option<BundledResource>, LoaderError> {
+    let resources: Vec<BundledResource> = package.module().manifest.contributes
+        .get("bundledResources").cloned().map(serde_json::from_value).transpose()
+        .map_err(|error| LoaderError::ResourceVerification(error.to_string()))?
+        .unwrap_or_default();
+    let mut resources = resources.into_iter().filter(|resource| resource.resource_id == resource_id);
+    let resource = resources.next();
+    if resources.next().is_some() {
+        return Err(LoaderError::ResourceVerification(format!("duplicate bundled resource {resource_id}")));
+    }
+    Ok(resource)
 }
 
 #[derive(Debug)]
@@ -966,7 +1228,9 @@ fn finish_manifest(mut manifest: DeploymentManifest) -> Result<DeploymentManifes
             }
             DeploymentContentKind::SignedResource
             | DeploymentContentKind::GeneratedSettings
-            | DeploymentContentKind::AudioPak => None,
+            | DeploymentContentKind::AudioPak
+            | DeploymentContentKind::RoomPak
+            | DeploymentContentKind::RoomPakInventory => None,
             DeploymentContentKind::NativeDll => {
                 return Err(LoaderError::InvalidRequest(format!(
                     "native deployment {} is not executable",
@@ -1113,3 +1377,55 @@ fn map_snapshot_error(input_id: &str, error: DirectorySnapshotError) -> LoaderEr
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn room_pak_inventory_artifact_preserves_each_wire_format() {
+    use mintcat_runtime_artifacts::TrustStore;
+    use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let layout = RuntimePaths::new(sandbox.path().join("runtime")).unwrap()
+        .initialize(RuntimeEnvironment::Test).unwrap();
+    let store = ArtifactStore::from_layout(
+        &layout, RuntimeEnvironment::Test, "test-target", "1", TrustStore::default(),
+    ).unwrap();
+    let loader = Ue4ssLoader::new(store.clone(), LoaderLimits::default()).unwrap();
+    let publish = |bytes: &[u8]| store.publish_blob_reader(&mut Cursor::new(bytes), None).unwrap();
+    let mut artifacts = [publish(b"one"), publish(b"two")];
+    artifacts.sort_unstable_by(|left, right| left.digest.cmp(&right.digest));
+    let [low, high] = artifacts;
+    let hex = |artifact: &ArtifactRef| artifact.digest[7..].to_owned();
+    let (lo, hi) = (hex(&low), hex(&high));
+    assert!(lo < hi);
+
+    for (version, expected) in [
+        ("1.0.0", format!("{lo}\n{hi}\n")),
+        ("1.1.0", format!("{lo}\tSecond.pak\n{hi}\tFirst.pak\n")),
+        ("1.2.0", format!("#paksync-order-v1\n{hi}\tFirst.pak\n{lo}\tSecond.pak\n")),
+    ] {
+        let format = RoomPakInventoryFormat::for_resource_version(version).unwrap();
+        let mut files = Vec::new();
+        loader.append_room_pak_inventory(&mut files, "game:drg/room-pak-sync", format, [
+            RoomPakInput { artifact: high.clone(), name: "First".into() },
+            RoomPakInput { artifact: low.clone(), name: "Second".into() },
+            RoomPakInput { artifact: high.clone(), name: "Duplicate".into() },
+        ]).unwrap();
+        assert_eq!(files.len(), 3);
+        let inventory = files.pop().unwrap();
+        assert_eq!(inventory.content_kind, DeploymentContentKind::RoomPakInventory);
+        assert_eq!(inventory.target_relative_path, format!("{PAKSYNC_PAKS_TARGET}/mintcat-paks.txt"));
+        let mut bytes = Vec::new();
+        store.grant_blob(&inventory.artifact).unwrap().open_read().unwrap()
+            .read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, expected.as_bytes(), "{version}");
+
+        files.clear();
+        loader.append_room_pak_inventory(&mut files, "game:drg/room-pak-sync", format, []).unwrap();
+        assert_eq!(files.len(), 1);
+        let mut bytes = Vec::new();
+        store.grant_blob(&files[0].artifact).unwrap().open_read().unwrap()
+            .read_to_end(&mut bytes).unwrap();
+        assert!(bytes.is_empty(), "{version}");
+    }
+}

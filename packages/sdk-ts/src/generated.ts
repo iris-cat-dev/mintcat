@@ -545,6 +545,7 @@ export interface ModSummary {
   "approvalStatus": string;
   "entityRevision": number;
   "enabled": boolean;
+  "syncToRoom"?: boolean;
   "sortOrder": number;
   "groupId"?: Identifier;
   "versionSelection": VersionSelection;
@@ -609,6 +610,13 @@ export interface ModsSetEnabledParams {
   "profileModId": Identifier;
   "expectedContentRevision": number;
   "enabled": boolean;
+}
+
+export interface ModsSetRoomSyncParams {
+  "profileId": Identifier;
+  "profileModId": Identifier;
+  "expectedContentRevision": number;
+  "syncToRoom": boolean;
 }
 
 export interface ModsSetEnabledBatchParams {
@@ -829,6 +837,7 @@ export interface ModulesListParams {
 export interface GameInventory {
   "gameId": Identifier;
   "displayName": string;
+  "bundledResourceIds"?: Array<Identifier>;
   "descriptor": Record<string, unknown>;
 }
 
@@ -1310,7 +1319,7 @@ export interface InstallRestoreLegacyCacheResult {
   "restoredCount": number;
 }
 
-export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
+export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
 
 export interface CommandParams {
   "system.status": SystemStatusParams;
@@ -1333,6 +1342,7 @@ export interface CommandParams {
   "mods.get": ModsGetParams;
   "mods.rename": ModsRenameParams;
   "mods.setEnabled": ModsSetEnabledParams;
+  "mods.setRoomSync": ModsSetRoomSyncParams;
   "mods.setEnabledBatch": ModsSetEnabledBatchParams;
   "mods.move": ModsMoveParams;
   "mods.moveBatch": ModsMoveBatchParams;
@@ -1423,6 +1433,7 @@ export interface CommandResult {
   "mods.get": ModDetails;
   "mods.rename": ModEntityResult;
   "mods.setEnabled": LibraryMutationResult;
+  "mods.setRoomSync": LibraryMutationResult;
   "mods.setEnabledBatch": LibraryMutationResult;
   "mods.move": LibraryMutationResult;
   "mods.moveBatch": LibraryMutationResult;
@@ -3594,6 +3605,11 @@ export const CORE_SCHEMA: Record<string, unknown> = {
         "enabled": {
           "type": "boolean"
         },
+        "syncToRoom": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether this profile membership opted into DRG room PAK sync. Missing means false."
+        },
         "sortOrder": {
           "type": "integer",
           "minimum": 0
@@ -3832,6 +3848,31 @@ export const CORE_SCHEMA: Record<string, unknown> = {
           "minimum": 0
         },
         "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ModsSetRoomSyncParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profileId",
+        "profileModId",
+        "expectedContentRevision",
+        "syncToRoom"
+      ],
+      "properties": {
+        "profileId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "profileModId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "expectedContentRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "syncToRoom": {
           "type": "boolean"
         }
       }
@@ -4667,6 +4708,12 @@ export const CORE_SCHEMA: Record<string, unknown> = {
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "bundledResourceIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Identifier"
+          }
         },
         "descriptor": {
           "type": "object"
@@ -6977,6 +7024,32 @@ export const COMMAND_SPECS = [
       "set-enabled"
     ],
     "agentExposed": true
+  },
+  {
+    "method": "mods.setRoomSync",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/ModsSetRoomSyncParams",
+    "resultSchema": "#/$defs/LibraryMutationResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "library.content.write",
+    "idempotency": "required",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "CONFLICT",
+      "RESOURCE_BUSY",
+      "REVISION_CONFLICT",
+      "PERMISSION_DENIED",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Set room PAK sync consent for one explicit DRG profile membership.",
+    "cli": [
+      "mods",
+      "set-room-sync"
+    ],
+    "agentExposed": false
   },
   {
     "method": "mods.setEnabledBatch",

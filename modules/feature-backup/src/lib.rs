@@ -20,7 +20,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const BACKUP_FORMAT_VERSION: u32 = 2;
-pub const LIBRARY_SCHEMA_VERSION: u32 = 7;
+pub const LIBRARY_SCHEMA_VERSION: u32 = 8;
 #[derive(Debug, Error)]
 pub enum BackupError {
     #[error(transparent)] Io(#[from] std::io::Error),
@@ -222,9 +222,10 @@ fn decode(bytes: &[u8], modules: &BTreeMap<String, ModuleVersion>) -> Result<(Ba
     // SQL migration 5 only adds profile content guards (never in LibrarySnapshot),
     // migration 6 only adds an optional display_version column with default "",
     // and migration 7 only narrows the profile name uniqueness constraint to active rows.
-    // Historical schema 4, 5, and 6 archives therefore decode cleanly into schema 7.
+    // Migration 8 adds a membership preference defaulting to false in older archives.
+    // Historical schema 4 through 7 archives therefore decode cleanly into schema 8.
     let library_schema = manifest.module_versions.get("mintcat.library").ok_or_else(|| BackupError::Module("mintcat.library".into()))?.schema_version;
-    if !matches!(library_schema, 4 | 5 | 6 | LIBRARY_SCHEMA_VERSION) { return Err(BackupError::Module("mintcat.library".into())); }
+    if !matches!(library_schema, 4 | 5 | 6 | 7 | LIBRARY_SCHEMA_VERSION) { return Err(BackupError::Module("mintcat.library".into())); }
     // Stateless archived packages are metadata, not dependencies of data restore.
     for id in std::iter::once("mintcat.library").chain(manifest.owner_schemas.keys().filter(|id| id.as_str() != "mintcat.library").map(String::as_str)) {
         let required = manifest.module_versions.get(id).ok_or_else(|| BackupError::Module(id.into()))?;

@@ -11,6 +11,7 @@ export interface AvailableGame {
   enrolled?: boolean;
   localRemoteGameKey?: string;
   sourceIds: string[];
+  roomPakSync?: boolean;
 }
 
 export function librarySession(context: UiContext) {
@@ -76,6 +77,7 @@ export async function loadAvailableGames(context: UiContext): Promise<AvailableG
     games.set(game.gameId, { gameId: game.gameId, displayName: game.displayName, variants, sourceIds,
       installations: existing?.installations ?? [],
       enrolled: existing?.enrolled ?? false,
+      ...(game.bundledResourceIds?.includes('resource.drg.paksync') ? { roomPakSync: true } : {}),
       ...(localRemoteGameKey ? { localRemoteGameKey } : {}),
     });
   }

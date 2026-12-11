@@ -6,6 +6,9 @@ use mintcat_game_api::{
     WorkerGameDependency, WorkerGameDeployRequest, WorkerGamePreparationResponse, WorkerInputGrant,
     GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION,
 };
+use mintcat_loader_ue4ss::{
+    DeploymentContentKind, DRG_PAKSYNC_RESOURCE_ID, supports_drg_paksync_receiver,
+};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, ModuleLease};
 use mintcat_runtime_supervisor::{Invocation, ModuleSupervisor, SupervisorError, WorkerOutputs};
 use mintcat_sdk::{ArtifactGrantDescriptor, ArtifactRef, ScopedProviderBinding};
@@ -27,6 +30,7 @@ pub struct WorkerGameAdapter {
     closure: ModuleClosure,
     modules: Vec<ModuleLease>,
     dependencies: Vec<WorkerGameDependency>,
+    has_room_sync_receiver: bool,
 }
 
 impl WorkerGameAdapter {
@@ -55,6 +59,11 @@ impl WorkerGameAdapter {
         let descriptor = descriptors.into_iter().find(|descriptor| descriptor.game_id == game_id)
             .ok_or_else(|| format!("signed game package does not contribute {game_id}"))?;
         descriptor.validate().map_err(|error| error.to_string())?;
+        let has_room_sync_receiver = game_id == "game:drg"
+            && mintcat_game_api::bundled_resources(&game.module().manifest).is_ok_and(|resources| {
+                resources.iter().any(|resource| resource.resource_id == DRG_PAKSYNC_RESOURCE_ID
+                    && supports_drg_paksync_receiver(&resource.version))
+            });
         let scope = format!("{game_id}@{}", closure.digest);
         let mut dependencies = Vec::with_capacity(game.module().manifest.requires.len());
         for requirement in &game.module().manifest.requires {
@@ -98,7 +107,7 @@ impl WorkerGameAdapter {
         }).await.map_err(|error| error.to_string())?;
         Ok(Arc::new(Self {
             supervisor, artifacts, handle: Handle::current(), scope, descriptor, closure,
-            modules, dependencies,
+            modules, dependencies, has_room_sync_receiver,
         }))
     }
 
@@ -305,18 +314,27 @@ impl GameInstallAdapter for WorkerGameAdapter {
         if base.digest != request.installation.fingerprint {
             return Err("base game changed during artifact import".to_owned());
         }
-        let patch = self.patch_package()?;
-        if request.purpose == BuildPurpose::Install && patch.is_none()
+        let room_sync_receiver_only = self.has_room_sync_receiver
+            && request.purpose == BuildPurpose::Install
+            && request.installation.variant_id == "steam"
+            && request.settings.options.get("ue4ssEnabled").and_then(Value::as_bool) == Some(true)
+            && request.profile.ordered_inputs.is_empty();
+        let patch = if room_sync_receiver_only { None } else { self.patch_package()? };
+        if request.purpose == BuildPurpose::Install && !room_sync_receiver_only && patch.is_none()
             && self.descriptor.resources.iter().any(|resource| !resource.optional) {
             return Err("install requires the signed patch package in the module closure".to_owned());
         }
         report(GameBuildProgress::Prepare);
-        let build_plan: GameBuildPlan = self.invoke("build.plan", json!({
+        let mut plan_params = json!({
             "installation":request.installation, "profileRevision":request.profile.profile_revision,
             "moduleLockDigest":self.closure.digest, "settings":request.settings,
             "baseGameArtifact":base, "patchResourceLockDigest":patch.map(|patch| &patch.module().digest),
             "orderedInputs":request.profile.planned_inputs(),
-        }), &[])?;
+        });
+        if room_sync_receiver_only {
+            plan_params["roomSyncReceiverOnly"] = json!(true);
+        }
+        let build_plan: GameBuildPlan = self.invoke("build.plan", plan_params, &[])?;
         let mut grants = Vec::with_capacity(request.input_grants.len() + 1);
         grants.push(self.artifacts.grant_blob(&base).map_err(|error| error.to_string())?);
         for input in &request.profile.ordered_inputs {
@@ -353,6 +371,10 @@ impl GameInstallAdapter for WorkerGameAdapter {
             contract_version: GAME_ADAPTER_CONTRACT_VERSION, method, params, grants: &grants,
             deadline: Duration::from_secs(60 * 30),
         };
+        let room_pak_inputs = build_plan.ordered_inputs.iter()
+            .filter(|input| input.sync_to_room && input.format == mintcat_game_api::GameInputFormat::Pak)
+            .map(|input| (input.artifact.digest.as_str(), input.artifact.size))
+            .collect::<BTreeMap<_, _>>();
         let (companion_manifests, conflicts) = self.handle.block_on(self.supervisor.invoke_game_build(
             invocation("build.prepare", params.clone()), Some(&worker_progress), |value, outputs| {
                 if request.cancellation.is_requested() {
@@ -363,6 +385,13 @@ impl GameInstallAdapter for WorkerGameAdapter {
                 let prepared_grants: BTreeMap<_, _> = preparation.grants.iter()
                     .map(|grant| (grant.digest.as_str(), grant)).collect();
                 for file in preparation.companion_manifests.iter().flat_map(|manifest| &manifest.files) {
+                    if file.content_kind == DeploymentContentKind::RoomPak
+                        && !file.executable && file.artifact.verified
+                        && room_pak_inputs.get(file.artifact.digest.as_str()) == Some(&file.artifact.size)
+                    {
+                        // Reuse the exact authorized library PAK already in the host artifact store.
+                        continue;
+                    }
                     let grant = prepared_grants.get(file.artifact.digest.as_str())
                         .ok_or_else(|| SupervisorError::InvalidOutput("prepared deployment artifact has no authenticated grant".to_owned()))?;
                     Self::adopt_output(outputs, &file.artifact, grant)?;

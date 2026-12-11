@@ -5,13 +5,15 @@ use std::{
     path::{Component, Path},
 };
 
-use mintcat_sdk::{read_directory_snapshot_index, DirectorySnapshotError, DirectorySnapshotLimits};
+use mintcat_loader_ue4ss::RoomPakInput;
+use mintcat_runtime_artifacts::ArtifactStore;
+use mintcat_sdk::{read_directory_snapshot_index, ArtifactRef, DirectorySnapshotError, DirectorySnapshotLimits};
 use mintcat_unreal_pak::{normalize_entry_path, PakArchive};
 use zip::ZipArchive;
 
 use crate::{
     io_error, InputInspection, PakContainerInspection, UnrealEngineError, UnrealEngineLimits,
-    UnrealInput, UnrealInputFormat,
+    UnrealInput, UnrealInputFormat, OUTPUT_MEDIA_TYPE,
 };
 
 pub(crate) struct Candidate {
@@ -55,6 +57,17 @@ pub(crate) struct MaterializedInputs {
 }
 
 impl MaterializedInputs {
+    pub fn new(limits: UnrealEngineLimits, input_count: usize) -> Self {
+        Self {
+            inspections: Vec::with_capacity(input_count),
+            candidates: Vec::new(),
+            pak_sources: Vec::new(),
+            snapshot_sources: Vec::new(),
+            limits,
+            observed_entries: 0,
+        }
+    }
+
     pub fn open(
         inputs: Vec<UnrealInput<'_>>,
         limits: UnrealEngineLimits,
@@ -70,26 +83,76 @@ impl MaterializedInputs {
             if !ids.insert(input.input_id.clone()) {
                 return Err(UnrealEngineError::DuplicateInput(input.input_id.clone()));
             }
-            if input.artifact.descriptor.size > limits.max_input_bytes {
-                return Err(UnrealEngineError::LimitExceeded {
-                    input_id: input.input_id.clone(),
-                    limit: format!("input exceeds {} bytes", limits.max_input_bytes),
+            validate_input_size(input, limits)?;
+        }
+
+        let mut materialized = Self::new(limits, inputs.len());
+        for (index, input) in inputs.into_iter().enumerate() {
+            materialized.open_input(index, input, workspace, false)?;
+        }
+        Ok(materialized)
+    }
+
+    pub fn open_game_input(
+        &mut self,
+        index: usize,
+        input: UnrealInput<'_>,
+        workspace: &Path,
+        drg_layout: bool,
+    ) -> Result<(), UnrealEngineError> {
+        validate_input_size(&input, self.limits)?;
+        let checkpoint = (
+            self.candidates.len(), self.pak_sources.len(),
+            self.snapshot_sources.len(), self.observed_entries,
+        );
+        let result = self.open_input(index, input, workspace, drg_layout);
+        if result.is_err() {
+            self.candidates.truncate(checkpoint.0);
+            self.pak_sources.truncate(checkpoint.1);
+            self.snapshot_sources.truncate(checkpoint.2);
+            self.observed_entries = checkpoint.3;
+        }
+        result
+    }
+
+    pub fn room_paks(
+        &mut self,
+        artifacts: &ArtifactStore,
+        input: &ArtifactRef,
+        display_name: &str,
+    ) -> Result<Vec<RoomPakInput>, UnrealEngineError> {
+        let inspection = self.inspections.last().expect("inspect input before selecting PAKs");
+        let count = inspection.pak_containers.len();
+        if count == 0 {
+            return Err(UnrealEngineError::InvalidInput {
+                input_id: inspection.input_id.clone(),
+                reason: "no integrated PAK payload (loose assets and UE4SS mods cannot be sent to the room)".into(),
+            });
+        }
+        for container in &inspection.pak_containers {
+            if container.metadata.files.iter().any(|path| {
+                Path::new(path).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                    ["dll", "exe", "js", "mjs", "cjs", "lua", "bat", "cmd", "ps1", "vbs"]
+                        .iter().any(|code| ext.eq_ignore_ascii_case(code))
+                })
+            }) {
+                return Err(UnrealEngineError::InvalidInput {
+                    input_id: inspection.input_id.clone(),
+                    reason: format!("PAK {} contains executable or script files", container.source_name),
                 });
             }
         }
-
-        let mut materialized = Self {
-            inspections: Vec::with_capacity(inputs.len()),
-            candidates: Vec::new(),
-            pak_sources: Vec::new(),
-            snapshot_sources: Vec::new(),
-            limits,
-            observed_entries: 0,
-        };
-        for (index, input) in inputs.into_iter().enumerate() {
-            materialized.open_input(index, input, workspace)?;
+        if inspection.format == UnrealInputFormat::Pak {
+            return Ok(vec![RoomPakInput { artifact: input.clone(), name: display_name.to_owned() }]);
         }
-        Ok(materialized)
+        let start = self.pak_sources.len() - count;
+        self.pak_sources[start..].iter_mut().zip(&inspection.pak_containers).map(|(source, container)| {
+            source.file.seek(SeekFrom::Start(0))
+                .map_err(|error| io_error("rewinding room PAK payload", error))?;
+            let name = container.source_name.rsplit(['/', '\\']).next().unwrap_or(&container.source_name).to_owned();
+            let artifact = artifacts.publish_blob_reader(&mut source.file, Some(OUTPUT_MEDIA_TYPE.into()))?;
+            Ok(RoomPakInput { artifact, name })
+        }).collect()
     }
 
     pub fn copy_candidate(
@@ -157,7 +220,9 @@ impl MaterializedInputs {
         index: usize,
         input: UnrealInput<'_>,
         workspace: &Path,
+        drg_layout: bool,
     ) -> Result<(), UnrealEngineError> {
+        let candidate_start = self.candidates.len();
         let mut inspection = InputInspection {
             input_id: input.input_id.clone(),
             format: input.format,
@@ -178,7 +243,7 @@ impl MaterializedInputs {
             }
             UnrealInputFormat::Zip => {
                 reject_content_prefix(&input)?;
-                self.open_zip(index, &input.input_id, file, workspace, &mut inspection)?;
+                self.open_zip(index, &input.input_id, file, workspace, &mut inspection, drg_layout)?;
             }
             UnrealInputFormat::DirectorySnapshot => {
                 let prefix = input.content_prefix.as_deref().ok_or_else(|| {
@@ -200,13 +265,12 @@ impl MaterializedInputs {
                     file,
                     workspace,
                     &mut inspection,
+                    drg_layout,
                 )?;
             }
         }
-        inspection.files = self
-            .candidates
+        inspection.files = self.candidates[candidate_start..]
             .iter()
-            .filter(|candidate| candidate.input_id == input.input_id)
             .map(|candidate| candidate.relative_path.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -281,6 +345,7 @@ impl MaterializedInputs {
         file: File,
         workspace: &Path,
         inspection: &mut InputInspection,
+        drg_layout: bool,
     ) -> Result<(), UnrealEngineError> {
         let mut archive = ZipArchive::new(file).map_err(|error| UnrealEngineError::Archive {
             input_id: input_id.to_owned(),
@@ -302,13 +367,16 @@ impl MaterializedInputs {
                 input_id: input_id.to_owned(),
                 reason,
             })?;
-            let decoded_name =
-                mintcat_loader_ue4ss::decode_zip_entry_name(entry.name_raw()).map_err(|reason| {
-                    UnrealEngineError::InvalidInput {
-                        input_id: input_id.to_owned(),
-                        reason,
-                    }
-                })?;
+            let decoded_name = if drg_layout {
+                // Match the ZIP name and case-folded ordering used by DRG host integration.
+                std::borrow::Cow::Borrowed(entry.name())
+            } else {
+                std::borrow::Cow::Owned(
+                    mintcat_loader_ue4ss::decode_zip_entry_name(entry.name_raw()).map_err(|reason| {
+                        UnrealEngineError::InvalidInput { input_id: input_id.to_owned(), reason }
+                    })?
+                )
+            };
             let path = checked_portable_path(&decoded_name, self.limits.max_path_bytes).map_err(
                 |reason| UnrealEngineError::InvalidInput {
                     input_id: input_id.to_owned(),
@@ -360,13 +428,14 @@ impl MaterializedInputs {
                 inspection.ignored_entries += 1;
             }
         }
-        if pak_entries.len() != 1 {
+        if pak_entries.is_empty() || (!drg_layout && pak_entries.len() != 1) {
             return Err(UnrealEngineError::ZipPakCount {
                 input_id: input_id.to_owned(),
                 found: pak_entries.len(),
             });
         }
-        let (entry_index, source_name) = pak_entries.pop().expect("one PAK entry");
+        let (entry_index, source_name) = pak_entries.into_iter()
+            .min_by_key(|(_, path)| path.to_ascii_lowercase()).expect("at least one PAK entry");
         let output_path = workspace.join(format!("zip-{index}.pak"));
         let mut output = create_new(&output_path, "creating ZIP PAK staging")?;
         let mut entry =
@@ -402,6 +471,7 @@ impl MaterializedInputs {
         mut file: File,
         workspace: &Path,
         inspection: &mut InputInspection,
+        drg_layout: bool,
     ) -> Result<(), UnrealEngineError> {
         let snapshot = read_directory_snapshot_index(
             &mut file,
@@ -429,7 +499,7 @@ impl MaterializedInputs {
         for entry in snapshot.entries {
             if let Some(relative_path) = content_output_path(content_prefix, &entry.relative_path) {
                 loose.push((relative_path, entry.content_offset, entry.size));
-            } else if is_nested_pak(&entry.relative_path) {
+            } else if is_nested_pak(&entry.relative_path, drg_layout) {
                 nested_paks.push((entry.relative_path, entry.content_offset, entry.size));
             } else {
                 inspection.ignored_entries += 1;
@@ -510,6 +580,16 @@ impl MaterializedInputs {
     }
 }
 
+fn validate_input_size(input: &UnrealInput<'_>, limits: UnrealEngineLimits) -> Result<(), UnrealEngineError> {
+    if input.artifact.descriptor.size > limits.max_input_bytes {
+        return Err(UnrealEngineError::LimitExceeded {
+            input_id: input.input_id.clone(),
+            limit: format!("input exceeds {} bytes", limits.max_input_bytes),
+        });
+    }
+    Ok(())
+}
+
 fn reject_content_prefix(input: &UnrealInput<'_>) -> Result<(), UnrealEngineError> {
     if input.content_prefix.is_some() {
         Err(UnrealEngineError::InvalidInput {
@@ -581,11 +661,10 @@ fn content_output_path(content_prefix: &str, path: &str) -> Option<String> {
     }
 }
 
-fn is_nested_pak(path: &str) -> bool {
-    path.split('/')
-        .next()
-        .is_some_and(|component| component.eq_ignore_ascii_case("pak"))
-        && has_extension(path, "pak")
+fn is_nested_pak(path: &str, drg_layout: bool) -> bool {
+    path.split_once('/').is_some_and(|(folder, file)| {
+        folder.eq_ignore_ascii_case("pak") && (!drg_layout || !file.contains('/'))
+    }) && has_extension(path, "pak")
 }
 
 fn has_extension(path: &str, expected: &str) -> bool {

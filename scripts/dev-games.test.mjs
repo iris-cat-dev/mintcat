@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,4 +55,47 @@ test('leaves a custom mod.io API address in a generated config unchanged', async
 test('keeps generated configs with explicitly disabled online sources offline', async (t) => {
   const { original, updated } = await cachedRuntime(t, { ...runtime, sources: {} });
   assert.equal(updated, original);
+});
+
+test('requires all four reviewed PakSync inputs on Windows', async () => {
+  await assert.rejects(provisionOnlineGames(process.cwd(), '.', {
+    windows: true,
+    env: { MINTCAT_PAKSYNC_DLL: 'main.dll', MINTCAT_PAKSYNC_SHA256: 'a'.repeat(64) },
+  }), /MINTCAT_PAKSYNC_HELPER_SHA256/);
+});
+
+test('reuses a signed PakSync package only while both executable pins match', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'mintcat-dev-paksync-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const online = join(directory, 'online-v21');
+  const packagePath = join(online, 'game-drg');
+  const targetRoot = 'ue4ss/mods/UE4SSL.PakSync';
+  const payload = join(packagePath, 'payload', 'resources/paksync', targetRoot);
+  await mkdir(payload, { recursive: true });
+  await writeFile(join(online, 'runtime.json'), JSON.stringify(runtime));
+  const files = [];
+  const deploymentBindings = [];
+  for (const [name, bytes] of [['main.dll', Buffer.from('dll')], ['paksync-room.exe', Buffer.from('helper')]]) {
+    await writeFile(join(payload, name), bytes);
+    const targetRelativePath = `${targetRoot}/${name}`;
+    const path = `resources/paksync/${targetRelativePath}`;
+    deploymentBindings.push({ packagePath: path, targetRelativePath });
+    files.push({ path, executable: true, size: bytes.length,
+      sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}` });
+  }
+  await writeFile(join(packagePath, 'module.json'), JSON.stringify({ files, contributes: {
+    bundledResources: [{ resourceId: 'resource.drg.paksync', version: '1.2.0', deploymentBindings }],
+  } }));
+  const env = {
+    MINTCAT_PAKSYNC_DLL: 'reviewed-main.dll',
+    MINTCAT_PAKSYNC_SHA256: files[0].sha256.slice(7),
+    MINTCAT_PAKSYNC_HELPER: 'reviewed-paksync-room.exe',
+    MINTCAT_PAKSYNC_HELPER_SHA256: files[1].sha256.slice(7).toUpperCase(),
+  };
+  const provision = env => provisionOnlineGames(process.cwd(), directory, { windows: true, env });
+  assert.equal(await provision(env), join(online, 'runtime.json'));
+  await assert.rejects(provision({ ...env, MINTCAT_PAKSYNC_SHA256: '0'.repeat(64) }), /different PakSync main\.dll/);
+  await assert.rejects(provision({ ...env, MINTCAT_PAKSYNC_HELPER_SHA256: '0'.repeat(64) }), /different PakSync paksync-room\.exe/);
+  await writeFile(join(payload, 'paksync-room.exe'), 'changed');
+  await assert.rejects(provision(env), /different PakSync paksync-room\.exe/);
 });

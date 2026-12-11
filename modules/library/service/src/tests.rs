@@ -9,9 +9,9 @@ use mintcat_runtime_artifacts::{ArtifactStore, TrustStore};
 use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
 use mintcat_sdk::{
     BatchVersionPolicy, DownloadMode, GamesListParams, GroupsCreateParams, GroupsListParams,
-    GroupsMoveParams, GroupsUpdateParams, ModsCleanupMissingParams, ModsListParams,
+    GroupsMoveParams, GroupsUpdateParams, ModsCleanupMissingParams, ModsGetParams, ModsListParams,
     ModsMoveBatchParams, ModsMoveParams, ModsReorderParams,
-    ModsRemoveParams, ModsRenameParams, ModsSetEnabledBatchParams, ModsSetVersionParams,
+    ModsRemoveParams, ModsRenameParams, ModsSetEnabledBatchParams, ModsSetRoomSyncParams, ModsSetVersionParams,
     ModsUpdateBatchParams, ProfilesActivateParams, ProfilesCloneParams, ProfilesCreateParams,
     ProfilesDeleteParams, ProfilesListParams, ProfilesUpdateParams, VersionSelection,
     VersionSelectionKind,
@@ -71,7 +71,7 @@ fn open_store(root: &Path) -> OwnerStore {
 
 #[test]
 fn builtin_library_migrates_every_historical_schema_without_losing_settings() {
-    for version in 1usize..=6 {
+    for version in 1usize..=7 {
         let sandbox = tempdir().unwrap();
         let layout = RuntimePaths::new(sandbox.path().join("data")).unwrap().initialize(RuntimeEnvironment::Test).unwrap();
         let directory = layout.state_dir.join("mintcat.library");
@@ -85,6 +85,7 @@ fn builtin_library_migrates_every_historical_schema_without_losing_settings() {
             crate::schema::MIGRATION_4,
             crate::schema::MIGRATION_5,
             crate::schema::MIGRATION_6,
+            crate::schema::MIGRATION_7,
         ].iter().take(version).enumerate() {
             database.execute_batch(migration).unwrap();
             database.execute("INSERT INTO library_schema VALUES(?1,0)", [index + 1]).unwrap();
@@ -649,6 +650,99 @@ fn gate_fixture(root: &Path) -> GateFixture {
         library_mod,
         version,
     }
+}
+
+#[test]
+fn room_sync_is_revision_fenced_and_persists_per_drg_membership() {
+    let sandbox = tempdir().unwrap();
+    let fixture = gate_fixture(sandbox.path());
+    let store = &fixture.store;
+    let auth = full_authorization(&fixture.profile.owner_scope);
+    let get = ModsGetParams {
+        profile_id: fixture.profile.profile_id.clone(),
+        profile_mod_id: fixture.profile_mod.profile_mod_id.clone(),
+    };
+    assert_eq!(store.get_mod(&auth, &get).unwrap().summary.sync_to_room, Some(false));
+    let clone = store.clone_profile(&auth, "clone-before-sync", &ProfilesCloneParams {
+        source_profile_id: get.profile_id.clone(),
+        expected_content_revision: fixture.profile.content_revision,
+        name: "Room sync off".into(),
+        display_name: None,
+        description: None,
+        active: Some(false),
+    }).unwrap();
+    let mut request = ModsSetRoomSyncParams {
+        profile_id: get.profile_id.clone(),
+        profile_mod_id: get.profile_mod_id.clone(),
+        expected_content_revision: fixture.profile.content_revision,
+        sync_to_room: true,
+    };
+    let read_only = LibraryAuthorization::new(fixture.profile.owner_scope.clone(), [READ_PERMISSION.to_owned()]);
+    assert!(matches!(store.set_mod_room_sync(&read_only, "sync", &request), Err(LibraryError::PermissionDenied(_))));
+    assert!(matches!(store.set_mod_room_sync(&full_authorization("another-user"), "sync", &request), Err(LibraryError::PermissionDenied(_))));
+    let mut wrong_profile = request.clone();
+    wrong_profile.profile_id = clone.profile_id.clone();
+    wrong_profile.expected_content_revision = clone.content_revision;
+    assert!(matches!(store.set_mod_room_sync(&auth, "wrong-profile", &wrong_profile), Err(LibraryError::NotFound(_))));
+
+    let result = store.set_mod_room_sync(&auth, "sync", &request).unwrap();
+    assert!(result.changed);
+    assert_eq!(result.content_revision, fixture.profile.content_revision + 1);
+    assert_eq!(store.set_mod_room_sync(&auth, "sync", &request).unwrap(), result);
+    assert!(matches!(store.set_mod_room_sync(&auth, "stale", &request), Err(LibraryError::RevisionConflict { .. })));
+    request.expected_content_revision = result.content_revision;
+    assert!(matches!(store.set_mod_room_sync(&auth, "sync", &request), Err(LibraryError::IdempotencyConflict)));
+    let unchanged = store.set_mod_room_sync(&auth, "unchanged", &request).unwrap();
+    assert!(!unchanged.changed);
+    assert_eq!(unchanged.content_revision, result.content_revision);
+    let summary = store.get_mod(&auth, &get).unwrap().summary;
+    assert_eq!(summary.sync_to_room, Some(true));
+    let list = |profile_id| store.list_mods(&auth, &ModsListParams {
+        profile_id, page_size: 10, cursor: None, query: None, source_id: None,
+        enabled: None, group_id: None,
+    }).unwrap();
+    assert_eq!(list(get.profile_id.clone()).items.iter().find(|item| item.profile_mod_id == get.profile_mod_id).unwrap().sync_to_room, Some(true));
+    assert!(list(clone.profile_id).items.iter().all(|item| item.sync_to_room == Some(false)));
+    let events = store.snapshot().unwrap().outbox;
+    assert_eq!(events.iter().filter(|event| event.event_type == "profile.content.changed").count(), 1);
+
+    let disabled = store.set_mods_enabled_batch(&auth, "disable-synced", &ModsSetEnabledBatchParams {
+        profile_id: get.profile_id.clone(),
+        profile_mod_ids: vec![get.profile_mod_id.clone()],
+        expected_content_revision: result.content_revision,
+        enabled: false,
+    }).unwrap();
+    let clone = store.clone_profile(&auth, "clone-after-sync", &ProfilesCloneParams {
+        source_profile_id: get.profile_id.clone(),
+        expected_content_revision: disabled.content_revision,
+        name: "Room sync on".into(),
+        display_name: None,
+        description: None,
+        active: Some(false),
+    }).unwrap();
+    let cloned_items = list(clone.profile_id).items;
+    let cloned_mod = cloned_items.iter().find(|item| item.mod_id == fixture.library_mod.mod_id).unwrap();
+    assert!(!cloned_mod.enabled);
+    assert_eq!(cloned_mod.sync_to_room, Some(true));
+
+    let snapshot = store.backup_snapshot().unwrap();
+    let other = snapshot.profiles.iter().find(|profile| profile.game_id == "game:rogue-core").unwrap();
+    let other_mod = snapshot.profile_mods.iter().find(|row| row.profile_id == other.profile_id).unwrap();
+    assert!(matches!(store.set_mod_room_sync(&auth, "unsupported-game", &ModsSetRoomSyncParams {
+        profile_id: other.profile_id.clone(),
+        profile_mod_id: other_mod.profile_mod_id.clone(),
+        expected_content_revision: other.content_revision,
+        sync_to_room: true,
+    }), Err(LibraryError::InvalidRecord(_))));
+    let restored = open_store(&sandbox.path().join("restored"));
+    restored.import_empty_snapshot(&serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap()).unwrap();
+    let restored_mod = restored.get_mod(&auth, &get).unwrap().summary;
+    assert!(!restored_mod.enabled);
+    assert_eq!(restored_mod.sync_to_room, Some(true));
+    request.expected_content_revision = disabled.content_revision;
+    request.sync_to_room = false;
+    assert!(restored.set_mod_room_sync(&auth, "room-sync-off", &request).unwrap().changed);
+    assert_eq!(restored.get_mod(&auth, &get).unwrap().summary.sync_to_room, Some(false));
 }
 
 #[test]
@@ -2001,6 +2095,19 @@ fn every_profile_content_command_obeys_the_backend_gate_while_metadata_remains_e
             .map(|_| ()),
         fixture
             .store
+            .set_mod_room_sync(
+                &authorization,
+                "blocked-room-sync",
+                &ModsSetRoomSyncParams {
+                    profile_id: fixture.profile.profile_id.clone(),
+                    profile_mod_id: first.profile_mod_id.clone(),
+                    expected_content_revision: fixture.profile.content_revision,
+                    sync_to_room: true,
+                },
+            )
+            .map(|_| ()),
+        fixture
+            .store
             .move_mod(
                 &authorization,
                 "blocked-move",
@@ -2443,6 +2550,7 @@ fn migration_7_frees_soft_deleted_profile_names_and_backfills_cloned_bindings() 
         .find(|item| item.profile_mod_id == "pm:clone")
         .unwrap();
     assert_eq!(cloned_pm.used_version.as_deref(), Some(digest.as_str()));
+    assert!(snapshot.profile_mods.iter().all(|item| !item.sync_to_room));
     let cloned_binding = snapshot
         .profile_content_bindings
         .iter()

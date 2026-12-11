@@ -115,6 +115,8 @@ pub struct ProfileModRecord {
     pub incarnation_id: String,
     pub sort_order: u64,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync_to_room: bool,
     pub used_version: Option<String>,
     pub version_selection_kind: String,
     pub selected_version_id: Option<String>,

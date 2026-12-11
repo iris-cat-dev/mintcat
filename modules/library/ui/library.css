@@ -730,6 +730,7 @@
 [data-module="mintcat.library"] .library-col-multiplayer { width: 96px; }
 [data-module="mintcat.library"] .library-col-approval { width: 78px; }
 [data-module="mintcat.library"] .library-col-enabled { width: 54px; }
+[data-module="mintcat.library"] .library-col-room-sync { width: 82px; }
 [data-module="mintcat.library"] .library-col-actions { width: 36px; }
 [data-module="mintcat.library"] .library-th-center { text-align: center !important; }
 

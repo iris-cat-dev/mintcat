@@ -112,6 +112,7 @@ export interface LibraryActions {
   expandGroup(group: GroupSummary, expanded: boolean): Promise<void>; deleteGroup(group: GroupSummary): Promise<void>;
   moveGroup(group: GroupSummary, parentGroupId: string | undefined, position: number): Promise<void>;
   setEnabled(mod: ModSummary, enabled: boolean): Promise<void>; setBatchEnabled(ids: string[], enabled: boolean): Promise<void>;
+  setRoomSync(mod: ModSummary, syncToRoom: boolean): Promise<void>;
   removeMods(ids: string[]): Promise<void>; renameMod(mod: ModSummary, name: string): Promise<void>;
   moveMod(mod: ModSummary, position: number, groupId?: string): Promise<void>;
   moveModsBatch(ids: string[], groupId?: string): Promise<void>;
@@ -862,6 +863,9 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     }, crypto.randomUUID())),
     setEnabled: (mod, enabled) => mutate((profileId, revision) => context.call('mods.setEnabled', {
       profileId, profileModId: mod.profileModId, expectedContentRevision: revision, enabled,
+    }, crypto.randomUUID())),
+    setRoomSync: (mod, syncToRoom) => mutate((profileId, revision) => context.call('mods.setRoomSync', {
+      profileId, profileModId: mod.profileModId, expectedContentRevision: revision, syncToRoom,
     }, crypto.randomUUID())),
     setBatchEnabled: (profileModIds, enabled) => mutate((profileId, revision) => context.call('mods.setEnabledBatch', {
       profileId, profileModIds, expectedContentRevision: revision, enabled,

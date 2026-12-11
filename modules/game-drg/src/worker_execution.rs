@@ -1,9 +1,38 @@
-use mintcat_engine_unreal_pak::UnrealEngineBackend;
-use mintcat_game_api::{GameBuildProgress, WorkerBuiltOutput, WorkerGameBuildRequest, WorkerGameBuildResponse};
+use mintcat_engine_unreal_pak::{game_inputs, UnrealEngineBackend, UnrealPakEngine};
+use mintcat_game_api::{
+    GameBuildProgress, WorkerBuiltOutput, WorkerGameBuildRequest, WorkerGameBuildResponse,
+    WorkerGamePreparationResponse,
+};
+use mintcat_loader_ue4ss::Ue4ssSettings;
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, ModuleLease};
 use mintcat_sdk::WorkerRequest;
 
-use crate::{DrgBuildInput, DrgBuildRequest, DrgBuilder, DrgError, DrgPatchPackage};
+use crate::{
+    descriptor, plan::{is_room_sync_receiver_only, validate_receiver_manifests}, DrgBuildInput,
+    DrgBuildRequest, DrgBuilder, DrgError, DrgPatchPackage,
+};
+
+pub fn prepare(
+    request: &WorkerRequest,
+    params: WorkerGameBuildRequest,
+    engine: &UnrealPakEngine,
+    store: &ArtifactStore,
+    report: &dyn Fn(GameBuildProgress),
+) -> Result<WorkerGamePreparationResponse, DrgError> {
+    let receiver_only = is_room_sync_receiver_only(&params.plan)?;
+    if receiver_only && (!params.inputs.is_empty() || params.patch_package.is_some() || params.patch_archive_path.is_some()) {
+        return Err(DrgError::InvalidRequest(
+            "DRG Room Pak Sync receiver cannot use input or patch grants".into(),
+        ));
+    }
+    let result = game_inputs::prepare(
+        request, params, &descriptor(), Ue4ssSettings::deep_rock_galactic(), engine, store, report,
+    )?;
+    if receiver_only {
+        validate_receiver_manifests(&result.companion_manifests)?;
+    }
+    Ok(result)
+}
 
 pub fn execute<E: UnrealEngineBackend>(
     request: &WorkerRequest,

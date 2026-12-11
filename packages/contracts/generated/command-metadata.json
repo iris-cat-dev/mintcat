@@ -2797,6 +2797,49 @@
       "confirmation": "none"
     },
     {
+      "command": "mods.setRoomSync",
+      "path": [
+        "mods",
+        "set-room-sync"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "profileId",
+          "profileModId",
+          "expectedContentRevision",
+          "syncToRoom"
+        ],
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "profileModId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "expectedContentRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "syncToRoom": {
+            "type": "boolean"
+          }
+        }
+      },
+      "resultSchema": "#/$defs/LibraryMutationResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "library.content.write",
+      "idempotency": "required",
+      "confirmation": "none"
+    },
+    {
       "command": "mods.setEnabledBatch",
       "path": [
         "mods",

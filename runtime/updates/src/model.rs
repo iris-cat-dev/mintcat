@@ -61,7 +61,13 @@ pub struct DurableLease {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GameInventory { pub game_id: String, pub display_name: String, pub descriptor: Value }
+pub struct GameInventory {
+    pub game_id: String,
+    pub display_name: String,
+    pub descriptor: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundled_resource_ids: Vec<String>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleInventoryEntry {

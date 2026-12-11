@@ -99,6 +99,12 @@ pub fn descriptor() -> GameDescriptor {
                 optional: true,
                 purpose: "UE4SS loader selected by the per-game settings snapshot".to_owned(),
             },
+            GameResourceRequirement {
+                resource_id: mintcat_loader_ue4ss::DRG_PAKSYNC_RESOURCE_ID.to_owned(),
+                version_range: ">=1,<2".to_owned(),
+                optional: true,
+                purpose: "signed DRG Steam Room Pak Sync plugin".to_owned(),
+            },
         ],
         capabilities: vec![
             "discover".to_owned(),

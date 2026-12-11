@@ -388,6 +388,7 @@ mod unix {
         );
         assert_eq!(mods["total"], 2);
         let first_mod = &mods["items"][0];
+        assert_eq!(first_mod["syncToRoom"], false);
         let enabled = successful_result(
             request_with(
                 &mut client,
@@ -434,6 +435,27 @@ mod unix {
         .await;
         assert_eq!(conflict.error.unwrap().code, "CONFLICT");
 
+        let sync = successful_result(
+            request_with(
+                &mut client,
+                "mods.setRoomSync",
+                "room-sync",
+                Some("ipc-room-sync"),
+                json!({
+                    "profileId": profile_id,
+                    "profileModId": first_mod["profileModId"],
+                    "expectedContentRevision": enabled["contentRevision"],
+                    "syncToRoom": true,
+                }),
+            )
+            .await,
+        );
+        assert_eq!(sync["changed"], true);
+        assert_eq!(
+            sync["contentRevision"].as_u64().unwrap(),
+            enabled["contentRevision"].as_u64().unwrap() + 1,
+        );
+
         let details = successful_result(
             request_with(
                 &mut client,
@@ -447,6 +469,7 @@ mod unix {
             )
             .await,
         );
+        assert_eq!(details["summary"]["syncToRoom"], true);
         let version_id = details["versions"][0]["versionId"].clone();
         let refused = request_with(
             &mut client,
@@ -457,7 +480,7 @@ mod unix {
                 "profileId": profile_id,
                 "profileModId": first_mod["profileModId"],
                 "incarnationId": first_mod["incarnationId"],
-                "expectedContentRevision": enabled["contentRevision"],
+                "expectedContentRevision": sync["contentRevision"],
                 "selection": {"kind": "pinned", "versionId": version_id},
                 "mode": "prepare-and-apply",
             }),
@@ -475,7 +498,7 @@ mod unix {
             )
             .await,
         );
-        assert_eq!(content_state["contentRevision"], enabled["contentRevision"]);
+        assert_eq!(content_state["contentRevision"], sync["contentRevision"]);
         assert_eq!(content_state["writable"], true);
         assert_eq!(content_state["recoveryRequired"], false);
         assert!(content_state["busyOperationId"].is_null());

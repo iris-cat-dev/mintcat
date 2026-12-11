@@ -10,7 +10,7 @@ use mintcat_sdk::{
     InstallationSummary, LibraryMutationResult, ModDetails, ModEntityResult, ModRef, ModSummary,
     ModVersionSummary, ModsCleanupMissingParams, ModsGetParams, ModsListParams, ModsListResult,
     ModsMoveBatchParams, ModsMoveParams, ModsRemoveParams, ModsRenameParams, ModsReorderParams, ModsSetEnabledBatchParams,
-    ModsSetEnabledParams, ProfileSummary, ProfilesActivateParams, ProfilesCloneParams,
+    ModsSetEnabledParams, ModsSetRoomSyncParams, ProfileSummary, ProfilesActivateParams, ProfilesCloneParams,
     ProfilesCreateParams, ProfilesDeleteParams, ProfilesListParams, ProfilesListResult,
     ProfilesUpdateParams, VersionSelection, VersionSelectionKind,
 };
@@ -1207,8 +1207,8 @@ pub fn clone_profile(
             "INSERT INTO library_profile_mods(
                profile_mod_id, profile_id, mod_id, group_id, incarnation_id, sort_order,
                enabled, used_version, version_selection_kind, selected_version_id,
-               created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+               created_at_ms, updated_at_ms, sync_to_room
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
             params![
                 target_profile_mod_id,
                 target_id,
@@ -1220,7 +1220,8 @@ pub fn clone_profile(
                 used_version,
                 membership.version_selection.kind_name(),
                 membership.version_selection.version_id,
-                now
+                now,
+                membership.sync_to_room,
             ],
         )?;
         if let Some(binding) = membership.binding {
@@ -1692,7 +1693,7 @@ pub fn list_mods(
                 m.last_update_at_ms,
                 m.online_update_at_ms,
                 pm.created_at_ms,
-                pm.updated_at_ms
+                pm.updated_at_ms, pm.sync_to_room
          FROM library_profile_mods pm
          JOIN library_mods m ON m.mod_id = pm.mod_id
          LEFT JOIN library_mod_versions selected
@@ -1990,6 +1991,73 @@ fn set_mods_enabled(
         &serde_json::to_value(&result)?,
         now,
     )?;
+    transaction.commit()?;
+    Ok(result)
+}
+
+pub fn set_mod_room_sync(
+    &self,
+    authorization: &LibraryAuthorization,
+    idempotency_key: &str,
+    request: &ModsSetRoomSyncParams,
+) -> Result<LibraryMutationResult, LibraryError> {
+    authorization.require(CONTENT_WRITE_PERMISSION)?;
+    let scope = "mods.set-room-sync";
+    let inputs_hash = hash_json(&serde_json::to_value(request)?)?;
+    let now = now_ms()?;
+    let mut connection = self.connection()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(result) = replay_mutation(
+        &transaction, authorization, scope, idempotency_key, &inputs_hash,
+    )? {
+        transaction.commit()?;
+        return Ok(result);
+    }
+    let profile = load_profile(&transaction, &request.profile_id)?;
+    authorize_profile(authorization, &profile)?;
+    ensure_revision(request.expected_content_revision, profile.content_revision)?;
+    ensure_content_available(&transaction, &profile.profile_id)?;
+    if request.sync_to_room && profile.game_id != "game:drg" {
+        return Err(LibraryError::InvalidRecord(
+            "room PAK sync is only supported for DRG profiles".into(),
+        ));
+    }
+    let current = transaction
+        .query_row(
+            "SELECT sync_to_room FROM library_profile_mods
+             WHERE profile_mod_id = ?1 AND profile_id = ?2",
+            params![request.profile_mod_id, profile.profile_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .ok_or_else(|| LibraryError::NotFound(request.profile_mod_id.clone()))?;
+    let changed = current != request.sync_to_room;
+    let content_revision = if changed {
+        transaction.execute(
+            "UPDATE library_profile_mods SET sync_to_room = ?2, updated_at_ms = ?3
+             WHERE profile_mod_id = ?1",
+            params![request.profile_mod_id, request.sync_to_room, now],
+        )?;
+        bump_content_revision(&transaction, &profile.profile_id, now)?
+    } else {
+        profile.content_revision
+    };
+    let operation_id = Uuid::new_v4().to_string();
+    let result = LibraryMutationResult {
+        operation_id: operation_id.clone(),
+        profile_id: profile.profile_id,
+        revision: profile.revision,
+        content_revision,
+        changed,
+    };
+    record_mutation(
+        &transaction, authorization, scope, idempotency_key, &inputs_hash, &operation_id, &result, now,
+    )?;
+    if changed {
+        insert_application_event(
+            &transaction, "profile.content.changed", &serde_json::to_value(&result)?, now,
+        )?;
+    }
     transaction.commit()?;
     Ok(result)
 }
@@ -2543,6 +2611,7 @@ struct ProfileModCloneRow {
     group_id: Option<String>,
     sort_order: u64,
     enabled: bool,
+    sync_to_room: bool,
     used_version: Option<String>,
     version_selection: VersionSelection,
     binding: Option<ClonedContentBinding>,
@@ -2793,7 +2862,7 @@ fn load_profile_mod_rows(
     let mut statement = transaction.prepare(
         "SELECT pm.mod_id, pm.group_id, pm.sort_order, pm.enabled, pm.used_version,
                 pm.version_selection_kind, pm.selected_version_id,
-                b.version_id, b.artifact_digest, b.operation_id
+                b.version_id, b.artifact_digest, b.operation_id, pm.sync_to_room
          FROM library_profile_mods pm
          LEFT JOIN library_profile_content_bindings b
            ON b.profile_mod_id = pm.profile_mod_id
@@ -2821,6 +2890,7 @@ fn load_profile_mod_rows(
             group_id: row.get(1)?,
             sort_order: row.get(2)?,
             enabled: row.get(3)?,
+            sync_to_room: row.get(10)?,
             used_version: row.get(4)?,
             version_selection: VersionSelection {
                 kind: if kind == "pinned" {
@@ -2985,7 +3055,7 @@ fn query_mod_summary(
                     m.last_update_at_ms,
                     m.online_update_at_ms,
                     pm.created_at_ms,
-                    pm.updated_at_ms
+                    pm.updated_at_ms, pm.sync_to_room
              FROM library_profile_mods pm
              JOIN library_mods m ON m.mod_id = pm.mod_id
              LEFT JOIN library_mod_versions selected
@@ -3053,6 +3123,7 @@ fn map_mod_summary(row: &rusqlite::Row<'_>) -> Result<ModSummary, rusqlite::Erro
         updated_at_ms: u64::try_from(updated_at_ms.max(0)).ok(),
         entity_revision: row.get(7)?,
         enabled: row.get(8)?,
+        sync_to_room: Some(row.get(28)?),
         sort_order: row.get(9)?,
         group_id: row.get(10)?,
         version_selection: VersionSelection {

@@ -684,6 +684,14 @@ fn handle_core_request(state: &DaemonState, request: ValidatedRequest) -> Result
                 &params,
             ),
         ),
+        ApplicationCommand::ModsSetRoomSync(params) => library_value(
+            &request_id,
+            state.library.set_mod_room_sync(
+                &state.library_authorization,
+                mutation_key.expect("validated mutation has an idempotency key"),
+                &params,
+            ),
+        ),
         ApplicationCommand::ModsSetEnabledBatch(params) => library_value(
             &request_id,
             state.library.set_mods_enabled_batch(

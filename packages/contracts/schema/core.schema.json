@@ -2095,6 +2095,11 @@
         "enabled": {
           "type": "boolean"
         },
+        "syncToRoom": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether this profile membership opted into DRG room PAK sync. Missing means false."
+        },
         "sortOrder": {
           "type": "integer",
           "minimum": 0
@@ -2333,6 +2338,31 @@
           "minimum": 0
         },
         "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ModsSetRoomSyncParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profileId",
+        "profileModId",
+        "expectedContentRevision",
+        "syncToRoom"
+      ],
+      "properties": {
+        "profileId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "profileModId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "expectedContentRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "syncToRoom": {
           "type": "boolean"
         }
       }
@@ -3092,6 +3122,12 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "bundledResourceIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Identifier"
+          }
         },
         "descriptor": {
           "type": "object"

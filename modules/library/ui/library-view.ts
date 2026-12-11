@@ -96,6 +96,7 @@ type ExpansionIntent = { expanded: boolean; save: boolean };
 
 const ROOT_GROUP_VALUE = '__root__';
 const MOD_COLUMNS = ['order', 'name', 'compat', 'version', 'category', 'multiplayer', 'approval', 'enabled', 'actions'];
+const ROOM_SYNC_COLUMNS = [...MOD_COLUMNS.slice(0, -1), 'room-sync', 'actions'];
 const sourceOrder = ['modio', 'nexusmods', 'modcat', 'local'];
 const terminalStates = ['succeeded', 'failed', 'cancelled', 'recovery-required'];
 const DEFAULT_FACETS: ModFacetFilters = {
@@ -238,6 +239,9 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     return () => window.clearTimeout(timer);
   }, [gameChange]);
   const currentVariant = currentGame?.variants.find(item => item.variantId === state.variantId) ?? currentGame?.variants[0];
+  const roomSync = currentGame?.gameId === 'game:drg' && currentGame.roomPakSync && currentVariant?.variantId === 'steam';
+  const modColumns = roomSync ? ROOM_SYNC_COLUMNS : MOD_COLUMNS;
+  const roomSyncHint = tr('一键安装后，房主只向加入房间且启用了 PakSync 的玩家同步勾选并启用的模组 Pak。', 'After installing, the host shares PAKs from checked and enabled mods with joining players who have PakSync enabled.');
   const importSupported = !!currentGame?.localRemoteGameKey;
   const fileDrop = useLibraryFileDrop(page === 'mods' && writable && importSupported, importModalOpen, (paths, target) => {
     const groupId = target === 'modal' ? importTargetGroupId : undefined;
@@ -910,6 +914,14 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     h('td', { className: 'library-switch-cell', onClick: (event: React.MouseEvent) => event.stopPropagation() },
       h(Antd.Switch, { size: 'small', checked: mod.enabled, disabled: !writable, ...{ 'aria-label': tr(`启用 ${mod.displayName}`, `Enable ${mod.displayName}`) },
         onChange: (enabled: boolean) => actions.run(() => actions.setEnabled(mod, enabled)) })),
+    roomSync ? h('td', {
+      className: 'library-switch-cell',
+      title: mod.enabled ? undefined : tr('此模组未启用，不会加入同步。', 'This mod is disabled and will not be shared.'),
+      onClick: (event: React.MouseEvent) => event.stopPropagation(),
+    }, h(Antd.Checkbox, {
+      checked: mod.syncToRoom ?? false, disabled: !writable,
+      onChange: event => actions.run(() => actions.setRoomSync(mod, event.target.checked)),
+    }, h('span', { className: 'library-sr-only' }, tr(`同步 ${mod.displayName} 到房间`, `Sync ${mod.displayName} to room`)))) : null,
     h('td', { className: 'library-actions-cell', onClick: (event: React.MouseEvent) => event.stopPropagation() },
       h('span', { className: 'mod-row-menu' },
         h(Antd.Dropdown, { menu: modMenu(mod), trigger: ['click'] }, h(Antd.Button, { size: 'small', type: 'text', icon: icon('MoreOutlined'), 'aria-label': tr(`${mod.displayName} 操作`, `Actions for ${mod.displayName}`) })))));
@@ -968,7 +980,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       title: tr('右键打开分组菜单；按住拖动调整顺序；Shift 拖动分组移入目标分组', 'Right-click for group actions. Drag to reorder, or Shift-drag to nest a group.'),
       onContextMenu: (event: React.MouseEvent) => openContextMenu(event, menu),
       onPointerDown: (event: React.PointerEvent) => beginPointerDrag(event, `group:${group.groupId}`, group.name, false),
-    }, h('td', { colSpan: MOD_COLUMNS.length },
+    }, h('td', { colSpan: modColumns.length },
       h('div', { className: 'library-group-heading', style: { paddingLeft: depth * 20 } },
         writable && !state.query.trim()
           ? h('span', {
@@ -1070,7 +1082,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     if (row.kind === 'group') return renderGroup(row.group, row.depth, rowIndex);
     if (row.kind === 'divider') {
       return h('tr', { key: row.key, className: 'library-ungrouped-divider', 'aria-rowindex': rowIndex },
-        h('td', { colSpan: MOD_COLUMNS.length },
+        h('td', { colSpan: modColumns.length },
           h('div', { className: 'library-ungrouped-inner' },
             h('span', { className: 'library-ungrouped-pill' }, icon('AppstoreOutlined'), tr(`未分组模组 · ${row.count}`, `Ungrouped mods · ${row.count}`)),
             h('span', { className: 'library-ungrouped-line', 'aria-hidden': true }))));
@@ -1084,7 +1096,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       className: `library-group-row${!collapsed ? ' is-open' : ''}`,
       title: tr('右键打开来源分组操作菜单', 'Right-click for source group actions'),
       onContextMenu: (event: React.MouseEvent) => openContextMenu(event, menu),
-    }, h('td', { colSpan: MOD_COLUMNS.length },
+    }, h('td', { colSpan: modColumns.length },
       h('div', { className: 'library-group-heading' },
         h('button', { type: 'button', className: 'library-group-toggle', 'aria-expanded': !collapsed,
           onClick: () => setCollapsedSources(current => collapsed ? current.filter(id => id !== source) : [...current, source]) },
@@ -1612,7 +1624,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     },
         (state.initializing || state.loading) && !tableRows.length ? h('div', { className: 'library-loading', role: 'status' }, h(Antd.Spin, { size: 'small' }), tr(' 加载中…', ' Loading…')) : null,
         tableRows.length ? h('table', { className: 'library-mod-table', 'aria-label': tr('模组列表', 'Mod list'), 'aria-rowcount': tableRows.length + 1 },
-          h('colgroup', null, ...MOD_COLUMNS.map(name => h('col', { key: name, className: `library-col-${name}` }))),
+          h('colgroup', null, ...modColumns.map(name => h('col', { key: name, className: `library-col-${name}` }))),
           h('thead', null, h('tr', null,
             h('th', { scope: 'col' }, multiSelect
               ? h(Antd.Checkbox, {
@@ -1640,9 +1652,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               onClick: () => triggerSort(activeSort === 'approval-asc' ? 'approval-desc' : 'approval-asc'),
             }, tr('认证', 'Approval'), icon(activeSort === 'approval-desc' ? 'SortDescendingOutlined' : 'SortAscendingOutlined'))),
             h('th', { scope: 'col', className: 'library-th-center' }, tr('启用', 'Enable')),
+            roomSync ? h('th', { scope: 'col', className: 'library-th-center', title: roomSyncHint }, tr('房间同步', 'Room sync')) : null,
             h('th', { scope: 'col', 'aria-label': tr('操作', 'Actions') }))),
           h(LibraryTableBody<LibraryRow>, { rows: tableRows, renderRow, bodyRef: tableBody, revealModRef: revealMod,
-            columnCount: MOD_COLUMNS.length, newModId: state.newImportRowId })) : null,
+            columnCount: modColumns.length, newModId: state.newImportRowId })) : null,
         !tableRows.length && !state.loading && !state.initializing ? h('div', { className: 'mc-empty-hero' },
           h('div', { className: 'mc-empty-hero-card' },
             h('div', { className: 'mc-empty-hero-orb', 'aria-hidden': true }, icon(!state.games.length ? 'AppstoreAddOutlined' : state.profileId ? 'InboxOutlined' : 'FolderOpenOutlined')),

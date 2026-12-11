@@ -18,9 +18,6 @@ const games = [
 
 const { archive: ue4ssArchive } = JSON.parse(readFileSync(new URL('../modules/loader-ue4ss/ue4ss-package.json', import.meta.url), 'utf8'));
 const bundleUe4ss = process.platform === 'win32';
-const archives = bundleUe4ss ? [...games, ue4ssArchive] : games;
-// Rebuild signed workers with live packaging stages.
-const cacheVersion = 10;
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -90,7 +87,7 @@ function matchesPin(bytes, game) {
   return bytes.length === game.size && createHash('sha256').update(bytes).digest('hex') === game.sha256;
 }
 
-async function downloadArchives(cached) {
+async function downloadArchives(archives, cached) {
   if (cached.every(Boolean)) return cached;
   const failures = [];
   for (const origin of origins) {
@@ -112,15 +109,49 @@ async function downloadArchives(cached) {
   throw new Error(`Could not obtain the pinned game archives:\n${failures.join('\n')}`);
 }
 
-export async function provisionOnlineGames(root, directory) {
+function reviewedPakSync(env, windows) {
+  const dll = env.MINTCAT_PAKSYNC_DLL;
+  const dllSha = env.MINTCAT_PAKSYNC_SHA256?.toLowerCase();
+  const helper = env.MINTCAT_PAKSYNC_HELPER;
+  const helperSha = env.MINTCAT_PAKSYNC_HELPER_SHA256?.toLowerCase();
+  if ([dll, dllSha, helper, helperSha].every(value => value === undefined)) return undefined;
+  if (!windows || !dll || !helper || !/^[a-f0-9]{64}$/.test(dllSha ?? '') || !/^[a-f0-9]{64}$/.test(helperSha ?? '')) {
+    throw new Error('PakSync provisioning on Windows requires MINTCAT_PAKSYNC_DLL, MINTCAT_PAKSYNC_SHA256, MINTCAT_PAKSYNC_HELPER, and MINTCAT_PAKSYNC_HELPER_SHA256.');
+  }
+  return { dll, dllSha, helper, helperSha };
+}
+
+function verifyCachedPakSync(destination, { dllSha, helperSha }) {
+  const packagePath = join(destination, 'game-drg');
+  const manifest = JSON.parse(readFileSync(join(packagePath, 'module.json'), 'utf8'));
+  const resource = manifest.contributes?.bundledResources?.find(resource =>
+    resource.resourceId === 'resource.drg.paksync' && resource.version === '1.2.0');
+  for (const [name, sha256] of [['main.dll', dllSha], ['paksync-room.exe', helperSha]]) {
+    const target = `ue4ss/mods/UE4SSL.PakSync/${name}`;
+    const path = `resources/paksync/${target}`;
+    const file = manifest.files.find(file => file.path === path && file.executable && file.sha256 === `sha256:${sha256}`);
+    if (!resource?.deploymentBindings?.some(binding => binding.packagePath === path && binding.targetRelativePath === target)
+      || !file || !existsSync(join(packagePath, 'payload', path))
+      || !matchesPin(readFileSync(join(packagePath, 'payload', path)), { size: file.size, sha256 })) {
+      throw new Error(`The cached signed DRG release is missing or pins a different PakSync ${name}. Repair the cached package or use a separate development repository for another build.`);
+    }
+  }
+}
+
+export async function provisionOnlineGames(root, directory, { env = process.env, windows = bundleUe4ss } = {}) {
+  const paksync = reviewedPakSync(env, windows);
+  const hasCachedRuntime = version => existsSync(join(directory, `online-v${version}`, 'runtime.json'));
+  const cacheVersion = windows ? (paksync ? 21 : [14, 13, 12, 11].find(hasCachedRuntime) ?? 10) : 10;
+  const archives = windows ? [...games, ue4ssArchive] : games;
   const destination = join(directory, `online-v${cacheVersion}`);
   const config = join(destination, 'runtime.json');
   if (existsSync(config)) {
+    if (paksync) verifyCachedPakSync(destination, paksync);
     migrateCachedRuntime(config);
     return config;
   }
-  const assets = await downloadArchives(archives.map(archive => {
-    for (const cache of ['', 'online-v9', 'online-v8', 'online-v7', 'online-v6', 'online-v5', 'online-v4', 'online-v2', 'online']) {
+  const assets = await downloadArchives(archives, archives.map(archive => {
+    for (const cache of ['', 'online-v20', 'online-v19', 'online-v18', 'online-v17', 'online-v16', 'online-v15', 'online-v14', 'online-v13', 'online-v12', 'online-v11', 'online-v10', 'online-v9', 'online-v8', 'online-v6', 'online-v4', 'online-v2', 'online']) {
       const path = join(directory, cache, archive.file);
       if (existsSync(path)) {
         const bytes = readFileSync(path);
@@ -157,14 +188,18 @@ export async function provisionOnlineGames(root, directory) {
       const project = join(root, 'modules', game.project);
       const path = join(stage, game.project);
       const args = ['pack', project, '--target', target, '--key', seed, '--output', path, '--patch-archive', join(stage, game.file)];
-      if (bundleUe4ss) args.push('--ue4ss-archive', join(stage, ue4ssArchive.file));
+      if (windows) args.push('--ue4ss-archive', join(stage, ue4ssArchive.file));
+      if (paksync && game.name === 'drg') {
+        args.push('--paksync-dll', paksync.dll, '--paksync-sha256', paksync.dllSha,
+          '--paksync-helper', paksync.helper, '--paksync-helper-sha256', paksync.helperSha);
+      }
       const record = JSON.parse(run(binary, args));
       const { policy } = JSON.parse(readFileSync(join(project, 'module-project.json'), 'utf8'));
       return { game, record, path, policy };
     });
     const pinned = join(stage, 'root.json');
     // Keep the original local trust pin while advancing release sequence numbers.
-    const previousRoot = ['online', 'online-v2', 'online-v4', 'online-v5', 'online-v6', 'online-v7', 'online-v8', 'online-v9']
+    const previousRoot = ['online', 'online-v2', 'online-v4', 'online-v5', 'online-v6', 'online-v8', 'online-v9', 'online-v10', 'online-v11', 'online-v12', 'online-v13', 'online-v14', 'online-v15', 'online-v16', 'online-v17', 'online-v18', 'online-v19', 'online-v20']
       .map(cache => join(directory, cache, 'root.json')).find(path => existsSync(path));
     const expires = Math.floor(Date.now() / 1000) + 365 * 24 * 3600;
     if (previousRoot) {
@@ -212,6 +247,7 @@ export async function provisionOnlineGames(root, directory) {
       renameSync(stage, destination);
     } catch (error) {
       if (!existsSync(config)) throw error;
+      if (paksync) verifyCachedPakSync(destination, paksync);
     }
     return config;
   } finally {
