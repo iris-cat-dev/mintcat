@@ -22,8 +22,7 @@
 .mintcat-install-header,
 .mintcat-install-task-item,
 .mintcat-install-advanced-head { flex-wrap: wrap; }
-.mintcat-install-header { margin-bottom: 16px; }
-.mintcat-install-title { margin: 0; font-size: 22px; font-weight: 650; line-height: 1.4; }
+.mintcat-install-header { justify-content: flex-end; margin-bottom: 12px; }
 .mintcat-install-page h3 { font-size: 14px; font-weight: 600; margin: 0; }
 .mintcat-install-page .ant-btn-primary {
   background: var(--mc-primary-bg, var(--mc-accent));
@@ -37,6 +36,7 @@
 .mintcat-install-page .ant-alert-action { margin-inline-start: 0; }
 .mintcat-install-section,
 .mintcat-install-advanced { padding: 16px 0; border-top: 1px solid var(--mc-border); }
+.mintcat-install-page > .mintcat-install-section:first-child { padding-top: 0; border-top: 0; }
 .mintcat-install-section-head { margin-bottom: 8px; }
 .mintcat-install-status,
 .mintcat-install-progress-banner {

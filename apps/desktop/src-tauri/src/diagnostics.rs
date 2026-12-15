@@ -499,7 +499,7 @@ fn database_export_includes_committed_wal_pages_and_excludes_live_sidecars() {
     use rusqlite::{Connection, OpenFlags};
 
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(dir.path().join("state/mintcat.library")).unwrap();
+    fs::create_dir_all(dir.path().join("config")).unwrap();
     let writers: Vec<_> = DATABASE_ENTRIES
         .iter()
         .map(|entry| {

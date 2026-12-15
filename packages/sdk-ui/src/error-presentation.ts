@@ -231,9 +231,9 @@ const safeReasons: Readonly<Record<string, string>> = {
 const actionLabels = {
   storage: tr('查看存储空间', 'Open Storage'),
   downloads: tr('打开任务中心', 'Open Task Center'),
-  proxy: tr('网络与来源', 'Network & sources'),
+  proxy: tr('网络来源', 'Network & sources'),
   settings: tr('打开设置', 'Open Settings'),
-  cloud: tr('查看备份与恢复', 'Open Backup & Restore'),
+  cloud: tr('查看备份恢复', 'Open Backup & Restore'),
   diagnostics: tr('诊断与恢复', 'Diagnostics & recovery'),
   home: tr('打开模组管理', 'Open Mod Library'),
   search: tr('查找在线模组', 'Find online mods'),
@@ -431,13 +431,13 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host',
     title = needsLogin ? tr('云备份需要登录', 'Sign in to use cloud backups') : tr('云备份未配置', 'Cloud backup is not configured');
     description = needsLogin
       ? tr('请登录 MintCat 账号后再使用云备份，也可以先导出离线备份。', 'Sign in to MintCat for cloud backups, or export an offline backup now.')
-      : tr('当前未配置可用的云备份服务。请在备份与恢复中选择导出或恢复离线备份。', 'No cloud backup service is configured. Use Backup & Restore to export or restore an offline backup.');
+      : tr('当前未配置可用的云备份服务。请在备份恢复中选择导出或恢复离线备份。', 'No cloud backup service is configured. Use Backup & Restore to export or restore an offline backup.');
     action = 'cloud';
     retryable = false;
   } else if (code === 'SOURCE_UNAUTHORIZED' || reason === 'credential_missing_or_invalid') {
     kind = 'source-unauthorized';
     title = tr('来源授权失败', 'Source authorization failed');
-    description = tr('授权缺失或已过期。请在「网络与来源」为该来源配置或更换凭据。', 'Authorization is missing or expired. Set or replace this source’s credentials in Network & sources.');
+    description = tr('授权缺失或已过期。请在「网络来源」为该来源配置或更换凭据。', 'Authorization is missing or expired. Set or replace this source’s credentials in Network & sources.');
     action = 'proxy';
     retryable = false;
   } else if (reason === 'credential_empty' || reason === 'credential_invalid_format') {

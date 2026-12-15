@@ -144,6 +144,7 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
             h('span', { className: 'chrome-context-root' }, activePage.title),
             h('span', { className: 'chrome-context-spacer', 'data-tauri-drag-region': true }))
           : h('span', { className: 'chrome-context-spacer', 'data-tauri-drag-region': true })),
+      h('div', { id: 'mc-page-actions', className: 'page-actions' }),
       h('div', { className: 'chrome-utilities', role: 'group', 'aria-label': isOnboarding ? tr('引导工具', 'Setup tools') : tr('工作台工具', 'Workbench tools') },
         !isOnboarding && h(Antd.Button, { type: 'text', className: `chrome-agent-btn${agent.unread ? ' chrome-agent-btn--unread' : ''}`, 'aria-label': agentLabel, title: agentLabel,
           'aria-expanded': agent.open, 'aria-controls': agent.open ? 'mintcat-agent-drawer' : undefined,

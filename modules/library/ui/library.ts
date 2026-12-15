@@ -605,7 +605,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     const game = available.find(item => item.gameId === state.gameId) ?? available.find(item => item.gameId === saved.gameId) ?? available[0];
     update({ games: available, gameId: game?.gameId ?? '',
       ...(game ? selectedTarget(context, game) : { variantId: '', installationId: '' }),
-      message: available.length ? '' : tr('尚未安装游戏支持插件。安装游戏支持插件后即可关联游戏安装目录并创建配置；备份与恢复和 Agent 助手仍可使用。', 'No game support plugins are installed. Install a game support plugin to link a game folder and create profiles. Backup & restore and Agent assistant are still available.') });
+      message: available.length ? '' : tr('尚未安装游戏支持插件。安装游戏支持插件后即可关联游戏安装目录并创建配置；备份恢复和 Agent 助手仍可使用。', 'No game support plugins are installed. Install a game support plugin to link a game folder and create profiles. Backup & restore and Agent assistant are still available.') });
     publish();
     return available;
   };
@@ -1699,7 +1699,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   const { React } = getSharedRuntime();
   const view = mountReactView(root, React.createElement(LibraryView, {
     subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
-    getSnapshot: () => state, actions, page, toolbar: context.toolbar,
+    getSnapshot: () => state, actions, page, toolbar: context.toolbar, pageActions: context.pageActions,
   }));
   const attached = { update, poll };
   runtime.view = attached;

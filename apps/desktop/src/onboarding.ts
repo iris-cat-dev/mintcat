@@ -265,7 +265,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
             view.failure ? view.failure !== model.statusFailure ? h(UiErrorNotice, {
               error: view.failure,
               actions: recovery && view.failure.action !== 'cloud'
-                ? h(Antd.Button, { onClick: () => navigateUi('cloud') }, tr('打开备份与恢复', 'Open Backup & restore')) : null,
+                ? h(Antd.Button, { onClick: () => navigateUi('cloud') }, tr('打开备份恢复', 'Open Backup & restore')) : null,
             }) : null : status(text, !isFinished(snapshot)),
             isFinished(snapshot) ? h('div', { className: 'mc-onboarding-actions' }, h(Antd.Button, { onClick: () => {
               model.removeJob(task.jobId);

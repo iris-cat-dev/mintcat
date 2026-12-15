@@ -6,11 +6,14 @@ import { callDaemon, hasNativeDaemonConnector, readDaemonStatus, requestApplicat
 import type { LegacyDataDirectory } from './onboarding';
 import type { Workbench } from './workbench';
 import { initializeWindowSurface } from './window-surface';
+import { initializeAnimeBackdrop } from './anime-backdrop';
 
 export async function mountDesktop(app: HTMLElement, configuredDataDir?: string): Promise<void> {
 const native = hasNativeDaemonConnector();
 const disposeWindowSurface = initializeWindowSurface(native);
 window.addEventListener('pagehide', disposeWindowSurface, { once: true });
+const disposeAnimeBackdrop = initializeAnimeBackdrop();
+window.addEventListener('pagehide', disposeAnimeBackdrop, { once: true });
 const shell = document.createElement('section'); shell.className = 'app';
 const header = document.createElement('header'); header.className = 'app-header';
 const sidebar = document.createElement('aside'); sidebar.className = 'app-sidebar-host';
@@ -24,7 +27,7 @@ const rescue = document.createElement('details'); rescue.className = 'rescue';
 const summary = document.createElement('summary'); summary.textContent = tr('后台状态与恢复', 'Background service status & recovery');
 summary.dataset.collapseLabel = tr('点击收起', 'Collapse');
 const description = document.createElement('p'); description.className = 'rescue-directory';
-description.textContent = tr(`独立数据目录：${configuredDataDir || '未配置'}。不会修改旧版桌面数据库。`, `Dedicated data directory: ${configuredDataDir || 'Not configured'}. No legacy desktop database is modified.`);
+description.textContent = tr(`数据目录：${configuredDataDir || '未配置'}。不会修改旧版桌面数据库。`, `Data directory: ${configuredDataDir || 'Not configured'}. No legacy desktop database is modified.`);
 const status = document.createElement('div'); status.role = 'status'; status.className = 'rescue-status';
 const recoveryActions = document.createElement('div'); recoveryActions.className = 'rescue-recovery-actions';
 const output = document.createElement('pre'); output.className = 'rescue-output';
@@ -96,7 +99,7 @@ if (native && !configuredDataDir) {
   try {
     const environment = await invoke<{ dataDir: string }>('desktop_environment');
     configuredDataDir = environment.dataDir;
-    description.textContent = tr(`独立数据目录：${configuredDataDir}。不会修改旧版桌面数据库。`, `Dedicated data directory: ${configuredDataDir}. No legacy desktop database is modified.`);
+    description.textContent = tr(`数据目录：${configuredDataDir}。不会修改旧版桌面数据库。`, `Data directory: ${configuredDataDir}. No legacy desktop database is modified.`);
   } catch (error) {
     const failure = presentUiError(error, 'host', { operation: tr('打开数据目录', 'Open the data folder') });
     const hint = failure.kind === 'generic'
@@ -116,7 +119,7 @@ if (native && !configuredDataDir) {
 }
 if (!native || !configuredDataDir) {
   status.textContent = native
-    ? tr('使用桌面客户端前，请先配置独立数据目录环境变量 VITE_MINTCAT_VNEXT_DATA_DIR。', 'Set VITE_MINTCAT_VNEXT_DATA_DIR to a dedicated data directory before native use.')
+    ? tr('使用桌面客户端前，请先配置数据目录环境变量 VITE_MINTCAT_VNEXT_DATA_DIR。', 'Set VITE_MINTCAT_VNEXT_DATA_DIR to a data directory before native use.')
     : tr('浏览器预览仅显示桌面框架与恢复布局；读写后台数据需要桌面客户端。', 'Browser preview shows the shell and recovery layout only. Reading and writing data requires the desktop app.');
   placeholder.textContent = status.textContent;
 } else {
@@ -153,6 +156,7 @@ if (!native || !configuredDataDir) {
         surface.replaceChildren();
         workbench = new framework.Workbench(surface, dataDir, showError, modules, navigation, header.querySelector<HTMLElement>('#mc-page-toolbar') ?? undefined, {
           firstRunSetup: true,
+          actionsRoot: header.querySelector<HTMLElement>('#mc-page-actions') ?? undefined,
           detectLegacyDirectories: () => invoke<LegacyDataDirectory[]>('detect_legacy_data_directories'),
           openLegacyDirectory: directoryPath => invoke<void>('open_legacy_data_dir', { directoryPath }),
         });

@@ -4,7 +4,7 @@
   min-width: 0;
   min-height: 0;
   overflow: auto;
-  padding: 22px var(--mc-page-pad, 24px) 32px;
+  padding: 10px var(--mc-page-pad, 24px) 32px;
   background: var(--mc-window-bg);
   color: var(--mc-text);
   font-size: 14px;
@@ -39,8 +39,8 @@
 .mintcat-search-profile-select.ant-select { min-width: 0; flex: 1; font-weight: 600; }
 .mintcat-search-titlebar,
 .mintcat-search-subbar { justify-content: space-between; flex-wrap: wrap; }
-.mintcat-search-titlebar h1 { margin: 0; font-size: 26px; line-height: 1.35; letter-spacing: -.03em; color: var(--mc-text); }
-.mintcat-search-tools { gap: 2px; flex-wrap: wrap; }
+.mintcat-search-titlebar { justify-content: flex-end; }
+.mintcat-search-tools { gap: 4px; flex-wrap: nowrap; }
 .mintcat-search-tools .ant-btn:not(:disabled),
 .mintcat-search-row-actions .ant-btn-text:not(:disabled) { color: var(--mc-muted); }
 .mintcat-search-subbar { gap: 12px; padding: 13px 0; }

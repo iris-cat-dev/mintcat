@@ -86,7 +86,7 @@ pub struct BackupRuntimeState { pub blockers: BackupBlockers, pub modules: BTree
 pub struct BackupService { layout: RuntimeLayout, library: LibraryStore, owners: Option<std::sync::Arc<dyn PortableOwners>> }
 impl BackupService {
     pub fn new(layout: RuntimeLayout, library: LibraryStore) -> Result<Self, BackupError> {
-        if library.database_path() != layout.state_dir.join("mintcat.library/library.sqlite") {
+        if library.database_path() != layout.config_dir.join("library.sqlite") {
             return Err(BackupError::Invalid("Library owner belongs to a different data directory".into()));
         }
         Ok(Self { layout, library, owners: None })

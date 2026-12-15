@@ -9,17 +9,13 @@
   font-size: 14px;
   line-height: 1.55;
 }
-.mintcat-backup-title {
-  margin: 0;
-  font-size: 21px;
-  line-height: 1.4;
-}
 .mintcat-backup-page h3 {
   margin: 22px 0 6px;
   font-size: 14px;
   font-weight: 650;
   color: var(--mc-accent-strong);
 }
+.mintcat-backup-page > h3:first-child { margin-top: 0; }
 .mintcat-backup-row,
 .mintcat-backup-task-heading,
 .mintcat-backup-controls {

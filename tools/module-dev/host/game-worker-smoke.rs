@@ -90,8 +90,13 @@ fn ensure_absent(path: &Path) -> Result<()> {
 
 fn ensure_clean_build_workspace(workspace: &Path) -> Result<()> {
     ensure_absent(&workspace.join("build"))?;
-    ensure!(fs::read_dir(workspace.join("state/artifacts/blobs/sha256"))?.next().is_none(),
+    ensure!(fs::read_dir(workspace.join("state/cache"))?.next().is_none(),
         "private worker blob directory is not empty");
+    let legacy_blobs = workspace.join("state/artifacts/blobs/sha256");
+    if legacy_blobs.exists() {
+        ensure!(fs::read_dir(legacy_blobs)?.next().is_none(),
+            "legacy private worker blob directory is not empty");
+    }
     ensure!(fs::read_dir(workspace.join("state/artifacts/staging"))?.next().is_none(),
         "private worker artifact staging directory is not empty");
     Ok(())

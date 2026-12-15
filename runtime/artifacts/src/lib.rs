@@ -254,6 +254,7 @@ pub struct ArtifactStore {
     root: PathBuf,
     modules: PathBuf,
     default_blobs: PathBuf,
+    default_blobs_canonical: PathBuf,
     blob_directories: Arc<RwLock<BlobDirectories>>,
     staging: PathBuf,
     environment: RuntimeEnvironment,
@@ -275,11 +276,19 @@ impl ArtifactStore {
             return Err(ArtifactError::UninitializedLayout);
         }
         let root = layout.artifacts_dir.clone();
+        let modules = root.join("modules").join("sha256");
+        let default_blobs = layout.cache_dir.clone();
+        let staging = root.join("staging");
+        fs::create_dir_all(&modules)?;
+        fs::create_dir_all(&default_blobs)?;
+        fs::create_dir_all(&staging)?;
+        let default_blobs_canonical = dunce::canonicalize(&default_blobs)?;
         let store = Self {
-            modules: root.join("modules").join("sha256"),
-            default_blobs: root.join("blobs").join("sha256"),
+            modules,
+            default_blobs,
+            default_blobs_canonical,
             blob_directories: Arc::new(RwLock::new(BlobDirectories::load(&root)?)),
-            staging: root.join("staging"),
+            staging,
             root,
             environment,
             target: target.into(),
@@ -287,9 +296,6 @@ impl ArtifactStore {
             trust,
             leases: Arc::new(Mutex::new(HashMap::new())),
         };
-        fs::create_dir_all(&store.modules)?;
-        fs::create_dir_all(&store.default_blobs)?;
-        fs::create_dir_all(&store.staging)?;
         Ok(store)
     }
 
@@ -311,10 +317,15 @@ impl ArtifactStore {
             .locations(&self.default_blobs).map(Path::to_path_buf).collect()
     }
 
-    pub fn blob_locations_for_root(root: &Path) -> Result<Vec<PathBuf>, ArtifactError> {
-        let directories = BlobDirectories::load(root)?;
-        let default = root.join("blobs").join("sha256");
-        Ok(directories.locations(&default).map(Path::to_path_buf).collect())
+    pub fn blob_locations_for_roots(
+        artifacts_dir: &Path,
+        default_cache_dir: &Path,
+    ) -> Result<Vec<PathBuf>, ArtifactError> {
+        let directories = BlobDirectories::load(artifacts_dir)?;
+        Ok(directories
+            .locations(default_cache_dir)
+            .map(Path::to_path_buf)
+            .collect())
     }
 
     /// Scratch for game workers follows the selected cache. Non-desktop callers
@@ -330,8 +341,7 @@ impl ArtifactStore {
     /// Read the selected cache directory without opening the store.
     pub fn cache_directory_for_layout(layout: &RuntimeLayout) -> Result<(PathBuf, bool), ArtifactError> {
         let directories = BlobDirectories::load(&layout.artifacts_dir)?;
-        let default = layout.artifacts_dir.join("blobs").join("sha256");
-        Ok((directories.active(&default).to_path_buf(), directories.is_default()))
+        Ok((directories.active(&layout.cache_dir).to_path_buf(), directories.is_default()))
     }
 
     /// Select a parent for new cached blobs, or restore the default. Historical locations
@@ -347,7 +357,7 @@ impl ArtifactStore {
         digest: &str,
     ) -> Result<PathBuf, ArtifactError> {
         BlobDirectories::load(&layout.artifacts_dir)?
-            .find_blob(&layout.artifacts_dir.join("blobs").join("sha256"), digest_hex(digest)?)
+            .find_blob(&layout.cache_dir, digest_hex(digest)?)
     }
 
     /// Changes signature authority for an authenticated release while preserving the exact

@@ -154,7 +154,7 @@ impl OwnerStore {
         profile_id: &str,
         expected_content_revision: u64,
         inputs: &[(LegacyCacheCandidate, ArtifactGrant)],
-        artifacts_dir: &Path,
+        blob_roots: (&Path, &Path),
         key: Option<&str>,
     ) -> Result<ApplyOperationResult, LibraryError> {
         authorization.require(CONTENT_WRITE_PERMISSION)?;
@@ -192,7 +192,11 @@ impl OwnerStore {
         }
 
         let mut verified = Vec::with_capacity(candidates.len());
-        let blob_dirs = mintcat_runtime_artifacts::ArtifactStore::blob_locations_for_root(artifacts_dir)
+        let (artifacts_dir, cache_dir) = blob_roots;
+        let blob_dirs = mintcat_runtime_artifacts::ArtifactStore::blob_locations_for_roots(
+            artifacts_dir,
+            cache_dir,
+        )
             .map_err(|_| LibraryError::ArtifactNotVerified(profile_id.to_owned()))?;
         for mut current in candidates {
             let Some((candidate, grant)) = grants.remove(current.profile_mod_id.as_str()) else {
@@ -679,11 +683,11 @@ mod tests {
         };
         let wrong = attempt(&wrong_artifact);
         assert!(matches!(
-            store.restore_legacy_cache(&auth, "profile", 7, &wrong[..1], &layout.artifacts_dir, None),
+            store.restore_legacy_cache(&auth, "profile", 7, &wrong[..1], (&layout.artifacts_dir, &layout.cache_dir), None),
             Err(LibraryError::InvalidRecord(_))
         ));
         assert!(matches!(
-            store.restore_legacy_cache(&auth, "profile", 7, &wrong, &layout.artifacts_dir, None),
+            store.restore_legacy_cache(&auth, "profile", 7, &wrong, (&layout.artifacts_dir, &layout.cache_dir), None),
             Err(LibraryError::ArtifactNotVerified(_))
         ));
         assert_eq!(store.snapshot().unwrap(), before);
@@ -691,7 +695,7 @@ mod tests {
         drop(wrong);
 
         let valid = attempt(&pinned_artifact);
-        assert_eq!(store.restore_legacy_cache(&auth, "profile", 7, &valid, &layout.artifacts_dir, None).unwrap().content_revision, 8);
+        assert_eq!(store.restore_legacy_cache(&auth, "profile", 7, &valid, (&layout.artifacts_dir, &layout.cache_dir), None).unwrap().content_revision, 8);
         let after = store.snapshot().unwrap();
         let mut expected_memberships = before.profile_mods;
         expected_memberships.iter_mut().find(|item| item.profile_mod_id == "auto").unwrap()
@@ -711,7 +715,7 @@ mod tests {
         assert_eq!(after.profiles[0].lease_epoch, 1);
         assert!(store.online_cleanup_candidates(&auth).unwrap().is_empty());
         assert!(store.legacy_cache_candidates(&auth, "profile", 8, true).unwrap().is_empty());
-        assert!(store.restore_legacy_cache(&auth, "profile", 8, &valid, &layout.artifacts_dir, None).is_err());
+        assert!(store.restore_legacy_cache(&auth, "profile", 8, &valid, (&layout.artifacts_dir, &layout.cache_dir), None).is_err());
         assert_eq!(store.snapshot().unwrap(), after);
     }
 }

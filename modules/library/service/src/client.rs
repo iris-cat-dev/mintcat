@@ -11,6 +11,7 @@ pub struct LibraryStore {
     owner: OwnerStore,
     writer: Arc<Mutex<()>>,
     artifacts_dir: std::path::PathBuf,
+    cache_dir: std::path::PathBuf,
 }
 impl LibraryStore {
     pub fn open(layout: &RuntimeLayout) -> Result<Self, LibraryError> {
@@ -18,21 +19,23 @@ impl LibraryStore {
             owner: OwnerStore::open(layout)?,
             writer: Arc::new(Mutex::new(())),
             artifacts_dir: layout.artifacts_dir.clone(),
+            cache_dir: layout.cache_dir.clone(),
         })
     }
     pub fn open_for_recovery(layout: &RuntimeLayout) -> Result<Self, LibraryError> {
-        let path = layout.state_dir.join("mintcat.library/library.sqlite");
+        let path = layout.config_dir.join("library.sqlite");
         if !path.exists() { return Self::open(layout); }
         Self::open_existing_read_only(layout)
     }
     /// Open an existing owner without initializing or migrating the database.
     pub fn open_existing_read_only(layout: &RuntimeLayout) -> Result<Self, LibraryError> {
         if !layout.initialized { return Err(LibraryError::UninitializedLayout); }
-        let path = layout.state_dir.join("mintcat.library/library.sqlite");
+        let path = layout.config_dir.join("library.sqlite");
         Ok(Self {
             owner: OwnerStore::open_read_only(&path)?,
             writer: Arc::new(Mutex::new(())),
             artifacts_dir: layout.artifacts_dir.clone(),
+            cache_dir: layout.cache_dir.clone(),
         })
     }
     pub fn resume_after_recovery(&self) -> Result<(), LibraryError> { self.owner.resume_after_recovery() }
@@ -83,8 +86,8 @@ impl LibraryStore {
     ) -> Result<u64, LibraryError> {
         let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
         self.owner.restore_legacy_cache(
-            authorization, profile_id, expected_content_revision, inputs, &self.artifacts_dir,
-            None,
+            authorization, profile_id, expected_content_revision, inputs,
+            (&self.artifacts_dir, &self.cache_dir), None,
         ).map(|result| result.content_revision)
     }
     pub fn legacy_cache_hints(&self, authorization: &LibraryAuthorization, profile_id: &str) -> Result<Vec<String>, LibraryError> {
@@ -105,7 +108,7 @@ impl LibraryStore {
         inputs: &[(LegacyCacheCandidate, ArtifactGrant)],
     ) -> Result<crate::ApplyOperationResult, LibraryError> {
         let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
-        self.owner.restore_legacy_cache(authorization, profile_id, revision, inputs, &self.artifacts_dir, Some(key))
+        self.owner.restore_legacy_cache(authorization, profile_id, revision, inputs, (&self.artifacts_dir, &self.cache_dir), Some(key))
     }
     /// Freeze an approved legacy source (SQLite with committed WAL, or legacy v0.2/v0.3/v0.4 JSON/dir/ZIP) without writing the source.
     pub fn snapshot_legacy_source(source: &Path, target: &Path) -> Result<(), LibraryError> {

@@ -17,6 +17,7 @@ export interface ModDownloadOverlay {
 }
 
 export type ModStatusFilter = 'all' | 'enabled' | 'disabled' | 'pending';
+export type ModListDensity = 'compact' | 'detailed';
 export type ModSortMode =
   | 'name-asc'
   | 'name-desc'

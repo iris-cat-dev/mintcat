@@ -20,8 +20,7 @@ use super::{real_directory, utf8_prefix, Redactor};
 
 const PROFILE_PAGE_SIZE: u64 = 100;
 const MAX_PROFILE_PAGES: usize = 100;
-pub(super) const DATABASE_ENTRIES: [&str; 2] =
-    ["kernel.sqlite3", "state/mintcat.library/library.sqlite"];
+pub(super) const DATABASE_ENTRIES: [&str; 2] = ["kernel.sqlite3", "config/library.sqlite"];
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

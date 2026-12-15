@@ -74,10 +74,10 @@
     --library-brass: var(--neon-pink);
   }
   [data-module="mintcat.library"] {
-    .library-groupby-opt.is-active, .library-filter-active { background: var(--neon-cyan); color: var(--neon-ink); }
+    .library-groupby-opt.is-active, .library-density-btn.is-active, .library-filter-active { background: var(--neon-cyan); color: var(--neon-ink); }
     .library-filter-active { border-bottom-color: #156775; border-radius: 2px; }
     .library-filter-active > span { background: #10323d; color: #c5ffff; }
-    .library-filter-active:focus-visible, .library-groupby-opt.is-active:focus-visible { outline-color: var(--neon-ink); }
+    .library-filter-active:focus-visible, .library-groupby-opt.is-active:focus-visible, .library-density-btn.is-active:focus-visible { outline-color: var(--neon-ink); }
     .library-mod-table th { color: #ffc4cf; background: #3b1c36; border-top-color: var(--neon-coral); }
     .library-group-row > td { background-color: #342744; box-shadow: inset 3px 0 #a87bdd; }
     .library-group-row:hover > td { background-color: #43314f; }

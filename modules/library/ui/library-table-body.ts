@@ -1,5 +1,6 @@
 import type { ReactElement, RefObject } from 'react';
 import { getSharedRuntime } from '@mintcat/sdk-ui';
+import type { ModListDensity } from './library-model';
 
 interface LibraryRowLayout {
   key: string;
@@ -9,6 +10,7 @@ interface LibraryRowLayout {
 interface LibraryTableBodyProps<Row extends LibraryRowLayout> {
   rows: readonly Row[];
   columnCount: number;
+  density?: ModListDensity;
   bodyRef: RefObject<HTMLTableSectionElement | null>;
   revealModRef: RefObject<((id: string) => void) | null>;
   newModId?: string;
@@ -21,7 +23,10 @@ const WINDOW_STEP = 4;
 const INITIAL_WINDOW = 32;
 // Defaults mirror the table CSS before the scroll container has been measured.
 const DEFAULT_HEIGHTS = { mod: 56, group: 38, source: 38, divider: 36 };
-
+const DENSITY_HEIGHTS: Record<ModListDensity, typeof DEFAULT_HEIGHTS> = {
+  compact: { mod: 38, group: 30, source: 30, divider: 28 },
+  detailed: { mod: 66, group: 38, source: 38, divider: 34 },
+};
 function rowAt(offsets: readonly number[], pixel: number): number {
   let low = 0, high = offsets.length - 1;
   while (low < high) {
@@ -39,12 +44,13 @@ function visibleTableBounds(body: HTMLTableSectionElement, scroll: HTMLElement) 
 }
 
 export function LibraryTableBody<Row extends LibraryRowLayout>({
-  rows, columnCount, bodyRef, revealModRef, newModId, renderRow,
+  rows, columnCount, density, bodyRef, revealModRef, newModId, renderRow,
 }: LibraryTableBodyProps<Row>): ReactElement {
   const { React } = getSharedRuntime();
   const h = React.createElement;
   const virtual = rows.length > WINDOW_THRESHOLD;
-  const [heights, setHeights] = React.useState(DEFAULT_HEIGHTS);
+  const fallbackHeights = density ? DENSITY_HEIGHTS[density] : DEFAULT_HEIGHTS;
+  const [heights, setHeights] = React.useState(fallbackHeights);
   const offsets = React.useMemo(() => {
     const result = new Array<number>(rows.length + 1);
     result[0] = 0;
@@ -83,9 +89,9 @@ export function LibraryTableBody<Row extends LibraryRowLayout>({
     };
     const resize = () => {
       const style = getComputedStyle(scroll);
-      const mod = parseFloat(style.getPropertyValue('--library-mod-row-height')) || DEFAULT_HEIGHTS.mod;
-      const group = parseFloat(style.getPropertyValue('--library-group-row-height')) || DEFAULT_HEIGHTS.group;
-      const divider = parseFloat(style.getPropertyValue('--library-divider-row-height')) || DEFAULT_HEIGHTS.divider;
+      const mod = parseFloat(style.getPropertyValue('--library-mod-row-height')) || fallbackHeights.mod;
+      const group = parseFloat(style.getPropertyValue('--library-group-row-height')) || fallbackHeights.group;
+      const divider = parseFloat(style.getPropertyValue('--library-divider-row-height')) || fallbackHeights.divider;
       setHeights(current => current.mod === mod && current.group === group && current.divider === divider
         ? current : { mod, group, source: group, divider });
       schedule();
@@ -100,7 +106,7 @@ export function LibraryTableBody<Row extends LibraryRowLayout>({
       observer.disconnect();
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [bodyRef, virtual]);
+  }, [bodyRef, virtual, density]);
 
   const reveal = (id: string, focus: boolean) => {
     const body = bodyRef.current, scroll = body?.closest<HTMLElement>('.library-mod-scroll');

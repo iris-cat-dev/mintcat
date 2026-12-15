@@ -20,7 +20,7 @@ import {
   validateSourceCredentialInput,
 } from '@mintcat/sdk-ui';
 import type { Disposable, GameModuleList, RemoteSourceId, UiContext, UiErrorPresentation, UiThemeName } from '@mintcat/sdk-ui';
-import { ClipboardMonitorPreference, LanguagePreference, WindowGlassPreference } from './appearance-preferences';
+import { AnimeBackdropPreference, ClipboardMonitorPreference, LanguagePreference, WindowGlassPreference } from './appearance-preferences';
 import './storage-view.css';
 
 export { mountStorageSettings } from './storage-view';
@@ -91,7 +91,6 @@ export function mountAppearanceSettings(root: HTMLElement): Disposable {
     }, []);
 
     return h('div', { className: 'settings-page-shell mc-settings-sheet' },
-      h('h2', { className: 'settings-section-title' }, tr('外观与偏好', 'Appearance & preferences')),
       h('section', { className: 'settings-row-list' },
         h('h3', { className: 'settings-group-title' }, tr('外观', 'Appearance')),
         h('div', { className: 'settings-flat-row' },
@@ -102,6 +101,7 @@ export function mountAppearanceSettings(root: HTMLElement): Disposable {
               h('span', { className: 'settings-theme-preview', style: { background: `linear-gradient(135deg, ${option.windowBg} 50%, ${option.accent} 50%)` } }),
               option.name,
               theme === option.id ? h(Icons.CheckOutlined, { 'aria-hidden': true }) : null)))),
+        h(AnimeBackdropPreference),
         h(LanguagePreference),
         h(WindowGlassPreference),
       ),
@@ -397,10 +397,15 @@ export function mountRuntimeSettings(
     const modalGuide = editingSourceId ? getSourceAuthGuide(editingSourceId) : undefined;
     const editingSource = editingSourceId ? sources.find(item => item.sourceId === editingSourceId) : undefined;
 
+    const { createPortal } = getSharedRuntime();
+    const pageActionsNode = h(Antd.Button, {
+      size: 'small', icon: h(Icons.ReloadOutlined, { spin: loading }), disabled: loading || proxySaving,
+      onClick: () => context.guard(load)(),
+    }, tr('刷新状态', 'Refresh status'));
     return h('div', { className: 'settings-page-shell mc-settings-sheet' },
-      h('div', { className: 'settings-section-header' },
-        h('h2', { className: 'settings-section-title' }, tr('网络与来源', 'Network & sources')),
-        h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined, { spin: loading }), disabled: loading || proxySaving, onClick: () => context.guard(load)() }, tr('刷新状态', 'Refresh status'))),
+      context.pageActions
+        ? createPortal(pageActionsNode, context.pageActions)
+        : h('div', { className: 'settings-section-header' }, pageActionsNode),
       loadError ? problem(loadError) : null,
 
       sources.length || inventory && !loadError ? h('section', null,
@@ -524,7 +529,7 @@ export function mountRuntimeSettings(
             h('div', { className: 'settings-flat-row-title' }, tr('下载缓存', 'Download cache')),
             h(Antd.Button, { size: 'small', onClick: () => navigateUi('storage') }, tr('管理存储空间', 'Manage storage'))),
           directoryRow(tr('配置目录', 'Configuration directory'), tr('打开配置目录', 'Open configuration directory'), directories?.configDir),
-          directoryRow(tr('独立数据目录', 'Dedicated data directory'), tr('打开目录', 'Open directory'), directories?.dataDir),
+          directoryRow(tr('数据目录', 'Data directory'), tr('打开目录', 'Open directory'), directories?.dataDir),
           h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
               h('div', { className: 'settings-flat-row-title' }, tr('后台服务', 'Background service')),

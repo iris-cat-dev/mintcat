@@ -94,7 +94,8 @@ async function buildApp() {
   const stamp = `${new Date().toISOString().replaceAll(':', '-')}-${process.pid}`;
   const output = outputLocation(resolve(values.output ?? join(root, 'target/app-builds', stamp)));
   if (existsSync(output)) throw new Error(`Output already exists: ${output}. Choose a fresh directory.`);
-  if (!existsSync(join(root, 'Cargo.lock'))) run('cargo', ['generate-lockfile']);
+  // Refresh the gitignored local lockfile without upgrading already compatible dependencies.
+  run('cargo', ['update', '--workspace']);
   const config = defaultWindowsGames
     ? await provisionOnlineGames(root, join(root, 'dev-games.local'))
     : values['game-config'];

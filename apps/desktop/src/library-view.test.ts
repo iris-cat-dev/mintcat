@@ -22,7 +22,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function openLibrary({ roomPakSync = true, tasks = [] }: { roomPakSync?: boolean; tasks?: LibraryState['tasks'] } = {}) {
+async function openLibrary({ roomPakSync = true, tasks = [], withPageActions = false }: { roomPakSync?: boolean; tasks?: LibraryState['tasks']; withPageActions?: boolean } = {}) {
   const items: ModSummary[] = ['modio', 'modio', 'local', 'local'].map((sourceId, i) => ({
     profileModId: `m${i}`, modId: `mod${i}`, incarnationId: `v${i}`, displayName: `Mod ${i}`,
     mod: { sourceId, remoteGameKey: 'drg', remoteModId: String(i) },
@@ -44,7 +44,7 @@ async function openLibrary({ roomPakSync = true, tasks = [] }: { roomPakSync?: b
     loadSubscribed: vi.fn(), addSubscribedMods: vi.fn(),
   };
   const root = document.createElement('section');
-  for (const id of ['mc-page-toolbar', 'mc-profile-status', 'mc-game-switcher']) {
+  for (const id of ['mc-page-toolbar', 'mc-page-actions', 'mc-profile-status', 'mc-game-switcher']) {
     const host = document.createElement('div');
     host.id = id;
     document.body.append(host);
@@ -54,6 +54,7 @@ async function openLibrary({ roomPakSync = true, tasks = [] }: { roomPakSync?: b
     view = mountReactView(root, React.createElement(LibraryView, {
       subscribe: () => () => {}, getSnapshot: () => state, actions: actions as LibraryActions, page: tasks.length ? 'downloads' : 'mods',
       toolbar: document.getElementById('mc-page-toolbar')!,
+      pageActions: withPageActions ? document.getElementById('mc-page-actions')! : undefined,
     }));
   });
   return { root, actions, items };
@@ -123,4 +124,28 @@ it('links a failed download to the affected volume without issuing a new job', a
   await React.act(async () => { openVolume!.click(); });
   expect(navigated.mock.calls[0][0].detail).toEqual({ icon: 'storage', volume: 'E:' });
   expect(actions.run).not.toHaveBeenCalled();
+});
+
+it('switches between compact and detailed mod list modes and portals page actions without a page title', async () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => { store.set(key, value); },
+    removeItem: (key: string) => { store.delete(key); },
+  });
+  const { root } = await openLibrary({ withPageActions: true });
+  expect(root.querySelector('h1')).toBeNull();
+  expect(document.querySelector('#mc-page-actions .library-toolbar-actions')).not.toBeNull();
+  const scroll = root.querySelector<HTMLElement>('.library-mod-scroll')!;
+  expect(scroll.dataset.density).toBe('compact');
+  expect(root.querySelector('.library-mod-subline')).toBeNull();
+
+  const detailedBtn = [...root.querySelectorAll<HTMLButtonElement>('.library-density-btn')]
+    .find(button => button.textContent?.includes('详细'))!;
+  await React.act(async () => { detailedBtn.click(); });
+  expect(scroll.dataset.density).toBe('detailed');
+  expect(store.get('mintcat.library.density')).toBe('detailed');
+  const row = root.querySelector('[data-mod-id="m0"]')!;
+  expect(row.querySelector('.library-mod-subline')?.textContent).toContain('mod.io');
+  expect([...row.querySelectorAll('.library-tag')].map(tag => tag.textContent)).toEqual(['A', 'B', 'C']);
 });

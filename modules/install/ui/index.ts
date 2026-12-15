@@ -85,7 +85,7 @@ function finished(snapshot?: JobSnapshot): boolean {
 }
 
 export async function mountInstall(root: HTMLElement, context: UiContext): Promise<Disposable> {
-  const { React, Antd, Icons } = getSharedRuntime();
+  const { React, Antd, Icons, createPortal } = getSharedRuntime();
   const h = React.createElement;
   const saved = context.state('install', 1, {
     gameId: '',
@@ -613,22 +613,24 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const hasFinishedTasks = tracked.some(task => finished(snapshots[task.jobId]));
     const activeDetail = activeProgress ? formatInstallProgressDetail(activeProgress) : '';
 
+    const pageActionsNode = h(Antd.Space, { wrap: false },
+      h(Antd.Button, { icon: h(Icons.ReloadOutlined), disabled: busy, onClick: () => run(async () => { await loadGame(); await poll(); }) }, tr('刷新', 'Refresh')),
+      h(Antd.Button, {
+        icon: h(Icons.InboxOutlined),
+        disabled: busy || !canInstall,
+        onClick: () => run(oneClickPack, jobCommandLabels['mods.pack']),
+      }, tr('仅打包', 'Package only')),
+      h(Antd.Button, {
+        type: 'primary',
+        className: 'glass-primary-action',
+        icon: h(Icons.DownloadOutlined),
+        disabled: busy || !canInstall,
+        onClick: () => run(oneClickInstall, jobCommandLabels['install.apply']),
+      }, tr('一键安装到游戏', 'Install mods to game')));
     return h('div', { className: 'mintcat-install-page' },
-      h('div', { className: 'mintcat-install-header' },
-        h('h2', { className: 'mintcat-install-title' }, tr('安装与打包', 'Install & package')),
-        h(Antd.Space, { wrap: true },
-          h(Antd.Button, { icon: h(Icons.ReloadOutlined), disabled: busy, onClick: () => run(async () => { await loadGame(); await poll(); }) }, tr('刷新', 'Refresh')),
-          h(Antd.Button, {
-            icon: h(Icons.InboxOutlined),
-            disabled: busy || !canInstall,
-            onClick: () => run(oneClickPack, jobCommandLabels['mods.pack']),
-          }, tr('仅打包', 'Package only')),
-          h(Antd.Button, {
-            type: 'primary',
-            icon: h(Icons.DownloadOutlined),
-            disabled: busy || !canInstall,
-            onClick: () => run(oneClickInstall, jobCommandLabels['install.apply']),
-          }, tr('一键安装到游戏', 'Install mods to game')))),
+      context.pageActions
+        ? createPortal(pageActionsNode, context.pageActions)
+        : h('div', { className: 'mintcat-install-header' }, pageActionsNode),
       error ? h(UiErrorNotice, { error, onClose: () => { error = undefined; failedTaskId = undefined; update(); } })
         : status ? h('div', { role: 'status', className: 'mintcat-install-status' }, status) : null,
       activeProgress && !error ? h('div', { className: 'mintcat-install-progress-banner', role: 'status', 'aria-live': 'polite' },

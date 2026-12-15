@@ -679,26 +679,25 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
       }),
       query ? h('button', { type: 'button', className: 'mintcat-search-box-clear', disabled: controlsBusy, 'aria-label': tr('清除关键词', 'Clear search'), onClick: browse }, '×')
         : h('kbd', { 'aria-hidden': true }, getSearchShortcutLabel()));
+    const pageActionsNode = h('div', { className: 'mintcat-search-tools' },
+      activeRemoteSource && !showAuthGuide ? h(Antd.Button, {
+        className: 'mintcat-search-cred-btn', type: 'text', icon: h(Icons.KeyOutlined), disabled: controlsBusy || loading,
+        onClick: () => openCredentialModal(activeRemoteSource),
+      }, hasSavedCredential ? tr('更换凭据', 'Replace credentials') : tr('配置凭据', 'Set credentials')) : null,
+      h(Antd.Button, { type: 'text', icon: h(Icons.HomeOutlined), title: tr('浏览首页', 'Browse home'), 'aria-label': tr('浏览首页', 'Browse home'), disabled: controlsBusy || !sourceId, onClick: browse }),
+      h(Antd.Button, {
+        type: 'text', icon: h(Icons.ReloadOutlined, { spin: loading }), title: tr('刷新搜索', 'Refresh search'),
+        'aria-label': tr('刷新搜索', 'Refresh search'), disabled: controlsBusy || loading || !sourceId,
+        onClick: () => {
+          context.invalidate('');
+          if (profileId) void loadProfileMods(profileId);
+          run(() => search());
+        },
+      }),
+      h(Antd.Button, { type: 'text', icon: h(Icons.SyncOutlined), title: tr('重新读取游戏与来源', 'Reload games and sources'), 'aria-label': tr('重新读取游戏与来源', 'Reload games and sources'), disabled: controlsBusy || loading, onClick: () => run(() => refreshModules(true), 'bindings') }));
     return h('div', { className: 'mintcat-search-page', onKeyDown: pageKey },
       context.toolbar ? createPortal(toolbar, context.toolbar) : toolbar,
-      h('div', { className: 'mintcat-search-titlebar' },
-        h('h1', null, tr('在线模组', 'Online mods')),
-        h('div', { className: 'mintcat-search-tools' },
-          activeRemoteSource && !showAuthGuide ? h(Antd.Button, {
-            className: 'mintcat-search-cred-btn', type: 'text', icon: h(Icons.KeyOutlined), disabled: controlsBusy || loading,
-            onClick: () => openCredentialModal(activeRemoteSource),
-          }, hasSavedCredential ? tr('更换凭据', 'Replace credentials') : tr('配置凭据', 'Set credentials')) : null,
-          h(Antd.Button, { type: 'text', icon: h(Icons.HomeOutlined), title: tr('浏览首页', 'Browse home'), 'aria-label': tr('浏览首页', 'Browse home'), disabled: controlsBusy || !sourceId, onClick: browse }),
-          h(Antd.Button, {
-            type: 'text', icon: h(Icons.ReloadOutlined, { spin: loading }), title: tr('刷新搜索', 'Refresh search'),
-            'aria-label': tr('刷新搜索', 'Refresh search'), disabled: controlsBusy || loading || !sourceId,
-            onClick: () => {
-              context.invalidate('');
-              if (profileId) void loadProfileMods(profileId);
-              run(() => search());
-            },
-          }),
-          h(Antd.Button, { type: 'text', icon: h(Icons.SyncOutlined), title: tr('重新读取游戏与来源', 'Reload games and sources'), 'aria-label': tr('重新读取游戏与来源', 'Reload games and sources'), disabled: controlsBusy || loading, onClick: () => run(() => refreshModules(true), 'bindings') }))),
+      context.pageActions ? createPortal(pageActionsNode, context.pageActions) : h('div', { className: 'mintcat-search-titlebar' }, pageActionsNode),
       sourceBindings.length ? h('div', { className: 'mintcat-search-subbar' },
         h(Antd.Tabs, { activeKey: sourceId, size: 'small', className: 'mintcat-search-tabs', items: sourceBindings.map(binding => ({ key: binding.sourceId, disabled: controlsBusy, label: getSourceDisplayName(binding.sourceId) })), onChange: switchSource }),
         h('div', { className: 'mintcat-search-filters' },
@@ -734,13 +733,13 @@ export async function mountSearch(root: HTMLElement, context: UiContext): Promis
       !error && !bindingsLoading && !sourceId ? h('section', { className: 'mintcat-search-empty' },
         h('h2', null, descriptors.length ? tr('当前游戏暂无可用在线来源', 'No online sources are available for this game') : tr('尚未安装游戏支持插件', 'No game support plugins installed')),
         h('p', null, descriptors.length
-          ? tr('请检查网络与来源中已启用的来源，或从本地导入模组文件。', 'Check enabled sources in Network & Sources, or import local files.')
+          ? tr('请检查网络来源中已启用的来源，或从本地导入模组文件。', 'Check enabled sources in Network & Sources, or import local files.')
           : tr('安装并启用对应的游戏支持插件，再重新读取游戏与来源。备份和 Agent 仍可使用。', 'Install and enable a game support plugin, then reload games and sources. Backups and Agent are still available.')),
         h('div', { className: 'mintcat-auth-actions' },
-          h(Antd.Button, { onClick: () => navigateUi('proxy') }, tr('网络与来源', 'Network & sources')),
+          h(Antd.Button, { onClick: () => navigateUi('proxy') }, tr('网络来源', 'Network & sources')),
           descriptors.length
             ? h(Antd.Button, { onClick: () => navigateUi('local') }, tr('前往本地导入', 'Go to Local Import'))
-            : h(Antd.Button, { onClick: () => navigateUi('cloud') }, tr('备份与恢复', 'Backup & restore')))) : null,
+            : h(Antd.Button, { onClick: () => navigateUi('cloud') }, tr('备份恢复', 'Backup & restore')))) : null,
       !error && (bindingsLoading || loading && !items.length) ? h('div', { className: 'mintcat-search-note', role: 'status' },
         bindingsLoading ? tr('正在加载配置…', 'Loading profiles…') : tr('正在查询来源…', 'Searching the source…')) : null,
       !loading && !bindingsLoading && !error && sourceId && !visible.length ? h('section', { className: 'mintcat-search-empty' },

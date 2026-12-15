@@ -74,7 +74,7 @@ fn builtin_library_migrates_every_historical_schema_without_losing_settings() {
     for version in 1usize..=7 {
         let sandbox = tempdir().unwrap();
         let layout = RuntimePaths::new(sandbox.path().join("data")).unwrap().initialize(RuntimeEnvironment::Test).unwrap();
-        let directory = layout.state_dir.join("mintcat.library");
+        let directory = layout.config_dir.clone();
         fs::create_dir_all(&directory).unwrap();
         let database = Connection::open(directory.join("library.sqlite")).unwrap();
         database.execute_batch("CREATE TABLE library_schema(version INTEGER PRIMARY KEY,applied_at_ms INTEGER NOT NULL);").unwrap();
@@ -2464,7 +2464,7 @@ fn migration_7_frees_soft_deleted_profile_names_and_backfills_cloned_bindings() 
         .unwrap()
         .initialize(RuntimeEnvironment::Test)
         .unwrap();
-    let directory = layout.state_dir.join("mintcat.library");
+    let directory = layout.config_dir.clone();
     fs::create_dir_all(&directory).unwrap();
     let database = Connection::open(directory.join("library.sqlite")).unwrap();
     database

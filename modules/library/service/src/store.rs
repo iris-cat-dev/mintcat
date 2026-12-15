@@ -46,7 +46,7 @@ impl OwnerStore {
         if !layout.initialized {
             return Err(LibraryError::UninitializedLayout);
         }
-        let module_state = layout.state_dir.join("mintcat.library");
+        let module_state = layout.config_dir.clone();
         fs::create_dir_all(&module_state)?;
         secure_state_directory(&module_state)?;
         let path = module_state.join("library.sqlite");

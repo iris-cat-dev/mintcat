@@ -31,7 +31,7 @@ import {
   pendingVersionLabel,
   toggleModSelection,
 } from './library-model';
-import type { ModFacetFilters, ModGrouping, ModSortMode, ModStatusFilter } from './library-model';
+import type { ModFacetFilters, ModGrouping, ModListDensity, ModSortMode, ModStatusFilter } from './library-model';
 import type { LibraryActions, LibraryState, LibraryTask, UrlBatchAddReport } from './library';
 import { ProfileManager } from './profile-manager';
 import { useLibraryFileDrop, FileListArea } from './library-file-drop';
@@ -45,6 +45,7 @@ interface LibraryViewProps {
   actions: LibraryActions;
   page: LibraryPage;
   toolbar?: HTMLElement;
+  pageActions?: HTMLElement;
 }
 type Dialog = { title: string; value: string; submit(value: string): Promise<void>; mod?: ModSummary; error?: UiErrorPresentation };
 type ContextMenuState = { x: number; y: number; items: NonNullable<MenuProps['items']>; onClick: (key: string) => void };
@@ -121,6 +122,9 @@ const TASK_TIME_FORMAT = new Intl.DateTimeFormat(getUiLanguage(), {
 const TASK_DATE = new Intl.DateTimeFormat(getUiLanguage(), {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
+const MOD_DATE = new Intl.DateTimeFormat(getUiLanguage(), {
+  year: 'numeric', month: '2-digit', day: '2-digit',
+});
 
 function parseTaskTime(value: string): number {
   const timestamp = value.startsWith('unix-ms:') ? Number(value.slice('unix-ms:'.length)) : Date.parse(value);
@@ -142,7 +146,7 @@ function SourceMarker({ source, label, enabled }: { source: string; label: strin
   }, React.createElement(source === 'local' ? Icons.FileOutlined : Icons.InboxOutlined)));
 }
 
-export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: LibraryViewProps): ReactElement {
+export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pageActions }: LibraryViewProps): ReactElement {
   const { React, Antd, Icons, createPortal } = getSharedRuntime();
   const h = React.createElement;
   const state = React.useSyncExternalStore(subscribe, getSnapshot);
@@ -190,6 +194,16 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     setGroupByPreference(next);
     try { localStorage.setItem('mintcat.library.groupBy', next); } catch { /* ignore storage errors */ }
   };
+  const [density, setDensityState] = React.useState<ModListDensity>(() => {
+    try {
+      const saved = localStorage.getItem('mintcat.library.density');
+      return saved === 'compact' || saved === 'detailed' ? saved : 'compact';
+    } catch { return 'compact'; }
+  });
+  const setDensity = (next: ModListDensity): void => {
+    setDensityState(next);
+    try { localStorage.setItem('mintcat.library.density', next); } catch { /* ignore storage errors */ }
+  };
   const [collapsedSources, setCollapsedSources] = React.useState<string[]>([]);
   const [activeSort, setActiveSort] = React.useState<ModSortMode | undefined>(undefined);
   const [contextMenu, setContextMenu] = React.useState<ContextMenuState | undefined>(undefined);
@@ -210,7 +224,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const revealMod = React.useRef<((id: string) => void) | null>(null);
   const beforeDrop = React.useRef<Map<HTMLTableRowElement, number> | undefined>(undefined);
   React.useLayoutEffect(() => { beforeDrop.current = undefined; }, [
-    page, state.gameId, state.profileId, state.generation, state.query, facets, groupBy, collapsedSources, expanded,
+    page, state.gameId, state.profileId, state.generation, state.query, facets, groupBy, density, collapsedSources, expanded,
   ]);
   React.useLayoutEffect(() => {
     const positions = beforeDrop.current;
@@ -865,7 +879,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   };
   const metadataCell = (mod: ModSummary, labels: string[], versions: boolean) => {
     const title = versions ? tr('适配游戏版本', 'Supported game versions') : tr('全部标签', 'All tags');
-    const limit = versions ? 1 : 2;
+    const limit = versions ? 1 : density === 'detailed' ? 3 : 2;
     const more = labels.length - limit;
     const hint = versions ? tr('仅列出作者标注的游戏版本。', 'Only versions marked by the author are listed.') : undefined;
     const chip = (label: string) => h('span', { key: label, className: 'library-tag' }, label);
@@ -963,12 +977,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         'aria-label': tr(`选择 ${mod.displayName}`, `Select ${mod.displayName}`),
         onClick: (event: React.MouseEvent) => event.stopPropagation(),
         onChange: (event: React.ChangeEvent<HTMLInputElement>) => selectMod(mod.profileModId, (event.nativeEvent as MouseEvent).shiftKey) }))),
-    h('td', { className: 'library-name-cell' },
-      h('div', {
-        className: 'library-mod-name',
-        style: depth > 0 && groupBy === 'profile' ? { paddingLeft: Math.min(depth, 4) * 12 } : undefined,
-      },
-        h(SourceMarker, { key: mod.incarnationId, source: sourceKey, label: sourceDisplayNames[mod.mod.sourceId] ?? mod.mod.sourceId, enabled: mod.enabled }),
+    h('td', { className: 'library-name-cell' }, (() => {
+      const primaryRow = h('div', { className: 'library-mod-name-primary' },
         h('button', { type: 'button', className: 'mod-name', title: mod.displayName }, mod.displayName),
         url ? h('button', { type: 'button', className: 'mod-name-ext',
           title: tr('打开模组页面', 'Open mod page'), 'aria-label': tr(`打开 ${mod.displayName} 的来源页面`, `Open source page for ${mod.displayName}`),
@@ -1002,7 +1012,33 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
             ? h(Antd.Tooltip, { title: pending ?? tr(`下载中 ${progressPct}%`, `Downloading ${progressPct}%`) },
               h('span', { className: 'library-progress-badge', 'aria-label': tr(`进度 ${progressPct}%`, `Progress: ${progressPct}%`) }, `${progressPct}%`))
             : pending
-              ? h(Antd.Tooltip, { title: pending }, h('span', { className: 'library-pending-dot', 'aria-label': pending })) : null))),
+              ? h(Antd.Tooltip, { title: pending }, h('span', { className: 'library-pending-dot', 'aria-label': pending })) : null));
+      let subline: ReactNode = null;
+      if (density === 'detailed') {
+        const updatedMs = mod.onlineUpdateAtMs ?? mod.lastUpdateAtMs ?? mod.updatedAtMs ?? mod.createdAtMs;
+        const updatedText = typeof updatedMs === 'number' && Number.isFinite(updatedMs) && updatedMs > 0
+          ? tr(`更新 ${MOD_DATE.format(updatedMs)}`, `Updated ${MOD_DATE.format(updatedMs)}`)
+          : undefined;
+        const parts = [
+          sourceDisplayNames[mod.mod.sourceId] ?? mod.mod.sourceId,
+          !isLocalSource && mod.versionSelection.kind === 'pinned' ? tr('固定版本', 'Pinned version') : undefined,
+          hasUpdate ? tr('有新版本', 'Update available') : undefined,
+          isLocalMissing ? tr('本地文件缺失', 'File missing') : undefined,
+          isOffline ? tr('在线源不可用', 'Source unavailable') : undefined,
+          modConflicts.length > 0 ? tr(`${modConflicts.length} 处冲突`, `${modConflicts.length} conflicts`) : undefined,
+          updatedText,
+        ].filter((item): item is string => Boolean(item));
+        subline = h('div', { className: 'library-mod-subline', title: parts.join(' · ') }, parts.join(' · '));
+      }
+      return h('div', {
+        className: 'library-mod-name',
+        style: depth > 0 && groupBy === 'profile' ? { paddingLeft: Math.min(depth, 4) * 12 } : undefined,
+      },
+        h(SourceMarker, { key: mod.incarnationId, source: sourceKey, label: sourceDisplayNames[mod.mod.sourceId] ?? mod.mod.sourceId, enabled: mod.enabled }),
+        density === 'detailed'
+          ? h('div', { className: 'library-mod-name-stack' }, primaryRow, subline)
+          : primaryRow);
+    })()),
     h('td', { className: 'library-version-cell', onClick: (event: React.MouseEvent) => event.stopPropagation() },
       h(Antd.Select<string>, { size: 'small', variant: 'borderless', className: `library-version-select${mod.versionSelection.kind === 'pinned' ? ' is-pinned' : ''}`, value: version, options,
         popupMatchSelectWidth: false, disabled: !writable, loading: pendingIds.has(mod.profileModId),
@@ -1446,39 +1482,37 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         options: state.profiles.map(item => ({ value: item.profileId, label: item.displayName })), onChange: (id: string) => actions.run(() => actions.selectProfile(id), tr('切换配置', 'Switch profile')), placeholder: tr('选择配置', 'Select profile') }),
       h(Antd.Button, { type: 'text', className: 'library-profile-edit', icon: icon('EditOutlined'),
         title: tr('管理配置', 'Manage profiles'), 'aria-label': tr('管理配置', 'Manage profiles'), disabled: !state.gameId, onClick: () => setProfilesOpen(true) })));
-  const pageHeading = h('div', { className: 'library-page-heading' },
-    h('h1', null, page === 'mods' ? tr('模组管理', 'Mod Library') : tr('任务中心', 'Task Center')),
-    h('div', { className: 'library-toolbar-actions' },
-      modioSupported ? h(Antd.Button, { type: 'text', icon: icon('SyncOutlined'), disabled: !state.profileId,
-        title: tr('从 mod.io 读取订阅列表，勾选后才会添加。', 'Load mod.io subscriptions. Only selected mods will be added.'),
-        onClick: () => openImportModal('subscribed') }, tr('同步订阅', 'Sync subscriptions')) : null,
-      h(Antd.Button, { icon: icon('PlusOutlined'), className: 'library-add-button', 'aria-label': tr('导入 / 添加模组', 'Import or add mods'),
-        disabled: !state.profileId || !writable, onClick: () => openImportModal(importSupported ? 'local' : 'url') }, tr('添加模组', 'Add mods')),
-      installJobId && progress && progress.kind !== 'uninstall' ? h(Antd.Button, {
-        disabled: progress.cancelRequested,
-        title: tr('若已经开始替换文件，会先安全完成写入。', 'If file replacement has begun, the current write finishes safely.'),
-        onClick: () => actions.run(() => actions.cancelInstall(installJobId), tr('取消安装', 'Cancel installation')),
-      }, progress.cancelRequested ? tr('已请求取消', 'Cancellation requested') : tr('取消安装', 'Cancel installation')) : null,
-      h(Antd.Button, {
-        type: 'primary',
-        className: 'library-install-button',
-        'aria-live': 'polite', 'aria-atomic': true,
-        title: activeDeployment && !progress ? tr('此游戏的另一配置正在处理模组', 'Another profile for this game is deploying mods') : undefined,
-        icon: progress
-          ? h(Icons.LoadingOutlined, { spin: true })
-          : isLaunching
-            ? icon('RocketOutlined')
-            : icon(isApplied ? 'CaretRightOutlined' : 'DeploymentUnitOutlined'),
-        disabled: !!activeDeployment || isLaunching || (isApplied ? !canLaunchSteam || state.pending
-          : !needsApply || !writable || !state.variantId || pendingInstallRecovery || unconfirmedInstall),
-        onClick: () => actions.run(isApplied ? actions.launchGame : actions.quickInstall, isApplied ? tr('启动游戏', 'Launch game') : tr('安装模组', 'Install mods')),
-      }, progress
-        ? `${progress.label}${progress.percent === undefined ? '' : ` ${progress.percent}%`}`
+  const pageActionsNode = h('div', { className: 'library-toolbar-actions' },
+    modioSupported ? h(Antd.Button, { type: 'text', icon: icon('SyncOutlined'), disabled: !state.profileId,
+      title: tr('从 mod.io 读取订阅列表，勾选后才会添加。', 'Load mod.io subscriptions. Only selected mods will be added.'),
+      onClick: () => openImportModal('subscribed') }, tr('同步订阅', 'Sync subscriptions')) : null,
+    h(Antd.Button, { icon: icon('PlusOutlined'), className: 'library-add-button', 'aria-label': tr('导入 / 添加模组', 'Import or add mods'),
+      disabled: !state.profileId || !writable, onClick: () => openImportModal(importSupported ? 'local' : 'url') }, tr('添加模组', 'Add mods')),
+    installJobId && progress && progress.kind !== 'uninstall' ? h(Antd.Button, {
+      disabled: progress.cancelRequested,
+      title: tr('若已经开始替换文件，会先安全完成写入。', 'If file replacement has begun, the current write finishes safely.'),
+      onClick: () => actions.run(() => actions.cancelInstall(installJobId), tr('取消安装', 'Cancel installation')),
+    }, progress.cancelRequested ? tr('已请求取消', 'Cancellation requested') : tr('取消安装', 'Cancel installation')) : null,
+    h(Antd.Button, {
+      type: 'primary',
+      className: 'library-install-button',
+      'aria-live': 'polite', 'aria-atomic': true,
+      title: activeDeployment && !progress ? tr('此游戏的另一配置正在处理模组', 'Another profile for this game is deploying mods') : undefined,
+      icon: progress
+        ? h(Icons.LoadingOutlined, { spin: true })
         : isLaunching
-          ? tr('正在启动…', 'Launching…')
-          : isApplied
-            ? tr('启动游戏', 'Launch game')
-            : tr('一键安装', 'Install mods'))));
+          ? icon('RocketOutlined')
+          : icon(isApplied ? 'CaretRightOutlined' : 'DeploymentUnitOutlined'),
+      disabled: !!activeDeployment || isLaunching || (isApplied ? !canLaunchSteam || state.pending
+        : !needsApply || !writable || !state.variantId || pendingInstallRecovery || unconfirmedInstall),
+      onClick: () => actions.run(isApplied ? actions.launchGame : actions.quickInstall, isApplied ? tr('启动游戏', 'Launch game') : tr('安装模组', 'Install mods')),
+    }, progress
+      ? `${progress.label}${progress.percent === undefined ? '' : ` ${progress.percent}%`}`
+      : isLaunching
+        ? tr('正在启动…', 'Launching…')
+        : isApplied
+          ? tr('启动游戏', 'Launch game')
+          : tr('一键安装', 'Install mods')));
   const showMessage = Boolean(state.message && (typeof state.message !== 'string' || (state.games.length && (page !== 'mods' || state.profileId))));
   const statusPills: Array<{ value: ModStatusFilter; label: string; count: number }> = [
     { value: 'all', label: tr('全部', 'All'), count: items.length },
@@ -1544,6 +1578,21 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
             disabled: !items.length && !hasFacetFilter, onClick: () => setFacetsOpen(open => !open),
           })),
         h('div', { className: 'library-view-controls' },
+          h('div', { className: 'library-density-toggle', role: 'group', 'aria-label': tr('列表显示模式', 'List display mode') },
+            h('button', {
+              type: 'button',
+              className: `library-density-btn${density === 'compact' ? ' is-active' : ''}`,
+              'aria-pressed': density === 'compact',
+              title: tr('紧凑模式：单行显示更多模组', 'Compact mode: single-line view showing more mods'),
+              onClick: () => setDensity('compact'),
+            }, icon('MenuOutlined'), h('span', null, tr('紧凑', 'Compact'))),
+            h('button', {
+              type: 'button',
+              className: `library-density-btn${density === 'detailed' ? ' is-active' : ''}`,
+              'aria-pressed': density === 'detailed',
+              title: tr('详细模式：双行显示来源、状态、更新时间与更多标签', 'Detailed mode: two-line view with source, status, update time, and more tags'),
+              onClick: () => setDensity('detailed'),
+            }, icon('ProfileOutlined'), h('span', null, tr('详细', 'Detailed')))),
           h(Antd.Select<ModGrouping>, {
             className: 'library-groupby-select', 'aria-label': tr('分组方式', 'Group by'),
             variant: 'borderless', value: groupBy, popupMatchSelectWidth: false,
@@ -1651,8 +1700,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   return h('div', { className: `mod-list-page-card library-page-${page}` },
     gameHost ? createPortal(gamePicker, gameHost) : gamePicker,
     toolbar ? createPortal(toolbarNode, toolbar, `library-toolbar:${state.generation}`) : toolbarNode,
+    pageActions ? createPortal(pageActionsNode, pageActions, `library-actions:${state.generation}`) : h('div', { className: 'library-page-actions-inline' }, pageActionsNode),
     statusHost ? createPortal(statusNode, statusHost) : statusNode,
-    pageHeading,
     showMessage ? typeof state.message === 'string'
       ? h(Antd.Alert, { type: 'info', title: state.message, showIcon: true, closable: true, onClose: actions.dismissMessage, className: 'library-status' })
       : h(UiErrorNotice, { error: state.message, className: 'library-status', onClose: actions.dismissMessage,
@@ -1690,6 +1739,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       action: h(Antd.Button, { size: 'small', onClick: () => navigateUi('diagnostics') }, tr('诊断与恢复', 'Diagnostics and recovery')) }) : null,
     page === 'mods' ? h(FileListArea, {
       targetRef: fileDrop.listRef, scanning: fileDrop.hover === 'list',
+      density,
       scrollKey: `${state.gameId}/${state.profileId}`,
       restoreReady: state.mods?.profileId === state.profileId,
       initialScrollTop: actions.getScrollTop(`${state.gameId}/${state.profileId}`),
@@ -1727,7 +1777,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
                   tr('房间同步', 'Room sync'), icon('QuestionCircleOutlined')))) : null,
             h('th', { scope: 'col', 'aria-label': tr('操作', 'Actions') })))),
           h(LibraryTableBody<LibraryRow>, { rows: tableRows, renderRow, bodyRef: tableBody, revealModRef: revealMod,
-            columnCount: modColumns.length, newModId: state.newImportRowId })) : null,
+            density, columnCount: modColumns.length, newModId: state.newImportRowId })) : null,
         !tableRows.length && !state.loading && !state.initializing && typeof state.message === 'string' ? h('div', { className: 'library-empty' },
           h('h2', null, !state.games.length ? tr('尚未安装游戏支持插件', 'No game support plugin installed')
             : state.profileId ? (filtered ? tr('没有符合筛选的模组', 'No mods match these filters') : tr('当前配置暂无模组', 'This profile has no mods'))
@@ -1736,7 +1786,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
             : !state.profileId ? state.message : filtered ? tr('清除搜索或筛选条件以查看全部模组。', 'Clear search and filters to see all mods.')
               : tr('从在线来源添加模组、粘贴链接，或拖入本地文件。', 'Browse online mods, paste links, or drop local files here.')),
           h(Antd.Space, { wrap: true },
-            !state.games.length ? h(Antd.Button, { onClick: () => navigateUi('cloud') }, tr('备份与恢复', 'Backup & restore')) : null,
+            !state.games.length ? h(Antd.Button, { onClick: () => navigateUi('cloud') }, tr('备份恢复', 'Backup & restore')) : null,
             state.profileId && filtered ? h(Antd.Button, { onClick: () => { actions.search(''); setFacets(DEFAULT_FACETS); } }, tr('显示全部', 'Show all')) : null,
             state.profileId ? h(Antd.Button, { onClick: () => navigateUi('search') }, tr('浏览在线模组', 'Browse online mods')) : null,
             state.gameId && !state.profileId && state.installations.length ? h(Antd.Button, { onClick: () => setProfilesOpen(true) }, tr('管理配置', 'Manage profiles')) : null,
@@ -1939,7 +1989,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         importTab === 'subscribed' ? h('div', { className: 'library-import-tab-body' },
           state.subscriptionError ? h(UiErrorNotice, {
             error: state.subscriptionError.kind === 'source-unauthorized'
-              ? { ...state.subscriptionError, description: tr('在「网络与来源」中关联或重新授权 mod.io，再回到这里同步订阅。', 'Connect or reauthorize mod.io in Network & Sources, then return here to sync.') }
+              ? { ...state.subscriptionError, description: tr('在「网络来源」中关联或重新授权 mod.io，再回到这里同步订阅。', 'Connect or reauthorize mod.io in Network & Sources, then return here to sync.') }
               : state.subscriptionError,
             hideAction: state.subscriptionError.kind === 'source-unauthorized' || state.subscriptionError.kind === 'source-credential-invalid',
             actions: state.subscriptionError.kind === 'source-unauthorized' || state.subscriptionError.kind === 'source-credential-invalid'

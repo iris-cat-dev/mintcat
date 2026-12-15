@@ -81,8 +81,9 @@ impl WorkerWorkspace {
     pub(super) fn clean_game_build(&self) -> io::Result<()> {
         let (dir, _) = self.active.as_ref().expect("live worker workspace");
         let build = dir.remove_entry(OsStr::new("build"));
-        let blobs = dir.clean_contents_below(&["state", "artifacts", "blobs", "sha256"]);
-        build.and(blobs)
+        let cache = dir.clean_contents_below(&["state", "cache"]);
+        let legacy_blobs = dir.clean_contents_below(&["state", "artifacts", "blobs", "sha256"]);
+        build.and(cache).and(legacy_blobs)
     }
 
     pub(super) fn close(mut self) -> io::Result<()> {
@@ -527,26 +528,33 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let workspace = WorkerWorkspace::create(runtime.path(), Uuid::new_v4()).unwrap();
         let build = workspace.path().join("build");
-        let blobs = workspace.path().join("state/artifacts/blobs/sha256");
+        let cache = workspace.path().join("state/cache");
+        let legacy_blobs = workspace.path().join("state/artifacts/blobs/sha256");
         let private_config = workspace.path().join("state/artifacts/config");
         let persistent_blob = runtime.path().join("persistent-blob");
         fs::create_dir_all(build.join("staging")).unwrap();
-        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&legacy_blobs).unwrap();
         fs::write(&private_config, b"keep config").unwrap();
         fs::write(build.join("staging/output"), b"staged build").unwrap();
         fs::write(&persistent_blob, b"persistent data").unwrap();
-        fs::hard_link(&persistent_blob, blobs.join("hard-link")).unwrap();
+        fs::hard_link(&persistent_blob, cache.join("hard-link")).unwrap();
+        fs::hard_link(&persistent_blob, legacy_blobs.join("legacy-hard-link")).unwrap();
         let original_mode = fs::metadata(&persistent_blob).unwrap().permissions();
         let mut readonly = original_mode.clone();
         readonly.set_readonly(true);
         fs::set_permissions(&persistent_blob, readonly.clone()).unwrap();
-        let private_blob = blobs.join("private-only");
-        fs::write(&private_blob, b"older worker output").unwrap();
-        fs::set_permissions(&private_blob, readonly).unwrap();
+        let private_blob = cache.join("private-only");
+        fs::write(&private_blob, b"worker output").unwrap();
+        fs::set_permissions(&private_blob, readonly.clone()).unwrap();
+        let legacy_private_blob = legacy_blobs.join("older-private-only");
+        fs::write(&legacy_private_blob, b"older worker output").unwrap();
+        fs::set_permissions(&legacy_private_blob, readonly).unwrap();
 
         workspace.clean_game_build().unwrap();
         assert!(!build.exists());
-        assert!(fs::read_dir(&blobs).unwrap().next().is_none());
+        assert!(fs::read_dir(&cache).unwrap().next().is_none());
+        assert!(fs::read_dir(&legacy_blobs).unwrap().next().is_none());
         assert_eq!(fs::read(&private_config).unwrap(), b"keep config");
         assert_eq!(fs::read(&persistent_blob).unwrap(), b"persistent data");
         assert!(fs::metadata(&persistent_blob).unwrap().permissions().readonly());
@@ -562,9 +570,12 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let workspace = WorkerWorkspace::create(runtime.path(), Uuid::new_v4()).unwrap();
         let outside = runtime.path().join("outside");
-        let victim = outside.join("artifacts/blobs/sha256/keep");
+        let victim = outside.join("cache/keep");
+        let legacy_victim = outside.join("artifacts/blobs/sha256/keep");
         fs::create_dir_all(victim.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy_victim.parent().unwrap()).unwrap();
         fs::write(&victim, b"keep me").unwrap();
+        fs::write(&legacy_victim, b"keep legacy").unwrap();
         let build = workspace.path().join("build");
         let state = workspace.path().join("state");
         let root_link = workspace.path().parent().unwrap().join(Uuid::new_v4().to_string());
@@ -590,5 +601,6 @@ mod tests {
         assert!(!build.exists());
         workspace.close().unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+        assert_eq!(fs::read(&legacy_victim).unwrap(), b"keep legacy");
     }
 }

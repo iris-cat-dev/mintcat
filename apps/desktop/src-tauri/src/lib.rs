@@ -2,11 +2,16 @@ mod diagnostics;
 mod window_placement;
 mod window_surface;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use mintcat_runtime_artifacts::ArtifactStore;
 use mintcat_runtime_ipc::{connect_or_start_desktop, IpcClient};
-use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
+use mintcat_runtime_kernel::{
+    migrate_data_directory, migrate_internal_layout, RuntimeEnvironment, RuntimePaths,
+};
 use mintcat_sdk::{JsonRpcId, JsonRpcRequest, JsonRpcResponse};
 use serde_json::{json, Value};
 use tauri::Manager;
@@ -221,21 +226,40 @@ fn explicit_data_directory() -> Result<Option<PathBuf>, String> {
     Ok(directory)
 }
 
+static LAYOUT_MIGRATION_GUARD: Mutex<()> = Mutex::new(());
+
+fn resolve_default_desktop_data_dir(base: &Path, debug: bool) -> Result<PathBuf, String> {
+    let (legacy, target) = if debug {
+        (base.join("isolated-vnext-development"), base.join("dev"))
+    } else {
+        (base.join("vnext"), base.to_path_buf())
+    };
+    let _guard = LAYOUT_MIGRATION_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    migrate_data_directory(&legacy, &target).map_err(|error| error.to_string())?;
+    Ok(target)
+}
+
 fn resolve_desktop_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Some(explicit) = explicit_data_directory()? {
+        let _guard = LAYOUT_MIGRATION_GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        migrate_internal_layout(&explicit).map_err(|error| error.to_string())?;
         Ok(explicit)
     } else if let Some(directory) = app.state::<PackagedRuntime>().portable_data_dir.as_ref() {
+        let _guard = LAYOUT_MIGRATION_GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        migrate_internal_layout(directory).map_err(|error| error.to_string())?;
         Ok(directory.clone())
     } else {
         let base = app
             .path()
             .app_data_dir()
             .map_err(|error| error.to_string())?;
-        if cfg!(debug_assertions) {
-            Ok(base.join("isolated-vnext-development"))
-        } else {
-            Ok(base.join("vnext"))
-        }
+        resolve_default_desktop_data_dir(&base, cfg!(debug_assertions))
     }
 }
 
@@ -890,7 +914,7 @@ fn data_directories(data_dir: String) -> Result<Value, String> {
     Ok(json!({
         "cacheDir": (!mintcat_runtime_kernel::is_system_volume(&cache_dir)).then_some(cache_dir),
         "cacheIsDefault": cache_is_default,
-        "configDir": layout.state_dir.join("mintcat.library"),
+        "configDir": layout.config_dir,
     }))
 }
 
@@ -1392,5 +1416,49 @@ mod tests {
         assert_eq!(response.result.unwrap()["generationId"], generation);
         shutdown.send(()).unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn default_desktop_data_dir_migrates_release_and_debug_layouts() {
+        let sandbox = tempdir().unwrap();
+        let base = sandbox.path().join("work.mintcat.vnext");
+        let legacy_release = base.join("vnext");
+        std::fs::create_dir_all(legacy_release.join("state/mintcat.library")).unwrap();
+        std::fs::create_dir_all(legacy_release.join("artifacts/blobs/sha256")).unwrap();
+        std::fs::write(
+            legacy_release.join(".mintcat-vnext.json"),
+            r#"{"productId":"mintcat-vnext","layoutVersion":1,"environment":"production"}"#,
+        )
+        .unwrap();
+        std::fs::write(legacy_release.join("state/mintcat.library/library.sqlite"), b"prod-db").unwrap();
+        std::fs::write(legacy_release.join("artifacts/blobs/sha256/0123"), b"prod-blob").unwrap();
+
+        let resolved_release = super::resolve_default_desktop_data_dir(&base, false).unwrap();
+        assert_eq!(resolved_release, base);
+        assert!(!legacy_release.exists());
+        assert_eq!(std::fs::read(base.join("config/library.sqlite")).unwrap(), b"prod-db");
+        assert_eq!(std::fs::read(base.join("cache/0123")).unwrap(), b"prod-blob");
+
+        let legacy_debug = base.join("isolated-vnext-development");
+        std::fs::create_dir_all(legacy_debug.join("state/mintcat.library")).unwrap();
+        std::fs::create_dir_all(legacy_debug.join("artifacts/blobs/sha256")).unwrap();
+        std::fs::write(
+            legacy_debug.join(".mintcat-vnext.json"),
+            r#"{"productId":"mintcat-vnext","layoutVersion":1,"environment":"development"}"#,
+        )
+        .unwrap();
+        std::fs::write(legacy_debug.join("state/mintcat.library/library.sqlite"), b"dev-db").unwrap();
+
+        let resolved_debug = super::resolve_default_desktop_data_dir(&base, true).unwrap();
+        assert_eq!(resolved_debug, base.join("dev"));
+        assert!(!legacy_debug.exists());
+        assert_eq!(std::fs::read(base.join("dev/config/library.sqlite")).unwrap(), b"dev-db");
+
+        let dirs = super::data_directories(resolved_release.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(dirs["configDir"], base.join("config").to_string_lossy().as_ref());
+        assert_eq!(dirs["cacheIsDefault"], true);
+        if !mintcat_runtime_kernel::is_system_volume(&base.join("cache")) {
+            assert_eq!(dirs["cacheDir"], base.join("cache").to_string_lossy().as_ref());
+        }
     }
 }

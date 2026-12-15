@@ -1,5 +1,6 @@
 import type { HTMLAttributes, ReactNode, RefObject } from 'react';
 import { getSharedRuntime, subscribeFileDrag, tr } from '@mintcat/sdk-ui';
+import type { ModListDensity } from './library-model';
 import './library-file-drop.css';
 
 type Target = 'list' | 'modal';
@@ -31,6 +32,7 @@ interface FileListProps extends HTMLAttributes<HTMLDivElement> {
   targetRef: RefObject<HTMLDivElement | null>;
   scanning: boolean;
   tools: ReactNode;
+  density?: ModListDensity;
   scrollKey: string;
   restoreReady: boolean;
   initialScrollTop?: number;
@@ -38,7 +40,7 @@ interface FileListProps extends HTMLAttributes<HTMLDivElement> {
 }
 
 export function FileListArea({
-  targetRef, scanning, tools, scrollKey, restoreReady, initialScrollTop = 0, onScrollTop, children, ...areaProps
+  targetRef, scanning, tools, density, scrollKey, restoreReady, initialScrollTop = 0, onScrollTop, children, ...areaProps
 }: FileListProps) {
   const { React } = getSharedRuntime();
   const scrollRef = React.useRef<HTMLDivElement>(null);
@@ -61,6 +63,7 @@ export function FileListArea({
   return React.createElement('div', { className: 'library-file-stage', 'data-file-scan': scanning || undefined },
     React.createElement('div', {
       className: 'library-mod-scroll',
+      'data-density': density,
       ref: scrollRef,
       onScroll: onScrollTop ? (event: React.UIEvent<HTMLDivElement>) => {
         if (restoreReady && previousScrollKey.current === scrollKey) onScrollTop(scrollKey, event.currentTarget.scrollTop);

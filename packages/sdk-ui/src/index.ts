@@ -166,6 +166,7 @@ export interface UiContext {
   readonly moduleId: string;
   readonly signal: AbortSignal;
   readonly toolbar?: HTMLElement;
+  readonly pageActions?: HTMLElement;
   /** Shared view preferences for displaying persisted online-add/download jobs; not job authority. */
   readonly onlineModJobs: UiOnlineModJobs;
   own<T extends Disposable>(disposable: T): T;

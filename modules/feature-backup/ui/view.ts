@@ -409,8 +409,7 @@ export function BackupView({ model }: { model: BackupModel }) {
   const legacyFolder = tr('选择旧版配置目录', 'Choose a legacy configuration folder');
   const localTitle = tr('本机备份', 'Local backup');
   const cloudTitle = tr('云端快照同步', 'Cloud snapshot sync');
-  return h('section', { className: 'mintcat-backup-page', 'aria-label': tr('备份与恢复', 'Backup & restore') },
-    h('h2', { className: 'mintcat-backup-title' }, tr('备份与恢复', 'Backup & restore')),
+  return h('section', { className: 'mintcat-backup-page', 'aria-label': tr('备份恢复', 'Backup & restore') },
     h('h3', null, localTitle),
     row(tr('导出备份', 'Export backup'),
       tr('将模组列表、分组、顺序和设置保存为便携备份（.json），不包含模组文件或登录凭据。',

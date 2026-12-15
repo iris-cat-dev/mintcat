@@ -179,7 +179,6 @@ export async function mountGameDirectories(
     }) : null;
     if (embedded) return h(React.Fragment, null, notice, !inventoryError || game ? content : null);
     return h('div', { className: 'settings-page-shell' },
-      h('div', { className: 'settings-section-header' }, h('h2', { className: 'settings-section-title' }, tr('游戏设置', 'Game settings'))),
       notice, !inventoryError || game ? content : null);
   }
   return mountReactView(root, h(DirectorySettings));

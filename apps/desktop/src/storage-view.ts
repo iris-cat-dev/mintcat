@@ -37,7 +37,7 @@ function chooseVolume(volumes: StorageVolume[], target?: string): StorageVolume 
 }
 
 export const mountStorageSettings: PageMount = (root, context) => {
-  const { React, Antd, Icons } = getSharedRuntime();
+  const { React, Antd, Icons, createPortal } = getSharedRuntime();
   const h = React.createElement;
   const { storageBack, storageVolume } = document.documentElement.dataset;
   const windows = document.documentElement.dataset.windowPlatform === 'windows';
@@ -241,12 +241,13 @@ export const mountStorageSettings: PageMount = (root, context) => {
       preview && cacheDir && preview.migrationBytes > 0 ? h('div', { className: 'settings-flat-row' },
         h('span', null, tr(`旧位置可搬迁 ${formatBytes(preview.migrationBytes)}`, `${formatBytes(preview.migrationBytes)} can be moved from previous locations`)),
         h(Antd.Button, { size: 'small', disabled: busy, onClick: () => { if (preview) migrate(preview); } }, tr('搬迁已有缓存', 'Move existing cache'))) : null) : null;
+    const pageActionsNode = h(Antd.Space, { wrap: true },
+      storageBack === 'true' ? h(Antd.Button, { size: 'small', disabled: busy, icon: h(Icons.ArrowLeftOutlined), onClick: () => window.dispatchEvent(new CustomEvent('mintcat-storage-back')) }, tr('返回上一步', 'Go back')) : null,
+      h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined, { spin: reading }), disabled: reading || busy, onClick: refreshStorage }, tr('刷新', 'Refresh')));
     return h('div', { className: 'settings-page-shell mc-settings-sheet mc-storage' },
-      h('div', { className: 'settings-section-header' },
-        h('h2', { className: 'settings-section-title' }, tr('存储空间', 'Storage')),
-        h(Antd.Space, { wrap: true },
-          storageBack === 'true' ? h(Antd.Button, { size: 'small', disabled: busy, icon: h(Icons.ArrowLeftOutlined), onClick: () => window.dispatchEvent(new CustomEvent('mintcat-storage-back')) }, tr('返回上一步', 'Go back')) : null,
-          h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined, { spin: reading }), disabled: reading || busy, onClick: refreshStorage }, tr('刷新', 'Refresh')))),
+      context.pageActions
+        ? createPortal(pageActionsNode, context.pageActions)
+        : h('div', { className: 'settings-section-header' }, pageActionsNode),
       storageBack === 'true' ? h('div', { className: 'settings-flat-row-desc' }, tr('核对剩余空间后返回原页，手动继续下载或安装。', 'Check the free space, then go back to resume the download or installation manually.')) : null,
       busy ? h('div', { role: 'status' }, tr('正在处理存储操作…', 'Storage operation in progress…')) : null,
       !busy && outcome ? h('div', { role: 'status', className: 'mc-storage-outcome' }, outcome) : null,

@@ -2,6 +2,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { getSharedRuntime, getUiLanguage, presentUiError, saveUiLanguage, tr, UiErrorNotice, type UiErrorPresentation, type UiLanguage } from '@mintcat/sdk-ui';
 import { getClipboardMonitorEnabled, setClipboardMonitorEnabled } from './clipboard-monitor';
 import { getWindowGlassEnabled, setWindowGlassEnabled } from './window-surface';
+import { getAnimeBackdropEnabled, setAnimeBackdropEnabled } from './anime-backdrop';
 
 function usePreferenceFailure() {
   const { React } = getSharedRuntime();
@@ -57,6 +58,24 @@ export function WindowGlassPreference() {
     h(Antd.Switch, { ...{ 'aria-label': label, 'aria-describedby': descriptionId },
       checked: supported && enabled, disabled: !supported, onChange: checked => {
         if (save(label, () => setWindowGlassEnabled(checked))) setEnabled(checked);
+      } }));
+}
+
+export function AnimeBackdropPreference() {
+  const { React, Antd } = getSharedRuntime();
+  const h = React.createElement;
+  const [enabled, setEnabled] = React.useState(getAnimeBackdropEnabled);
+  const { save, problem } = usePreferenceFailure();
+  const label = tr('二次元背景', 'Anime background');
+  const descriptionId = React.useId();
+  return h('div', { className: 'settings-flat-row' },
+    h('div', { className: 'settings-flat-row-info' },
+      h('div', { className: 'settings-flat-row-title' }, label),
+      h('div', { id: descriptionId, className: 'settings-flat-row-desc' },
+        tr('开启后在窗口叠加随机二次元背景图（需联网加载）。', 'Overlay a random anime illustration on the window background (requires internet access).')), problem),
+    h(Antd.Switch, { ...{ 'aria-label': label, 'aria-describedby': descriptionId },
+      checked: enabled, onChange: checked => {
+        if (save(label, () => setAnimeBackdropEnabled(checked))) setEnabled(checked);
       } }));
 }
 

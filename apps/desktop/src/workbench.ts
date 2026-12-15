@@ -29,6 +29,7 @@ interface MountedPage { page: Page | typeof onboardingPage; disposable?: Disposa
 type MountedAgent = MountedPage & { disposable?: AgentPanel };
 export interface WorkbenchOptions {
   firstRunSetup?: boolean;
+  actionsRoot?: HTMLElement;
   detectLegacyDirectories?: () => Promise<LegacyDataDirectory[]>;
   openLegacyDirectory?: (directoryPath: string) => Promise<void>;
 }
@@ -61,7 +62,7 @@ const createBuiltinPages = ({ mountLibrary, mountDownloads }: LibraryPages): rea
   {
     moduleId: 'mintcat.desktop.appearance',
     route: '/mintcat.desktop/settings',
-    title: tr('外观与偏好', 'Appearance'),
+    title: tr('外观偏好', 'Appearance'),
     icon: 'settings',
     placement: 'settings',
     settingsGroup: 'system',
@@ -70,7 +71,7 @@ const createBuiltinPages = ({ mountLibrary, mountDownloads }: LibraryPages): rea
   {
     moduleId: 'mintcat.feature.backup',
     route: '/mintcat.feature.backup/backups',
-    title: tr('备份与恢复', 'Backup & restore'),
+    title: tr('备份恢复', 'Backup & restore'),
     icon: 'cloud',
     placement: 'settings',
     settingsGroup: 'system',
@@ -79,7 +80,7 @@ const createBuiltinPages = ({ mountLibrary, mountDownloads }: LibraryPages): rea
   {
     moduleId: 'mintcat.desktop.runtime',
     route: '/mintcat.desktop/runtime',
-    title: tr('网络与来源', 'Network & sources'),
+    title: tr('网络来源', 'Network & sources'),
     icon: 'proxy',
     placement: 'settings',
     settingsGroup: 'system',
@@ -247,7 +248,7 @@ export class Workbench implements Disposable {
           this.gamesPanel.append(row);
         }
         if (!games.length) {
-          const empty = kit.element('p', tr('尚未安装游戏支持插件；模组管理、备份与恢复和 Agent 助手仍可使用。', 'No game support plugins are installed. You can still use Mod Library, Backup & restore, and Agent assistant.'));
+          const empty = kit.element('p', tr('尚未安装游戏支持插件；模组管理、备份恢复和 Agent 助手仍可使用。', 'No game support plugins are installed. You can still use Mod Library, Backup & restore, and Agent assistant.'));
           empty.className = 'game-plugin-empty';
           this.gamesPanel.append(empty);
         }
@@ -332,6 +333,12 @@ export class Workbench implements Disposable {
     return {
       ...this.applicationContext(signal), moduleId, kit, onlineModJobs: this.onlineModJobs,
       get toolbar() { return active() && mounted === workbench.mounted ? workbench.toolbarRoot : undefined; },
+      get pageActions() {
+        if (!active() || mounted !== workbench.mounted) return undefined;
+        return workbench.options.actionsRoot
+          ?? workbench.toolbarRoot?.closest('.title-bar')?.querySelector<HTMLElement>('#mc-page-actions')
+          ?? undefined;
+      },
       revealLocalMod: isTauri() ? async (originalPath, artifactDigest) => {
         assertActive();
         await invoke('reveal_local_mod', { dataDir: this.dataDir, originalPath, artifactDigest });
@@ -546,20 +553,11 @@ export class Workbench implements Disposable {
     const disposables = new Disposables();
     const shell = kit.element('div');
     shell.className = 'settings-page-shell';
-    const header = kit.element('div');
-    header.className = 'settings-section-header';
-    const heading = kit.element('div');
-    const title = kit.element('h2', page.title);
-    title.className = 'settings-section-title';
-    const desc = kit.element('p', tr('管理游戏安装目录、游戏版本与运行参数。', 'Manage game installation folders, game variants, and runtime options.'));
-    desc.className = 'settings-section-desc';
-    heading.append(title, desc);
-    header.append(heading);
     const directoriesHost = kit.element('div');
     directoriesHost.className = 'settings-game-section';
     const paramsHost = kit.element('div');
     paramsHost.className = 'settings-game-section';
-    shell.append(header, directoriesHost, paramsHost);
+    shell.append(directoriesHost, paramsHost);
     pageRoot.append(shell);
 
     const libraryContext = this.context(mounted, 'mintcat.library');

@@ -55,7 +55,7 @@ export function downloadProblem(code: string, reason: string, message: string, s
       title: tr('来源已找不到这个文件', 'File no longer available'),
       description: tr('文件可能已被作者移除或替换。请在在线模组中查看其他可用版本。', 'The author may have removed or replaced the file. Check Online mods for another version.') };
     if (status === 407) return network(tr('代理服务器要求验证身份', 'Proxy authentication required'),
-      tr('请在网络与来源中检查代理地址和登录信息，或关闭代理后再下载。', 'Check the proxy address and sign-in details in Network & sources, or turn off the proxy before downloading again.'));
+      tr('请在网络来源中检查代理地址和登录信息，或关闭代理后再下载。', 'Check the proxy address and sign-in details in Network & sources, or turn off the proxy before downloading again.'));
     if (status === 429) return { kind: 'source-rate-limited', retryable: true,
       title: tr('来源暂时限制下载', 'Downloads temporarily limited'),
       description: tr('请求过于频繁。请等一段时间再下载，不要连续提交。', 'Too many requests. Wait before starting another download.') };

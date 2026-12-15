@@ -87,6 +87,10 @@ async fn run(cli: Cli) -> Result<()> {
             expected_content_revision,
             apply,
         } => {
+            if paths.layout().initialized {
+                mintcat_runtime_kernel::migrate_internal_layout(paths.data_dir())
+                    .context("could not migrate legacy runtime subdirectories")?;
+            }
             let result = legacy_cache::restore(
                 &paths.layout(),
                 cli.environment.into(),

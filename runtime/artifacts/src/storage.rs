@@ -55,18 +55,23 @@ fn verify_blob(path: &Path, digest: &str, bytes: u64) -> Result<(), ArtifactErro
 impl ArtifactStore {
     fn managed_directory(&self, path: &Path) -> Result<String, ArtifactError> {
         let invalid = || ArtifactError::InvalidCacheDirectory(path.to_owned());
-        if !path.is_absolute()
-            || !usable_directory(path)?
-            || dunce::canonicalize(path)? != path
-            || (path != self.default_blobs
-                && !path
-                    .file_name()
-                    .and_then(|p| p.to_str())
-                    .is_some_and(|name| name.starts_with("MintCat-cache-")))
+        if !path.is_absolute() || !usable_directory(path)? {
+            return Err(invalid());
+        }
+        let canonical = dunce::canonicalize(path)?;
+        if path == self.default_blobs {
+            if canonical != self.default_blobs_canonical {
+                return Err(invalid());
+            }
+        } else if canonical != path
+            || !path
+                .file_name()
+                .and_then(|p| p.to_str())
+                .is_some_and(|name| name.starts_with("MintCat-cache-"))
         {
             return Err(invalid());
         }
-        physical_volume(path).ok_or_else(invalid)
+        physical_volume(&canonical).ok_or_else(invalid)
     }
 
     fn scan_location(&self, directory: &Path) -> Result<BlobLocation, ArtifactError> {
