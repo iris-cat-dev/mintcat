@@ -1,8 +1,10 @@
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
+
 use mintcat_sdk::{ArtifactRef, ModRef};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use crate::{store::OwnerStore, LibraryAuthorization, LibraryError, CONTENT_WRITE_PERMISSION, METADATA_WRITE_PERMISSION};
+use crate::{store::OwnerStore, LibraryAuthorization, LibraryError, CONTENT_WRITE_PERMISSION, METADATA_WRITE_PERMISSION, READ_PERMISSION};
 use crate::library_api::{authorize_profile, bump_content_revision, ensure_content_available, ensure_revision, hash_json, insert_application_event, load_profile, now_ms, record_mutation, replay_mutation};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -95,26 +97,56 @@ impl OwnerStore {
         Ok(SourceAddTarget { profile_id: profile.profile_id, game_id: profile.game_id, incarnation_id: profile.incarnation_id, content_revision: profile.content_revision })
     }
 
+    pub(crate) fn local_sources(
+        &self,
+        authorization: &LibraryAuthorization,
+        profile_id: &str,
+        expected_content_revision: u64,
+    ) -> Result<BTreeMap<String, PathBuf>, LibraryError> {
+        authorization.require(READ_PERMISSION)?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let profile = load_profile(&transaction, profile_id)?;
+        authorize_profile(authorization, &profile)?;
+        ensure_revision(expected_content_revision, profile.content_revision)?;
+        let sources = {
+            let mut statement = transaction.prepare(
+                "SELECT s.profile_mod_id, s.path
+                 FROM library_local_sources s JOIN library_profile_mods pm USING(profile_mod_id)
+                 WHERE pm.profile_id = ?1 AND pm.enabled = 1",
+            )?;
+            let rows = statement.query_map([profile_id], |row| {
+                Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?)))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        transaction.commit()?;
+        Ok(sources)
+    }
+
     pub fn commit_source_add(&self, authorization: &LibraryAuthorization, idempotency_key: &str, request: &SourceAddRequest, target: &SourceAddTarget, metadata: &SourceAddMetadata) -> Result<SourceAddResult, LibraryError> {
         if request.reference.source_id == "local" { return Err(LibraryError::InvalidRecord("local addition requires a verified input grant".into())); }
-        self.commit_source_add_inner(authorization, idempotency_key, request, target, metadata, None, None)
+        self.commit_source_add_inner(authorization, idempotency_key, request, target, metadata, None)
     }
 
     // The native facade authenticates the grant and constructs this ArtifactRef
     // from verified bytes, never from the caller's metadata.
-    pub fn commit_local_source_add(&self, authorization: &LibraryAuthorization, idempotency_key: &str, request: &SourceAddRequest, target: &SourceAddTarget, metadata: &SourceAddMetadata, artifact: &ArtifactRef, owner_generation: &str) -> Result<SourceAddResult, LibraryError> {
+    pub fn commit_local_source_add(&self, authorization: &LibraryAuthorization, idempotency_key: &str, request: &SourceAddRequest, target: &SourceAddTarget, metadata: &SourceAddMetadata, artifact: &ArtifactRef, source_path: &Path, owner_generation: &str) -> Result<SourceAddResult, LibraryError> {
         if !artifact.verified || owner_generation.trim().is_empty() || request.reference.source_id != "local" || request.reference.remote_mod_id != artifact.digest {
             return Err(LibraryError::InvalidRecord("local source identity must equal its verified snapshot digest".into()));
         }
-        self.commit_source_add_inner(authorization, idempotency_key, request, target, metadata, Some(artifact), Some(owner_generation))
+        let path = source_path.to_str().filter(|_| source_path.is_absolute())
+            .ok_or_else(|| LibraryError::InvalidRecord("local import requires an absolute UTF-8 source path".into()))?;
+        self.commit_source_add_inner(authorization, idempotency_key, request, target, metadata, Some((artifact, path, owner_generation)))
     }
 
-    fn commit_source_add_inner(&self, authorization: &LibraryAuthorization, idempotency_key: &str, request: &SourceAddRequest, target: &SourceAddTarget, metadata: &SourceAddMetadata, artifact: Option<&ArtifactRef>, owner_generation: Option<&str>) -> Result<SourceAddResult, LibraryError> {
+    fn commit_source_add_inner(&self, authorization: &LibraryAuthorization, idempotency_key: &str, request: &SourceAddRequest, target: &SourceAddTarget, metadata: &SourceAddMetadata, local: Option<(&ArtifactRef, &str, &str)>) -> Result<SourceAddResult, LibraryError> {
         authorization.require(CONTENT_WRITE_PERMISSION)?;
         validate_request(request)?;
         if metadata.display_name.trim().is_empty() || metadata.display_name.len() > 512 {
             return Err(LibraryError::InvalidRecord("source display name is invalid".into()));
         }
+        let artifact = local.map(|(artifact, _, _)| artifact);
         let scope = if artifact.is_some() { "mods.importLocal" } else { "mods.add" };
         let inputs_hash = hash_json(&serde_json::to_value(request)?)?;
         let now = now_ms()?;
@@ -218,19 +250,25 @@ impl OwnerStore {
         let binding_changed = if let Some(artifact) = artifact {
             !transaction.query_row("SELECT EXISTS(SELECT 1 FROM library_profile_content_bindings b JOIN library_profile_mods p ON p.profile_mod_id=b.profile_mod_id WHERE b.profile_mod_id=?1 AND b.artifact_digest=?2 AND b.version_id IS ?3 AND p.used_version IS ?3)",params![profile_mod_id,artifact.digest,metadata.selected_version_id],|row|row.get::<_,bool>(0))?
         } else { false };
-        let changed = new_profile_mod || binding_changed;
         if new_profile_mod {
             transaction.execute("INSERT INTO library_profile_mods(profile_mod_id,profile_id,mod_id,group_id,incarnation_id,sort_order,enabled,created_at_ms,updated_at_ms,version_selection_kind,selected_version_id) VALUES(?1,?2,?3,?4,?5,(SELECT COALESCE(MAX(sort_order)+1,0) FROM library_profile_mods WHERE profile_id=?2 AND group_id IS ?4),1,?6,?6,?7,?8)",params![profile_mod_id,profile.profile_id,mod_id,request.group_id,Uuid::new_v4().to_string(),now,if reference.version_id.is_some() {"pinned"} else {"auto"}, metadata.selected_version_id])?;
         }
+        let source_changed = if let Some((_, path, _)) = local {
+            transaction.execute(
+                "INSERT INTO library_local_sources(profile_mod_id, path) VALUES(?1, ?2)
+                 ON CONFLICT(profile_mod_id) DO UPDATE SET path=excluded.path WHERE path <> excluded.path",
+                params![profile_mod_id, path],
+            )? != 0
+        } else { false };
+        let changed = new_profile_mod || binding_changed || source_changed;
         let operation_id = Uuid::new_v4().to_string();
-        if let Some(artifact) = artifact {
+        if let Some((artifact, _, generation)) = local {
             let version = metadata.selected_version_id.as_ref().ok_or_else(|| LibraryError::InvalidRecord("local snapshot must select a version".into()))?;
             if artifact.digest != reference.remote_mod_id || artifact.size != metadata.versions.iter().find(|v| &v.version_id == version).map(|v|v.file_size).unwrap_or(u64::MAX) { return Err(LibraryError::InvalidRecord("local snapshot content metadata mismatch".into())); }
             if binding_changed {
             // Immediate transaction holds the content fence throughout add+bind.
             transaction.execute("UPDATE library_profiles SET lease_epoch=lease_epoch+1 WHERE profile_id=?1",params![profile.profile_id])?;
             let epoch: u64 = transaction.query_row("SELECT lease_epoch FROM library_profiles WHERE profile_id=?1",params![profile.profile_id],|row|row.get(0))?;
-            let generation = owner_generation.ok_or_else(|| LibraryError::InvalidRecord("local import generation missing".into()))?;
             transaction.execute("INSERT INTO library_download_operations(operation_id,owner_scope,idempotency_scope,idempotency_key,inputs_hash,profile_id,mode,expected_content_revision,target_incarnation_id,owner_generation,fence_epoch,state,created_at_ms,updated_at_ms,completed_at_ms) VALUES(?1,?2,?3,?4,?5,?6,'prepare-and-apply',?7,?8,?11,?9,'succeeded',?10,?10,?10)",params![operation_id,authorization.owner_scope(),scope,idempotency_key,inputs_hash,profile.profile_id,profile.content_revision,profile.incarnation_id,epoch,now,generation])?;
             transaction.execute("INSERT INTO library_operation_leases(resource_key,operation_id,fence_epoch,owner_generation,state,acquired_at_ms,heartbeat_at_ms,released_at_ms) VALUES(?1,?2,?3,?5,'released',?4,?4,?4) ON CONFLICT(resource_key) DO UPDATE SET operation_id=excluded.operation_id,fence_epoch=excluded.fence_epoch,owner_generation=excluded.owner_generation,state='released',acquired_at_ms=excluded.acquired_at_ms,heartbeat_at_ms=excluded.heartbeat_at_ms,released_at_ms=excluded.released_at_ms",params![format!("profile-content:{}",profile.profile_id),operation_id,epoch,now,generation])?;
             transaction.execute("INSERT INTO library_content_refs(digest,size,verified,grant_id,created_at_ms) VALUES(?1,?2,1,?1,?3) ON CONFLICT(digest) DO NOTHING",params![artifact.digest,artifact.size,now])?;
@@ -459,6 +497,57 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_rechecks_disabled_pins_and_protects_shared_local_and_legacy_content() {
+        let (_root, store, auth, mut request) = fixture();
+        request.reference.version_id = Some("v1".into());
+        let target = store.source_add_target(&auth, &request).unwrap();
+        let added = store.commit_source_add(&auth, "pinned", &request, &target, &metadata()).unwrap();
+        let digest = format!("sha256:{}", "1".repeat(64));
+        let candidates = || store.online_cleanup_candidates(&auth).unwrap();
+        {
+            let db = store.connection().unwrap();
+            db.execute("INSERT INTO library_content_refs VALUES (?1, 42, 1, 'remote-grant', 1)", [&digest]).unwrap();
+            db.execute("UPDATE library_mod_versions SET current = 0, artifact_digest = ?1", [&digest]).unwrap();
+            db.execute("UPDATE library_profile_mods SET enabled = 0", []).unwrap();
+        }
+        assert!(candidates().is_empty());
+        store.connection().unwrap().execute(
+            "UPDATE library_profile_mods SET selected_version_id = 'v2'", [],
+        ).unwrap();
+        let preview = candidates();
+        assert!(preview.contains(&digest));
+        store.connection().unwrap().execute(
+            "UPDATE library_profile_mods SET used_version = 'v1'", [],
+        ).unwrap();
+        assert!(store.invalidate_online_artifacts(&auth, &preview).unwrap().is_empty());
+        {
+            let db = store.connection().unwrap();
+            db.execute("UPDATE library_profile_mods SET used_version = NULL", []).unwrap();
+            db.execute(
+                "INSERT INTO library_mod_versions(
+                    mod_id, version_id, artifact_digest, file_size, availability, current, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 'legacy', ?2, 42, 'legacy-unverified', 0, 0, 0)",
+                params![added.mod_id, digest],
+            ).unwrap();
+        }
+        assert!(candidates().is_empty());
+        {
+            let db = store.connection().unwrap();
+            db.execute("DELETE FROM library_mod_versions WHERE version_id = 'legacy'", []).unwrap();
+            db.execute(
+                "INSERT INTO library_mods(
+                    mod_id, game_id, source_id, remote_game_key, remote_mod_id, name_id, display_name,
+                    original_name, url, tags_json, approval_status, last_update_at_ms, online_update_at_ms,
+                    online_available, local_missing, created_at_ms, updated_at_ms
+                 ) VALUES ('local', 'game', 'local', 'game', ?1, 'local', 'Local', 'Local', '', '[]', '', 0, 0, 0, 1, 0, 0)",
+                [&digest],
+            ).unwrap();
+        }
+        assert!(store.invalidate_online_artifacts(&auth, &preview).unwrap().is_empty());
+        assert!(store.retained_artifact_digests(&auth).unwrap().contains(&digest));
+    }
+
+    #[test]
     fn stale_incarnation_wrong_game_and_active_guard_roll_back_every_source_row() {
         let (_root, store, auth, request) = fixture();
         let target = store.source_add_target(&auth,&request).unwrap();
@@ -479,7 +568,8 @@ mod tests {
 
     #[test]
     fn local_snapshot_requires_verified_identity_and_commits_one_released_fence() {
-        let (_root, store, auth, mut request) = fixture();
+        let (root, store, auth, mut request) = fixture();
+        let path = root.path().canonicalize().unwrap().join("Local directory");
         let target = store.source_add_target(&auth,&request).unwrap();
         let digest = format!("sha256:{}", "a".repeat(64));
         request.reference.source_id="local".into();
@@ -487,10 +577,10 @@ mod tests {
         let metadata=SourceAddMetadata {display_name:"Local directory".into(),profile_url:None,tags:vec![],approval_status:String::new(),online_update_at_ms:0,versions:vec![SourceAddVersion {version_id:digest.clone(),remote_file_id:None,file_size:42,display_version:String::new()}],selected_version_id:Some(digest.clone())};
         let mut artifact = ArtifactRef {digest:digest.clone(),size:42,verified:false,media_type:None};
         let before=store.snapshot().unwrap();
-        assert!(store.commit_local_source_add(&auth,"local",&request,&target,&metadata,&artifact,"generation").is_err());
+        assert!(store.commit_local_source_add(&auth,"local",&request,&target,&metadata,&artifact,&path,"generation").is_err());
         assert_eq!(store.snapshot().unwrap(),before);
         artifact.verified=true;
-        let added=store.commit_local_source_add(&auth,"local",&request,&target,&metadata,&artifact,"generation").unwrap();
+        let added=store.commit_local_source_add(&auth,"local",&request,&target,&metadata,&artifact,&path,"generation").unwrap();
         assert!(added.profile_mod_created);
         let snapshot=store.snapshot().unwrap();
         assert_eq!(snapshot.profile_content_bindings[0].artifact_digest,digest);
@@ -502,11 +592,11 @@ mod tests {
         assert_eq!(snapshot.operation_leases[0].owner_generation,"generation");
         assert_eq!(snapshot.operation_leases[0].fence_epoch,1);
         assert_eq!(snapshot.download_operations[0].state,"succeeded");
-        assert_eq!(store.commit_local_source_add(&auth,"local",&request,&target,&metadata,&artifact,"generation").unwrap(),added);
+        assert_eq!(store.commit_local_source_add(&auth,"local",&request,&target,&metadata,&artifact,&path,"generation").unwrap(),added);
         assert_eq!(store.snapshot().unwrap(),snapshot);
         request.expected_content_revision=added.content_revision;
         let target=store.source_add_target(&auth,&request).unwrap();
-        let duplicate=store.commit_local_source_add(&auth,"new-request",&request,&target,&metadata,&artifact,"generation").unwrap();
+        let duplicate=store.commit_local_source_add(&auth,"new-request",&request,&target,&metadata,&artifact,&path,"generation").unwrap();
         assert!(!duplicate.changed);
         assert!(!duplicate.profile_mod_created);
         assert_eq!(duplicate.content_revision,added.content_revision);

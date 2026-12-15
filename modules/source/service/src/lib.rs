@@ -653,7 +653,7 @@ impl SourceApplication {
         let request = SourceAddRequest { profile_id:stored.request.profile_id,reference:imported.mod_ref,expected_content_revision:stored.request.expected_content_revision, group_id: stored.request.group_id, include_dependencies: None };
         self.checkpoint_commit(job_id, job_id, &request, true)?;
         self.jobs.begin_commit(job_id)?;
-        let result = self.library.commit_local_source_add(&self.authorization,job_id,&request,&stored.target,&metadata,&imported.artifact,self.jobs.generation_id())?;
+        let result = self.library.commit_local_source_add(&self.authorization,job_id,&request,&stored.target,&metadata,&imported.artifact,&imported.source_path,self.jobs.generation_id())?;
         self.jobs.finish_commit(job_id,serde_json::to_value(&result)?)?;
         Ok(result)
     }

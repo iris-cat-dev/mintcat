@@ -739,6 +739,144 @@ async fn prepare_and_apply_updates_selection_binding_and_job_atomically() {
 }
 
 #[tokio::test]
+async fn explicit_cleanup_rechecks_live_downloads_and_a_retired_version_downloads_again() {
+    use mintcat_library_service::{RemoteModMetadataUpdate, SourceAddVersion};
+    use mintcat_runtime_transfers::invalidate_transfer_artifacts;
+
+    let fixture = fixture();
+    let library = &fixture.library;
+    let auth = &fixture.authorization;
+    let body = b"cached older package";
+    let cached = digest(body);
+    let (base, server) = scripted_server(vec![ScriptedResponse::ok(body), ScriptedResponse::ok(body)]).await;
+    install_provider(&fixture, FixtureProvider::direct(HashMap::from([
+        ("mod-1".to_owned(), descriptor(&base, "mod-1", body.len())),
+    ])));
+    let start = |mode, key| start_version(&fixture, "profile-a", "pm-a-1", mode, key);
+    let first = start(DownloadMode::CacheOnly, "cache");
+    let job = register_job(&fixture, &first.operation);
+    fixture.coordinator.execute(&job, &first.operation.operation_id, None).await.unwrap();
+    library.sync_remote_mod_metadata(auth, &RemoteModMetadataUpdate {
+        mod_id: "mod-1".into(), profile_url: None, tags: None, approval_status: None,
+        online_update_at_ms: None, online_available: true,
+        versions: vec![SourceAddVersion {
+            version_id: "v3".into(), remote_file_id: Some("file-3".into()), file_size: 42, display_version: "3".into(),
+        }],
+        current_version_id: Some("v3".into()),
+    }).unwrap();
+    let preview = library.online_cleanup_candidates(auth).unwrap();
+    assert_eq!(preview, std::collections::HashSet::from([cached.clone()]));
+    assert!(library.retained_artifact_digests(auth).unwrap().contains(&cached));
+
+    let pending = start(DownloadMode::PrepareAndApply, "pending");
+    assert!(library.invalidate_online_artifacts(auth, &preview).unwrap().is_empty());
+    library.recover_download_operations("restart").unwrap();
+    assert!(library.invalidate_online_artifacts(auth, &preview).unwrap().is_empty());
+    library.cancel_download_operation(auth, &pending.operation.operation_id).unwrap();
+
+    let invalidated = library.invalidate_online_artifacts(auth, &preview).unwrap();
+    assert_eq!(invalidated, preview);
+    {
+        let mut db = fixture.jobs.database().connection().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        invalidate_transfer_artifacts(&tx, &invalidated).unwrap();
+        tx.commit().unwrap();
+    }
+    let report = library.with_locked_artifact_retention(auth, |retained| {
+        fixture.artifacts.collect_garbage(&retained).unwrap()
+    }).unwrap();
+    assert_eq!(report.removed, vec![format!("blob:{cached}")]);
+    assert!(library.invalidate_online_artifacts(auth, &preview).unwrap().is_empty());
+    assert!(library.download_execution_plan(auth, &first.operation.operation_id).unwrap().items[0].artifact.is_none());
+    let again = start(DownloadMode::PrepareAndApply, "again");
+    let item = &library.download_execution_plan(auth, &again.operation.operation_id).unwrap().items[0];
+    assert!(item.artifact.is_none() && item.expected_digest.is_none());
+    assert_eq!(item.source_file_id.as_deref(), Some("file-2"));
+    let job = register_job(&fixture, &again.operation);
+    let outcome = fixture.coordinator.execute(&job, &again.operation.operation_id, None).await.unwrap();
+    assert!(matches!(outcome, DownloadExecutionResult::Succeeded { result } if result.applied));
+    assert_eq!(server.await.unwrap().len(), 2);
+    let retained = library.retained_artifact_digests(auth).unwrap();
+    assert!(retained.contains(&cached) && retained.contains(&fixture.old_one_digest));
+    assert!(library.online_cleanup_candidates(auth).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restart_detaches_only_consumers_of_terminal_library_operations() {
+    let fixture = fixture();
+    let started = start_version(&fixture, "profile-a", "pm-a-1", DownloadMode::PrepareAndApply, "recover");
+    let operation = &started.operation.operation_id;
+    let plan = fixture.library.download_execution_plan(&fixture.authorization, operation).unwrap();
+    let remote = descriptor(&Url::parse("https://example.invalid/").unwrap(), "mod-1", 42);
+    let expected = remote.mod_ref.clone();
+    let request = transfer_request(&plan.items[0], &expected, remote).unwrap();
+    let transfers = &fixture.coordinator.transfers;
+    let consumer = format!("library-operation:{operation}:primary");
+    transfers.attach(&consumer, &request).unwrap();
+    transfers.attach("another-consumer", &request).unwrap();
+    fixture.library.recover_download_operations("restart").unwrap();
+    fixture.coordinator.release_finished_consumers().unwrap();
+    assert_eq!(transfers.active_consumers().unwrap().len(), 2);
+    fixture.library.cancel_download_operation(&fixture.authorization, operation).unwrap();
+    fixture.coordinator.release_finished_consumers().unwrap();
+    let remaining = transfers.active_consumers().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].1, "another-consumer");
+}
+
+#[test]
+fn download_space_failures_keep_known_sizes_without_exposing_paths_or_guessing_volumes() {
+    let error = DownloadCoordinatorError::Transfer(TransferError::InsufficientSpace {
+        path: std::env::temp_dir().join("private-directory"),
+        required: Some(2048), available: Some(40),
+    }).app_error("operation", "job");
+    assert_eq!(error.code, "INSUFFICIENT_SPACE");
+    assert_eq!(error.details["stage"], "download");
+    assert_eq!(error.details["requiredBytes"], 2048);
+    assert_eq!(error.details["availableBytes"], 40);
+    assert!(!error.details.to_string().contains("private-directory"));
+    let database = DownloadCoordinatorError::Library(LibraryError::Sqlite(
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None),
+    )).app_error("operation", "job");
+    assert_eq!(database.code, "INSUFFICIENT_SPACE");
+    assert_eq!(database.details["stage"], "database");
+    assert!(database.details.get("volume").is_none());
+}
+
+#[test]
+fn transfer_and_source_diagnostics_never_copy_requests_or_provider_messages() {
+    let private = "https://private.invalid/path?token=secret";
+    let cases = [
+        (TransferError::Broker(BrokerError::Timeout { request_id: private.into() }).into(), "network_timeout"),
+        (SourceError::Network(BrokerError::Transport {
+            request_id: private.into(), endpoint: private.into(),
+        }).into(), "network"),
+        (SourceError::Network(BrokerError::Http {
+            request_id: private.into(), endpoint: private.into(), status: 403,
+        }).into(), "http_status"),
+        (TransferError::HttpStatus(403).into(), "http_status"),
+        (TransferError::SizeMismatch { expected: 20, actual: 5 }.into(), "size_mismatch"),
+        (TransferError::InvalidResume.into(), "invalid_resume"),
+        (TransferError::IdentityMismatch(private.into()).into(), "invalid_input"),
+        (TransferError::AuthorizationExpired.into(), "authorization_expired"),
+        (TransferError::FormatMismatch.into(), "format_mismatch"),
+        (SourceError::InvalidResponse(private.into()).into(), "source_response"),
+        (DownloadCoordinatorError::Source(SourceError::Unauthorized), "credential_missing_or_invalid"),
+    ];
+    for (cause, reason) in cases {
+        let error = cause.app_error("operation", "job");
+        assert_eq!(error.details["reason"], reason);
+        assert_eq!(error.details["operation"], "download");
+        assert!(error.details.get("impact").is_none());
+        if reason == "http_status" {
+            assert_eq!(error.details["httpStatus"], 403);
+        }
+        let serialized = serde_json::to_string(&error).unwrap();
+        assert!(!serialized.contains("private.invalid") && !serialized.contains("secret"));
+    }
+}
+
+#[tokio::test]
 async fn re_downloads_the_same_verified_bytes_when_a_cached_blob_was_deleted() {
     let fixture = fixture();
     let body = b"replace missing selected version";
@@ -862,6 +1000,189 @@ async fn cache_only_survives_profile_deletion_without_changing_bindings() {
 }
 
 #[tokio::test]
+async fn checksum_failure_identifies_the_requested_mod_without_switching_its_version() {
+    let fixture = fixture();
+    let body = b"wrong-bytes";
+    let (base, server) = scripted_server(vec![ScriptedResponse::ok(body)]).await;
+    let mut file = descriptor(&base, "mod-1", body.len());
+    file.expected_md5 = Some("0".repeat(32));
+    install_provider(&fixture, FixtureProvider::direct(HashMap::from([("mod-1".into(), file)])));
+    let started = start_version(&fixture, "profile-a", "pm-a-1", DownloadMode::PrepareAndApply, "checksum");
+    let job_id = register_job(&fixture, &started.operation);
+    assert!(matches!(
+        fixture.coordinator.execute(&job_id, &started.operation.operation_id, None).await,
+        Err(DownloadCoordinatorError::Transfer(TransferError::ChecksumMismatch { .. }))
+    ));
+    assert_eq!(server.await.unwrap().len(), 1);
+    let page = fixture.jobs.events_after(OWNER, &job_id, 0, 100).unwrap();
+    assert_eq!(page.snapshot.state, JobState::Failed);
+    let failure = page.snapshot.error.unwrap();
+    assert_eq!(failure.details["reason"], "checksum_mismatch");
+    assert_eq!(failure.details["algorithm"], "md5");
+    assert_eq!(failure.details["failedMod"]["profileModId"], "pm-a-1");
+    assert_eq!(failure.details["failedMod"]["displayName"], "Fixture title for mod-1");
+    assert_eq!(failure.details["impact"], "profile_unchanged");
+    let snapshot = fixture.library.snapshot().unwrap();
+    let item = snapshot.profile_mods.iter().find(|item| item.profile_mod_id == "pm-a-1").unwrap();
+    assert_eq!(item.selected_version_id.as_deref(), Some("v1"));
+    assert_eq!(item.used_version.as_deref(), Some("v1"));
+    let binding = snapshot.profile_content_bindings.iter().find(|item| item.profile_mod_id == "pm-a-1").unwrap();
+    assert_eq!(binding.artifact_digest, fixture.old_one_digest);
+}
+
+#[tokio::test]
+async fn interrupted_apply_only_reports_unchanged_after_the_failure_is_durable() {
+    for interrupt_failure_record in [false, true] {
+        let fixture = fixture();
+        let body = b"verified-file";
+        let (base, server) = scripted_server(vec![ScriptedResponse::ok(body)]).await;
+        install_provider(&fixture, FixtureProvider::direct(HashMap::from([(
+            "mod-1".into(), descriptor(&base, "mod-1", body.len()),
+        )])));
+        let started = start_version(&fixture, "profile-a", "pm-a-1", DownloadMode::PrepareAndApply, "interrupt");
+        let job_id = register_job(&fixture, &started.operation);
+        let db = rusqlite::Connection::open(fixture.library.database_path()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER interrupt_apply BEFORE UPDATE OF used_version ON library_profile_mods
+             BEGIN SELECT RAISE(ABORT, 'private-apply-error'); END;"
+        ).unwrap();
+        if interrupt_failure_record {
+            db.execute_batch(
+                "CREATE TRIGGER interrupt_record BEFORE UPDATE OF state ON library_download_operations
+                 WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'private-record-error'); END;"
+            ).unwrap();
+        }
+        assert!(fixture.coordinator.execute(&job_id, &started.operation.operation_id, None).await.is_err());
+        assert_eq!(server.await.unwrap().len(), 1);
+        let page = fixture.jobs.events_after(OWNER, &job_id, 0, 100).unwrap();
+        let error = page.snapshot.error.unwrap();
+        assert_eq!(error.details["reason"], "database_error");
+        assert!(!error.details.to_string().contains("private-"));
+        if interrupt_failure_record {
+            assert_eq!(page.snapshot.state, JobState::RecoveryRequired);
+            assert_eq!(error.details["impact"], "unknown");
+        } else {
+            assert_eq!(page.snapshot.state, JobState::Failed);
+            assert_eq!(error.details["impact"], "profile_unchanged");
+            let snapshot = fixture.library.snapshot().unwrap();
+            let binding = snapshot.profile_content_bindings.iter().find(|item| item.profile_mod_id == "pm-a-1").unwrap();
+            assert_eq!(binding.artifact_digest, fixture.old_one_digest);
+        }
+    }
+}
+
+#[tokio::test]
+async fn lost_job_reply_after_profile_commit_does_not_report_an_unchanged_version() {
+    let fixture = fixture();
+    let body = b"committed-file";
+    let (base, server) = scripted_server(vec![ScriptedResponse::ok(body)]).await;
+    install_provider(&fixture, FixtureProvider::direct(HashMap::from([(
+        "mod-1".into(), descriptor(&base, "mod-1", body.len()),
+    )])));
+    let started = start_version(&fixture, "profile-a", "pm-a-1", DownloadMode::PrepareAndApply, "lost-reply");
+    let job_id = register_job(&fixture, &started.operation);
+    let operation_id = &started.operation.operation_id;
+    fixture.jobs.database().connection().unwrap().execute_batch(
+        "CREATE TRIGGER interrupt_reply BEFORE UPDATE OF state ON jobs
+         WHEN NEW.state = 'succeeded' BEGIN SELECT RAISE(ABORT, 'lost reply'); END;"
+    ).unwrap();
+    assert!(fixture.coordinator.execute(&job_id, operation_id, None).await.is_err());
+    assert_eq!(server.await.unwrap().len(), 1);
+    let operation = fixture.library.download_operation(&fixture.authorization, operation_id).unwrap();
+    assert_eq!(operation.state, DownloadOperationState::Succeeded);
+    let job = fixture.jobs.events_after(OWNER, &job_id, 0, 100).unwrap().snapshot;
+    assert_eq!(job.state, JobState::RecoveryRequired);
+    let error = job.error.unwrap();
+    assert!(error.details.get("impact").is_none());
+    assert!(!error.retryable);
+
+    fixture.jobs.database().connection().unwrap().execute_batch("DROP TRIGGER interrupt_reply").unwrap();
+    fixture.coordinator.execute(&job_id, operation_id, None).await.unwrap();
+    let recovered = fixture.jobs.get_job(OWNER, &job_id).unwrap();
+    assert_eq!(recovered.state, JobState::Succeeded);
+    assert!(recovered.error.is_none());
+}
+
+fn start_batch(fixture: &Fixture, first_body: &[u8], second_body: &[u8]) -> DownloadOperationSnapshot {
+    let start_item =
+        |item_id: &str, profile_mod_id: &str, mod_id: &str, expected: String| StartOperationItem {
+            item_id: item_id.to_owned(),
+            profile_mod_id: profile_mod_id.to_owned(),
+            profile_mod_incarnation_id: format!("incarnation:{profile_mod_id}"),
+            mod_id: mod_id.to_owned(),
+            source_id: "fixture".to_owned(),
+            source_mod_id: mod_id.to_owned(),
+            remote_game_key: "remote-game".to_owned(),
+            source_file_id: Some("file-2".to_owned()),
+            resolved_version: "v2".to_owned(),
+            expected_digest: Some(expected),
+            validator: None,
+            selection: Some(VersionSelection {
+                kind: VersionSelectionKind::Pinned,
+                version_id: Some("v2".to_owned()),
+            }),
+        };
+    fixture
+        .library
+        .start_download_operation(
+            &fixture.authorization,
+            &StartDownloadOperation {
+                idempotency_scope: "batch".to_owned(),
+                idempotency_key: "batch-failure".to_owned(),
+                profile_id: "profile-a".to_owned(),
+                expected_content_revision: 1,
+                target_incarnation_id: "incarnation:profile-a".to_owned(),
+                owner_generation: "generation-test".to_owned(),
+                module_lock_digest: format!("sha256:{}", "a".repeat(64)),
+                mode: DownloadMode::PrepareAndApply,
+                items: vec![
+                    start_item("first", "pm-a-1", "mod-1", digest(first_body)),
+                    start_item("second", "pm-a-2", "mod-2", digest(second_body)),
+                ],
+            },
+        )
+        .unwrap()
+        .operation
+}
+
+#[tokio::test]
+async fn missing_source_file_reports_the_first_unresolved_mod() {
+    let fixture = fixture();
+    install_provider(&fixture, FixtureProvider::direct(HashMap::new()));
+    let operation = start_batch(&fixture, b"first", b"second");
+    let job_id = register_job(&fixture, &operation);
+    assert!(fixture.coordinator.execute(&job_id, &operation.operation_id, None).await.is_err());
+    let error = fixture.jobs.events_after(OWNER, &job_id, 0, 100).unwrap().snapshot.error.unwrap();
+    assert_eq!(error.details["reason"], "source_not_found");
+    assert_eq!(error.details["failedMod"]["profileModId"], "pm-a-1");
+    assert_eq!(error.details["failedMod"]["displayName"], "Fixture title for mod-1");
+}
+
+#[tokio::test]
+async fn batch_commit_error_does_not_blame_the_last_verified_file() {
+    let fixture = fixture();
+    let first = b"first";
+    let second = b"second";
+    let (base, server) = scripted_server(vec![ScriptedResponse::ok(first), ScriptedResponse::ok(second)]).await;
+    install_provider(&fixture, FixtureProvider::direct(HashMap::from([
+        ("mod-1".into(), descriptor(&base, "mod-1", first.len())),
+        ("mod-2".into(), descriptor(&base, "mod-2", second.len())),
+    ])));
+    let operation = start_batch(&fixture, first, second);
+    let job_id = register_job(&fixture, &operation);
+    rusqlite::Connection::open(fixture.library.database_path()).unwrap().execute_batch(
+        "CREATE TRIGGER interrupt_commit BEFORE UPDATE OF content_revision ON library_profiles
+         BEGIN SELECT RAISE(ABORT, 'interrupt commit'); END;"
+    ).unwrap();
+    assert!(fixture.coordinator.execute(&job_id, &operation.operation_id, None).await.is_err());
+    assert_eq!(server.await.unwrap().len(), 2);
+    let error = fixture.jobs.events_after(OWNER, &job_id, 0, 100).unwrap().snapshot.error.unwrap();
+    assert_eq!(error.details["reason"], "database_error");
+    assert_eq!(error.details["impact"], "profile_unchanged");
+    assert!(error.details.get("failedMod").is_none());
+}
+
+#[tokio::test]
 async fn batch_failure_caches_verified_items_but_preserves_old_profile_bindings() {
     let fixture = fixture();
     let first_body = b"batch-first";
@@ -881,49 +1202,12 @@ async fn batch_failure_caches_verified_items_but_preserves_old_profile_bindings(
             ),
         ])),
     );
-    let start_item =
-        |item_id: &str, profile_mod_id: &str, mod_id: &str, expected: String| StartOperationItem {
-            item_id: item_id.to_owned(),
-            profile_mod_id: profile_mod_id.to_owned(),
-            profile_mod_incarnation_id: format!("incarnation:{profile_mod_id}"),
-            mod_id: mod_id.to_owned(),
-            source_id: "fixture".to_owned(),
-            source_mod_id: mod_id.to_owned(),
-            remote_game_key: "remote-game".to_owned(),
-            source_file_id: Some("file-2".to_owned()),
-            resolved_version: "v2".to_owned(),
-            expected_digest: Some(expected),
-            validator: None,
-            selection: Some(VersionSelection {
-                kind: VersionSelectionKind::Pinned,
-                version_id: Some("v2".to_owned()),
-            }),
-        };
-    let started = fixture
-        .library
-        .start_download_operation(
-            &fixture.authorization,
-            &StartDownloadOperation {
-                idempotency_scope: "batch".to_owned(),
-                idempotency_key: "batch-failure".to_owned(),
-                profile_id: "profile-a".to_owned(),
-                expected_content_revision: 1,
-                target_incarnation_id: "incarnation:profile-a".to_owned(),
-                owner_generation: "generation-test".to_owned(),
-                module_lock_digest: format!("sha256:{}", "a".repeat(64)),
-                mode: DownloadMode::PrepareAndApply,
-                items: vec![
-                    start_item("first", "pm-a-1", "mod-1", digest(first_body)),
-                    start_item("second", "pm-a-2", "mod-2", digest(second_body)),
-                ],
-            },
-        )
-        .unwrap();
-    let job_id = register_job(&fixture, &started.operation);
+    let started = start_batch(&fixture, first_body, second_body);
+    let job_id = register_job(&fixture, &started);
 
     assert!(fixture
         .coordinator
-        .execute(&job_id, &started.operation.operation_id, None)
+        .execute(&job_id, &started.operation_id, None)
         .await
         .is_err());
     assert_eq!(first_server.await.unwrap().len(), 1);
@@ -931,7 +1215,7 @@ async fn batch_failure_caches_verified_items_but_preserves_old_profile_bindings(
 
     let operation = fixture
         .library
-        .download_operation(&fixture.authorization, &started.operation.operation_id)
+        .download_operation(&fixture.authorization, &started.operation_id)
         .unwrap();
     assert_eq!(operation.state, DownloadOperationState::Failed);
     assert_eq!(
@@ -939,6 +1223,14 @@ async fn batch_failure_caches_verified_items_but_preserves_old_profile_bindings(
         JobState::Failed
     );
     let page = fixture.jobs.events_after(OWNER, &job_id, 0, 100).unwrap();
+    let error = page.snapshot.error.unwrap();
+    assert_eq!(error.details["reason"], "http_status");
+    assert_eq!(error.details["httpStatus"], 500);
+    assert_eq!(error.details["impact"], "profile_unchanged");
+    assert_eq!(error.details["failedMod"], json!({
+        "profileModId": "pm-a-2", "modId": "mod-2", "displayName": "Fixture title for mod-2",
+    }));
+    assert_eq!(operation.result.unwrap()["details"], error.details);
     let progress = page.events.iter().filter_map(|event| {
         let key = event.message_key.as_deref()?;
         key.starts_with("download.").then(|| (

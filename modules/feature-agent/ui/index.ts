@@ -6,13 +6,18 @@ import {
   getSharedRuntime,
   getUiLanguage,
   mountReactView,
+  navigateUi,
+  openExternalUrl,
   openConfirmDialog,
   presentUiError,
   subscribeUiSelection,
   tr,
+  safeDiagnosticText,
+  UiErrorAction,
+  UiErrorNotice,
   validateSourceCredentialInput,
 } from '@mintcat/sdk-ui';
-import type { Disposable, UiContext } from '@mintcat/sdk-ui';
+import type { Disposable, UiContext, UiErrorPresentation } from '@mintcat/sdk-ui';
 
 interface Configuration { baseUrl: string; model: string; credentialRef?: string }
 interface Target { gameId: string; profileId: string; profileRevision: number; contentRevision: number; installationId: string; installationRevision: number }
@@ -148,40 +153,74 @@ function summarizeToolGroup(items: TimelineEntry[]): string {
   return `${preview}${extra}`;
 }
 
-function connectionTestMessage(result: AgentConnectionTestResult): { summary: string; detail?: string } {
-  const { message, ok, statusCode, latencyMs } = result;
-  const formattedLatency = latencyMs.toLocaleString(getUiLanguage());
-  if (ok && message === `连接成功（HTTP ${statusCode}，${latencyMs} ms）`) {
-    return { summary: tr(`连接成功（HTTP ${statusCode}，${formattedLatency} ms）。`, `Connected (HTTP ${statusCode}, ${formattedLatency} ms).`) };
+function connectionTestMessage({ ok, statusCode, latencyMs, message }: AgentConnectionTestResult): string {
+  const latency = latencyMs.toLocaleString(getUiLanguage());
+  if (ok) return statusCode
+    ? tr(`连接成功（HTTP ${statusCode}，${latency} ms）。`, `Connected (HTTP ${statusCode}, ${latency} ms).`)
+    : tr(`连接成功（${latency} ms）。`, `Connected (${latency} ms).`);
+  switch (statusCode) {
+    case 401: case 403:
+      return tr('身份验证失败。请确认账户有权使用该模型，保存有效的 API 密钥后再测试。', 'Authentication failed. Check your model access, save a valid API key, then test the connection.');
+    case 404:
+      return tr('未找到模型或服务接口。请核对模型名称和服务地址，地址末尾不需要 /chat/completions。', 'Model or endpoint not found. Check the model name and remove /chat/completions from the base URL.');
+    case 429:
+      return tr('服务限制了请求。请检查供应商的用量和限额，或改用有可用额度的模型。', 'Rate limited. Check provider usage and limits, or choose a model with available quota.');
   }
-  if (message === `鉴权失败（HTTP ${statusCode}），请检查 API Key 是否有效`) {
-    return { summary: tr(`身份验证失败（HTTP ${statusCode}），请检查 API 密钥。`, `Authentication failed (HTTP ${statusCode}). Check your API key.`) };
-  }
-  if (message === '模型或接口地址不存在（HTTP 404），请检查 Base URL 与模型名称') {
-    return { summary: tr('模型或服务地址不存在（HTTP 404），请检查服务地址与模型名称。', 'Model or service URL not found (HTTP 404). Check the service URL and model name.') };
-  }
-  if (message === '请求触发限流（HTTP 429），凭据已通过但配额受限') {
-    return { summary: tr('请求触发限流（HTTP 429），凭据已通过但配额受限。', 'Rate limited (HTTP 429). Credentials were accepted, but the request hit a quota limit.') };
-  }
-  if (message === `服务返回异常状态（HTTP ${statusCode}）`) {
-    return { summary: tr(`服务返回异常状态（HTTP ${statusCode}）。`, `The service returned an unexpected status (HTTP ${statusCode}).`) };
-  }
-  if (message === '连接超时，请检查网络或代理设置') {
-    return { summary: tr('连接超时，请检查网络或代理设置。', 'Connection timed out. Check your network or proxy settings.') };
-  }
+  if (statusCode) return tr('模型服务拒绝了连接测试。请检查服务状态及模型是否支持对话。', 'The service rejected the connection test. Check the service status and chat support.');
   if (message === '无法从本机钥匙串读取凭据，请重新保存 API Key') {
-    return { summary: tr('无法从系统凭据库读取凭据，请重新保存 API 密钥。', 'Could not read credentials from the system credential store. Save the API key again.') };
+    return tr('无法读取 API 密钥。请解锁系统凭据库，重新保存密钥后测试连接。', 'Unlock the system credential store, save the API key again, then test the connection.');
   }
-  if (message === '网络不可达，请检查 Base URL 或网络代理设置') {
-    return { summary: tr('网络不可达，请检查服务地址或网络代理设置。', 'Network unreachable. Check the service URL or proxy settings.') };
+  return tr('无法连接模型服务。请核对服务地址，检查网络和代理，确认可访问该服务。', 'Cannot reach the model service. Check the service URL, network and proxy settings.');
+}
+
+function validServiceUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (url.protocol === 'https:' || url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+      && !url.username && !url.password && !/[?#]/.test(value);
+  } catch { return false; }
+}
+
+function turnFailure(code?: string): string {
+  switch (code) {
+    case 'AGENT_PROVIDER': case 'AGENT_RESPONSE':
+      return tr('模型服务未返回有效回复。打开模型设置测试连接，核对密钥、模型名称和服务地址。', 'The model service did not return a valid reply. Test the connection in model settings and check the key, model name and service URL.');
+    case 'AGENT_TURN_LIMIT':
+      return tr('本轮内容或工具调用超出限制。先核对已执行的任务，再将问题拆成更小的步骤。', 'This turn exceeded its size or tool limit. Check completed tasks, then split the request into smaller steps.');
+    case 'TARGET_MISMATCH': case 'STALE_REVISION':
+      return tr('工作目标已变化。同步当前页面目标，确认游戏与配置后用新目标开启对话。', 'The target changed. Sync from the current page, verify the game and profile, then start a conversation with the new target.');
+    case 'TURN_INTERRUPTED':
+      return tr('本轮对话已中断。请先查看下方后台工具任务，确认上次操作的结果再继续。', 'This turn was interrupted. Check the background jobs below before continuing.');
+    case 'AGENT_STORAGE':
+      return tr('无法读写会话。请检查数据目录的写入权限和可用空间。', 'Could not access the conversation. Check data folder permissions and available space.');
+    default:
+      return tr('本轮对话未完成。请核对工作目标、待确认操作和后台任务，避免重复提交。', 'This turn did not finish. Review the target, approvals and background jobs before sending another request.');
   }
-  if (ok) {
-    return { summary: tr('连接测试成功。', 'Connection test succeeded.'), detail: message || undefined };
+}
+
+function safeDetails(value: unknown, approval = false): string {
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); } catch { return tr('工具未返回结构化数据。', 'The tool did not return structured data.'); }
   }
-  return {
-    summary: tr('连接测试失败，请查看技术详情。', 'Connection test failed. See technical details for more information.'),
-    detail: message || undefined,
-  };
+  return JSON.stringify(value, (key, item: unknown) => {
+    if (approval && key === 'authorizationUrl' && typeof item === 'string') {
+      const url = approvalWebUrl(item);
+      return url ? (url.search || url.hash ? url.origin : url.href) : '•••';
+    }
+    if (/secret|credential|token|password|passwd|api[_-]?key|private[_-]?key|authorization|cookie|account|email|headers/i.test(key)) return '•••';
+    if (!approval && key === 'error') return item ? presentUiError(item, 'host', { sensitive: true }).diagnostics : undefined;
+    if (!approval && typeof item === 'string') return safeDiagnosticText(item) ?? '•••';
+    if (typeof item === 'string' && /(?:bearer\s|credential:|(?:api[ _-]?key|token|password|secret|cookie|authorization)\s*[:=]|https?:\/\/[^\s]+(?:@|\?))/i.test(item)) return '•••';
+    return item;
+  }, 2);
+}
+
+function approvalWebUrl(value: unknown): URL | undefined {
+  if (typeof value !== 'string') return;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url;
+  } catch { /* Malformed approval target: do not offer to open it. */ }
 }
 
 export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPanel {
@@ -200,11 +239,14 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
   const active = (): boolean => alive && !context.signal.aborted;
   const saved = context.state('conversation', 1, { sessionId: '', turnJobId: '', baseUrl: 'https://api.openai.com/v1', model: '' });
   let session: Session | undefined, turnJobId = saved.turnJobId ?? '', turnPending = Boolean(turnJobId);
-  let prompt = context.state<string>('prompt', 1, ''), error = '', notice = '';
+  let prompt = context.state<string>('prompt', 1, ''), notice = '';
+  let error: '' | UiErrorPresentation = '', keyStatusError: UiErrorPresentation | undefined;
+  let pollError: UiErrorPresentation | undefined, targetError: UiErrorPresentation | undefined;
   let games: GameSummary[] = [], profiles: ProfileSummary[] = [];
-  let apiKeyInput = '', apiKeyConfigured = false, testResult: AgentConnectionTestResult | undefined;
+  let apiKeyInput = '', apiKeyConfigured: boolean | undefined, testResult: AgentConnectionTestResult | undefined;
+  let keyGeneration = 0, decisionErrorActionId = '';
   const fields: Record<string, string> = {
-    baseUrl: saved.baseUrl || 'https://api.openai.com/v1',
+    baseUrl: validServiceUrl(saved.baseUrl) ? saved.baseUrl : '',
     model: saved.model || '',
     credentialRef: '',
     gameId: '',
@@ -223,6 +265,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     if (open === drawerOpen) return;
     drawerOpen = open;
     if (open) unread = false;
+    else apiKeyInput = '';
     update();
   };
   const persistConfig = (): void => {
@@ -230,7 +273,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     context.saveState('conversation', 1, {
       sessionId: session?.sessionId ?? fields.sessionId,
       turnJobId,
-      baseUrl: fields.baseUrl,
+      baseUrl: validServiceUrl(fields.baseUrl) ? fields.baseUrl : '',
       model: fields.model,
     });
   };
@@ -261,7 +304,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     let cursor: string | undefined;
     do {
       const page = await context.call('profiles.list', { gameId, pageSize: 100, ...(cursor ? { cursor } : {}) });
-      if (!active()) return;
+      if (!active() || gameId !== fields.gameId) return;
       loaded.push(...page.items);
       cursor = page.nextCursor;
     } while (cursor);
@@ -279,17 +322,25 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     }
   };
   const syncTargetsFromWorkbench = async (preferred?: { gameId?: string; profileId?: string }): Promise<void> => {
-    targetLoading = true; update();
+    targetLoading = true; targetError = keyStatusError = undefined; update();
+    const generation = keyGeneration;
     try {
-      const [gamesPage, credStatus] = await Promise.all([
+      const [gamesResult, keyResult] = await Promise.allSettled([
         context.call('games.list', { pageSize: 100 }),
-        context.call('agent.credentials.status', {}).catch(() => ({ credentialConfigured: false, credentialRef: undefined })),
+        context.call('agent.credentials.status', {}),
       ]);
       if (!active()) return;
-      apiKeyConfigured = Boolean(credStatus.credentialConfigured);
-      if (credStatus.credentialRef && !fields.credentialRef) {
-        fields.credentialRef = credStatus.credentialRef;
+      if (generation === keyGeneration) {
+        if (keyResult.status === 'fulfilled') {
+          apiKeyConfigured = keyResult.value.credentialConfigured;
+          if (keyResult.value.credentialRef && !fields.credentialRef) fields.credentialRef = keyResult.value.credentialRef;
+        } else {
+          apiKeyConfigured = undefined;
+          keyStatusError = presentUiError(keyResult.reason, 'host', { operation: tr('读取助手密钥状态', 'Read assistant key status'), sensitive: true });
+        }
       }
+      if (gamesResult.status === 'rejected') throw gamesResult.reason;
+      const gamesPage = gamesResult.value;
       games = gamesPage.items;
       const hint = preferred ?? getLastUiSelection();
       const chosenGame = games.find(item => item.gameId === hint?.gameId)
@@ -303,8 +354,8 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
         fields.installationRevision = '0';
         await loadProfilesForGame(chosenGame.gameId, hint?.profileId);
       }
-    } catch {
-      /* Empty/uninitialized workspace still allows manual entry. */
+    } catch (cause) {
+      if (active()) targetError = presentUiError(cause, 'host', { operation: tr('同步助手工作目标', 'Sync assistant target') });
     } finally {
       if (active()) { targetLoading = false; update(); }
     }
@@ -340,6 +391,18 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     }
     if (active() && generation === bindingsGeneration && session?.sessionId === current.sessionId) { jobs = loadedJobs; actions = loadedActions; update(); }
   };
+  const refreshBindings = async (): Promise<void> => {
+    const generation = loadGeneration;
+    try {
+      await renderBindings();
+      if (active() && generation === loadGeneration && pollError) { pollError = undefined; update(); }
+    } catch (cause) {
+      if (active() && generation === loadGeneration) {
+        pollError = describeError(cause, tr('刷新助手任务与待确认操作', 'Refresh assistant jobs and pending approvals'));
+        update();
+      }
+    }
+  };
   const render = async (next: Session): Promise<void> => {
     if (!active()) return;
     const changed = session?.sessionId !== next.sessionId;
@@ -358,19 +421,27 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     if (changed) for (const [key, value] of Object.entries({ ...next.configuration, ...next.target })) fields[key] = String(value ?? '');
     persistConfig();
     update();
-    await renderBindings();
+    await refreshBindings();
   };
-  const describeError = (cause: unknown): string => {
-    if (cause instanceof ValidationError) return cause.message;
-    const failure = presentUiError(cause);
-    return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
+  const describeError = (cause: unknown, operation: string): UiErrorPresentation => {
+    const failure = presentUiError(cause, 'host', { operation, sensitive: true });
+    if (cause instanceof ValidationError) failure.description = cause.message;
+    else if (failure.code === 'SESSION_BUSY') failure.description = tr('上一轮还在运行，请刷新对话状态并检查待确认的操作。', 'The previous turn is active. Refresh the conversation and review pending approvals.');
+    else if (failure.code === 'STALE_REVISION' || failure.code === 'TARGET_MISMATCH' || failure.code === 'TURN_INTERRUPTED' || failure.code?.startsWith('AGENT_')) failure.description = turnFailure(failure.code);
+    else if (failure.code === 'NOT_FOUND') failure.description = tr('找不到这条会话或关联的任务。请核对会话 ID 并刷新状态，不要重复提交未确认结果的操作。', 'Conversation or linked task not found. Check the session ID and refresh. Do not repeat an operation with an unknown outcome.');
+    return failure;
   };
-  const run = (action: () => Promise<void>): void => {
+  const sendLabel = tr('发送消息', 'Send message');
+  const refreshLabel = tr('刷新对话状态', 'Refresh conversation');
+  const loadLabel = tr('读取会话', 'Load conversation');
+  const deleteLabel = tr('删除当前会话', 'Delete current conversation');
+  const run = (operation: string, action: () => Promise<void>, approvalId = ''): void => {
     if (busy || !active()) return;
-    ++loadGeneration; ++bindingsGeneration; busy = true; error = ''; update();
+    ++loadGeneration; ++bindingsGeneration; busy = true; error = ''; notice = ''; pollError = undefined;
+    decisionErrorActionId = approvalId; update();
     context.guard(async () => {
       try { await action(); }
-      catch (cause) { if (active()) { error = describeError(cause); update(); } throw cause; }
+      catch (cause) { if (active()) error = describeError(cause, operation); }
       finally { if (active()) { busy = false; update(); } }
     })();
   };
@@ -382,44 +453,73 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
   const saveApiKey = async (): Promise<void> => {
     if (keySaving || keyClearing) return;
     const validated = validateSourceCredentialInput(apiKeyInput);
-    if (!validated.ok) { error = validated.message; update(); return; }
-    keySaving = true; error = ''; update();
+    if (!validated.ok) {
+      error = {
+        kind: 'source-credential-invalid', title: tr('保存助手密钥：格式无效', 'Save assistant key: Invalid format'),
+        description: validated.message, retryable: false, diagnostics: [],
+      };
+      update();
+      return;
+    }
+    keySaving = true; error = ''; notice = ''; testResult = undefined; update();
     try {
       const result = await context.call('agent.credentials.set', { secret: validated.value }, crypto.randomUUID());
       if (!active()) return;
+      ++keyGeneration;
       apiKeyInput = '';
       apiKeyConfigured = result.credentialConfigured;
+      keyStatusError = undefined;
       fields.credentialRef = result.credentialRef ?? '';
       notice = tr('API 密钥已安全保存到系统凭据库。', 'API key saved securely in the system credential store.');
-      context.notify(notice);
     } catch (cause) {
-      if (active()) error = describeError(cause);
+      if (active()) {
+        error = presentUiError(cause, 'host', { operation: tr('保存助手密钥', 'Save assistant key'), sensitive: true });
+        if (error.kind === 'generic' || error.code === 'AGENT_STORAGE') error.description = tr('请检查后台连接，解锁系统凭据库并允许 MintCat 写入，再保存。', 'Check the background connection, unlock the system credential store and allow MintCat to write to it.');
+      }
     } finally {
       if (active()) { keySaving = false; update(); }
     }
   };
   const clearApiKey = async (): Promise<void> => {
     if (keySaving || keyClearing) return;
-    keyClearing = true; error = ''; update();
+    keyClearing = true; error = ''; notice = ''; testResult = undefined; update();
     try {
       await context.call('agent.credentials.clear', {}, crypto.randomUUID());
       if (!active()) return;
+      ++keyGeneration;
       apiKeyConfigured = false;
+      keyStatusError = undefined;
+      apiKeyInput = '';
       fields.credentialRef = '';
       notice = tr('已清除已保存的 API 密钥。', 'Saved API key removed.');
-      context.notify(notice);
     } catch (cause) {
-      if (active()) error = describeError(cause);
+      if (active()) {
+        error = presentUiError(cause, 'host', { operation: tr('清除助手密钥', 'Remove assistant key'), sensitive: true });
+        if (error.kind === 'generic' || error.code === 'AGENT_STORAGE') error.description = tr('请解锁系统凭据库并同步当前页面目标，核对密钥状态。', 'Unlock the system credential store and sync the current target to check key status.');
+      }
     } finally {
       if (active()) { keyClearing = false; update(); }
     }
   };
+  const configurationIssue = (): string => {
+    if (!validServiceUrl(fields.baseUrl)) return tr('请使用 HTTPS 服务地址，不要包含账号、密码或查询参数。本机服务可用 HTTP。', 'Use an HTTPS URL without credentials or query parameters. HTTP is allowed for local services.');
+    if (!fields.model.trim()) return tr('请输入服务商提供的模型名称。', 'Enter the model name provided by the service.');
+    if (apiKeyInput.trim()) return tr('请先保存新密钥，或清空输入框继续使用已保存的设置。', 'Save the new key or clear the input to use the saved configuration.');
+    return '';
+  };
   const testConnection = async (): Promise<void> => {
     if (testing) return;
-    if (!fields.baseUrl.trim() || !fields.model.trim()) {
-      error = tr('请先填写 OpenAI 兼容服务地址和模型名称。', 'Enter an OpenAI-compatible service URL and model name first.'); update(); return;
+    const invalid = configurationIssue();
+    error = ''; notice = ''; testResult = undefined;
+    if (invalid) {
+      error = {
+        kind: 'invalid-input', title: tr('测试模型连接：设置不完整或无效', 'Test model connection: Invalid or incomplete settings'),
+        description: invalid, retryable: false, diagnostics: [],
+      };
+      update();
+      return;
     }
-    testing = true; error = ''; testResult = undefined; update();
+    testing = true; update();
     try {
       const credentialRef = fields.credentialRef.trim();
       const result = await context.call('agent.connection.test', {
@@ -428,17 +528,26 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
         ...(credentialRef ? { credentialRef } : {}),
       });
       if (!active()) return;
-      testResult = result;
+      if (result.ok) testResult = result;
+      else {
+        const proxy = !result.statusCode && result.message !== '无法从本机钥匙串读取凭据，请重新保存 API Key';
+        error = {
+          kind: 'generic', title: tr('测试模型连接失败', 'Model connection test failed'), description: connectionTestMessage(result),
+          diagnostics: result.statusCode ? [`HTTP ${result.statusCode}`] : [], retryable: true,
+          ...(proxy ? { action: 'proxy', actionLabel: tr('检查代理', 'Check proxy') } : {}),
+        };
+      }
     } catch (cause) {
-      if (active()) error = describeError(cause);
+      if (active()) error = describeError(cause, tr('测试模型连接', 'Test model connection'));
     } finally {
       if (active()) { testing = false; update(); }
     }
   };
   const create = async (switchToChat = true): Promise<Session | undefined> => {
-    if (!fields.baseUrl.trim() || !fields.model.trim()) {
+    const issue = configurationIssue();
+    if (issue || !fields.gameId || !fields.profileId || !fields.installationId) {
       viewMode = 'settings';
-      throw new ValidationError(tr('请先在设置中填写服务地址和模型名称。', 'Configure the service URL and model name in settings first.'));
+      throw new ValidationError(issue || tr('请先在游戏设置中关联目录，在模组管理中选择配置，然后同步当前页面目标。', 'Link a game folder in Game Settings, choose a profile in Mod Library and sync the current target.'));
     }
     persistConfig();
     const credentialRef = fields.credentialRef.trim();
@@ -469,13 +578,19 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
   };
   const resetSession = async (): Promise<void> => {
     if (session) {
+      const { confirmed } = await openConfirmDialog({
+        title: tr('删除当前会话？', 'Delete this conversation?'),
+        description: tr('当前会话记录会被删除。模型设置将保留，下一条消息会开启新对话。', 'The conversation history will be deleted. Model settings will be kept and your next message will start a new conversation.'),
+        confirmText: tr('删除会话', 'Delete conversation'), cancelText: tr('取消', 'Cancel'), signal: context.signal,
+      });
+      if (!active() || !confirmed) return;
       await context.request('agent.sessions.delete', { sessionId: session.sessionId, expectedRevision: session.revision }, crypto.randomUUID());
       if (!active()) return;
     }
     session = undefined; fields.sessionId = ''; turnJobId = ''; turnPending = false; jobs = []; actions = [];
     waiting = false; unread = false; notice = '';
     persistConfig();
-    await syncTargetsFromWorkbench();
+    await syncTargetsFromWorkbench({ gameId: fields.gameId, profileId: fields.profileId });
     viewMode = 'chat';
     update();
   };
@@ -488,7 +603,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
       current = await create(true);
       if (!current || !active()) return;
     }
-    if (current.state === 'sending' || turnPending) throw new ValidationError(tr('上一轮对话仍在回复中，请稍候。', 'The previous turn is still running.'));
+    if (current.state === 'sending' || turnPending) throw new ValidationError(tr('上一轮对话仍在运行，请刷新对话状态并检查待确认的操作。', 'The previous turn is active. Refresh the conversation and check pending approvals.'));
     waiting = true; notice = ''; update();
     let accepted = false;
     try {
@@ -503,8 +618,14 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
       await render(await context.request<Session>('agent.sessions.get', { sessionId: current.sessionId }));
     } catch (cause) {
       if (!active()) return;
-      if (!accepted) { waiting = false; update(); }
-      await render(await context.request<Session>('agent.sessions.get', { sessionId: current.sessionId }));
+      if (accepted) {
+        pollError = describeError(cause, refreshLabel);
+        pollError.impact = tr('消息已提交，请刷新对话，不要重复发送。', 'The message was submitted. Refresh the conversation instead of sending it again.');
+        return;
+      }
+      waiting = false; update();
+      try { await render(await context.request<Session>('agent.sessions.get', { sessionId: current.sessionId })); }
+      catch (refreshCause) { if (active()) pollError = describeError(refreshCause, refreshLabel); }
       throw cause;
     }
   };
@@ -542,6 +663,10 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     const { confirmed } = await openConfirmDialog({
       title: tr('确认执行操作', 'Confirm action?'),
       description: tr(`确认执行「${actionLabel(current.kind)}」？`, `Proceed with “${actionLabel(current.kind)}”?`),
+      content: h('details', null,
+        h('summary', null, tr('核对操作目标', 'Review operation target')),
+        h('pre', { style: { maxHeight: '30vh', overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } },
+          safeDetails(current.target, true))),
       confirmText: tr('确认执行', 'Confirm'),
       cancelText: tr('取消', 'Cancel'),
       signal: context.signal,
@@ -550,7 +675,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     await context.call('actions.approve', { actionId: current.actionId, expectedRevision: current.revision, response }, crypto.randomUUID());
     if (!active()) return;
     notice = tr(`已确认「${actionLabel(current.kind)}」`, `Confirmed “${actionLabel(current.kind)}”`);
-    await renderBindings();
+    await refreshBindings();
   };
   const rejectAction = async (reviewed: ActionRequired): Promise<void> => {
     const current = await context.call('actions.get', { actionId: reviewed.actionId });
@@ -559,7 +684,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     await context.call('actions.reject', { actionId: current.actionId, expectedRevision: current.revision, reason: tr('用户拒绝操作', 'User declined action') }, crypto.randomUUID());
     if (!active()) return;
     notice = tr('已拒绝该待确认操作。', 'Pending action declined.');
-    await renderBindings();
+    await refreshBindings();
   };
   const advancedLabels: Array<[string, string, boolean?]> = [
     ['credentialRef', tr('凭据引用（自动填充）', 'Credential reference (auto-filled)')],
@@ -580,19 +705,39 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
 
     const pendingApproval = actions.some(action => action.state === 'pending');
     const modelConfigured = Boolean(fields.baseUrl.trim() && fields.model.trim());
-    const isThinking = busy || turnPending || session?.state === 'sending';
-    const canCompose = Boolean(session || modelConfigured) && !busy && !turnPending && !pendingApproval;
+    const isThinking = !error && !pollError && !pendingApproval && (busy || turnPending || session?.state === 'sending');
+    const canCompose = Boolean(session || modelConfigured) && !busy && !turnPending && !pendingApproval && !pollError && session?.state !== 'sending';
     const sendDisabled = !canCompose || !prompt.trim();
     const activeGame = games.find(item => item.gameId === fields.gameId);
     const activeProfile = profiles.find(item => item.profileId === fields.profileId);
     const installations = activeGame?.installations ?? [];
     const displayModel = (session?.configuration.model || fields.model || '').trim();
-    const contextLabel = activeGame
-      ? `${activeGame.displayName}${activeProfile ? ` / ${activeProfile.displayName}` : ''}`
+    const chatGame = session ? games.find(item => item.gameId === session?.target.gameId) : activeGame;
+    const chatProfile = session ? profiles.find(item => item.profileId === session?.target.profileId) : activeProfile;
+    const contextLabel = chatGame
+      ? `${chatGame.displayName}${chatProfile ? ` / ${chatProfile.displayName}` : ''}`
       : tr('未选择游戏', 'No game selected');
     const pendingJobs = jobs.filter(job => !['succeeded', 'failed', 'cancelled'].includes(job.state));
     const probe = testResult ? connectionTestMessage(testResult) : undefined;
     const showEmptyHeroCta = !session?.timeline.length && !modelConfigured;
+    const openSettings = (): void => { viewMode = 'settings'; error = ''; update(); };
+    const refreshConversation = () => run(refreshLabel, async () => {
+      if (session) await render(await context.request<Session>('agent.sessions.get', { sessionId: session.sessionId }));
+    });
+    const refreshAction = session ? h(Antd.Button, { size: 'small', disabled: busy, onClick: refreshConversation }, refreshLabel) : null;
+    const issueAlert = (issue: UiErrorPresentation, onClose?: () => void, remedy?: typeof refreshAction) => {
+      const navigate = issue.action || issue.gameDirectoryHref
+        ? h(UiErrorAction, { error: issue, onNavigate: () => setOpen(false) }) : null;
+      return h(UiErrorNotice, { error: issue, onClose, hideAction: Boolean(navigate),
+        actions: navigate || remedy ? h(React.Fragment, null, navigate, remedy) : null });
+    };
+    const closeError = (): void => { error = ''; update(); };
+    const alert = error ? issueAlert(error, closeError, decisionErrorActionId ? refreshAction : null) : null;
+    const sessionFailure = session?.state === 'failed' && !error && !pollError && !pendingApproval
+      ? issueAlert({
+        ...describeError({ code: session.errorCode }, tr('获取助手回复', 'Get assistant reply')),
+        description: turnFailure(session.errorCode),
+      }, undefined, h(Antd.Button, { size: 'small', onClick: openSettings }, tr('检查设置', 'Review settings'))) : null;
 
     const headerTitle = h('div', { className: 'mintcat-agent-drawer-title' },
       h('span', { className: 'mintcat-agent-title-badge' }, h(Icons.RobotOutlined)),
@@ -610,8 +755,8 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
           type: 'text',
           icon: h(Icons.PlusOutlined),
           'aria-label': tr('开启新对话', 'New conversation'),
-          disabled: busy,
-          onClick: () => run(resetSession),
+          disabled: busy || targetLoading || pendingApproval || turnPending || !!pollError,
+          onClick: () => run(deleteLabel, resetSession),
         })) : null,
       h(Antd.Tooltip, { title: viewMode === 'settings' ? tr('返回对话', 'Back to chat') : tr('模型与目标设置', 'Model & target settings') },
         h(Antd.Button, {
@@ -622,36 +767,43 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
           'aria-label': viewMode === 'settings' ? tr('返回对话', 'Back to chat') : tr('模型与目标设置', 'Model & target settings'),
           onClick: () => {
             viewMode = viewMode === 'settings' ? 'chat' : 'settings';
+            if (viewMode === 'chat') apiKeyInput = '';
             error = '';
             update();
           },
         })));
 
     const renderSettingsView = () => h('div', { className: 'mintcat-agent-settings-view' },
-      error ? h(Antd.Alert, { type: 'error', showIcon: true, closable: true, onClose: () => { error = ''; update(); }, title: error }) : null,
+      alert,
       notice ? h(Antd.Alert, { type: 'success', showIcon: true, closable: true, onClose: () => { notice = ''; update(); }, title: notice }) : null,
       h('section', { className: 'mintcat-agent-settings-card' },
         h('div', { className: 'mintcat-agent-settings-card-head' },
           h('strong', null, tr('模型服务', 'Model service')),
-          apiKeyConfigured
+          keyStatusError || targetLoading && apiKeyConfigured === undefined ? null : apiKeyConfigured
             ? h(Antd.Tag, { color: 'success', style: { marginInlineEnd: 0 } }, tr('API 密钥已保存', 'API key saved'))
-            : h(Antd.Tag, { style: { marginInlineEnd: 0 } }, tr('未保存 API 密钥', 'No API key saved'))),
+            : h(Antd.Tag, { style: { marginInlineEnd: 0 } }, apiKeyConfigured === undefined
+              ? tr('无法读取密钥状态，请同步目标', 'Key status unavailable. Sync target.')
+              : tr('未保存 API 密钥', 'No API key saved'))),
+        keyStatusError ? issueAlert(keyStatusError, undefined, h(Antd.Button, {
+          size: 'small', disabled: targetLoading || busy || keySaving || keyClearing,
+          onClick: () => context.guard(() => syncTargetsFromWorkbench())(),
+        }, tr('重新读取密钥状态', 'Reload key status'))) : null,
         h(Antd.Form, { layout: 'vertical', className: 'mintcat-agent-form' },
           h(Antd.Form.Item, { label: tr('OpenAI 兼容服务地址', 'OpenAI-compatible service URL') },
             h(Antd.Input, {
               size: 'small',
               value: fields.baseUrl,
               placeholder: 'https://api.openai.com/v1',
-              disabled: busy,
-              onChange: (event: { target: { value: string } }) => { fields.baseUrl = event.target.value; persistConfig(); update(); },
+              disabled: busy || testing,
+              onChange: (event: { target: { value: string } }) => { fields.baseUrl = event.target.value; error = ''; testResult = undefined; persistConfig(); update(); },
             })),
           h(Antd.Form.Item, { label: tr('模型名称', 'Model name') },
             h(Antd.Input, {
               size: 'small',
               value: fields.model,
               placeholder: 'gpt-4o-mini / deepseek-chat / claude-sonnet-4-6',
-              disabled: busy,
-              onChange: (event: { target: { value: string } }) => { fields.model = event.target.value; persistConfig(); update(); },
+              disabled: busy || testing,
+              onChange: (event: { target: { value: string } }) => { fields.model = event.target.value; error = ''; testResult = undefined; persistConfig(); update(); },
             })),
           h(Antd.Form.Item, { label: tr('API 密钥（保存在系统凭据库）', 'API key (saved in system credential store)') },
             h(Antd.Space.Compact, { style: { width: '100%' } },
@@ -660,26 +812,19 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
                 value: apiKeyInput,
                 placeholder: apiKeyConfigured ? tr('已保存，输入新密钥可替换', 'Saved. Enter a new key to replace') : tr('粘贴 sk-... API 密钥', 'Paste your sk-... API key'),
                 autoComplete: 'off',
-                disabled: busy || keySaving || keyClearing,
-                onChange: (event: { target: { value: string } }) => { apiKeyInput = event.target.value; update(); },
+                disabled: busy || testing || keySaving || keyClearing,
+                visibilityToggle: false,
+                onChange: (event: { target: { value: string } }) => { apiKeyInput = event.target.value; error = ''; testResult = undefined; notice = ''; update(); },
               }),
               h(Antd.Button, { size: 'small', type: 'primary', className: 'glass-primary-action', loading: keySaving, disabled: busy || keyClearing || !apiKeyInput.trim(), onClick: () => context.guard(saveApiKey)() }, tr('保存', 'Save')),
-              apiKeyConfigured ? h(Antd.Button, { size: 'small', danger: true, loading: keyClearing, disabled: busy || keySaving, onClick: () => context.guard(clearApiKey)() }, tr('清除', 'Clear')) : null)),
-          testResult && probe ? h(Antd.Alert, {
-            type: testResult.ok ? 'success' : 'warning',
-            showIcon: true,
-            style: { marginBottom: 10 },
-            title: probe.summary,
-            description: probe.detail ? h('details', null,
-              h('summary', null, tr('查看技术详情', 'View technical details')),
-              h('pre', null, probe.detail)) : undefined,
-          }) : null,
+              apiKeyConfigured ? h(Antd.Button, { size: 'small', danger: true, loading: keyClearing, disabled: busy || testing || keySaving, onClick: () => context.guard(clearApiKey)() }, tr('清除', 'Clear')) : null)),
+          probe && !error ? h(Antd.Alert, { type: 'success', showIcon: true, style: { marginBottom: 10 }, title: probe }) : null,
           h('div', { className: 'mintcat-agent-settings-card-foot' },
             h(Antd.Button, {
               size: 'small',
               icon: h(Icons.ApiOutlined),
               loading: testing,
-              disabled: busy || testing || !modelConfigured,
+              disabled: busy || testing || keySaving || keyClearing || !modelConfigured,
               onClick: () => context.guard(testConnection)(),
             }, tr('测试连接', 'Test connection')),
             h('span', { className: 'mintcat-agent-safe-note' }, h(Icons.SafetyOutlined), tr('AI 无法绕过确认直接修改游戏目录', 'AI cannot install or modify game folders without your confirmation'))))),
@@ -694,6 +839,10 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
             style: { paddingInline: 0 },
             onClick: () => context.guard(() => syncTargetsFromWorkbench())(),
           }, tr('同步当前页面目标', 'Sync target from current page'))),
+        targetError && !error ? issueAlert(targetError) : !targetLoading && (!fields.gameId || !fields.installationId || !fields.profileId)
+          ? h(Antd.Button, {
+            type: 'link', onClick: () => { setOpen(false); navigateUi(fields.installationId ? 'home' : 'settings'); },
+          }, fields.installationId ? tr('选择目标配置', 'Choose a profile') : tr('关联游戏目录', 'Link game folder')) : null,
         h(Antd.Form, { layout: 'vertical', className: 'mintcat-agent-form' },
           h('div', { className: 'mintcat-agent-fields' },
             h(Antd.Form.Item, { label: tr('目标游戏', 'Game') },
@@ -708,7 +857,8 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
                   const chosen = games.find(g => g.gameId === value);
                   fields.installationId = chosen?.installations[0]?.installationId ?? '';
                   fields.installationRevision = '0';
-                  context.guard(() => loadProfilesForGame(value).then(update))();
+                  fields.profileId = ''; profiles = []; targetError = undefined;
+                  run(tr('读取游戏配置', 'Load game profiles'), () => loadProfilesForGame(value));
                 },
               })),
             h(Antd.Form.Item, { label: tr('目标配置', 'Profile') },
@@ -740,13 +890,14 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
               disabled: busy,
               onChange: (event: { target: { value: string } }) => { fields.sessionId = event.target.value; update(); },
             }),
-            h(Antd.Button, { size: 'small', disabled: busy || !fields.sessionId.trim(), onClick: () => run(() => load(true)) }, tr('读取会话', 'Load'))),
+            h(Antd.Button, { size: 'small', disabled: busy || !fields.sessionId.trim(), onClick: () => run(loadLabel, () => load(true)) }, tr('读取会话', 'Load'))),
           h('div', { className: 'mintcat-agent-fields' },
             ...advancedLabels.map(([key, label, numeric]) => h(Antd.Form.Item, { key, label, style: { marginBottom: 6 } },
               h(Antd.Input, {
                 size: 'small',
                 value: fields[key],
-                type: numeric ? 'number' : 'text',
+                type: numeric ? 'number' : key === 'credentialRef' ? 'password' : 'text',
+                autoComplete: 'off',
                 min: numeric ? 0 : undefined,
                 disabled: busy,
                 onChange: (event: { target: { value: string } }) => { fields[key] = event.target.value; update(); },
@@ -755,19 +906,21 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
             size: 'small',
             danger: true,
             icon: h(Icons.DeleteOutlined),
-            disabled: busy,
-            onClick: () => run(resetSession),
+            disabled: busy || turnPending || pendingApproval || !!pollError,
+            onClick: () => run(deleteLabel, resetSession),
           }, tr('删除当前会话', 'Delete current session')) : null)),
       h('div', { className: 'mintcat-agent-settings-footer' },
+        session ? h('p', null, tr('模型和目标的更改只应用于新对话。要使用新的设置，请点顶部的「开启新对话」。', 'Model and target changes apply only to a new conversation. Select New conversation at the top to use them.')) : null,
         h(Antd.Button, {
           type: 'primary',
           className: 'glass-primary-action',
           block: true,
-          disabled: busy,
+          disabled: busy || keySaving || keyClearing || targetLoading || testing,
           onClick: () => {
             if (!session && modelConfigured) {
-              run(async () => { await create(true); });
+              run(tr('创建助手会话', 'Create conversation'), async () => { await create(true); });
             } else {
+              apiKeyInput = '';
               viewMode = 'chat';
               error = '';
               update();
@@ -797,7 +950,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
               icon: h(Icons.ReloadOutlined),
               'aria-label': tr('刷新', 'Refresh'),
               disabled: busy,
-              onClick: () => run(async () => { if (session) await render(await context.request<Session>('agent.sessions.get', { sessionId: session.sessionId })); }),
+              onClick: refreshConversation,
             })) : null)),
       h('div', { className: 'mintcat-agent-message-list' },
         !session?.timeline.length ? h('div', { className: 'mintcat-agent-empty' },
@@ -814,14 +967,14 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
                 key: item.label,
                 type: 'button',
                 className: 'mintcat-agent-suggestion-chip',
-                disabled: busy || turnPending || pendingApproval,
-                onClick: () => run(() => send(item.text)),
+                disabled: !canCompose,
+                onClick: () => run(sendLabel, () => send(item.text)),
               }, h(Icons.ThunderboltOutlined), h('span', null, item.label))))
             : h(Antd.Button, {
               type: 'primary',
               className: 'glass-primary-action',
               icon: h(Icons.SettingOutlined),
-              onClick: () => { viewMode = 'settings'; error = ''; update(); },
+              onClick: openSettings,
             }, tr('配置模型与 API 密钥', 'Configure model & API key'))) : null,
         ...groupTimelineItems(session?.timeline ?? []).map(segment => {
           if (segment.kind === 'tools') {
@@ -832,7 +985,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
                   h(Icons.ToolOutlined),
                   h('span', { className: 'mintcat-agent-tool-name', title: item.toolName }, toolLabel(item.toolName)),
                   h(Icons.RightOutlined, { className: 'mintcat-agent-tool-chevron', 'aria-hidden': true })),
-                h('pre', { className: 'mintcat-agent-tool-output' }, item.content));
+                h('pre', { className: 'mintcat-agent-tool-output' }, safeDetails(item.content)));
             }
             const summaryText = summarizeToolGroup(segment.items);
             return h('details', { key: `tool-group:${segment.key}`, className: 'mintcat-agent-tool-group' },
@@ -847,38 +1000,60 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
                     h('span', { className: 'mintcat-agent-tool-index' }, `${index + 1}.`),
                     h('span', { className: 'mintcat-agent-tool-name', title: item.toolName }, toolLabel(item.toolName)),
                     h(Icons.RightOutlined, { className: 'mintcat-agent-tool-chevron', 'aria-hidden': true })),
-                  h('pre', { className: 'mintcat-agent-tool-output' }, item.content)))));
+                  h('pre', { className: 'mintcat-agent-tool-output' }, safeDetails(item.content))))));
           }
           const { item } = segment;
+          if (item.role === 'error') {
+            if (session?.state === 'failed' && item === session.timeline[session.timeline.length - 1]) return null;
+            return h('div', { key: item.id, className: 'mintcat-agent-message-error' }, tr('此轮对话未完成。', 'This turn did not finish.'));
+          }
           return h('div', { key: item.id, className: `mintcat-agent-message mintcat-agent-message-${item.role}` },
             item.role !== 'user' ? h('div', { className: 'mintcat-agent-message-icon' }, h(Icons.RobotOutlined)) : null,
             h('div', { className: 'mintcat-agent-message-body' },
               h('div', { className: 'mintcat-agent-message-text' }, item.content)));
         }),
-        ...actions.map(action => h(Antd.Card, {
-          key: action.actionId,
-          size: 'small',
-          className: 'mintcat-agent-confirmation',
-          title: tr('需要确认的操作', 'Action needs confirmation'),
-          extra: h(Antd.Tag, { color: action.state === 'pending' ? 'warning' : undefined }, approvalStateLabels[action.state] ?? action.state),
-        },
-        h(Antd.Typography.Text, { strong: true }, actionLabel(action.kind)),
-        h('details', { style: { marginTop: 6 } },
-          h('summary', null, tr('查看详情（JSON）', 'View details (JSON)')),
-          h('pre', null, JSON.stringify({ actionId: action.actionId, kind: action.kind, target: action.target }, null, 2))),
-        action.state === 'pending' ? h('div', { style: { marginTop: 8 } },
-          needsCustomResponse(action) ? h(Antd.Input.TextArea, {
-            value: responses[action.actionId],
-            'aria-label': tr('确认参数', 'Confirmation payload'),
-            disabled: busy,
-            onChange: (event: { target: { value: string } }) => { responses[action.actionId] = event.target.value; update(); },
-            autoSize: { minRows: 2, maxRows: 6 },
-            style: { marginBottom: 8 },
-          }) : null,
-          h(Antd.Space, { size: 8 },
-            h(Antd.Button, { type: 'primary', className: 'glass-primary-action', icon: h(Icons.CheckOutlined), disabled: busy, onClick: () => run(() => approve(action)) }, tr('确认执行', 'Confirm')),
-            h(Antd.Button, { disabled: busy, onClick: () => run(() => rejectAction(action)) }, tr('拒绝', 'Decline')))) : null)),
-        error ? h(Antd.Alert, { type: 'error', showIcon: true, closable: true, onClose: () => { error = ''; update(); }, title: error, style: { marginTop: 6 } }) : null,
+        ...actions.map(action => {
+          const url = action.kind === 'browser-authorization' || action.kind === 'browser-download'
+            ? approvalWebUrl(action.target?.authorizationUrl) : undefined;
+          return h(Antd.Card, {
+            key: action.actionId,
+            size: 'small',
+            className: 'mintcat-agent-confirmation',
+            title: tr('需要确认的操作', 'Action needs confirmation'),
+            extra: h(Antd.Tag, { color: action.state === 'pending' ? 'warning' : undefined }, approvalStateLabels[action.state] ?? action.state),
+          },
+          h(Antd.Typography.Text, { strong: true }, actionLabel(action.kind)),
+          h('details', { style: { marginTop: 6 } },
+            h('summary', null, tr('查看详情（JSON）', 'View details (JSON)')),
+            h('pre', null, safeDetails({ actionId: action.actionId, kind: action.kind, target: action.target }, true))),
+          decisionErrorActionId === action.actionId ? alert : null,
+          action.state === 'pending' ? h('div', { style: { marginTop: 8 } },
+            url ? h(Antd.Button, {
+              type: 'link', disabled: busy, style: { height: 'auto', whiteSpace: 'normal', overflowWrap: 'anywhere' },
+              onClick: () => run(tr('打开授权页面', 'Open authorization page'), async () => {
+                const current = await context.call('actions.get', { actionId: action.actionId });
+                if (!active()) return;
+                if (current.state !== 'pending' || JSON.stringify(current) !== JSON.stringify(action)) {
+                  throw new ValidationError(tr('授权目标已变化。请刷新对话，核对最新授权操作。', 'The authorization target changed. Refresh the conversation and check the latest request.'));
+                }
+                try { await openExternalUrl(url.href); }
+                catch { throw new ValidationError(tr('无法打开浏览器。请检查系统默认浏览器，再打开授权页面。', 'Could not open the browser. Check the default browser and try opening the authorization page again.')); }
+              }, action.actionId),
+            }, tr(`打开授权页面（${url.hostname}）`, `Open authorization page (${url.hostname})`)) : null,
+            needsCustomResponse(action) ? h(Antd.Input.TextArea, {
+              value: responses[action.actionId],
+              'aria-label': tr('确认参数', 'Confirmation payload'),
+              disabled: busy,
+              onChange: (event: { target: { value: string } }) => { responses[action.actionId] = event.target.value; update(); },
+              autoSize: { minRows: 2, maxRows: 6 },
+              style: { marginBottom: 8 },
+            }) : null,
+            h(Antd.Space, { size: 8, wrap: true },
+              h(Antd.Button, { type: 'primary', className: 'glass-primary-action', icon: h(Icons.CheckOutlined), disabled: busy, onClick: () => run(tr(`确认：${actionLabel(action.kind)}`, `Confirm: ${actionLabel(action.kind)}`), () => approve(action), action.actionId) }, tr('确认执行', 'Confirm')),
+              h(Antd.Button, { disabled: busy, onClick: () => run(tr(`拒绝：${actionLabel(action.kind)}`, `Decline: ${actionLabel(action.kind)}`), () => rejectAction(action), action.actionId) }, tr('拒绝', 'Decline')))) : null);
+        }),
+        (actions.some(action => action.actionId === decisionErrorActionId) ? null : alert)
+          ?? (pollError ? issueAlert(pollError, undefined, refreshAction) : sessionFailure ?? (targetError ? issueAlert(targetError) : null)),
         notice ? h(Antd.Alert, { type: 'info', showIcon: true, closable: true, onClose: () => { notice = ''; update(); }, title: notice, style: { marginTop: 6 } }) : null,
         isThinking ? h('div', { className: 'mintcat-agent-loading' },
           h(Antd.Spin, { size: 'small' }),
@@ -890,7 +1065,8 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
           h('div', { className: 'mintcat-agent-jobs-list' }, ...jobs.map(job =>
             h('details', { key: job.jobId, className: 'mintcat-agent-job-row' },
               h('summary', null, `${toolLabel(job.command)} · ${jobStateLabels[job.state] ?? job.state}`),
-              h('pre', null, JSON.stringify(job, null, 2)))))) : null,
+              job.error && !(job.jobId === turnJobId && session?.state === 'failed') ? issueAlert(describeError(job.error, toolLabel(job.command))) : null,
+              h('pre', null, safeDetails({ jobId: job.jobId, state: job.state, command: job.command, result: job.result })))))) : null,
         h('div', { ref: end })),
       h('div', { className: 'mintcat-agent-composer-wrap' },
         h('div', { className: `mintcat-agent-composer${!canCompose ? ' is-disabled' : ''}` },
@@ -905,15 +1081,15 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
                 ? tr('请先处理上方的待确认操作…', 'Respond to the pending confirmation above first…')
                 : tr('输入消息，Enter 发送，Shift+Enter 换行…', 'Type a message… Press Enter to send, Shift+Enter for a new line'),
             onChange: (event: { target: { value: string } }) => { prompt = event.target.value; persistPrompt(); update(); },
-            onPressEnter: (event: { shiftKey: boolean; preventDefault(): void }) => {
-              if (!event.shiftKey) { event.preventDefault(); if (!sendDisabled) run(() => send()); }
+            onPressEnter: (event: { key: string; shiftKey: boolean; nativeEvent: KeyboardEvent; preventDefault(): void }) => {
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (!sendDisabled) run(sendLabel, () => send()); }
             },
           }),
           h('div', { className: 'mintcat-agent-composer-footer' },
             !showEmptyHeroCta ? h('button', {
               type: 'button',
               className: 'mintcat-agent-composer-model-btn',
-              onClick: () => { viewMode = 'settings'; error = ''; update(); },
+              onClick: openSettings,
             }, h(Icons.SlidersOutlined), h('span', null, displayModel || tr('配置模型', 'Configure model'))) : null,
             h('span', { className: 'mintcat-agent-composer-hint' }, '↵ ' + tr('发送', 'Send')),
             h(Antd.Button, {
@@ -922,7 +1098,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
               className: 'glass-primary-action mintcat-agent-send-btn',
               icon: h(Icons.SendOutlined),
               disabled: sendDisabled,
-              onClick: () => run(() => send()),
+              onClick: () => run(sendLabel, () => send()),
             }, tr('发送', 'Send'))))));
 
     return h('div', { className: 'mintcat-agent-surface' },
@@ -948,19 +1124,22 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     if (!session) context.guard(() => syncTargetsFromWorkbench({ gameId: selection.gameId, profileId: selection.profileId }))();
   });
   context.guard(() => syncTargetsFromWorkbench())();
-  if (saved.sessionId) run(() => load(true));
+  if (saved.sessionId) run(loadLabel, () => load(true));
   const poll = context.interval(async () => {
     if (busy || !session || !active()) return;
     const current = session.sessionId, generation = ++loadGeneration;
     try {
       const next = await context.request<Session>('agent.sessions.get', { sessionId: current });
-      if (active() && generation === loadGeneration && session?.sessionId === current) await render(next);
-    } catch (cause) { if (active() && generation === loadGeneration) { error = describeError(cause); update(); } }
+      if (active() && generation === loadGeneration && session?.sessionId === current) {
+        await render(next);
+      }
+    } catch (cause) { if (active() && generation === loadGeneration) { pollError = describeError(cause, refreshLabel); update(); } }
   }, 2000);
   return {
     setOpen,
     dispose() {
       persistPrompt(); persistConfig(); alive = false; ++loadGeneration; ++bindingsGeneration;
+      apiKeyInput = '';
       drawerOpen = false; waiting = false; unread = false; publishIndicator();
       selectionSub(); poll.dispose(); context.dirty(false); view.dispose();
     },

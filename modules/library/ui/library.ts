@@ -4,15 +4,17 @@ import type {
   ModUpdateCheckItem, ModsImportLocalParams, ModsListResult, ProfileSummary, ProfilesContentStateResult,
   SourceSearchItem,
 } from '@mintcat/sdk-ts';
+import { MintcatRpcError } from '@mintcat/sdk-ts';
 import type { Disposable, InstallFlowProgress, UiContext, UiErrorPresentation, UiOnlineModJobs } from '@mintcat/sdk-ui';
 import {
   UserFacingError,
   copyTextToClipboard,
   foldInstallJobProgressEvent,
-  formatUserError,
+  getLastUiSelection,
   getSharedRuntime,
   launchSteamGame,
   mountReactView,
+  navigateUi,
   openExternalUrl,
   pickLocalPath,
   pickLocalFiles,
@@ -21,15 +23,16 @@ import {
   publishUiSelection,
   runOneClickInstall,
   runOneClickUninstall,
+  safeDiagnosticText,
   tr,
   waitForInstallJob,
 } from '@mintcat/sdk-ui';
 import {
-  canEditProfileContent,
   compareModsForSort,
-  downloadPhaseLabel,
   deploymentStatus,
   deployJobProgress,
+  libraryTaskError,
+  mustKeepLibraryTask,
   sameDeployTarget,
   modSourceUrl,
   pendingDownloadRisk,
@@ -47,7 +50,9 @@ export interface LibraryTask {
   job: JobSnapshot;
   action?: ActionRequired;
   downloadErrorCode?: string;
+  targetMod?: UiErrorPresentation['failedMod'];
   progress?: InstallFlowProgress;
+  deployTarget?: DeployTarget;
 }
 
 interface TrackedTask {
@@ -57,19 +62,23 @@ interface TrackedTask {
   refreshed?: boolean;
   deployTarget?: DeployTarget;
   lastEvent?: JobEvent;
+  targetMod?: UiErrorPresentation['failedMod'];
+  notifyFailure?: boolean;
   onlineMod?: true;
   downloadFollowed?: true;
 }
 
 export interface UrlBatchAddReport {
   added: number;
-  failed: Array<{ url: string; reason: string }>;
+  failed: Array<{ index: number; error: UiErrorPresentation }>;
+  remaining: string[];
 }
 
 type ActiveDeployment = DeployProgress & {
   target: DeployTarget;
   jobId?: string;
   apply?: { planHash: string; selection: number; contentRevision: number };
+  cancelRequested?: boolean;
 };
 
 export interface LibraryState {
@@ -77,18 +86,19 @@ export interface LibraryState {
   gameId: string; profileId: string; installationId: string; variantId: string; query: string;
   mods?: ModsListResult; groups: GroupSummary[]; content?: ProfilesContentStateResult;
   versions: Record<string, ModDetails>;
-  tasks: LibraryTask[]; loading: boolean; initializing?: boolean; pending: boolean; message: string | UiErrorPresentation; generation: number;
+  tasks: LibraryTask[]; loading: boolean; initializing?: boolean; pending: boolean;
+  message: string | (UiErrorPresentation & { manualCopyText?: string }); generation: number;
   newImportRowId?: string;
+  revealTarget?: Pick<ModSummary, 'modId' | 'profileModId' | 'incarnationId'>;
   receipts?: InstallReceiptsResult;
   deployments: ReadonlyMap<string, ActiveDeployment>;
-  deploySweep?: string;
+  unconfirmedInstalls?: ReadonlySet<string>;
   deployFeedback?: {
     kind: 'complete' | 'uninstalled' | 'launching';
     id: string;
     target: DeployTarget;
     title: string;
     subtitle: string;
-    modCount?: number;
   };
   conflicts: ModConflictItem[];
   conflictChecked: boolean;
@@ -97,12 +107,15 @@ export interface LibraryState {
   checkingUpdates: boolean;
   checkingConflicts: boolean;
   loadingSubscribed: boolean;
+  subscriptionError?: UiErrorPresentation;
   subscribedItems: SourceSearchItem[];
   subscribedNextCursor?: string;
 }
 
 export interface LibraryActions {
-  run(action: () => Promise<void>): void;
+  run(action: () => Promise<void>, operation?: string, mod?: ModSummary): void;
+  locateMod(identity: NonNullable<UiErrorPresentation['failedMod']>, profileId: string): Promise<void>;
+  dismissMessage(): void;
   selectGame(id: string): Promise<void>; selectProfile(id: string): Promise<void>;
   search(query: string): void;
   refresh(): Promise<void>;
@@ -124,6 +137,7 @@ export interface LibraryActions {
   cleanupMissing(): Promise<void>;
   cancelDownload(operation: DownloadOverlay): Promise<void>;
   cancelTask(task: LibraryTask): Promise<void>; rejectSelection(task: LibraryTask): Promise<void>;
+  cancelInstall(jobId: string): Promise<void>;
   approveDownloadRisk(task: LibraryTask): Promise<void>;
   approveSelection(task: LibraryTask, path: string): Promise<void>;
   dismissTask(jobId: string): void;
@@ -137,7 +151,7 @@ export interface LibraryActions {
   exportMod(mod: ModSummary): Promise<void>;
   addModsFromUrls(urls: string[], groupId?: string): Promise<UrlBatchAddReport>;
   loadSubscribed(append?: boolean): Promise<void>;
-  addSubscribedMods(items: SourceSearchItem[], groupId?: string): Promise<void>;
+  addSubscribedMods(items: SourceSearchItem[], groupId?: string): Promise<string[]>;
   launchGame(): Promise<void>;
   quickInstall(): Promise<void>;
   quickUninstall(): Promise<void>;
@@ -197,13 +211,23 @@ function onlineAddDownload(snapshot: JobSnapshot): { jobId?: string; errorCode?:
   return {};
 }
 
+function addedModIdentity(snapshot: JobSnapshot, profileId: string, displayName?: string): UiErrorPresentation['failedMod'] {
+  const result = snapshot.result;
+  if (snapshot.command !== 'mods.add' || snapshot.state !== 'succeeded' || !result || typeof result !== 'object'
+    || !('profileId' in result) || result.profileId !== profileId || !('profileModId' in result)
+    || typeof result.profileModId !== 'string' || !('modId' in result) || typeof result.modId !== 'string') return undefined;
+  return { profileModId: result.profileModId, modId: result.modId, displayName: displayName ?? '' };
+}
+
 interface LibraryRuntime {
   application: Pick<UiContext, 'call' | 'request' | 'signal'>;
   tracked: Map<string, TrackedTask>;
   deployments: ReadonlyMap<string, ActiveDeployment>;
+  unconfirmedInstalls: Set<string>;
   selection?: DeployTarget;
   selectionEpoch: number;
   installNotice?: { target: DeployTarget; message: LibraryState['message'] };
+  pendingReveal?: { gameId: string; profileId: string; mod: NonNullable<LibraryState['revealTarget']> };
   view?: { update(patch: Partial<LibraryState>): void; poll(): Promise<void> };
 }
 
@@ -227,7 +251,7 @@ export function createLibraryPages(application: LibraryRuntime['application']): 
           });
         }
       }
-      runtime = { application, tracked, deployments, selectionEpoch: 0 };
+      runtime = { application, tracked, deployments, selectionEpoch: 0, unconfirmedInstalls: new Set() };
     }
     return mountLibraryPage(root, context, page, runtime);
   };
@@ -240,11 +264,13 @@ export function createLibraryPages(application: LibraryRuntime['application']): 
 function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPage, runtime: LibraryRuntime): Disposable {
   root.classList.add('library');
   const saved = librarySession(context);
+  const selection = getLastUiSelection();
+  const gameId = selection?.gameId || saved.gameId;
   const warm = warmSnapshots.get(context.onlineModJobs);
   const scrollTops: Record<string, number> = warm ? { ...warm.scrollTops } : {};
-  let rememberedProfileId = saved.profileId || warm?.profileId || '';
-  const warmGame = warm?.games.find(item => item.gameId === (saved.gameId || warm.gameId)) ?? warm?.games[0];
-  const canUseWarm = Boolean(warm && warmGame);
+  let rememberedProfileId = selection?.profileId || (gameId === saved.gameId ? saved.profileId : '') || '';
+  const warmGame = warm?.games.find(item => item.gameId === (gameId || warm.gameId));
+  const canUseWarm = Boolean(warmGame && (!rememberedProfileId || rememberedProfileId === warm?.profileId));
   const warmTarget = warmGame ? selectedTarget(context, warmGame) : undefined;
   const preferredInstallationId = warmGame ? gameTargetPreference(context, warmGame.gameId).installationId : '';
   const sameWarmGame = Boolean(canUseWarm && warm && warmGame && warm.gameId === warmGame.gameId);
@@ -273,6 +299,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     generation: 0,
     receipts: sameWarmInstall ? warm.receipts : undefined,
     deployments,
+    unconfirmedInstalls: runtime.unconfirmedInstalls,
     conflicts: sameWarmGame ? warm.conflicts : [],
     conflictChecked: sameWarmGame ? warm.conflictChecked : false,
     conflictSkippedIds: sameWarmGame ? warm.conflictSkippedIds : [],
@@ -282,9 +309,10 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     loadingSubscribed: false,
     subscribedItems: [],
   } : {
-    games: [], installations: [], profiles: [], gameId: saved.gameId, profileId: '', installationId: '', variantId: '',
+    games: [], installations: [], profiles: [], gameId, profileId: '', installationId: '', variantId: '',
     query: saved.query, groups: [], versions: {}, tasks: [], loading: false, initializing: page === 'mods', pending: false, message: '', generation: 0,
     deployments,
+    unconfirmedInstalls: runtime.unconfirmedInstalls,
     conflicts: [], conflictChecked: false, conflictSkippedIds: [], updateChecks: {},
     checkingUpdates: false, checkingConflicts: false, loadingSubscribed: false, subscribedItems: [],
   };
@@ -292,7 +320,6 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   let expansionWrites = Promise.resolve();
   const expansionReaders = new Set<Map<string, boolean>>();
   let pollPending = false;
-  let sweepTimer: number | undefined;
   let feedbackTimer: number | undefined;
   let receiptGeneration = 0, contentGeneration = 0, lastReceiptRead = 0;
   let searchTimer: number | undefined;
@@ -327,12 +354,13 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       importJobs = new Set();
       clearTimeout(importMarkTimer);
       patch.newImportRowId = undefined;
+      patch.revealTarget = undefined;
     }
     const next = { ...state, ...patch };
-    if (!sameDeployTarget(state, next) || state.generation !== next.generation) {
-      next.deploySweep = undefined;
+    if (!sameDeployTarget(state, next) || state.generation !== next.generation
+      || (next.deployFeedback?.kind === 'complete' && deploymentStatus(next) !== 'applied')) {
       next.deployFeedback = undefined;
-    } else if (next.deploySweep && deploymentStatus(next) !== 'applied') next.deploySweep = undefined;
+    }
     state = next;
     if (next.games.length > 0 && (!next.initializing || Boolean(next.mods))) {
       saveWarmSnapshot();
@@ -529,6 +557,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         ))); cursor = pageResult.nextCursor;
       } while (cursor);
     }
+    let creationError: UiErrorPresentation | undefined;
     if (enrolled && installations.length > 0 && profiles.length === 0) {
       let creating = defaultProfileCreation.get(gameId);
       if (!creating) {
@@ -540,20 +569,21 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
               displayName: tr('默认配置', 'Default'),
               active: true,
             }, crypto.randomUUID());
-          } catch {
-            try {
-              const retry = await context.call('profiles.list', { gameId, pageSize: 100 });
-              return retry.items.find(item => item.active) ?? retry.items[0];
-            } catch {
-              return undefined;
-            }
+          } catch (cause) {
+            const retry = await context.call('profiles.list', { gameId, pageSize: 100 }).catch(() => undefined);
+            const existing = retry?.items.find(item => item.active) ?? retry?.items[0];
+            if (!existing) throw cause;
+            return existing;
           }
         })().finally(() => {
           if (defaultProfileCreation.get(gameId) === creating) defaultProfileCreation.delete(gameId);
         });
         defaultProfileCreation.set(gameId, creating);
       }
-      const ensured = await creating;
+      const ensured = await creating.catch((cause: unknown) => {
+        creationError = presentUiError(cause, 'host', { operation: tr('创建默认配置', 'Create default profile') });
+        return undefined;
+      });
       if (!alive() || session !== epoch || generation !== profileGeneration || gameId !== state.gameId) return;
       if (ensured) profiles.push(ensured);
     }
@@ -563,6 +593,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     const selectedProfile = profiles.find(item => item.profileId === desiredProfileId) ?? profiles.find(item => item.active) ?? profiles[0];
     await Promise.all([selectProfile(selectedProfile?.profileId ?? '', silent), loadReceipts(nextInstallationId)]);
     if (!alive() || session !== epoch || generation !== profileGeneration || gameId !== state.gameId) return;
+    if (creationError) { update({ message: creationError }); return; }
     const support = state.games.find(item => item.gameId === gameId);
     if (!support?.variants.length && alive()) update({ message: tr('此游戏的支持插件不可用；已有配置和模组元数据仍可浏览、编辑。查找安装目录、安装与本地导入需先安装游戏支持插件。', 'The support plugin for this game is unavailable. You can still view and edit existing profiles and mod metadata. Install the game support plugin to find installations, install mods, or import local files.') });
     else if (!selectedProfile && alive()) update({ message: installations.length ? tr('请选择或新建配置。', 'Select or create a profile.') : tr('请先在游戏设置中关联游戏安装目录，再开始管理模组。', 'Link a game installation folder in Game settings to start managing mods.') });
@@ -571,24 +602,26 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     const generation = ++inventoryGeneration, session = epoch;
     const available = await loadAvailableGames(context);
     if (!alive() || session !== epoch || generation !== inventoryGeneration) return;
-    const game = available.find(item => item.gameId === state.gameId) ?? available[0];
+    const game = available.find(item => item.gameId === state.gameId) ?? available.find(item => item.gameId === saved.gameId) ?? available[0];
     update({ games: available, gameId: game?.gameId ?? '',
       ...(game ? selectedTarget(context, game) : { variantId: '', installationId: '' }),
       message: available.length ? '' : tr('尚未安装游戏支持插件。安装游戏支持插件后即可关联游戏安装目录并创建配置；备份与恢复和 Agent 助手仍可使用。', 'No game support plugins are installed. Install a game support plugin to link a game folder and create profiles. Backup & restore and Agent assistant are still available.') });
     publish();
     return available;
   };
+  const lockedProfile = () => new UserFacingError(tr('其他任务正在修改此配置。请到「任务中心」确认或取消任务。', 'Another task is editing this profile. Confirm or cancel it in Task Center.'), undefined, 'downloads');
   const writable = (): { profileId: string; revision: number } => {
-    if (!canEditProfileContent(state.content) || !state.mods || state.mods.profileId !== state.profileId) {
-      throw new UserFacingError(state.content?.busyOperationId
-        ? tr(`配置内容由下载任务 ${state.content.busyOperationId} 锁定，请先查看或取消任务。`, `Download task ${state.content.busyOperationId} has locked this profile. Check or cancel the task first.`)
-        : tr('配置尚未加载或需要恢复，暂时无法修改内容。', 'This profile has not loaded or needs to be recovered. Its contents cannot be edited yet.'));
+    if (state.pending || state.deployments.has(state.gameId) || !state.content?.writable
+      || state.content.profileId !== state.profileId || state.content.busyOperationId || state.content.recoveryRequired
+      || state.mods?.profileId !== state.profileId) {
+      if (state.pending || state.deployments.has(state.gameId)) throw lockedProfile();
+      if (state.content?.busyOperationId) throw lockedProfile();
+      throw new UserFacingError(tr('配置尚未加载或需要恢复，请检查配置和恢复状态。', 'This profile has not loaded or needs recovery. Check the profile and recovery status.'), undefined, 'diagnostics');
     }
     return { profileId: state.profileId, revision: state.mods.contentRevision };
   };
   const mutate = async (operation: (profileId: string, revision: number) => Promise<unknown>): Promise<void> => {
     const { profileId, revision } = writable(), session = epoch;
-    if (state.pending) throw new UserFacingError(tr('请等待当前操作完成。', 'Wait for the current operation to finish.'));
     update({ pending: true });
     try { await operation(profileId, revision); }
     finally {
@@ -610,15 +643,18 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     if (!selected) throw new UserFacingError(tr('请选择配置。', 'Select a profile.'));
     return selected;
   };
-  const track = (jobId: string, profileId: string, deployTarget?: DeployTarget, showMessage = true): void => {
-    tracked.set(jobId, { profileId, afterSeq: 0, deployTarget }); persistJobs();
-    if (showMessage) update({ message: tr('任务已启动，可在下载管理查看进度。', 'Task started. Check its progress in Downloads.') });
+  const track = (jobId: string, profileId: string, { deployTarget, targetMod, notifyFailure, showMessage = true }:
+    Pick<TrackedTask, 'deployTarget' | 'targetMod' | 'notifyFailure'> & { showMessage?: boolean } = {}): void => {
+    tracked.set(jobId, { profileId, afterSeq: 0, deployTarget, targetMod, notifyFailure }); persistJobs();
+    if (showMessage && profileId === state.profileId) update({ message: tr('任务已启动，可在「任务中心」查看进度。', 'Task started. Check its progress in Task Center.') });
   };
-  const trackOnlineModAdd = (jobId: string, profileId: string): void => {
+  const trackOnlineModAdd = (jobId: string, profileId: string, displayName?: string): void => {
     context.onlineModJobs.track(jobId, profileId);
     if (!alive()) return;
     syncOnlineModJobs();
-    update({ message: tr('已提交模组添加任务，可在下载管理查看进度。', 'Mod add task submitted. Check its progress in Downloads.') });
+    const task = tracked.get(jobId);
+    if (task && displayName) task.targetMod = { displayName };
+    if (profileId === state.profileId) update({ message: tr('已提交模组添加任务，可在「任务中心」查看进度。', 'Mod add task submitted. Check its progress in Task Center.') });
   };
   const followAddDownload = (parentJobId: string, downloadJobId: string): void => {
     const parent = tracked.get(parentJobId);
@@ -629,10 +665,12 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     syncOnlineModJobs();
     if (legacy) persistJobs();
   };
-  const waitForDownloadBeforeNextAdd = async (jobId: string): Promise<boolean> => {
+  const waitForDownloadBeforeNextAdd = async (jobId: string, isCurrent: () => boolean): Promise<boolean> => {
     // A prepare-and-apply download holds the profile content lock until it settles.
-    while (alive()) {
+    while (isCurrent()) {
       const snapshot = await context.call('jobs.get', { jobId });
+      if (!isCurrent()) return false;
+      if (mustKeepLibraryTask(snapshot)) throw new UserFacingError(tr('上一项下载的结果需要核对，未提交剩余模组。', 'Verify the previous download before submitting the remaining mods.'), snapshot.error, 'diagnostics');
       if (TERMINAL_JOB_STATES.has(snapshot.state)) return true;
       if (snapshot.state === 'awaiting-approval') return false;
       await new Promise(resolve => setTimeout(resolve, 750));
@@ -648,12 +686,29 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       ...options,
       isSelected: () => alive() && (options.isSelected ? options.isSelected() : true),
     });
+  const watchTrackedJob = async (jobId: string, task: TrackedTask, session: number) => {
+    try {
+      return await context.call('jobs.watch', { jobId, afterSeq: task.afterSeq, limit: 200 });
+    } catch (error) {
+      if (!(error instanceof MintcatRpcError) || error.appError.code !== 'NOT_FOUND'
+        || error.appError.messageKey !== 'jobs.not_found') throw error;
+      if (alive() && session === epoch && tracked.get(jobId) === task) {
+        // Browser state can outlive the daemon's job database. An old entry must not block later jobs.
+        tracked.delete(jobId);
+        if (task.onlineMod) context.onlineModJobs.dismiss(new Set([jobId]));
+        const gameId = task.deployTarget?.gameId;
+        if (gameId && runtime.deployments.get(gameId)?.jobId === jobId) setDeployment(gameId, undefined);
+        persistJobs();
+      }
+      return undefined;
+    }
+  };
   const pollTasks = async (): Promise<void> => {
     syncOnlineModJobs();
     const session = epoch, tasks: LibraryTask[] = [];
     for (const [jobId, trackedTask] of tracked) {
-      let pageResult = await context.call('jobs.watch', { jobId, afterSeq: trackedTask.afterSeq, limit: 200 });
-      for (;;) {
+      let pageResult = await watchTrackedJob(jobId, trackedTask, session);
+      while (pageResult) {
         if (!alive() || session !== epoch) return;
         const watchProgress = ['library.download.apply', 'install.plan', 'mods.pack', 'install.apply'].includes(pageResult.snapshot.command);
         for (const event of pageResult.events) {
@@ -663,30 +718,38 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         const previous = trackedTask.afterSeq;
         trackedTask.afterSeq = pageResult.nextAfterSeq;
         if (pageResult.nextAfterSeq >= pageResult.snapshot.lastSeq || pageResult.nextAfterSeq <= previous) break;
-        pageResult = await context.call('jobs.watch', { jobId, afterSeq: trackedTask.afterSeq, limit: 200 });
+        pageResult = await watchTrackedJob(jobId, trackedTask, session);
       }
       if (!alive() || session !== epoch) return;
+      if (!pageResult) continue;
       const action = pageResult.snapshot.state === 'awaiting-approval' && trackedTask.actionId
         ? await context.call('actions.get', { actionId: trackedTask.actionId }) : undefined;
       if (!alive() || session !== epoch) return;
       if (tracked.get(jobId) !== trackedTask) continue;
       const download = onlineAddDownload(pageResult.snapshot);
-      if (download.jobId) followAddDownload(jobId, download.jobId);
+      const added = addedModIdentity(pageResult.snapshot, trackedTask.profileId, trackedTask.targetMod?.displayName);
+      if (added) trackedTask.targetMod = added;
+      if (download.jobId) {
+        followAddDownload(jobId, download.jobId);
+        const child = tracked.get(download.jobId);
+        if (child && added) child.targetMod = added;
+      }
       const job = pageResult.snapshot;
       const progress = trackedTask.lastEvent ? deployJobProgress(job, trackedTask.lastEvent) : undefined;
-      tasks.push({ profileId: trackedTask.profileId, job, action, downloadErrorCode: download.errorCode, progress });
+      tasks.push({ profileId: trackedTask.profileId, job, action, downloadErrorCode: download.errorCode, targetMod: trackedTask.targetMod,
+        progress, deployTarget: mustKeepLibraryTask(job) ? trackedTask.deployTarget : undefined });
       const { command, state: jobState } = pageResult.snapshot;
       const deployTarget = trackedTask.deployTarget;
       const active = deployTarget && state.deployments.get(deployTarget.gameId);
       const watchingApply = command === 'install.apply' && active?.jobId === jobId ? active : undefined;
       if (watchingApply && !TERMINAL_JOB_STATES.has(jobState)) {
         setDeployment(watchingApply.target.gameId, {
-          target: watchingApply.target, apply: watchingApply.apply, kind: 'install',
+          ...watchingApply,
           ...(progress ?? deployJobProgress(job)),
         });
       }
       if (TERMINAL_JOB_STATES.has(jobState) && !trackedTask.refreshed) {
-        if (['install.plan', 'install.apply', 'install.uninstall'].includes(command)) await loadReceipts();
+        if (jobState === 'succeeded' && ['install.plan', 'install.apply', 'install.uninstall'].includes(command)) await loadReceipts();
         if (!alive() || session !== epoch) return;
         if (watchingApply) {
           const { target, apply } = watchingApply;
@@ -696,14 +759,13 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           const result = pageResult.snapshot.result;
           const committed = result !== null && typeof result === 'object' && 'disposition' in result
             && result.disposition === 'committed' && !('cancelRequestedDuringCommit' in result && result.cancelRequestedDuringCommit);
-          const sweep = current && jobState === 'succeeded' && committed && apply?.selection === runtime.selectionEpoch
+          const applied = current && jobState === 'succeeded' && committed && apply?.selection === runtime.selectionEpoch
             && apply.contentRevision === state.content?.contentRevision
             && state.receipts?.items[0]?.planHash === apply.planHash && deploymentStatus(state) === 'applied';
-          const enabledCount = state.mods?.items.filter(mod => mod.enabled).length;
-          const error = pageResult.snapshot.error ? presentUiError(pageResult.snapshot.error) : undefined;
+          const enabledCount = state.query.trim() ? undefined : state.mods?.items.filter(mod => mod.enabled).length;
+          const error = libraryTaskError(job, tr('安装模组', 'Install mods'));
           setDeployment(target.gameId, undefined, current ? {
-            deploySweep: sweep ? jobId : undefined,
-            deployFeedback: sweep ? {
+            deployFeedback: applied ? {
               kind: 'complete',
               id: jobId,
               target,
@@ -711,17 +773,14 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
               subtitle: enabledCount !== undefined
                 ? tr(`已将 ${enabledCount} 个已启用模组写入游戏目录，现在可以启动游戏。`, `${enabledCount} enabled ${enabledCount === 1 ? 'mod has' : 'mods have'} been written to your game folder. Ready to launch.`)
                 : tr('已成功写入游戏目录，现在可以启动游戏。', 'Written to your game folder. Ready to launch.'),
-              modCount: enabledCount,
             } : undefined,
-            message: error?.gameDirectoryHref ? error : jobState === 'succeeded' ? '' : deployJobProgress(pageResult.snapshot).label,
+            message: page === 'downloads' && error ? '' : error ?? (jobState === 'succeeded' ? '' : deployJobProgress(pageResult.snapshot).label),
           } : undefined);
-          if (sweep) {
-            clearTimeout(sweepTimer);
-            sweepTimer = window.setTimeout(() => update({ deploySweep: undefined }), 1200);
+          if (applied) {
             clearTimeout(feedbackTimer);
             feedbackTimer = window.setTimeout(() => update({ deployFeedback: undefined }), 3600);
           }
-          delete trackedTask.deployTarget;
+          if (!mustKeepLibraryTask(job)) delete trackedTask.deployTarget;
           persistJobs();
         }
         if (jobState === 'succeeded') {
@@ -729,7 +788,18 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           if (trackedTask.profileId === state.profileId) await loadMods(trackedTask.profileId, true);
           if (!alive() || session !== epoch) return;
         }
-        if (importJobs.delete(jobId) && command === 'mods.importLocal' && jobState === 'succeeded') {
+        const localImport = importJobs.delete(jobId) && command === 'mods.importLocal';
+        if (page === 'mods' && trackedTask.profileId === state.profileId && (localImport || trackedTask.notifyFailure)) {
+          const operation = command === 'mods.setVersion' ? tr('切换模组版本', 'Change mod version')
+            : localImport ? tr('导入本地模组', 'Import local mod') : tr('下载模组', 'Download mod');
+          const error = libraryTaskError(job, operation, trackedTask.targetMod?.displayName);
+          if (error) {
+            if (!error.failedMod?.profileModId && !error.failedMod?.modId && trackedTask.targetMod?.profileModId) error.failedMod = trackedTask.targetMod;
+            update({ message: error });
+          }
+        }
+        trackedTask.notifyFailure = false;
+        if (localImport && jobState === 'succeeded') {
           const result = pageResult.snapshot.result;
           if (result && typeof result === 'object' && 'profileModCreated' in result && result.profileModCreated === true
             && 'profileId' in result && result.profileId === state.profileId
@@ -756,33 +826,94 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         state.installationId && Date.now() - lastReceiptRead >= 5000 ? loadReceipts() : undefined]);
     } finally { pollPending = false; }
   };
-  const run = context.guard(async (action: () => Promise<void>) => {
+  const run = context.guard(async (action: () => Promise<void>, operation?: string, mod?: ModSummary) => {
     if (!alive()) return;
+    const selection = runtime.selectionEpoch;
     try { await action(); }
-    catch (error) { update({ message: formatUserError(error, 'host') }); }
+    catch (error) {
+      if (!alive() || (mod && selection !== runtime.selectionEpoch)) return;
+      const message = presentUiError(error, 'host', { operation, modName: mod?.displayName });
+      if (mod && !message.failedMod?.profileModId && !message.failedMod?.modId) {
+        message.failedMod = { displayName: mod.displayName, profileModId: mod.profileModId, modId: mod.modId };
+      }
+      update({ message });
+    }
   });
   const localImportGameKey = () => {
     const remoteGameKey = state.games.find(game => game.gameId === state.gameId)?.localRemoteGameKey;
     if (!remoteGameKey) throw new UserFacingError(tr('当前游戏暂不支持本地导入。', 'This game does not support local imports.'));
     return remoteGameKey;
   };
-  const startLocalImport = async (params: ModsImportLocalParams, path?: string) => {
+  const localFileName = (path: string): string => safeDiagnosticText(path.split(/[\\/]/).pop() ?? '') || tr('本地文件', 'Local file');
+  const startLocalImport = async (params: ModsImportLocalParams, path: string | undefined, isCurrent: () => boolean) => {
     const originJobs = importJobs;
-    const { jobId } = await context.call('mods.importLocal', params, crypto.randomUUID());
-    originJobs.add(jobId);
-    track(jobId, params.profileId);
-    if (!path) return { jobId };
-    const { action, snapshot } = await waitForJobActionOrTerminal(jobId);
-    if (!action || action.state !== 'pending' || !['select-file', 'select-directory'].includes(action.kind)) {
-      return { jobId, snapshot };
+    const displayName = path && localFileName(path);
+    let operation = tr('导入本地模组', 'Import local mod');
+    try {
+      const { jobId } = await context.call('mods.importLocal', params, crypto.randomUUID());
+      originJobs.add(jobId);
+      track(jobId, params.profileId, { targetMod: displayName ? { displayName } : undefined, showMessage: isCurrent() });
+      if (!path) return { jobId };
+      const { action, snapshot } = await waitForJobActionOrTerminal(jobId, { isSelected: isCurrent });
+      if (!isCurrent() || !action || action.state !== 'pending' || !['select-file', 'select-directory'].includes(action.kind)) {
+        return { jobId, snapshot };
+      }
+      operation = tr('确认导入本地模组', 'Confirm local import');
+      await context.call('actions.approve', {
+        actionId: action.actionId, expectedRevision: action.revision, response: { selectedPath: path },
+      }, crypto.randomUUID());
+      return { jobId };
+    } catch (cause) {
+      return { error: presentUiError(cause, 'host', { operation, modName: displayName }) };
     }
-    await context.call('actions.approve', {
-      actionId: action.actionId, expectedRevision: action.revision, response: { selectedPath: path },
-    }, crypto.randomUUID());
-    return { jobId };
+  };
+  const refreshAfterProfileWrite = async (profileId: string | undefined, impact: string): Promise<void> => {
+    const gameId = state.gameId;
+    try { await loadProfiles(profileId); }
+    catch (cause) {
+      if (gameId === state.gameId && alive()) update({ message: presentUiError(cause, 'host', {
+        operation: tr('刷新配置列表', 'Refresh profiles'), impact,
+      }) });
+    }
   };
   const actions: LibraryActions = {
     run,
+    async locateMod(identity, profileId) {
+      if (!alive() || state.profileId !== profileId) return;
+      const selection = runtime.selectionEpoch;
+      const isCurrent = () => alive() && runtime.selectionEpoch === selection && state.profileId === profileId;
+      const find = () => {
+        if (state.mods?.profileId !== profileId) return undefined;
+        if (identity.profileModId) return state.mods.items.find(item => item.profileModId === identity.profileModId);
+        if (!identity.modId || state.query.trim() || loadedModsQuery) return undefined;
+        const matches = state.mods.items.filter(item => item.modId === identity.modId);
+        return matches.length === 1 ? matches[0] : undefined;
+      };
+      const item = find() ?? (identity.profileModId
+        ? await context.call('mods.get', { profileId, profileModId: identity.profileModId }).then(result => result.summary, cause => {
+          if (isCurrent()) throw cause;
+          return undefined;
+        }) : undefined);
+      if (!isCurrent()) return;
+      if (!item || (identity.profileModId && item.profileModId !== identity.profileModId) || (identity.modId && item.modId !== identity.modId)) {
+        throw new UserFacingError(tr('当前配置已找不到该任务对应的模组。请核对任务记录。', 'The task’s mod is no longer available in this profile. Check the task record.'), undefined, 'diagnostics');
+      }
+      const { profileModId, modId, incarnationId } = item;
+      const mod = { profileModId, modId, incarnationId };
+      if (state.query || loadedModsQuery) {
+        clearTimeout(searchTimer);
+        update({ query: '' });
+        persistSelection();
+        if (page === 'mods') await loadMods(profileId);
+        if (!isCurrent()) return;
+      }
+      if (page === 'mods') update({ revealTarget: mod });
+      else {
+        runtime.pendingReveal = { gameId: state.gameId, profileId, mod };
+        navigateUi('home');
+      }
+    },
+    dismissMessage: () => update({ message: '' }),
     async selectGame(gameId) {
       const game = state.games.find(item => item.gameId === gameId);
       if (!game) return;
@@ -791,7 +922,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         gameId, ...selectedTarget(context, game), profiles: [], installations: [],
         profileId: '', mods: undefined, groups: [], content: undefined, versions: {}, pending: false,
         receipts: undefined, conflicts: [], conflictChecked: false, conflictSkippedIds: [], updateChecks: {},
-        subscribedItems: [], subscribedNextCursor: undefined,
+        subscribedItems: [], subscribedNextCursor: undefined, subscriptionError: undefined, loadingSubscribed: false,
       });
       syncDeploymentSelection();
       publish(); await loadProfiles('');
@@ -799,32 +930,35 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     selectProfile,
     search(query) {
       update({ query }); clearTimeout(searchTimer);
-      searchTimer = window.setTimeout(() => run(() => loadMods(state.profileId)), 200);
+      searchTimer = window.setTimeout(() => run(() => loadMods(state.profileId), tr('搜索模组', 'Search mods')), 200);
     },
     async refresh() { await loadInventory(); await loadProfiles(); await poll(); },
     async createProfile(name) {
-      const gameId = state.gameId, session = epoch;
-      if (!state.installationId) throw new UserFacingError(tr('请先关联游戏安装目录。', 'Link a game installation folder first.'));
+      const gameId = state.gameId, selection = runtime.selectionEpoch;
+      if (state.pending || state.content?.busyOperationId || runtime.deployments.has(gameId)) throw lockedProfile();
+      if (!state.installationId) throw new UserFacingError(tr('请先关联游戏安装目录。', 'Link a game installation folder first.'), undefined, 'settings');
       const created = await context.call('profiles.create', { gameId, name, active: true }, crypto.randomUUID());
-      if (session === epoch && gameId === state.gameId && alive()) await loadProfiles(created.profileId);
+      if (alive() && selection === runtime.selectionEpoch) await refreshAfterProfileWrite(created.profileId, tr('后台已确认创建配置。', 'The profile was created.'));
     },
     async editProfile(name, description) {
-      const selected = profile(), session = epoch;
+      const selected = profile(), selection = runtime.selectionEpoch;
+      if (state.pending || state.content?.busyOperationId || runtime.deployments.has(state.gameId)) throw lockedProfile();
       await context.call('profiles.update', { profileId: selected.profileId, expectedRevision: selected.revision,
         name, displayName: name, description }, crypto.randomUUID());
-      if (session === epoch && selected.gameId === state.gameId && alive()) await loadProfiles();
+      if (alive() && selection === runtime.selectionEpoch) await refreshAfterProfileWrite(undefined, tr('后台已确认保存配置。', 'The profile was saved.'));
     },
     async cloneProfile(name) {
-      const selected = profile(), { revision } = writable(), session = epoch;
+      const selected = profile(), { revision } = writable(), selection = runtime.selectionEpoch;
       const cloned = await context.call('profiles.clone', { sourceProfileId: selected.profileId,
         expectedContentRevision: revision, name, active: true }, crypto.randomUUID());
-      if (session === epoch && selected.gameId === state.gameId && alive()) await loadProfiles(cloned.profileId);
+      if (alive() && selection === runtime.selectionEpoch) await refreshAfterProfileWrite(cloned.profileId, tr('后台已确认复制配置。', 'The profile was duplicated.'));
     },
     async deleteProfile() {
-      const selected = profile(), session = epoch;
+      const selected = profile(), selection = runtime.selectionEpoch;
+      if (state.pending || state.content?.busyOperationId || runtime.deployments.has(state.gameId)) throw lockedProfile();
       await context.call('profiles.delete', { profileId: selected.profileId, expectedRevision: selected.revision }, crypto.randomUUID());
       invalidate(selected.profileId);
-      if (session === epoch && selected.gameId === state.gameId && alive()) await loadProfiles('');
+      if (alive() && selection === runtime.selectionEpoch) await refreshAfterProfileWrite('', tr('后台已确认删除配置。', 'The profile was deleted.'));
     },
     createGroup: (name, parentGroupId) => mutate((profileId, revision) => context.call('groups.create', {
       profileId, expectedContentRevision: revision, name, parentGroupId, groupType: 'custom',
@@ -918,7 +1052,10 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       if (refreshRemote && mod.mod.sourceId !== 'local') {
         try {
           details = await context.call('mods.refreshVersions', { profileId: target, profileModId: mod.profileModId }, crypto.randomUUID());
-        } catch {
+        } catch (cause) {
+          if (session === epoch && target === state.profileId && generation === renderGeneration) {
+            update({ message: presentUiError(cause, 'host', { operation: tr('刷新在线版本', 'Refresh online versions'), modName: mod.displayName }) });
+          }
           details = await context.call('mods.get', { profileId: target, profileModId: mod.profileModId });
         }
       } else {
@@ -933,20 +1070,21 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const job = await context.call('mods.setVersion', { profileId, profileModId: mod.profileModId, incarnationId: mod.incarnationId,
         expectedContentRevision: revision, selection: value === 'auto' ? { kind: 'auto' } : { kind: 'pinned', versionId: value.slice(7) },
         mode: 'prepare-and-apply' }, crypto.randomUUID());
-      track(job.jobId, profileId);
+      track(job.jobId, profileId, { notifyFailure: true, targetMod: { displayName: mod.displayName, profileModId: mod.profileModId, modId: mod.modId } });
       if (session === epoch && profileId === state.profileId && alive()) await poll();
     },
     async importLocal(inputKind, groupId) {
-      const { profileId, revision } = writable(), session = epoch;
+      const { profileId } = writable(), session = epoch;
       const originJobs = importJobs;
       const remoteGameKey = localImportGameKey();
+      const isCurrent = () => alive() && session === epoch && originJobs === importJobs && state.profileId === profileId;
       const runtime = getSharedRuntime();
       if (inputKind === 'file' && runtime.pickLocalFiles) {
         const paths = await pickLocalFiles({
           title: tr('选择本地模组文件（可多选 .zip / .pak）', 'Select local mod files (.zip / .pak)'),
           extensions: ['zip', 'pak'],
         });
-        if (paths?.length && alive() && originJobs === importJobs) await actions.importLocalFiles(paths, groupId);
+        if (paths?.length && isCurrent()) await actions.importLocalFiles(paths, groupId);
         return;
       }
       const path = await pickLocalPath({
@@ -954,11 +1092,14 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         title: inputKind === 'file' ? tr('选择本地模组文件（.zip / .pak）', 'Select a local mod file (.zip / .pak)') : tr('选择本地模组目录', 'Select a local mod folder'),
         extensions: inputKind === 'file' ? ['zip', 'pak'] : undefined,
       });
-      if (!alive() || originJobs !== importJobs || (!path && runtime.pickLocalPath)) return;
-      await startLocalImport({
-        profileId, remoteGameKey, inputKind, expectedContentRevision: revision, ...(groupId ? { groupId } : {}),
-      }, path ?? undefined);
-      if (session === epoch && alive()) await poll();
+      if (!isCurrent() || (!path && runtime.pickLocalPath)) return;
+      const result = await startLocalImport({
+        profileId, remoteGameKey, inputKind, expectedContentRevision: writable().revision, ...(groupId ? { groupId } : {}),
+      }, path ?? undefined, isCurrent);
+      if (isCurrent()) {
+        if (result.error) update({ message: result.error });
+        else await poll();
+      }
     },
     async importLocalFiles(paths, groupId) {
       if (!paths.length) return;
@@ -968,36 +1109,55 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const isCurrent = () => alive() && session === epoch && originJobs === importJobs && state.profileId === profileId;
       const params = { profileId, remoteGameKey, inputKind: 'file' as const, ...(groupId ? { groupId } : {}) };
       if (paths.length === 1) {
-        await startLocalImport({ ...params, expectedContentRevision: revision }, paths[0]);
-        if (isCurrent()) await poll();
+        const result = await startLocalImport({ ...params, expectedContentRevision: revision }, paths[0], isCurrent);
+        if (isCurrent()) {
+          if (result.error) update({ message: result.error });
+          else await poll();
+        }
         return;
       }
       let imported = 0;
       const failed: string[] = [];
+      let failure: UiErrorPresentation | undefined;
       for (const filePath of paths) {
         if (!isCurrent()) break;
+        const file = localFileName(filePath);
+        const operation = tr('导入本地模组', 'Import local mod');
         try {
           const currentState = await context.call('profiles.contentState', { profileId });
           if (!isCurrent()) break;
-          if (!canEditProfileContent(currentState)) throw new UserFacingError(tr('配置正在处理中，请稍后重试。', 'Another task is modifying this profile. Try again later.'));
-          const { jobId, snapshot } = await startLocalImport({ ...params, expectedContentRevision: currentState.contentRevision }, filePath);
-          const settled = snapshot ?? (await waitForInstallJob(context, jobId, { stopOnAwaitingApproval: false })).snapshot;
+          if (!currentState.writable || currentState.profileId !== profileId || currentState.busyOperationId
+            || currentState.recoveryRequired || state.pending || runtime.deployments.has(state.gameId)) throw lockedProfile();
+          const submitted = await startLocalImport({ ...params, expectedContentRevision: currentState.contentRevision }, filePath, isCurrent);
+          if (!isCurrent()) return;
+          if (submitted.error) { failure = submitted.error; break; }
+          const { jobId, snapshot } = submitted;
+          const settled = snapshot && TERMINAL_JOB_STATES.has(snapshot.state) ? snapshot
+            : (await waitForInstallJob(context, jobId, { isSelected: isCurrent, stopOnAwaitingApproval: false })).snapshot;
           if (settled.state === 'succeeded') imported++;
-          else failed.push(filePath.split(/[\\/]/).pop() || filePath);
-        } catch {
-          failed.push(filePath.split(/[\\/]/).pop() || filePath);
+          else {
+            failure ??= libraryTaskError(settled, operation, file);
+            if (settled.state === 'failed') failed.push(file);
+            if (mustKeepLibraryTask(settled) || settled.state === 'cancelled') {
+              failure = libraryTaskError(settled, operation, file)
+                ?? presentUiError(new UserFacingError(tr('本地导入已取消，未继续导入剩余文件。', 'Local import was canceled; remaining files were not submitted.'), undefined, 'downloads'), 'host', { operation, modName: file });
+              break;
+            }
+          }
+        } catch (error) {
+          failure = presentUiError(error, 'host', { operation, modName: file });
+          break;
         }
       }
       invalidate(profileId);
       if (isCurrent()) {
-        await Promise.all([loadMods(profileId, true), poll()]);
-        if (!isCurrent()) return;
-        update({
-          message: failed.length
-            ? tr(`已导入 ${imported} 个本地模组，${failed.length} 个失败（${failed.slice(0, 3).join('、')}）。`,
-              `Imported ${imported} local ${imported === 1 ? 'mod' : 'mods'}; ${failed.length} failed (${failed.slice(0, 3).join(', ')}).`)
-            : tr(`已一键导入 ${imported} 个本地模组。`, `Imported ${imported} local ${imported === 1 ? 'mod' : 'mods'}.`),
-        });
+        const summary = failed.length
+          ? tr(`已导入 ${imported} 个本地模组，已确认 ${failed.length} 个任务失败（${failed.slice(0, 3).join('、')}）。`,
+            `Imported ${imported} local mods; ${failed.length} tasks reported failure (${failed.slice(0, 3).join(', ')}).`)
+          : imported || !failure ? tr(`已导入 ${imported} 个本地模组。`, `Imported ${imported} local mods.`) : undefined;
+        try { await Promise.all([loadMods(profileId, true), poll()]); }
+        catch (cause) { failure ??= presentUiError(cause, 'host', { operation: tr('刷新配置和任务状态', 'Refresh profile and tasks') }); }
+        if (isCurrent()) update({ message: failure ? { ...failure, impact: [summary, failure.impact].filter(Boolean).join(' ') || undefined } : summary ?? '' });
       }
     },
     cleanupMissing: () => mutate((profileId, revision) => context.call('mods.cleanupMissing', {
@@ -1021,6 +1181,26 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       await poll();
       if (updated.state === 'cancelled') update({ message: tr('后台任务已取消。', 'Background task canceled.') });
     },
+    async cancelInstall(jobId) {
+      const gameId = state.gameId;
+      const active = runtime.deployments.get(gameId);
+      if (!active || active.jobId !== jobId || active.kind === 'uninstall' || active.cancelRequested) return;
+      const markCancel = (cancelRequested: boolean): void => {
+        const current = runtime.deployments.get(gameId);
+        if (current?.jobId === jobId) setDeployment(gameId, { ...current, cancelRequested });
+      };
+      markCancel(true);
+      try {
+        const job = await context.call('jobs.get', { jobId });
+        if (!TERMINAL_JOB_STATES.has(job.state) && job.state !== 'cancelling') {
+          await context.call('jobs.cancel', { jobId, expectedRevision: job.lastSeq }, crypto.randomUUID());
+        }
+      } catch (error) {
+        markCancel(false);
+        throw error;
+      }
+      await poll();
+    },
     async approveDownloadRisk(task) {
       const action = pendingDownloadRisk(task);
       if (!action) throw new UserFacingError(tr('这项下载已不再等待风险确认。', 'This download is no longer awaiting risk confirmation.'));
@@ -1042,7 +1222,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         response: { selectedPath: path.trim() } }, crypto.randomUUID()); await poll();
     },
     dismissTask(jobId) {
-      if (tracked.get(jobId)?.deployTarget) return;
+      const task = state.tasks.find(candidate => candidate.job.jobId === jobId);
+      if (!task || mustKeepLibraryTask(task.job) || tracked.get(jobId)?.deployTarget) return;
       context.onlineModJobs.dismiss(new Set([jobId]));
       tracked.delete(jobId);
       persistJobs();
@@ -1051,7 +1232,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     clearCompletedTasks() {
       const terminalJobIds = new Set(
         state.tasks
-          .filter(task => TERMINAL_JOB_STATES.has(task.job.state))
+          .filter(task => TERMINAL_JOB_STATES.has(task.job.state) && !mustKeepLibraryTask(task.job) && !tracked.get(task.job.jobId)?.deployTarget)
           .map(task => task.job.jobId),
       );
       context.onlineModJobs.dismiss(terminalJobIds);
@@ -1071,14 +1252,23 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       try {
         await context.revealLocalMod(mod.url, mod.appliedArtifactDigest);
       } catch {
-        throw new UserFacingError(tr('无法定位本地模组文件，文件可能已移动或删除。', 'Could not locate the local mod file. It may have been moved or deleted.'));
+        throw new UserFacingError(tr('本地模组文件可能已移动或删除。请将文件放回原处，或重新导入。', 'The file may have moved or been deleted. Restore it or import it again.'), undefined, 'local');
       }
     },
     async copyModLinks(mods) {
       const urls = [...new Set(mods.map(mod => modSourceUrl(mod)).filter((url): url is string => Boolean(url)))];
       if (!urls.length) throw new UserFacingError(tr('所选模组中没有可复制的在线链接。', 'The selected mods have no online links to copy.'));
-      const text = urls.join('\n');
-      if (await copyTextToClipboard(text)) window.dispatchEvent(new CustomEvent('mintcat-mod-links-copied', { detail: text }));
+      const text = urls.join('\n'), selection = runtime.selectionEpoch;
+      const copied = await copyTextToClipboard(text);
+      if (!alive() || selection !== runtime.selectionEpoch) return;
+      if (!copied) {
+        const error = presentUiError(new UserFacingError(tr('应用无法写入剪贴板。请手动复制下面的链接，或检查系统和浏览器的剪贴板权限。', 'The app could not write to the clipboard. Copy the links below manually or check system and browser clipboard permissions.')), 'host', {
+          operation: tr('复制模组链接', 'Copy mod links'), modName: mods.length === 1 ? mods[0].displayName : undefined,
+        });
+        update({ message: { ...error, manualCopyText: text } });
+        return;
+      }
+      window.dispatchEvent(new CustomEvent('mintcat-mod-links-copied', { detail: text }));
       update({ message: tr(`已复制 ${urls.length} 条模组链接到剪贴板。`, `Copied ${urls.length} mod ${urls.length === 1 ? 'link' : 'links'} to the clipboard.`) });
     },
     async checkUpdates(profileModIds) {
@@ -1106,13 +1296,15 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     },
     async updateMods(profileModIds) {
       const { profileId, revision } = writable(), session = epoch;
+      if (profileModIds && !profileModIds.length) return;
+      const target = profileModIds?.length === 1 ? state.mods?.items.find(item => item.profileModId === profileModIds[0]) : undefined;
       const job = await context.call('mods.updateBatch', {
         profileId,
         expectedContentRevision: revision,
         ...(profileModIds?.length ? { profileModIds } : {}),
         mode: 'prepare-and-apply',
       }, crypto.randomUUID());
-      track(job.jobId, profileId);
+      track(job.jobId, profileId, { notifyFailure: true, targetMod: target && { displayName: target.displayName, profileModId: target.profileModId, modId: target.modId } });
       if (session === epoch && profileId === state.profileId && alive()) await poll();
     },
     async checkConflicts() {
@@ -1166,51 +1358,74 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const targetGame = state.gameId;
       const { profileId } = writable();
       if (!targetGame) throw new UserFacingError(tr('请先选择游戏。', 'Select a game first.'));
-      let added = 0, previousDownloadId: string | undefined;
-      const failed: Array<{ url: string; reason: string }> = [];
+      const selection = runtime.selectionEpoch;
+      const isCurrent = () => alive() && selection === runtime.selectionEpoch;
+      let added = 0, previousDownloadId: string | undefined, next = 0;
+      const failed: UrlBatchAddReport['failed'] = [];
       for (const [index, rawUrl] of urls.entries()) {
-        if (!alive()) break;
+        if (!isCurrent()) break;
+        const operation = tr(`添加第 ${index + 1} 个链接的模组`, `Add mod from link ${index + 1}`);
+        let modName: string | undefined, submitting = false;
         try {
-          if (previousDownloadId && !(await waitForDownloadBeforeNextAdd(previousDownloadId))) {
-            failed.push(...urls.slice(index).map(url => ({ url, reason: tr('请先在下载管理处理等待确认的下载，再添加剩余模组。', 'Resolve the pending download in Downloads before adding the remaining mods.') })));
+          if (previousDownloadId && !(await waitForDownloadBeforeNextAdd(previousDownloadId, isCurrent))) {
+            failed.push({ index, error: presentUiError(new UserFacingError(tr('请先在「任务中心」确认或取消下载，再添加剩余模组。', 'Resolve the pending download in Task Center before adding the remaining mods.'), undefined, 'downloads'), 'host', { operation }) });
             break;
           }
           previousDownloadId = undefined;
           const resolved = await context.call('sources.resolveUrl', { gameId: targetGame, url: rawUrl });
+          modName = resolved.displayName;
+          if (!isCurrent()) break;
           const currentState = await context.call('profiles.contentState', { profileId });
-          if (!currentState.writable) throw new UserFacingError(tr('配置当前正在被其他任务修改，请稍后重试。', 'Another task is modifying this profile. Try again later.'));
+          if (!isCurrent()) break;
+          if (currentState.profileId !== profileId || !currentState.writable || currentState.busyOperationId
+            || currentState.recoveryRequired || state.pending || runtime.deployments.has(targetGame)) throw lockedProfile();
+          submitting = true;
+          next = index + 1;
           const job = await context.call('mods.add', {
             profileId,
             reference: resolved.reference,
             expectedContentRevision: currentState.contentRevision,
             ...(groupId ? { groupId } : {}),
           }, crypto.randomUUID());
-          trackOnlineModAdd(job.jobId, profileId);
-          const outcome = await waitForJobActionOrTerminal(job.jobId);
+          trackOnlineModAdd(job.jobId, profileId, modName);
+          const outcome = await waitForJobActionOrTerminal(job.jobId, { isSelected: isCurrent });
           if (outcome.snapshot.state === 'succeeded') {
             added++;
-            previousDownloadId = onlineAddDownload(outcome.snapshot).jobId;
+            const download = onlineAddDownload(outcome.snapshot);
+            const error = libraryTaskError(outcome.snapshot, operation, modName, download.errorCode);
+            if (error) {
+              error.failedMod = addedModIdentity(outcome.snapshot, profileId, modName) ?? error.failedMod;
+              failed.push({ index, error });
+            }
+            previousDownloadId = download.jobId;
             if (previousDownloadId) followAddDownload(job.jobId, previousDownloadId);
           } else {
-            const presented = outcome.snapshot.error ? presentUiError(outcome.snapshot.error, 'host') : undefined;
-            failed.push({ url: rawUrl, reason: presented ? (presented.description || presented.title) : downloadPhaseLabel(outcome.snapshot.state) });
+            const error = libraryTaskError(outcome.snapshot, operation, modName)
+              ?? presentUiError(new UserFacingError(tr('尚未确认是否添加成功，请先在「任务中心」核对结果。', 'The add has not been confirmed. Check its status in Task Center first.'), undefined, 'downloads'), 'host', { operation, modName });
+            failed.push({ index, error });
+            if (mustKeepLibraryTask(outcome.snapshot) || (outcome.snapshot.state !== 'failed' && outcome.snapshot.state !== 'cancelled')) break;
           }
         } catch (error) {
-          failed.push({ url: rawUrl, reason: formatUserError(error, 'host') });
+          failed.push({ index, error: presentUiError(error, 'host', { operation, modName }) });
+          if (submitting || previousDownloadId) break;
+          next = index + 1;
         }
       }
       invalidate(profileId);
-      if (alive() && profileId === state.profileId) {
-        await Promise.all([loadMods(profileId, true), poll()]);
-        update({ message: tr(`链接批量添加完成：成功 ${added} 个${failed.length ? `，失败 ${failed.length} 个` : ''}。`,
-          `Finished adding from links: ${added} added${failed.length ? `, ${failed.length} failed` : ''}.`) });
+      if (isCurrent()) {
+        try { await Promise.all([loadMods(profileId, true), poll()]); }
+        catch (cause) {
+          if (!failed.length) failed.push({ index: next, error: presentUiError(cause, 'host', { operation: tr('刷新配置和任务状态', 'Refresh profile and tasks') }) });
+        }
+        if (isCurrent()) update({ message: failed[0]?.error ?? tr(`已从链接添加 ${added} 个模组。`, `Added ${added} mods from links.`) });
       }
-      return { added, failed };
+      return { added, failed, remaining: urls.slice(next) };
     },
     async loadSubscribed(append = false) {
       const targetGame = state.gameId, session = epoch;
       if (!targetGame) throw new UserFacingError(tr('请先选择游戏。', 'Select a game first.'));
-      update({ loadingSubscribed: true });
+      if (state.loadingSubscribed) return;
+      update({ loadingSubscribed: true, subscriptionError: undefined, ...(!append && { subscribedItems: [], subscribedNextCursor: undefined }) });
       try {
         const result = await context.call('sources.listSubscribed', {
           sourceId: 'modio',
@@ -1223,42 +1438,73 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           subscribedItems: append ? [...state.subscribedItems, ...result.items] : result.items,
           subscribedNextCursor: result.nextCursor,
         });
+      } catch (error) {
+        if (alive() && session === epoch && targetGame === state.gameId) update({ subscriptionError: presentUiError(error, 'host', { operation: tr('同步 mod.io 订阅', 'Sync mod.io subscriptions') }) });
       } finally {
-        if (alive() && session === epoch) update({ loadingSubscribed: false });
+        if (alive() && session === epoch && targetGame === state.gameId) update({ loadingSubscribed: false });
       }
     },
     async addSubscribedMods(selectedItems, groupId) {
       const { profileId } = writable();
-      let added = 0, previousDownloadId: string | undefined, waitingForApproval = false;
-      for (const item of selectedItems) {
-        if (!alive()) break;
-        if (previousDownloadId && !(await waitForDownloadBeforeNextAdd(previousDownloadId))) {
-          waitingForApproval = true;
+      const gameId = state.gameId, selection = runtime.selectionEpoch;
+      const isCurrent = () => alive() && selection === runtime.selectionEpoch;
+      const operation = tr('添加订阅模组', 'Add subscribed mod');
+      let added = 0, next = 0, previousDownloadId: string | undefined;
+      let failure: UiErrorPresentation | undefined;
+      update({ subscriptionError: undefined });
+      for (const [index, item] of selectedItems.entries()) {
+        if (!isCurrent()) break;
+        try {
+          if (previousDownloadId && !(await waitForDownloadBeforeNextAdd(previousDownloadId, isCurrent))) {
+            failure = presentUiError(new UserFacingError(tr('请先在「任务中心」确认或取消下载，再添加剩余模组。', 'Resolve the pending download in Task Center before adding the remaining mods.'), undefined, 'downloads'), 'host', { operation, modName: item.displayName });
+            break;
+          }
+          previousDownloadId = undefined;
+          const currentState = await context.call('profiles.contentState', { profileId });
+          if (!isCurrent()) break;
+          if (currentState.profileId !== profileId || !currentState.writable || currentState.busyOperationId
+            || currentState.recoveryRequired || state.pending || runtime.deployments.has(gameId)) throw lockedProfile();
+          next = index + 1;
+          const job = await context.call('mods.add', {
+            profileId,
+            reference: item.reference,
+            expectedContentRevision: currentState.contentRevision,
+            ...(groupId ? { groupId } : {}),
+          }, crypto.randomUUID());
+          trackOnlineModAdd(job.jobId, profileId, item.displayName);
+          const { snapshot } = await waitForJobActionOrTerminal(job.jobId, { isSelected: isCurrent });
+          const download = onlineAddDownload(snapshot);
+          if (!failure) {
+            failure = libraryTaskError(snapshot, operation, item.displayName, download.errorCode);
+            if (failure && download.errorCode) failure.failedMod = addedModIdentity(snapshot, profileId, item.displayName) ?? failure.failedMod;
+          }
+          if (snapshot.state === 'succeeded') {
+            added++;
+            previousDownloadId = download.jobId;
+            if (previousDownloadId) followAddDownload(job.jobId, previousDownloadId);
+          } else if (mustKeepLibraryTask(snapshot) || (snapshot.state !== 'failed' && snapshot.state !== 'cancelled')) {
+            failure = libraryTaskError(snapshot, operation, item.displayName)
+              ?? presentUiError(new UserFacingError(tr('尚未确认是否添加成功，请先在「任务中心」核对结果。', 'The add has not been confirmed. Check its status in Task Center first.'), undefined, 'downloads'), 'host', { operation, modName: item.displayName });
+            break;
+          }
+        } catch (error) {
+          failure = presentUiError(error, 'host', { operation, modName: item.displayName });
           break;
-        }
-        previousDownloadId = undefined;
-        const currentState = await context.call('profiles.contentState', { profileId });
-        if (!currentState.writable) throw new UserFacingError(tr('配置当前正在被其他任务修改，请稍后重试。', 'Another task is modifying this profile. Try again later.'));
-        const job = await context.call('mods.add', {
-          profileId,
-          reference: item.reference,
-          expectedContentRevision: currentState.contentRevision,
-          ...(groupId ? { groupId } : {}),
-        }, crypto.randomUUID());
-        trackOnlineModAdd(job.jobId, profileId);
-        const outcome = await waitForJobActionOrTerminal(job.jobId);
-        if (outcome.snapshot.state === 'succeeded') {
-          added++;
-          previousDownloadId = onlineAddDownload(outcome.snapshot).jobId;
-          if (previousDownloadId) followAddDownload(job.jobId, previousDownloadId);
         }
       }
       invalidate(profileId);
-      if (alive() && profileId === state.profileId) {
-        await Promise.all([loadMods(profileId, true), poll()]);
-        update({ message: tr(`已添加 ${added} 个 mod.io 订阅模组。`, `Added ${added} subscribed ${added === 1 ? 'mod' : 'mods'} from mod.io.`)
-          + (waitingForApproval ? tr('请先在下载管理处理等待确认的下载，再添加剩余模组。', ' Resolve the pending download in Downloads before adding the remaining mods.') : '') });
+      if (isCurrent()) {
+        const summary = tr(`已添加 ${added} 个 mod.io 订阅模组。`, `Added ${added} subscribed ${added === 1 ? 'mod' : 'mods'} from mod.io.`);
+        const error = failure && { ...failure, impact: [added > 0 ? summary : undefined, failure.impact].filter(Boolean).join(' ') || undefined };
+        update({ message: error ?? summary, subscriptionError: error });
+        try { await Promise.all([loadMods(profileId, true), poll()]); }
+        catch (cause) {
+          if (isCurrent() && !error) update({ subscriptionError: presentUiError(cause, 'host', {
+            operation: tr('刷新配置和任务状态', 'Refresh profile and tasks'), impact: added ? summary : undefined,
+          }) });
+        }
       }
+      return selectedItems.slice(next).map(item => item.reference.remoteModId);
     },
     async launchGame() {
       if (state.deployments.has(state.gameId)) return;
@@ -1304,11 +1550,13 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const selected = profile();
       const { profileId, revision } = writable();
       const { gameId, installationId, variantId } = state;
+      if (runtime.unconfirmedInstalls.has(installationId)
+        || state.tasks.some(task => task.deployTarget?.installationId === installationId)) return;
       if (revision !== state.content?.contentRevision) {
         throw new UserFacingError(tr('配置内容已变化，请刷新后重试。', 'The profile contents have changed. Refresh and try again.'));
       }
       if (!installationId || !variantId) {
-        throw new UserFacingError(tr('请先在游戏设置中关联游戏安装目录并选择游戏版本。', 'Link a game installation folder and select a game variant in Game settings first.'));
+        throw new UserFacingError(tr('请先在游戏设置中关联游戏安装目录并选择游戏版本。', 'Link a game installation folder and select a game variant in Game settings first.'), undefined, 'settings');
       }
       const target = { gameId, installationId, variantId, profileId };
       const selection = runtime.selectionEpoch;
@@ -1325,15 +1573,24 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         else runtime.installNotice = { target, message };
       };
       const progress = (value: DeployProgress): void => {
-        setDeployment(gameId, { target, kind: 'install', ...value });
+        const active = runtime.deployments.get(gameId);
+        const cancelRequested = active?.jobId === value.jobId && active?.cancelRequested;
+        setDeployment(gameId, { target, kind: 'install', ...value, cancelRequested });
       };
-      let handedOff = false;
+      let handedOff = false, mayHaveWrittenGame = false;
       const mods = state.mods;
       clearTimeout(feedbackTimer);
       setDeployment(gameId, { target, kind: 'install', label: tr('准备模组', 'Preparing mods') },
-        { deploySweep: undefined, deployFeedback: undefined, message: '' });
+        { deployFeedback: undefined, message: '' });
       try {
-        const outcome = await runOneClickInstall(runtime.application, {
+        const application: LibraryRuntime['application'] = {
+          ...runtime.application,
+          call: (method, params, key) => {
+            if (method === 'install.apply') mayHaveWrittenGame = true;
+            return runtime.application.call(method, params, key);
+          },
+        };
+        const outcome = await runOneClickInstall(application, {
           gameId,
           installationId,
           variantId,
@@ -1343,8 +1600,8 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           contentRevision: revision,
           isSelected,
           onProgress: progress,
-          onTrackDownload: jobId => track(jobId, profileId, undefined, isSelected()),
-          onTrackPlan: jobId => track(jobId, profileId, undefined, isSelected()),
+          onTrackDownload: jobId => track(jobId, profileId, { showMessage: isSelected() }),
+          onTrackPlan: jobId => track(jobId, profileId, { showMessage: isSelected() }),
           onPlanFinished: jobId => {
             if (tracked.delete(jobId)) persistJobs();
           },
@@ -1356,7 +1613,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
               target, jobId: applyJob.jobId, kind: 'install', command: 'install.apply', label: tr('安装中', 'Installing'),
               apply: { planHash: details.planHash, selection, contentRevision: details.contentRevision },
             });
-            track(applyJob.jobId, profileId, target, isSelected());
+            track(applyJob.jobId, profileId, { deployTarget: target, showMessage: isSelected() });
           },
         });
         if (outcome.outcome === 'applied') {
@@ -1364,17 +1621,25 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         } else if (outcome.outcome === 'cancelled') {
           report(tr('已取消安装。', 'Installation was canceled.'));
         } else if (outcome.reason === 'content-changed') {
-          report(tr('配置内容或锁定状态已变化，请刷新后重试。', 'The profile contents or lock status have changed. Refresh and try again.'));
+          report(presentUiError(new UserFacingError(tr('配置内容或锁定状态已变化，请刷新后重试。', 'The profile contents or lock status have changed. Refresh and try again.')), 'host', { operation: tr('安装模组', 'Install mods') }));
         }
       } catch (error) {
-        const failure = presentUiError(error);
-        report(failure.gameDirectoryHref ? failure : formatUserError(error, 'host'));
+        const notice = presentUiError(error, 'host', {
+          operation: handedOff ? tr('读取安装任务状态', 'Read installation task status') : tr('安装模组', 'Install mods'),
+          impact: mayHaveWrittenGame ? undefined : tr('本次安装没有写入游戏目录。', 'This installation did not write to the game folder.'),
+        });
+        if (mayHaveWrittenGame && !handedOff && !['INVALID_ARGUMENT', 'STALE_PLAN', 'STALE_TARGET'].includes(notice.code ?? '')) {
+          runtime.unconfirmedInstalls.add(installationId);
+        }
+        report(notice);
       } finally {
         if (!handedOff) setDeployment(gameId, undefined);
       }
     },
     async quickUninstall() {
       if (runtime.deployments.has(state.gameId)) return;
+      if (runtime.unconfirmedInstalls.has(state.installationId)
+        || state.tasks.some(task => task.deployTarget?.installationId === state.installationId)) return;
       const latestReceipt = state.receipts?.items[0];
       if (!latestReceipt || latestReceipt.installationId !== state.installationId) {
         throw new UserFacingError(tr('当前游戏安装目录没有已安装的模组。', 'No installed mods were found in this game folder.'));
@@ -1383,7 +1648,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       const selection = runtime.selectionEpoch;
       const isSelected = (): boolean => alive() && selection === runtime.selectionEpoch;
       setDeployment(target.gameId, { target, kind: 'uninstall', label: tr('准备卸载', 'Preparing uninstall') },
-        { deploySweep: undefined, deployFeedback: undefined, message: '' });
+        { deployFeedback: undefined, message: '' });
       try {
         const outcome = await runOneClickUninstall(context, {
           installationId: target.installationId,
@@ -1393,7 +1658,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           onProgress: value => {
             setDeployment(target.gameId, { target, kind: 'uninstall', command: 'install.uninstall', ...value });
           },
-          onTrackJob: jobId => track(jobId, target.profileId, undefined, isSelected()),
+          onTrackJob: jobId => track(jobId, target.profileId, { showMessage: isSelected() }),
           waitForCompletion: true,
         });
         if (outcome.outcome === 'cancelled') return;
@@ -1416,7 +1681,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
             if (state.deployFeedback?.id === uninstallId) update({ deployFeedback: undefined });
           }, 3000);
         } else if (outcome.finalSnapshot) {
-          update({ message: deployJobProgress(outcome.finalSnapshot).label });
+          update({ message: libraryTaskError(outcome.finalSnapshot, tr('卸载模组', 'Uninstall mods')) ?? deployJobProgress(outcome.finalSnapshot).label });
         }
       } catch (error) {
         if (isSelected()) throw error;
@@ -1438,7 +1703,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   }));
   const attached = { update, poll };
   runtime.view = attached;
-  const polling = context.interval(() => run(poll), 750);
+  const polling = context.interval(() => run(poll, tr('刷新任务和配置状态', 'Refresh tasks and profile status')), 750);
   const inventorySubscription = context.onInventoryChanged(async () => {
     warmSnapshots.delete(context.onlineModJobs);
     epoch++; renderGeneration++; inventoryGeneration++; profileGeneration++; cache.clear();
@@ -1447,27 +1712,36 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     for (const task of tracked.values()) { task.afterSeq = 0; task.actionId = undefined; task.refreshed = false; }
     update({
       mods: undefined, content: undefined, groups: [], versions: {}, pending: false, generation: epoch,
+      subscribedItems: [], subscribedNextCursor: undefined, subscriptionError: undefined, loadingSubscribed: false,
       receipts: undefined, conflicts: [], conflictChecked: false, conflictSkippedIds: [], updateChecks: {},
     });
-    const available = await loadInventory();
-    await loadProfiles(undefined, available);
-    await poll();
+    try {
+      const available = await loadInventory();
+      await loadProfiles(undefined, available);
+      await poll();
+    } catch (cause) {
+      update({ message: presentUiError(cause, 'host', { operation: tr('刷新模组库', 'Refresh mod library') }) });
+    }
   });
+  const reveal = runtime.pendingReveal;
+  runtime.pendingReveal = undefined;
   run(async () => {
     try {
       const available = await loadInventory();
       await loadProfiles(undefined, available, canUseWarm);
+      if (page === 'mods' && reveal && state.gameId === reveal.gameId && state.profileId === reveal.profileId) {
+        update({ revealTarget: reveal.mod });
+      }
       if (alive() && state.initializing) update({ initializing: false });
       await poll();
     } finally {
       if (alive() && state.initializing) update({ initializing: false });
     }
-  });
+  }, page === 'mods' ? tr('加载模组库', 'Load mod library') : tr('加载任务中心', 'Load Task Center'));
   return { dispose() {
     saveWarmSnapshot();
     persistSelection(); closed = true; epoch++; renderGeneration++; inventoryGeneration++; profileGeneration++;
     if (runtime.view === attached) runtime.view = undefined;
-    clearTimeout(sweepTimer);
     clearTimeout(feedbackTimer);
     polling.dispose(); inventorySubscription.dispose(); clearTimeout(importMarkTimer); clearTimeout(searchTimer); listeners.clear(); view.dispose();
     root.classList.remove('library');

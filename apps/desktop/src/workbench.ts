@@ -1,6 +1,6 @@
 import { COMMAND_SPECS } from '@mintcat/sdk-ts';
 import type { CommandName, CommandParams, CommandResult } from '@mintcat/sdk-ts';
-import { Disposables, QueryCache, SessionStore, createOnlineModJobs, getSharedRuntime, kit, mountGameSettings, mountReactView, openConfirmDialog, presentUiError, renderUiError, tr } from '@mintcat/sdk-ui';
+import { Disposables, QueryCache, SessionStore, createOnlineModJobs, getLastUiSelection, getSharedRuntime, kit, mountGameSettings, mountReactView, openConfirmDialog, presentUiError, publishUiSelection, renderUiError, subscribeUiSelection, tr } from '@mintcat/sdk-ui';
 import type { Disposable, GameModuleList, PageMount, UiContext, UiNavigationIcon, UiOnlineModJobs } from '@mintcat/sdk-ui';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { createLibraryPages, mountGameDirectories, type LibraryPages } from '../../../modules/library/ui';
@@ -16,7 +16,7 @@ import '../../../modules/feature-agent/ui/styles.css';
 import { requestApplication } from './daemon';
 import { monitorModLinks } from './clipboard-monitor';
 import { publishNotification } from './chrome-notifications';
-import { mountAppearanceSettings, mountRuntimeSettings } from './settings-overview';
+import { mountAppearanceSettings, mountRuntimeSettings, mountStorageSettings } from './settings-overview';
 import { mountOnboarding, type LegacyDataDirectory, type OnboardingOptions } from './onboarding';
 
 interface Page {
@@ -38,6 +38,7 @@ const agentPage = { moduleId: 'mintcat.feature.agent', route: '/mintcat.feature.
 
 const libraryRoute = '/mintcat.library/library';
 const legacyGameDirectoriesRoute = '/mintcat.library/game-directories';
+const storageRoute = '/mintcat.desktop/storage';
 const setupRoute = '/mintcat.desktop/setup';
 const onboardingPage = { moduleId: 'mintcat.desktop', route: setupRoute, title: tr('首次使用引导', 'First-run setup'), placement: 'onboarding' } as const;
 const setupDismissedKey = 'workbench/setup-dismissed';
@@ -53,13 +54,14 @@ const emptyGameSettingsPage: Page = {
 const createBuiltinPages = ({ mountLibrary, mountDownloads }: LibraryPages): readonly Page[] => [
   { moduleId: 'mintcat.library', route: libraryRoute, title: tr('模组管理', 'Mod Library'), icon: 'home', placement: 'sidebar', mount: mountLibrary },
   { moduleId: 'mintcat.ui.search', route: '/mintcat.ui.search/search', title: tr('在线模组', 'Browse mods'), icon: 'search', placement: 'sidebar', mount: mountSearch },
-  { moduleId: 'mintcat.library', route: '/mintcat.library/downloads', title: tr('下载管理', 'Downloads'), icon: 'downloads', placement: 'sidebar', mount: mountDownloads },
+  { moduleId: 'mintcat.library', route: '/mintcat.library/downloads', title: tr('任务中心', 'Task Center'), icon: 'downloads', placement: 'sidebar', mount: mountDownloads },
   agentPage,
   { moduleId: 'mintcat.install', route: '/mintcat.install/tasks', title: tr('安装与打包', 'Install & package'), icon: 'install', placement: 'titlebar', mount: mountInstall },
+  { moduleId: 'mintcat.desktop.storage', route: storageRoute, title: tr('存储空间', 'Storage'), icon: 'storage', placement: 'settings', settingsGroup: 'system', mount: mountStorageSettings },
   {
     moduleId: 'mintcat.desktop.appearance',
     route: '/mintcat.desktop/settings',
-    title: tr('外观偏好', 'Appearance'),
+    title: tr('外观与偏好', 'Appearance'),
     icon: 'settings',
     placement: 'settings',
     settingsGroup: 'system',
@@ -77,7 +79,7 @@ const createBuiltinPages = ({ mountLibrary, mountDownloads }: LibraryPages): rea
   {
     moduleId: 'mintcat.desktop.runtime',
     route: '/mintcat.desktop/runtime',
-    title: tr('扩展与服务', 'Extensions & services'),
+    title: tr('网络与来源', 'Network & sources'),
     icon: 'proxy',
     placement: 'settings',
     settingsGroup: 'system',
@@ -95,19 +97,18 @@ export class Workbench implements Disposable {
   private readonly onlineModJobs: UiOnlineModJobs;
   private readonly queries = new QueryCache();
   private readonly inventoryEvents = new EventTarget();
-  private readonly sidebarSelectionEvents = new EventTarget();
   private readonly navigation = kit.element('nav');
   private readonly content = kit.element('section');
   private readonly workspace = kit.element('div');
   private readonly bodyRow = kit.element('div');
-  private readonly settingsNav = kit.element('nav');
+  private readonly routes = kit.element('div');
   private readonly auxiliaryRoot = kit.element('section');
   private readonly gamesPanel = kit.element('details');
   private readonly notice = kit.element('div');
   private sidebarView?: Disposable;
-  private sidebarSelection = '';
-  private settingsView?: Disposable;
-  private renderedSettingsPages?: readonly Page[];
+  private renderedPages?: readonly Page[];
+  private storageOrigin?: string;
+  private readonly returnFromStorage = (): void => { void this.navigate(this.storageOrigin ?? libraryRoute); };
   private mounted?: MountedPage;
   private auxiliary?: MountedAgent;
   private readonly libraryController = new AbortController();
@@ -139,19 +140,19 @@ export class Workbench implements Disposable {
     const { root, error } = (event as CustomEvent<{ root: HTMLElement; error: Error }>).detail;
     if (this.closed) return;
     if (this.mounted && this.content.contains(root)) this.pageError(error);
-    else if (this.auxiliary && this.auxiliaryRoot.contains(root)) { this.unmountAuxiliary(); this.showFailure(error); }
+    else if (this.auxiliary && this.auxiliaryRoot.contains(root)) { this.unmountAuxiliary(); this.showFailure(error, 'assistant'); }
   };
   private readonly navigationHandler = (event: Event): void => {
-    const icon = (event as CustomEvent<UiNavigationIcon>).detail;
+    const { icon, volume } = (event as CustomEvent<{ icon: UiNavigationIcon; volume?: string }>).detail;
+    if (icon === 'diagnostics') { window.dispatchEvent(new Event('mintcat-open-rescue')); return; }
     if (icon === 'local') {
       void this.navigate('/mintcat.library/library').then(() => {
         window.dispatchEvent(new CustomEvent('mintcat-open-import-modal', { detail: { tab: 'local' } }));
       });
       return;
     }
-    const page = icon === 'settings' ? this.settingsPages()[0] : this.pages.find(page => page.icon === icon);
-    if (!page) return;
-    void this.navigate(page.route);
+    const page = this.pages.find(item => item.icon === icon);
+    if (page) void this.navigate(icon === 'settings' ? legacyGameDirectoriesRoute : page.route, false, undefined, volume);
   };
   private readonly openCloudSync = async (): Promise<void> => {
     const route = '/mintcat.feature.backup/backups';
@@ -171,13 +172,13 @@ export class Workbench implements Disposable {
     this.navigation.ariaLabel = tr('工作台导航', 'Workbench navigation'); this.navigation.className = 'app-sidebar';
     this.workspace.className = 'workbench-content';
     this.bodyRow.className = 'workbench-body';
-    this.settingsNav.className = 'settings-sidebar';
-    this.settingsNav.ariaLabel = tr('设置分类导航', 'Settings navigation');
-    this.settingsNav.hidden = true;
+    const gameSwitcher = kit.element('div'); gameSwitcher.id = 'mc-game-switcher';
+    this.routes.className = 'mc-navigation-pages';
+    this.navigation.append(gameSwitcher, this.routes);
     this.content.className = 'module-page'; this.auxiliaryRoot.className = 'module-panel-host';
     this.notice.role = 'status'; this.notice.className = 'module-notice';
     this.gamesPanel.className = 'game-plugins';
-    this.bodyRow.append(this.settingsNav, this.content);
+    this.bodyRow.append(this.content);
     this.workspace.append(this.notice, this.bodyRow);
     (navigationRoot ?? root).append(this.navigation);
     root.append(this.workspace, this.auxiliaryRoot);
@@ -185,6 +186,7 @@ export class Workbench implements Disposable {
     window.addEventListener('hashchange', this.hashHandler);
     window.addEventListener('beforeunload', this.beforeUnload);
     window.addEventListener('mintcat-ui-navigate', this.navigationHandler);
+    window.addEventListener('mintcat-storage-back', this.returnFromStorage);
     window.addEventListener('mintcat-open-cloud-sync', this.openCloudSync);
     window.addEventListener('mintcat-open-setup', this.openSetup);
     window.addEventListener('mintcat-finish-setup', this.finishSetup);
@@ -261,10 +263,15 @@ export class Workbench implements Disposable {
         const openSetup = this.options.firstRunSetup && await this.shouldOpenSetup(route);
         if (!this.pageOpened) await this.navigate(openSetup ? setupRoute : route, true);
       }
+      if (this.inventoryFailureTitle && this.notice.dataset.source === 'inventory') this.clearNotice();
       this.inventoryFailureTitle = undefined;
-      if (!this.closed && !this.notice.textContent) window.dispatchEvent(new CustomEvent('mintcat-ui-notice', { detail: tr('已连接后台服务', 'Connected to background service') }));
+      if (!this.closed) window.dispatchEvent(new CustomEvent('mintcat-connection', { detail: true }));
     } catch (error) {
-      if (!this.closed) { this.showFailure(error, 'inventory'); if (!this.inventory) this.rescue(error); }
+      if (!this.closed) {
+        window.dispatchEvent(new CustomEvent('mintcat-connection', { detail: false }));
+        if (!this.inventory) this.rescue(error);
+        else this.showFailure(error, 'inventory');
+      }
     }
   }
   private async shouldOpenSetup(route: string): Promise<boolean> {
@@ -364,6 +371,7 @@ export class Workbench implements Disposable {
     }
     this.notice.replaceChildren();
     delete this.notice.dataset.tone;
+    delete this.notice.dataset.source;
   }
   private showNotice(text: string): void {
     this.clearNotice();
@@ -376,14 +384,17 @@ export class Workbench implements Disposable {
     dismiss.ariaLabel = tr('关闭提示', 'Dismiss notice');
     this.notice.replaceChildren(content, dismiss);
     this.noticeTimer = window.setTimeout(() => { this.clearNotice(); }, 5_000);
-    window.dispatchEvent(new CustomEvent('mintcat-ui-notice', { detail: text }));
   }
-  private showFailure(cause: unknown, source?: 'inventory'): void {
+  private showFailure(cause: unknown, source?: 'inventory' | 'assistant'): void {
+    const operation = source === 'inventory' ? tr('刷新游戏支持插件', 'Refresh game plugins')
+      : source === 'assistant' ? tr('打开助手', 'Open assistant') : this.mounted?.page.title;
+    const error = presentUiError(cause, 'host', { operation });
+    if (source === 'inventory' && this.inventoryFailureTitle === error.title) return;
     this.clearNotice();
     this.notice.dataset.tone = 'error';
-    const error = presentUiError(cause);
-    if (source !== 'inventory' || this.inventoryFailureTitle !== error.title) publishNotification(error.title, 'error');
+    publishNotification(error);
     if (source === 'inventory') this.inventoryFailureTitle = error.title;
+    if (source) this.notice.dataset.source = source;
     const body = kit.element('div');
     body.className = 'module-notice-error-body';
     renderUiError(body, error);
@@ -392,57 +403,63 @@ export class Workbench implements Disposable {
     dismiss.ariaLabel = tr('关闭提示', 'Dismiss notice');
     this.notice.classList.remove('mc-error-box');
     this.notice.replaceChildren(body, dismiss);
-    window.dispatchEvent(new CustomEvent('mintcat-ui-notice', { detail: tr(`${error.title}：${error.description}`, `${error.title}: ${error.description}`) }));
   }
-  private settingsPages(): Page[] { return this.pages.filter(page => page.placement === 'settings'); }
   private renderSlots(): void {
     if (this.closed) return;
-    const { React, Antd, Icons } = getSharedRuntime(); const h = React.createElement;
-    const icons = { home: Icons.AppstoreOutlined, search: Icons.CompassOutlined, settings: Icons.BgColorsOutlined, robot: Icons.RobotOutlined, cloud: Icons.CloudSyncOutlined, install: Icons.DeploymentUnitOutlined, proxy: Icons.ApiOutlined, local: Icons.ImportOutlined, downloads: Icons.CloudDownloadOutlined };
-    const settings = this.settingsPages();
+    const { React, Icons, Antd } = getSharedRuntime(); const h = React.createElement;
     const currentPage = this.route === setupRoute ? onboardingPage : this.pages.find(page => page.route === this.route);
     this.navigation.hidden = currentPage?.placement === 'onboarding';
-    const isSettings = currentPage?.placement === 'settings';
-    this.sidebarSelection = isSettings ? '@settings' : this.route;
-    if (!this.sidebarView) {
-      const items = this.pages.filter(page => page.placement === 'sidebar').map(page => ({ key: page.route, title: page.title, 'aria-label': page.title, className: 'sidebar-route-item', label: h('span', { className: 'sidebar-link' }, h(icons[page.icon]), h('span', { className: 'sidebar-label' }, page.title)) }));
-      const settingsLabel = tr('设置', 'Settings');
-      items.push({ key: '@settings', title: settingsLabel, 'aria-label': settingsLabel, className: 'sidebar-settings-item', label: h('span', { className: 'sidebar-link' }, h(Icons.SettingOutlined), h('span', { className: 'sidebar-label' }, settingsLabel)) });
-      const subscribe = (listener: () => void): (() => void) => {
-        this.sidebarSelectionEvents.addEventListener('change', listener);
-        return () => this.sidebarSelectionEvents.removeEventListener('change', listener);
+    if (this.renderedPages !== this.pages) {
+      this.sidebarView?.dispose();
+      const games = this.pages.filter(item => item.settingsGroup === 'game' && item.gameId);
+      const selected = this.session.get<{ gameId?: string }>('mintcat.library/library', 1, {}).gameId;
+      const GamePicker = () => {
+        const [route, setRoute] = React.useState(this.route);
+        React.useEffect(() => {
+          const change = () => setRoute(this.route);
+          window.addEventListener('mintcat-ui-active-page', change);
+          return () => window.removeEventListener('mintcat-ui-active-page', change);
+        }, []);
+        const [id, setId] = React.useState(getLastUiSelection()?.gameId ?? selected);
+        React.useEffect(() => subscribeUiSelection(value => setId(value.gameId)), []);
+        if (this.pages.some(page => page.route === route && page.placement === 'sidebar')) return null;
+        const game = games.find(item => item.gameId === id) ?? games[0];
+        if (!game) return h('button', { className: 'mc-game-setup', onClick: () => this.openSetup(new CustomEvent('mintcat-open-setup', { detail: { step: 'games' } })) }, h(Icons.PlusOutlined), h('span', null, tr('关联游戏', 'Set up a game')));
+        return h('div', { className: 'library-game-picker', title: game.title },
+          h(Antd.Select<string>, { className: 'library-game-select', 'aria-label': tr('切换游戏', 'Switch game'),
+            prefix: h('span', { className: 'library-game-emblem' + (game.gameId === 'game:drg' ? ' library-game-emblem--drg' : '') }, game.gameId === 'game:drg' ? null : h(Icons.AppstoreOutlined)),
+            value: game.gameId, options: games.map(item => ({ value: item.gameId!, label: item.title })), popupMatchSelectWidth: 238,
+            onChange: async (gameId: string) => {
+              const target = games.find(item => item.gameId === gameId)!;
+              if (this.mounted?.page.placement === 'settings' && this.mounted.page.settingsGroup === 'game') {
+                await this.navigate(target.route);
+                if (this.route !== target.route) return;
+              }
+              publishUiSelection({ gameId, gameName: target.title });
+            },
+          }));
       };
-      const getSelection = () => this.sidebarSelection;
-      const Sidebar = () => {
-        const selectedKey = React.useSyncExternalStore(subscribe, getSelection);
-        return h(Antd.Menu, { mode: 'inline', selectedKeys: [selectedKey], items,
-          onClick: ({ key }) => {
-            if (key !== '@settings') void this.navigate(key);
-            else if (this.sidebarSelection !== '@settings') void this.navigate(settings[0].route);
-          },
-        });
+      const link = (route: string, title: string, icon: typeof Icons.HomeOutlined) =>
+        h(Antd.Tooltip, { key: route, title, placement: 'right', trigger: ['hover', 'focus'], mouseEnterDelay: 0.5, classNames: { root: 'mc-rail-hint' } },
+          h('a', { className: 'sidebar-link', href: '#' + route, 'aria-label': title,
+            onClick: (event: React.MouseEvent) => { event.preventDefault(); void this.navigate(route); },
+          }, h(icon), h('span', { className: 'sidebar-label' }, title)));
+      const entry = (icon: UiNavigationIcon, glyph: typeof Icons.HomeOutlined) => {
+        const page = this.pages.find(item => item.icon === icon)!;
+        return link(page.route, page.title, glyph);
       };
-      this.sidebarView = mountReactView(this.navigation, h(Sidebar));
-    } else {
-      this.sidebarSelectionEvents.dispatchEvent(new Event('change'));
+      this.sidebarView = mountReactView(this.routes, h(React.Fragment, null,
+        h('div', { className: 'mc-other-game' }, h(GamePicker)),
+        entry('home', Icons.AppstoreOutlined), entry('search', Icons.CompassOutlined), entry('downloads', Icons.ProfileOutlined),
+        h('div', { className: 'sidebar-category' }, tr('设置', 'Settings')),
+        link(legacyGameDirectoriesRoute, tr('游戏设置', 'Game settings'), Icons.ControlOutlined),
+        entry('storage', Icons.HddOutlined), entry('cloud', Icons.HistoryOutlined), entry('proxy', Icons.GlobalOutlined), entry('settings', Icons.SettingOutlined),
+        h('div', { className: 'mc-nap', 'aria-hidden': true })));
+      this.renderedPages = this.pages;
     }
-    this.settingsNav.hidden = !isSettings;
-    if (isSettings) {
-      // Keep the links mounted between settings routes so focus and scroll stay in the rail.
-      if (this.renderedSettingsPages !== this.pages) {
-        this.settingsView?.dispose();
-        this.settingsView = mountReactView(this.settingsNav,
-          h('ul', { className: 'settings-sidebar-list' }, ...settings.map(page => {
-            const Icon = page.settingsGroup === 'game' ? Icons.ControlOutlined : icons[page.icon];
-            return h('li', { key: page.route },
-              h('a', { className: 'settings-sidebar-link', href: `#${page.route}` },
-                h(Icon, { 'aria-hidden': true }), h('span', null, page.title)));
-          })));
-        this.renderedSettingsPages = this.pages;
-      }
-      for (const link of this.settingsNav.querySelectorAll('a')) {
-        link.ariaCurrent = link.hash === `#${this.route}` ? 'page' : null;
-      }
+    const selectedRoute = currentPage?.placement === 'settings' && currentPage.settingsGroup === 'game' ? legacyGameDirectoriesRoute : this.route;
+    for (const link of this.routes.querySelectorAll('a')) {
+      link.ariaCurrent = link.hash === '#' + selectedRoute ? 'page' : null;
     }
     window.dispatchEvent(new CustomEvent('mintcat-ui-active-page', {
       detail: {
@@ -461,14 +478,14 @@ export class Workbench implements Disposable {
     try {
       const panel = agentPage.mount(pageRoot, this.context(mounted));
       if (mounted.controller.signal.aborted) panel.dispose(); else mounted.disposable = panel;
-    } catch (error) { if (!mounted.controller.signal.aborted) { this.unmountAuxiliary(); this.showFailure(error); } }
+    } catch (error) { if (!mounted.controller.signal.aborted) { this.unmountAuxiliary(); this.showFailure(error, 'assistant'); } }
   }
   private unmountAuxiliary(): void {
     const mounted = this.auxiliary; this.auxiliary = undefined;
     if (mounted) this.disposePage(mounted);
     this.auxiliaryRoot.replaceChildren();
   }
-  async navigate(route: string, force = false, setupEntry?: SetupEntry): Promise<void> {
+  async navigate(route: string, force = false, setupEntry?: SetupEntry, volume?: string): Promise<void> {
     if (this.closed) return;
     if (route === agentPage.route) {
       if (!this.mounted) await this.navigate(libraryRoute, true);
@@ -487,6 +504,14 @@ export class Workbench implements Disposable {
       ? this.resolveGameSettingsRoute(new URLSearchParams(query).get('gameId')) : route;
     const page = resolvedRoute === setupRoute ? onboardingPage : this.pages.find(page => page.route === resolvedRoute) ?? this.pages[0];
     this.pageOpened = true;
+    const flags = document.documentElement.dataset;
+    delete flags.storageVolume;
+    delete flags.storageBack;
+    if (page.route === storageRoute) {
+      if (volume) flags.storageVolume = volume;
+      if (this.route && this.route !== storageRoute) this.storageOrigin = this.route;
+      if (this.storageOrigin) flags.storageBack = 'true';
+    } else this.storageOrigin = undefined;
     this.route = page.route;
     if (page.placement !== 'onboarding') this.session.set('workbench/route', 1, this.route);
     this.renderSlots();
@@ -512,7 +537,7 @@ export class Workbench implements Disposable {
     const gamePages = this.pages.filter(page => page.settingsGroup === 'game' && page.gameId);
     if (!gamePages.length) return legacyGameDirectoriesRoute;
     const savedLibrary = this.session.get<{ gameId?: string }>('mintcat.library/library', 1, {});
-    const targetGameId = gameId ?? savedLibrary.gameId;
+    const targetGameId = gameId ?? getLastUiSelection()?.gameId ?? savedLibrary.gameId;
     const matched = gamePages.find(page => page.gameId === targetGameId);
     return (matched ?? gamePages[0]).route;
   }
@@ -558,10 +583,17 @@ export class Workbench implements Disposable {
     return disposables;
   }
   private pageError(error: unknown): void {
+    const page = this.mounted?.page.title;
     this.unmountPage();
     const card = kit.element('div'); card.className = 'page-error-card';
-    const heading = kit.element('h2', tr('页面加载失败', 'Page failed to load')); heading.className = 'page-error-title';
-    const failure = kit.element('div'); renderUiError(failure, presentUiError(error));
+    const heading = kit.element('h2', page ? tr(`无法加载「${page}」`, `Could not load “${page}”`) : tr('页面加载失败', 'Page failed to load'));
+    heading.className = 'page-error-title';
+    const failure = kit.element('div');
+    const problem = presentUiError(error);
+    renderUiError(failure, problem.kind === 'generic' ? {
+      ...problem, title: tr('页面没有正常显示', 'Page could not be displayed'),
+      description: tr('请重新加载此页。若仍无法打开，请检查后台状态，并复制技术详情反馈。', 'Reload this page. If it still fails, check service status and copy technical details for support.'),
+    } : problem);
     const retry = kit.button(tr('重新加载页面', 'Reload page'), () => { void this.navigate(this.route, true); });
     retry.className = 'page-error-retry';
     card.append(heading, failure, retry);
@@ -583,11 +615,14 @@ export class Workbench implements Disposable {
     this.libraryController.abort();
     window.removeEventListener('hashchange', this.hashHandler); window.removeEventListener('beforeunload', this.beforeUnload);
     window.removeEventListener('mintcat-ui-navigate', this.navigationHandler); window.removeEventListener('mintcat-ui-render-error', this.renderErrorHandler);
+    window.removeEventListener('mintcat-storage-back', this.returnFromStorage);
+    delete document.documentElement.dataset.storageVolume;
+    delete document.documentElement.dataset.storageBack;
     window.removeEventListener('mintcat-open-cloud-sync', this.openCloudSync);
     window.removeEventListener('mintcat-open-setup', this.openSetup);
     window.removeEventListener('mintcat-finish-setup', this.finishSetup);
     window.dispatchEvent(new CustomEvent('mintcat-ui-active-page', { detail: { route: '', title: '', placement: 'sidebar' } }));
-    this.sidebarView?.dispose(); this.settingsView?.dispose(); this.gamesPanel.remove(); this.navigation.remove();
+    this.sidebarView?.dispose(); this.gamesPanel.remove(); this.navigation.remove();
     window.dispatchEvent(new CustomEvent('mintcat-ui-contributions', { detail: { icons: [], games: [] } }));
     this.root.replaceChildren();
   }

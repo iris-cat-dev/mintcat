@@ -1,5 +1,8 @@
 import type { GameInstallationCandidate, JobSnapshot } from '@mintcat/sdk-ts';
-import { getSharedRuntime, getUiLanguage, getUiTheme, mountReactView, pickLocalPath, presentUiError, renderUiError, saveUiLanguage, setUiTheme, tr } from '@mintcat/sdk-ui';
+import {
+  createDiagnosticExportControl, getSharedRuntime, getUiLanguage, getUiTheme, mountReactView, navigateUi, pickLocalPath,
+  presentUiError, saveUiLanguage, setUiTheme, tr, UiErrorNotice, UserFacingError,
+} from '@mintcat/sdk-ui';
 import type { Disposable, UiContext, UiErrorPresentation } from '@mintcat/sdk-ui';
 import type { ChangeEvent, FormEvent, ReactNode } from 'react';
 import {
@@ -41,11 +44,6 @@ function configured(game: AvailableGame): AvailableGame['installations'] {
   return game.installations.filter(item => item.state === 'configured' && !!item.rootPath);
 }
 
-function displayError(error: unknown): string {
-  const failure = presentUiError(error);
-  return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
-}
-
 function isFinished(snapshot?: JobSnapshot): boolean {
   return snapshot?.state === 'succeeded' || snapshot?.state === 'failed' || snapshot?.state === 'cancelled';
 }
@@ -83,8 +81,8 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
     return h('header', { className: 'mc-onboarding-heading' }, h('h2', { id: 'mc-onboarding-title' }, title), h('p', null, description));
   }
 
-  function status(text: string, pending = false, error = false) {
-    return h('div', { className: `mc-onboarding-status${error ? ' mc-onboarding-status--error' : ''}`, role: error ? 'alert' : 'status' },
+  function status(text: string, pending = false) {
+    return h('div', { className: 'mc-onboarding-status', role: 'status' },
       pending ? h(Antd.Spin, { size: 'small' }) : null, h('span', null, text));
   }
 
@@ -133,7 +131,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       h('div', { className: 'mc-onboarding-body mc-onboarding-body--welcome' },
         h('div', { className: 'mc-onboarding-hero mc-onboarding-hero--welcome' },
           h(BrandEmblem, { className: 'mc-onboarding-emblem', size: 38 }),
-          heading(tr('欢迎使用 MintCat', 'Welcome to MintCat'), tr('选择导入现有模组数据或全新开始，关联游戏目录后即可管理模组。', 'Import an existing mod library or start fresh, then link a game folder to manage mods.'))),
+          heading(tr('欢迎使用 MintCat', 'Welcome to MintCat'), tr('第一次使用？直接关联游戏。有旧版数据或备份？先导入。', 'New here? Link a game. Have an older library or backup? Import it first.'))),
         scanning ? status(tr('正在扫描本机旧版数据目录…', 'Scanning legacy data folders…'), true) : null,
         h('div', { className: 'mc-onboarding-choices' },
           h('button', {
@@ -167,31 +165,38 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
         h(Personalization)));
   }
 
-  function ImportStep({ directories, scanning, go }: {
-    mode: OnboardingImportMode; directories: LegacyDataDirectory[]; scanning: boolean; go(step: OnboardingStep, mode?: OnboardingImportMode): void;
+  function ImportStep({ directories, scanning, scanError, go }: {
+    mode: OnboardingImportMode; directories: LegacyDataDirectory[]; scanning: boolean; scanError?: UiErrorPresentation;
+    go(step: OnboardingStep, mode?: OnboardingImportMode): void;
   }) {
     const next = () => go('games');
     const importCommands: Record<string, true> = { 'library.import-legacy': true, 'backup.restore': true, 'library.config-import': true };
     const jobs = model.tasks.jobs.flatMap(task => {
+      if (task.gone) return [];
       const view = model.views.get(task.jobId);
       const snapshot = view?.snapshot;
       if (!snapshot || !importCommands[snapshot.command]) return [];
       return [{ task, view, snapshot }];
     });
     const unresolved = model.tasks.jobs.some(task => {
+      if (task.gone) return false;
       const view = model.views.get(task.jobId);
-      return !view?.snapshot && !view?.error;
+      return !view?.snapshot;
     });
+    const unavailable = model.tasks.jobs.find(task => !task.gone && model.views.get(task.jobId)?.unavailable);
+    const unavailableFailure = unavailable && model.views.get(unavailable.jobId)?.failure;
     const pending = model.tasks.pending.find(request => importCommands[request.method]);
     const ongoing = jobs.filter(job => !isFinished(job.snapshot));
     const latest = jobs.at(-1);
     const current = ongoing.length ? ongoing : latest ? [latest] : [];
-    const hasResult = !model.statusError && current.some(({ snapshot }) => isCompletedLegacyImport(snapshot) || !!parsePortableRestoreReport(snapshot));
+    const importBlocked = unresolved || !!model.busy || !!pending || ongoing.length > 0;
+    const hasResult = !model.statusFailure && !pending && current.some(({ snapshot }) => isCompletedLegacyImport(snapshot) || !!parsePortableRestoreReport(snapshot));
+    const legacyOperation = tr('导入旧版数据', 'Import legacy data');
 
     const startLegacyImport = (sourcePath: string) => {
       model.clearStatus();
       model.updateField('legacySource', sourcePath);
-      model.perform('prepare-import', model.importLegacy);
+      model.perform('prepare-import', model.importLegacy, legacyOperation);
     };
     const browseAndImportLegacy = () => model.perform('browse-legacy', async () => {
       const picked = await pickLocalPath({
@@ -203,7 +208,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       model.clearStatus();
       model.updateField('legacySource', picked);
       await model.importLegacy();
-    });
+    }, legacyOperation);
     const browseAndImportLegacyDir = () => model.perform('browse-legacy-dir', async () => {
       const picked = await pickLocalPath({
         kind: 'directory',
@@ -213,43 +218,55 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       model.clearStatus();
       model.updateField('legacySource', picked);
       await model.importLegacy();
-    });
+    }, legacyOperation);
     const browseAndRestoreArchive = () => model.perform('browse-archive', async () => {
       const picked = await pickLocalPath({ kind: 'file', title: tr('选择便携备份归档（.json）', 'Select portable backup archive (.json)'), extensions: ['json'] });
       if (!picked) return;
       model.clearStatus();
       model.updateField('source', picked);
       await model.restoreArchive();
-    });
+    }, tr('恢复便携备份', 'Restore portable backup'));
 
     return h(React.Fragment, null,
       h('div', { className: 'mc-onboarding-body' },
         heading(tr('导入数据', 'Import data'), tr('可直接从本机旧版数据目录一键导入，或选择旧版存档（.sqlite / .zip / 配置目录）与便携备份文件。', 'Import directly from a detected legacy data folder, or choose a legacy archive (.sqlite / .zip / folder) or portable backup file.')),
         scanning ? status(tr('正在扫描旧版数据目录…', 'Scanning legacy data folders…'), true) : null,
-        model.statusLibraryNotEmpty ? h('section', { className: 'mc-onboarding-card mc-onboarding-refusal' },
-          h('div', { role: 'alert' }, h('strong', null, tr('现有模组库已保留', 'Your existing library is safe')), h('p', null, model.status)),
-          h('div', { className: 'mc-onboarding-actions' },
+        scanError && !hasResult ? h(UiErrorNotice, { error: scanError }) : null,
+        model.statusFailure ? h(UiErrorNotice, {
+          error: model.statusFailure, hideAction: model.statusLibraryNotEmpty,
+          onClose: model.statusLibraryNotEmpty ? undefined : model.clearStatus,
+          actions: model.statusLibraryNotEmpty ? h('div', { className: 'mc-onboarding-actions' },
             h(Antd.Button, { onClick: next }, tr('前往关联游戏目录', 'Link a game folder')),
-            h(Antd.Button, { onClick: options.onComplete }, tr('直接进入模组管理', 'Open Mod Library now'))))
-          : model.statusError ? status(model.status, false, true) : null,
-        unresolved ? status(tr('正在检查后台导入任务…', 'Checking background imports…'), true) : null,
-        pending && !ongoing.length ? h('div', { className: 'mc-onboarding-card mc-onboarding-task' },
-          h('strong', null, tr('尚未取得上次提交结果', 'Could not confirm the previous submission')),
-          h('span', { className: 'mc-onboarding-path', title: pending.targetPath }, pending.targetPath),
-          h(Antd.Button, { disabled: !!model.busy, onClick: () => model.perform('reattach-import', () => model.resolvePending(pending)) }, tr('重新获取导入任务', 'Check import job'))) : null,
+            h(Antd.Button, { onClick: options.onComplete }, tr('直接进入模组管理', 'Open Mod Library now'))) : null,
+        }) : null,
+        unavailableFailure ? h(UiErrorNotice, {
+          error: unavailableFailure,
+          actions: h(Antd.Button, { disabled: !!model.busy, onClick: () => model.perform('refresh-import', model.poll, tr('查询导入任务', 'Check import tasks')) },
+            tr('刷新状态', 'Refresh status')),
+        }) : unresolved ? status(tr('正在检查后台导入任务…', 'Checking background imports…'), true) : null,
+        pending && !ongoing.length ? model.submitting === pending
+          ? status(tr('正在提交导入任务…', 'Submitting import task…'), true)
+          : h(UiErrorNotice, {
+            error: model.pendingFailure(pending),
+            actions: h(Antd.Button, { disabled: !!model.busy, onClick: () => model.perform('reattach-import', () => model.resolvePending(pending), tr('重新获取导入任务', 'Reconnect to import task')) },
+              tr('重新获取导入任务', 'Check import job')),
+          }) : null,
         ...current.map(({ task, view, snapshot }) => {
+          if (view.unavailable) return null;
           if (view.action?.state === 'pending' && view.action.kind === 'backup-owner-import') return h(ImportPendingBar, { key: task.jobId, model, task, action: view.action });
           if (snapshot.state === 'succeeded') return h(ImportResultCard, { key: task.jobId, snapshot,
             footer: primary(tr('下一步：关联游戏目录', 'Next: link a game folder'), next) });
-          const stopped = isFinished(snapshot) || snapshot.state === 'recovery-required';
-          const text = snapshot.state === 'failed' ? tr('导入失败', 'Import failed') : snapshot.state === 'cancelled' ? tr('导入已取消', 'Import canceled')
-            : snapshot.state === 'recovery-required' ? tr('此任务需要恢复，请在备份与恢复中查看。', 'This job needs recovery. Open Backup & restore for details.')
-              : snapshot.state === 'awaiting-approval' ? tr('正在打开确认弹窗…', 'Opening confirmation dialog…')
-                : snapshot.state === 'committing' ? tr('正在写入导入数据…', 'Writing imported data…')
-                  : tr('正在准备导入文件…', 'Preparing import file…');
-          const error = view.error && view.error !== model.status ? view.error : '';
+          const recovery = snapshot.state === 'recovery-required';
+          const text = snapshot.state === 'cancelled' ? tr('导入已取消', 'Import canceled')
+            : snapshot.state === 'awaiting-approval' ? tr('正在打开确认弹窗…', 'Opening confirmation dialog…')
+              : snapshot.state === 'committing' ? tr('正在写入导入数据…', 'Writing imported data…')
+                : tr('正在准备导入文件…', 'Preparing import file…');
           return h('div', { key: task.jobId, className: 'mc-onboarding-task' },
-            status(error || text, !stopped, !!error || stopped),
+            view.failure ? view.failure !== model.statusFailure ? h(UiErrorNotice, {
+              error: view.failure,
+              actions: recovery && view.failure.action !== 'cloud'
+                ? h(Antd.Button, { onClick: () => navigateUi('cloud') }, tr('打开备份与恢复', 'Open Backup & restore')) : null,
+            }) : null : status(text, !isFinished(snapshot)),
             isFinished(snapshot) ? h('div', { className: 'mc-onboarding-actions' }, h(Antd.Button, { onClick: () => {
               model.removeJob(task.jobId);
               model.clearStatus();
@@ -261,11 +278,11 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
               h('strong', null, tr('旧版数据目录', 'Legacy data folders')),
               h('span', { className: 'mc-onboarding-count' }, directories.length
                 ? tr(`已发现 ${directories.length} 处`, `${directories.length} found`)
-                : tr('未发现默认目录', 'None found'))),
+                : scanError ? tr('未能检查默认目录', 'Default folders not checked') : tr('未发现默认目录', 'None found'))),
             h('div', { className: 'mc-onboarding-actions' },
-              h(Antd.Button, { size: 'small', icon: h(Icons.DatabaseOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-legacy', onClick: browseAndImportLegacy }, tr('选择旧版存档', 'Choose legacy file')),
-              h(Antd.Button, { size: 'small', icon: h(Icons.FolderOpenOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-legacy-dir', onClick: browseAndImportLegacyDir }, tr('选择旧版目录', 'Choose legacy folder')),
-              h(Antd.Button, { size: 'small', icon: h(Icons.InboxOutlined), disabled: unresolved || !!model.busy || ongoing.length > 0, loading: model.busy === 'browse-archive', onClick: browseAndRestoreArchive }, tr('恢复便携备份（.json）', 'Restore portable backup (.json)')))),
+              h(Antd.Button, { size: 'small', icon: h(Icons.DatabaseOutlined), disabled: importBlocked, loading: model.busy === 'browse-legacy', onClick: browseAndImportLegacy }, tr('选择旧版存档', 'Choose legacy file')),
+              h(Antd.Button, { size: 'small', icon: h(Icons.FolderOpenOutlined), disabled: importBlocked, loading: model.busy === 'browse-legacy-dir', onClick: browseAndImportLegacyDir }, tr('选择旧版目录', 'Choose legacy folder')),
+              h(Antd.Button, { size: 'small', icon: h(Icons.InboxOutlined), disabled: importBlocked, loading: model.busy === 'browse-archive', onClick: browseAndRestoreArchive }, tr('恢复便携备份（.json）', 'Restore portable backup (.json)')))),
           directories.length ? h('ul', { className: 'mc-onboarding-history-list' },
             ...directories.map(entry => {
               const importTarget = entry.format === 'legacy-sqlite'
@@ -295,7 +312,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
                     size: 'small',
                     type: 'primary',
                     className: 'glass-primary-action',
-                    disabled: unresolved || !!model.busy || ongoing.length > 0,
+                    disabled: importBlocked,
                     loading: model.busy === 'prepare-import' && model.fields.legacySource === importTarget,
                     onClick: () => startLegacyImport(importTarget!),
                   }, tr('导入', 'Import')) : null,
@@ -304,10 +321,11 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
                     icon: h(Icons.FolderOpenOutlined),
                     'aria-label': tr(`打开 ${entry.version} 目录`, `Open ${entry.version} folder`),
                     title: tr('打开目录', 'Open folder'),
-                    onClick: () => { void options.openLegacyDirectory!(entry.directoryPath).catch(() => {}); },
+                    disabled: !!model.busy,
+                    onClick: () => model.perform('open-legacy', () => options.openLegacyDirectory!(entry.directoryPath), tr('打开旧版数据目录', 'Open legacy data folder')),
                   }, tr('打开目录', 'Open')) : null));
             }))
-            : h('p', { className: 'mc-onboarding-hint' }, tr('未在默认位置检测到旧版数据目录，请点击右上角选择旧版存档、配置目录或便携备份文件。', 'No legacy data folders were detected in default locations. Use the buttons above to choose a legacy archive, folder, or portable backup.'))) : null),
+            : h('p', { className: 'mc-onboarding-hint' }, tr('可在右上角手动选择旧版存档、配置目录或便携备份文件。', 'Use the buttons above to choose a legacy archive, folder, or portable backup.'))) : null),
       h('div', { className: 'mc-onboarding-actions mc-onboarding-step-footer' },
         h(Antd.Button, { onClick: () => go('welcome') }, tr('返回', 'Back')),
         !hasResult ? h(Antd.Button, { onClick: next }, tr('暂不导入，下一步', 'Skip import and continue')) : null));
@@ -320,7 +338,8 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
     const readyPath = ready?.rootPath && displayGamePath(ready.rootPath);
     const [candidateList, setCandidateList] = React.useState<GameInstallationCandidate[]>();
     const [discovering, setDiscovering] = React.useState(false);
-    const [discoverError, setDiscoverError] = React.useState('');
+    const [discoverError, setDiscoverError] = React.useState<UiErrorPresentation>();
+    const discovery = tr('查找 Steam 游戏目录', 'Find Steam game folders');
     const [busy, setBusy] = React.useState(false);
     const [error, setError] = React.useState<UiErrorPresentation>();
     const [path, setPath] = React.useState('');
@@ -346,36 +365,40 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       let stale = false;
       const current = () => !stale && !library.signal.aborted;
       setDiscovering(true);
-      setDiscoverError('');
+      setDiscoverError(undefined);
       setCandidateList(undefined);
       setCandidateIndex(0);
       void library.call('games.discover', { gameId, includeSteam: true, roots: [] }).then(result => {
         if (current()) setCandidateList(result.items.filter(item => item.gameId === gameId));
-      }).catch(cause => { if (current()) setDiscoverError(displayError(cause)); })
+      }).catch(cause => { if (current()) setDiscoverError(presentUiError(cause, 'host', { operation: discovery })); })
         .finally(() => { if (current()) setDiscovering(false); });
       return () => { stale = true; };
     }, [gameId, shouldScan]);
 
-    const perform = async (action: () => Promise<void>) => {
+    const perform = async (operation: string, action: () => Promise<void>) => {
       if (locked.current || !active()) return;
       locked.current = true;
       setBusy(true); setError(undefined);
       try { await action(); }
-      catch (cause) { if (active()) setError(presentUiError(cause)); }
+      catch (cause) { if (active()) setError(presentUiError(cause, 'host', { operation })); }
       finally { locked.current = false; if (active()) setBusy(false); }
     };
-    const renderFailure = React.useCallback((target: HTMLDivElement | null) => {
-      if (target && error) renderUiError(target, error);
+    const mountExport = React.useCallback((target: HTMLDivElement | null) => {
+      if (!target || !error) return;
+      const control = createDiagnosticExportControl(() => ({
+        diagnostics: error.diagnostics.length ? error.diagnostics : [error.title, error.description],
+      }));
+      if (control) target.replaceChildren(control);
     }, [error]);
-    const browse = () => { void perform(async () => {
+    const browse = () => { void perform(tr('选择游戏安装目录', 'Choose game folder'), async () => {
       const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏安装目录', 'Choose a game installation folder') });
       if (picked && active()) setPath(picked);
     }); };
-    const register = (rootPath: string, selectedVariant: string) => { void perform(async () => {
+    const register = (rootPath: string, selectedVariant: string) => { void perform(tr('关联游戏目录', 'Link game folder'), async () => {
       const { installation } = await library.call('games.register', { gameId, variantId: selectedVariant, rootPath }, crypto.randomUUID());
       if (library.signal.aborted) return;
       if (!installation || typeof installation !== 'object' || !('installationId' in installation) || typeof installation.installationId !== 'string') {
-        throw new Error(tr('关联结果缺少目录标识。', 'Linking did not return an installation ID.'));
+        throw new UserFacingError(tr('后台没有返回完整的关联结果。请刷新游戏列表，确认当前目录是否已关联。', 'The service returned an incomplete result. Refresh the game list to check whether the folder was linked.'));
       }
       const session = librarySession(library);
       if (!session.gameId) library.saveState('library', 1, { ...session, gameId });
@@ -405,12 +428,12 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
         hasVariants ? h(Antd.Button, {
           size: 'small', icon: h(Icons.ReloadOutlined), disabled: busy || discovering,
           onClick: () => {
-            setDiscoverError('');
+            setDiscoverError(undefined);
             setDiscovering(true);
             setCandidateList(undefined);
             void library.call('games.discover', { gameId, includeSteam: true, roots: [] }).then(result => {
               if (active()) setCandidateList(result.items.filter(item => item.gameId === gameId));
-            }).catch(cause => { if (active()) setDiscoverError(displayError(cause)); })
+            }).catch(cause => { if (active()) setDiscoverError(presentUiError(cause, 'host', { operation: discovery })); })
               .finally(() => { if (active()) setDiscovering(false); });
           },
         }, tr('重新查找 Steam 游戏目录', 'Scan for Steam game folders again')) : null),
@@ -420,10 +443,17 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
           h('p', { className: 'mc-onboarding-path', title: readyPath }, readyPath)),
         hasVariants ? h(Antd.Button, { 'aria-expanded': showManual, onClick: () => setManualOpen(show => !show), disabled: busy },
           tr('添加或更换目录', 'Add or change folder')) : null) : null,
-      error ? h('div', { className: 'mc-onboarding-status mc-onboarding-status--error', role: 'alert', ref: renderFailure }) : null,
+      error ? h(UiErrorNotice, {
+        error, onClose: () => setError(undefined), hideAction: !!error.gameDirectoryHref || error.action === 'settings',
+        actions: h(React.Fragment, null,
+          hasVariants && (error.gameDirectoryHref || error.action === 'settings')
+            ? h(Antd.Button, { disabled: busy, onClick: () => { setManualOpen(true); browse(); } }, tr('重新选择目录', 'Choose another folder'))
+            : h(Antd.Button, { disabled: busy, onClick: () => { void perform(tr('刷新游戏列表', 'Refresh games'), onRegistered); } }, tr('刷新游戏列表', 'Refresh games')),
+          h('div', { ref: mountExport })),
+      }) : null,
       !hasVariants ? status(tr('此游戏尚未启用游戏支持插件，无法关联新目录。', 'This game has no enabled game support plugin. A new folder cannot be linked.')) : null,
       discovering ? status(tr('正在查找 Steam 游戏目录…', 'Looking for Steam game folders…'), true) : null,
-      discoverError ? status(tr(`未能查找 Steam 游戏目录。\n${discoverError}`, `Could not search Steam game folders.\n${discoverError}`), false, true) : null,
+      discoverError ? h(UiErrorNotice, { error: discoverError, onClose: () => setDiscoverError(undefined) }) : null,
       !discovering && candidateList && !candidate ? status(ready ? tr('未发现其他 Steam 游戏目录。', 'No additional Steam game folders found.')
         : tr('未自动发现 Steam 游戏目录，可在下方手动选择。', 'No Steam game folder found automatically. Choose a folder manually below.')) : null,
       candidate && !discovering ? h('div', { className: 'mc-onboarding-detected-strip mc-onboarding-detected' },
@@ -455,7 +485,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
 
 
   function GamesStep({ go, games, error, refresh }: {
-    go(step: OnboardingStep): void; games?: AvailableGame[]; error: string; refresh(): Promise<void>;
+    go(step: OnboardingStep): void; games?: AvailableGame[]; error?: UiErrorPresentation; refresh(): Promise<void>;
   }) {
     const [selectedGameId, setSelectedGameId] = React.useState(() => librarySession(library).gameId);
     const ready = games?.some(game => configured(game).length);
@@ -468,7 +498,9 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
     return h(React.Fragment, null,
       h('div', { className: 'mc-onboarding-body' },
         heading(tr('关联游戏目录', 'Link a game folder'), tr('先选择要配置的游戏，MintCat 会自动查找 Steam 游戏目录，也可以由你手动指定。', 'Choose a game first. MintCat looks for its Steam game folder or lets you choose one manually.')),
-        error ? status(error, false, true) : !games ? status(tr('正在加载游戏…', 'Loading games…'), true) : null,
+        error ? h(UiErrorNotice, {
+          error, actions: h(Antd.Button, { onClick: refresh }, tr('刷新游戏列表', 'Refresh games')),
+        }) : !games ? status(tr('正在加载游戏…', 'Loading games…'), true) : null,
         games && !games.length ? status(tr('尚未安装游戏支持插件。可以先完成引导，稍后再设置。', 'No game support plugins are installed. You can finish setup and add them later.')) : null,
         games && games.length ? h('div', { className: 'mc-onboarding-game-picker', role: 'group', 'aria-label': tr('选择游戏', 'Select game') },
           ...games.map(game => {
@@ -497,21 +529,24 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
     const [location, setLocation] = React.useState(initial);
     const [directories, setDirectories] = React.useState<LegacyDataDirectory[]>([]);
     const [scanning, setScanning] = React.useState(!!options.detectLegacyDirectories);
+    const [scanError, setScanError] = React.useState<UiErrorPresentation>();
     const revision = React.useSyncExternalStore(model.subscribe, model.getRevision, model.getRevision);
     const [welcomeDone, setWelcomeDone] = React.useState(initial.step !== 'welcome');
     const reported = React.useRef(new Set<string>());
     const stage = React.useRef<HTMLElement>(null);
     const focused = React.useRef(false);
     const [games, setGames] = React.useState<AvailableGame[]>();
-    const [gamesError, setGamesError] = React.useState('');
+    const [gamesError, setGamesError] = React.useState<UiErrorPresentation>();
     const generation = React.useRef(0);
     const refreshGames = React.useCallback(async () => {
       const current = ++generation.current;
       const active = () => !library.signal.aborted && generation.current === current;
       try {
         const next = await loadAvailableGames(library);
-        if (active()) { setGames(next); setGamesError(''); }
-      } catch (cause) { if (active()) setGamesError(displayError(cause)); }
+        if (active()) { setGames(next); setGamesError(undefined); }
+      } catch (cause) {
+        if (active()) setGamesError(presentUiError(cause, 'host', { operation: tr('读取游戏列表', 'Load games') }));
+      }
     }, []);
     React.useEffect(() => {
       void refreshGames();
@@ -527,7 +562,9 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
         const firstSqlite = list.find(item => item.format === 'legacy-sqlite' && item.importPath);
         if (firstSqlite?.importPath && !model.fields.legacySource) model.updateField('legacySource', firstSqlite.importPath);
         setDirectories(list);
-      }).catch(() => { /* Discovery is optional; manual selection remains available. */ })
+      }).catch(cause => {
+        if (!stale && !backup.signal.aborted) setScanError(presentUiError(cause, 'host', { operation: tr('查找旧版数据目录', 'Find legacy data folders') }));
+      })
         .finally(() => { if (!stale && !backup.signal.aborted) setScanning(false); });
       return () => { stale = true; };
     }, []);
@@ -578,7 +615,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
         }))),
       h('section', { className: 'mc-onboarding-stage', 'data-step': location.step, 'aria-labelledby': 'mc-onboarding-title', ref: stage, tabIndex: -1 },
         location.step === 'welcome' ? h(Welcome, { directories, scanning, go }) : location.step === 'import'
-          ? h(ImportStep, { mode: location.importMode, directories, scanning, go }) : h(GamesStep, { go, games, error: gamesError, refresh: refreshGames })));
+          ? h(ImportStep, { mode: location.importMode, directories, scanning, scanError, go }) : h(GamesStep, { go, games, error: gamesError, refresh: refreshGames })));
   }
 
   const mounted = mountReactView(root, h(Studio));

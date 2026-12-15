@@ -36,6 +36,7 @@ use mintcat_library_service::{
     ModContentVersion, ProfileContentBindingRecord, ProfileModRecord, ProfileRecord,
     SetProfileModEnabled, CONTENT_WRITE_PERMISSION, LIBRARY_BACKUP_FORMAT,
 };
+use mintcat_library_service::{SourceAddMetadata, SourceAddRequest, SourceAddVersion};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, TrustStore};
 use mintcat_runtime_file_transactions::{
     FileCancellation, FileTransactionError, FileTransactionManager,
@@ -169,9 +170,9 @@ impl GameInstallAdapter for DrgTestAdapter {
         detect_drg_legacy(root, variant).map_err(|error| error.to_string())
     }
 
-    fn build(&self, request: AdapterBuildRequest<'_>) -> Result<AdapterBuildProduct, String> {
+    fn build(&self, request: AdapterBuildRequest<'_>) -> Result<AdapterBuildProduct, AdapterBuildError> {
         if self.control.fail_build.load(Ordering::SeqCst) {
-            return Err("injected build failure".to_owned());
+            return Err(AdapterBuildError::Message("injected build failure".to_owned()));
         }
         let root = Path::new(&request.installation.root_path);
         let base_bytes = fs::read(root.join(&request.installation.main_pak_relative_path))
@@ -273,7 +274,7 @@ impl GameInstallAdapter for DrgTestAdapter {
                 return Err(format!(
                     "test adapter has no built output {}",
                     planned.target_relative_path
-                ));
+                ).into());
             }
         }
         let preconditions = output_preconditions(root, &outputs)?;
@@ -294,7 +295,7 @@ fn receiver_test_product(
     store: &ArtifactStore,
     request: AdapterBuildRequest<'_>,
     base: ArtifactRef,
-) -> Result<AdapterBuildProduct, String> {
+) -> Result<AdapterBuildProduct, AdapterBuildError> {
     use mintcat_loader_ue4ss::{
         ApprovalRequirement, DeploymentContentKind, DeploymentFile, DeploymentManifest, DeploymentRisk,
         ResourceLock, DRG_PAKSYNC_ORDERED_RESOURCE_VERSION, DRG_PAKSYNC_RESOURCE_ID,
@@ -401,9 +402,9 @@ impl GameInstallAdapter for RogueCoreTestAdapter {
         detect_rc_legacy(root, variant).map_err(|error| error.to_string())
     }
 
-    fn build(&self, request: AdapterBuildRequest<'_>) -> Result<AdapterBuildProduct, String> {
+    fn build(&self, request: AdapterBuildRequest<'_>) -> Result<AdapterBuildProduct, AdapterBuildError> {
         if self.control.fail_build.load(Ordering::SeqCst) {
-            return Err("injected build failure".to_owned());
+            return Err(AdapterBuildError::Message("injected build failure".to_owned()));
         }
         let root = Path::new(&request.installation.root_path);
         let base_bytes = fs::read(root.join(&request.installation.main_pak_relative_path))
@@ -616,6 +617,11 @@ impl GameFixture {
             package_digest: format!("sha256:{:064x}", 42),
         }])
         .unwrap();
+        let jobs = mintcat_runtime_jobs::JobStore::open(database.clone(), "generation:test", 64).unwrap();
+        let (interactions, _) = mintcat_runtime_broker::open_interaction_broker(database.clone(), jobs).unwrap();
+        let local = mintcat_source_local::LocalSource::new(
+            store.clone(), interactions, Default::default(),
+        ).unwrap();
         let service = InstallService::open(
             database,
             library.clone(),
@@ -624,6 +630,7 @@ impl GameFixture {
             store.clone(),
             transactions,
             GameAdapterRegistry::new([(closure.clone(), adapter)]).unwrap(),
+            local,
         )
         .unwrap();
         let requests = (0..profile_count)
@@ -700,6 +707,126 @@ impl GameFixture {
             approved_risks: plan.required_approvals.clone(),
             expires_at_ms: plan.expires_at_ms,
         }
+    }
+}
+
+fn add_local_input(
+    fixture: &GameFixture,
+    game: FixtureGame,
+    source: &Path,
+    format: GameInputFormat,
+    audio_only_hint: bool,
+) -> BuildRequest {
+    let mut build = fixture.request(0);
+    let auth = LibraryAuthorization::new(OWNER, [CONTENT_WRITE_PERMISSION]);
+    let artifact = publish(&fixture.artifacts, &fs::read(source).unwrap());
+    let version = artifact.digest.clone();
+    let request = SourceAddRequest {
+        profile_id: build.profile_id.clone(),
+        reference: mintcat_sdk::ModRef {
+            source_id: "local".into(),
+            remote_game_key: game.game_key().into(),
+            remote_mod_id: version.clone(),
+            version_id: Some(version.clone()),
+            remote_file_id: Some(version.clone()),
+        },
+        expected_content_revision: build.expected_content_revision,
+        group_id: None,
+        include_dependencies: None,
+    };
+    let target = fixture.library.source_add_target(&auth, &request).unwrap();
+    let added = fixture.library.commit_local_source_add(
+        &auth, "local-mod", &request, &target,
+        &SourceAddMetadata {
+            display_name: "Local mod".into(),
+            profile_url: None,
+            tags: vec![],
+            approval_status: String::new(),
+            online_update_at_ms: 0,
+            versions: vec![SourceAddVersion {
+                version_id: version.clone(), remote_file_id: None,
+                file_size: artifact.size, display_version: String::new(),
+            }],
+            selected_version_id: Some(version),
+        },
+        &artifact, &source.canonicalize().unwrap(), "generation:test",
+    ).unwrap();
+    build.expected_content_revision = added.content_revision;
+    build.input_metadata.push(ContentInputMetadata {
+        profile_mod_id: added.profile_mod_id, format, audio_only_hint,
+    });
+    build
+}
+
+fn read_pack_entry(mut reader: impl std::io::Read + std::io::Seek, path: &str) -> Vec<u8> {
+    let archive = mintcat_unreal_pak::PakArchive::open(&mut reader).unwrap();
+    let stored = archive.metadata().files.iter().find(|stored| {
+        mintcat_unreal_pak::normalize_entry_path(&archive.metadata().mount_point, stored).unwrap() == path
+    }).unwrap();
+    let mut bytes = Vec::new();
+    archive.read_file_to(stored, &mut reader, &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn rebuilding_local_pak_reads_current_bytes_but_approved_plan_keeps_its_snapshot() {
+    let game = FixtureGame::Drg;
+    let fixture = GameFixture::new(game, 1);
+    let source = fixture._sandbox.path().join("mod.pak");
+    let path = "FSD/Content/Mods/Local/edited.bin";
+    let replace = |bytes: &[u8]| fs::write(&source, pak(&[(path, bytes)])).unwrap();
+    replace(b"one");
+    let build = add_local_input(&fixture, game, &source, GameInputFormat::Pak, false);
+    let cancel = FileCancellation::default();
+    let pack_entry = || {
+        let result = fixture.service.pack(build.clone(), &cancel, &|_, _| {}).unwrap();
+        let grant = fixture.artifacts.grant_blob(&result.outputs[0].artifact).unwrap();
+        read_pack_entry(grant.open_read().unwrap(), path)
+    };
+    assert_eq!(pack_entry(), b"one");
+    replace(b"two");
+    assert_eq!(pack_entry(), b"two");
+
+    let plan = fixture.service.plan_install(PlanInstallRequest {
+        build: build.clone(), expires_in_ms: 60_000,
+    }, &cancel, &|_, _| {}).unwrap();
+    replace(b"six");
+    fixture.service.apply(&plan.plan_id, &plan.plan_hash, &GameFixture::approval(&plan), &cancel).unwrap();
+    assert_eq!(read_pack_entry(fs::File::open(fixture.root.join(&fixture.output_path)).unwrap(), path), b"two");
+    assert_eq!(pack_entry(), b"six");
+
+    fs::remove_file(source).unwrap();
+    assert_eq!(pack_entry(), b"one");
+}
+
+#[test]
+fn both_games_merge_every_zip_pak_even_with_an_audio_hint() {
+    use std::io::Write as _;
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    for game in [FixtureGame::Drg, FixtureGame::RogueCore] {
+        let fixture = GameFixture::new(game, 1);
+        let source = fixture._sandbox.path().join("multi.zip");
+        let a = format!("{}/Content/Mods/Local/a.wem", game.content_prefix());
+        let b = format!("{}/Content/Mods/Local/b.wem", game.content_prefix());
+        let shared = format!("{}/Content/Mods/Local/shared.wem", game.content_prefix());
+        let mut archive = ZipWriter::new(fs::File::create(&source).unwrap());
+        for (name, bytes) in [
+            ("nested/z.PAK", pak(&[(&b, b"second asset"), (&shared, b"loses")])),
+            ("A.pak", pak(&[(&a, b"first asset"), (&shared, b"wins")])),
+        ] {
+            archive.start_file(name, SimpleFileOptions::default()).unwrap();
+            archive.write_all(&bytes).unwrap();
+        }
+        archive.finish().unwrap();
+        let build = add_local_input(&fixture, game, &source, GameInputFormat::Zip, true);
+        let result = fixture.service.pack(build, &FileCancellation::default(), &|_, _| {}).unwrap();
+        let merged = result.outputs.iter().find(|output| output.role == GameOutputRole::ModPak).unwrap();
+        let grant = fixture.artifacts.grant_blob(&merged.artifact).unwrap();
+        let entry = |path| read_pack_entry(grant.open_read().unwrap(), path);
+        assert_eq!(entry(&a), b"first asset");
+        assert_eq!(entry(&b), b"second asset");
+        assert_eq!(entry(&shared), b"wins");
     }
 }
 
@@ -1434,6 +1561,62 @@ fn same_physical_game_directory_is_mutually_exclusive_across_installations() {
 }
 
 #[test]
+fn storage_failures_keep_only_known_fields_through_install_and_rollback() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("private").join("mod.pak");
+    let expected = mintcat_runtime_kernel::volume_for_path(&path);
+    let failure = install_app_error("apply", &FileTransactionError::InsufficientSpace {
+        path: path.clone(), required: 3_000_000_000, available: 1_800_000_000,
+    }.into());
+    assert_eq!(failure.code, "INSUFFICIENT_SPACE");
+    assert_eq!(failure.details["stage"], "install");
+    assert_eq!(failure.details["volume"].as_str(), expected.as_deref());
+    assert_eq!(failure.details["requiredBytes"], 3_000_000_000_u64);
+    assert_eq!(failure.details["availableBytes"], 1_800_000_000_u64);
+    // Staging has already created directories when it checks available space.
+    assert!(failure.details.get("impact").is_none());
+    assert!(!failure.details.to_string().contains("private"));
+
+    let rolled_back = FileTransactionError::CommitRolledBack {
+        transaction_id: "transaction".into(),
+        source: Box::new(FileTransactionError::Io {
+            path, source: std::io::ErrorKind::PermissionDenied.into(),
+        }),
+    };
+    let denied = install_app_error("apply", &rolled_back.into());
+    assert_eq!(denied.code, "PERMISSION_DENIED");
+    assert_eq!(denied.details["reason"], "permission_denied");
+    assert_eq!(denied.details["impact"], "rolled_back");
+    assert!(denied.details.get("requiredBytes").is_none());
+    assert!(!denied.details.to_string().contains("private"));
+}
+
+#[test]
+fn worker_space_failure_is_bound_to_the_host_job_without_plugin_paths_or_secrets() {
+    let worker = mintcat_runtime_supervisor::SupervisorError::WorkerApplication {
+        code: "INSUFFICIENT_SPACE".into(), message_key: "storage.insufficient_space".into(),
+        details: serde_json::json!({
+            "volume":"D:", "availableBytes":0, "osError":112, "message":"private", "token":"secret",
+        }),
+    };
+    let failure = install_app_error("pack-1", &AdapterBuildError::from(worker).into());
+    assert_eq!(failure.code, "INSUFFICIENT_SPACE");
+    assert_eq!(failure.job_id.as_deref(), Some("pack-1"));
+    assert_eq!(failure.details, serde_json::json!({
+        "stage":"pack", "reason":"insufficient_space", "volume":"D:", "availableBytes":0, "osError":112,
+        "impact":"game_unchanged",
+    }));
+}
+
+#[test]
+fn sqlite_full_does_not_invent_a_volume_or_free_space() {
+    let full = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None);
+    let failure = install_app_error("apply", &InstallError::Database(full));
+    assert_eq!(failure.code, "INSUFFICIENT_SPACE");
+    assert_eq!(failure.details, serde_json::json!({"stage":"database","reason":"insufficient_space"}));
+}
+
+#[test]
 fn adapter_and_app_errors_identify_the_failing_mod_by_display_name() {
     let fixture = GameFixture::new(FixtureGame::Drg, 1);
     let snapshot = fixture.plan(0).profile;
@@ -1451,6 +1634,8 @@ fn adapter_and_app_errors_identify_the_failing_mod_by_display_name() {
 
     let app_err = install_app_error("job-err-1", &err);
     assert_eq!(app_err.code, "INSTALL_FAILED");
+    assert_eq!(app_err.details["reason"], "mod_archive_invalid");
+    assert!(!app_err.details.to_string().contains("worker returned"));
     assert_eq!(
         app_err.details["failedMod"]["displayName"],
         serde_json::json!(target_input.input.display_name)
@@ -1469,6 +1654,28 @@ fn adapter_and_app_errors_identify_the_failing_mod_by_display_name() {
         staged_err.failed_mod().map(|m| m.display_name.as_str()),
         Some(target_input.input.display_name.as_str())
     );
+}
+
+#[test]
+fn compatibility_builder_names_resolve_only_to_unique_profile_inputs() {
+    let fixture = GameFixture::new(FixtureGame::Drg, 1);
+    let mut snapshot = fixture.plan(0).profile;
+    snapshot.ordered_inputs[0].input.display_name = "雪原扩展".into();
+    let message = r#"Mod install failed: 雪原扩展: Failed to process pak for mod: 雪原扩展: Failed to populate asset registry for: "D:\private\game.pak": failed to get game path"#;
+    let failure = crate::service::adapter_error_for_profile(&snapshot, message.to_owned())
+        .submission_error("request", "install.plan");
+    assert_eq!(failure.details["failedMod"]["displayName"], "雪原扩展");
+    assert_eq!(failure.details["failedMod"]["profileModId"], snapshot.ordered_inputs[0].profile_mod_id);
+    assert_eq!(failure.details["reason"], "mod_asset_path");
+    assert!(!failure.details.to_string().contains("private"));
+
+    let mut duplicate = snapshot.ordered_inputs[0].clone();
+    duplicate.profile_mod_id = "another-input".into();
+    snapshot.ordered_inputs.push(duplicate);
+    let ambiguous = crate::service::adapter_error_for_profile(&snapshot, message.to_owned());
+    assert!(ambiguous.failed_mod().is_none());
+    let outside_range = crate::service::adapter_error_for_profile(&snapshot, "reading directory-10".into());
+    assert!(outside_range.failed_mod().is_none());
 }
 
 #[test]

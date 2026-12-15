@@ -1243,6 +1243,80 @@
         }
       }
     },
+    "StorageCategory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "usedBytes", "cleanableBytes"],
+      "properties": {
+        "kind": {"type": "string", "enum": ["artifacts", "online", "game", "temporary"]},
+        "usedBytes": {"type": "integer", "minimum": 0},
+        "cleanableBytes": {"type": "integer", "minimum": 0}
+      }
+    },
+    "StorageVolume": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["volumeId", "label", "paths", "fingerprint", "categories"],
+      "properties": {
+        "volumeId": {"type": "string", "minLength": 1},
+        "label": {"type": "string", "minLength": 1},
+        "paths": {"type": "array", "items": {"type": "string"}},
+        "fingerprint": {"type": "string", "minLength": 1},
+        "availableBytes": {"type": "integer", "minimum": 0},
+        "totalBytes": {"type": "integer", "minimum": 0},
+        "categories": {"type": "array", "items": {"$ref": "#/$defs/StorageCategory"}}
+      }
+    },
+    "SystemStoragePreviewParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "SystemStoragePreviewResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["volumes", "unavailable", "migrationBytes", "cacheDir"],
+      "properties": {
+        "volumes": {"type": "array", "items": {"$ref": "#/$defs/StorageVolume"}},
+        "unavailable": {"type": "array", "items": {"type": "string"}},
+        "migrationBytes": {"type": "integer", "minimum": 0},
+        "cacheDir": {"type": "string"}
+      }
+    },
+    "SystemStorageCleanupParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["volumeId", "fingerprint", "includeOnline"],
+      "properties": {
+        "volumeId": {"type": "string", "minLength": 1},
+        "fingerprint": {"type": "string", "minLength": 1},
+        "includeOnline": {"type": "boolean"}
+      }
+    },
+    "SystemStorageCleanupResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["removedBytes"],
+      "properties": {
+        "removedBytes": {"type": "integer", "minimum": 0}
+      }
+    },
+    "SystemMigrateCacheParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cacheDir"],
+      "properties": {
+        "cacheDir": {"type": "string", "minLength": 1, "description": "Expected active destination from system.storagePreview, not a new path."}
+      }
+    },
+    "SystemMigrateCacheResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["movedBytes"],
+      "properties": {
+        "movedBytes": {"type": "integer", "minimum": 0}
+      }
+    },
     "DoctorCheckStatus": {
       "type": "string",
       "enum": [

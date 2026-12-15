@@ -19,6 +19,9 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+mod cleanup;
+pub use cleanup::TransactionCleanup;
+
 mod receipts;
 use receipts::*;
 
@@ -26,6 +29,7 @@ mod uninstall;
 
 const MIGRATION_OWNER: &str = "runtime.file-transactions";
 const TARGET_TRANSACTION_DIR: &str = ".mintcat-transactions";
+const COMMIT_MARKER: &[u8] = b"mintcat-file-transaction-v1\n";
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
 const MIGRATION: &str = r#"
@@ -92,16 +96,19 @@ pub enum FileTransactionError {
     #[error("staging is not on the installation filesystem")]
     CrossVolume,
     #[error("insufficient free space: need {required} bytes, have {available}")]
-    InsufficientSpace { required: u64, available: u64 },
-    #[error("file transaction {transaction_id} rolled back after commit failure: {reason}")]
+    InsufficientSpace { path: PathBuf, required: u64, available: u64 },
+    #[error("file transaction {transaction_id} rolled back after commit failure: {source}")]
     CommitRolledBack {
         transaction_id: String,
-        reason: String,
+        #[source]
+        source: Box<FileTransactionError>,
     },
     #[error("file transaction {transaction_id} requires recovery: {reason}")]
     RecoveryRequired {
         transaction_id: String,
         reason: String,
+        #[source]
+        source: Option<Box<FileTransactionError>>,
     },
     #[error("file transaction was not found: {0}")]
     TransactionNotFound(String),
@@ -233,6 +240,22 @@ struct JournalEntry {
     state: EntryState,
 }
 
+impl JournalEntry {
+    fn unchanged(&self) -> bool {
+        !self.retires_path && self.staged_relative_path.is_none()
+            && self.backup_relative_path.is_none() && self.before_digest.is_some()
+            && self.before_digest == self.after_digest
+    }
+
+    fn paths_match(&self, index: usize) -> bool {
+        let changed = !self.unchanged();
+        self.staged_relative_path.is_some() == (changed && self.after_digest.is_some())
+            && self.backup_relative_path.is_some() == (changed && self.before_digest.is_some())
+            && self.staged_relative_path.as_ref().map_or(true, |p| *p == format!("staged/{index:08}"))
+            && self.backup_relative_path.as_ref().map_or(true, |p| *p == format!("backups/{index:08}"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FileTransactionJournal {
@@ -250,6 +273,8 @@ struct FileTransactionJournal {
     kind: FileTransactionKind,
     state: FileTransactionState,
     sequence: u64,
+    #[serde(default)]
+    cleanup_pending: bool,
     entries: Vec<JournalEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     preserved_prunes: Vec<PrunedFile>,
@@ -268,6 +293,8 @@ pub struct ReceiptFile {
     pub installed_digest: String,
     pub original_mode: Option<u32>,
     pub installed_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_mode: Option<u32>,
     pub backup_relative_path: Option<String>,
     pub created_parent_dirs: Vec<String>,
 }
@@ -451,71 +478,76 @@ impl FileTransactionManager {
         create_dir_all(&backup_root)?;
         ensure_same_filesystem(&root, &target_area)?;
 
+        let tracked = tracked_files(&receipts)?;
+        let owned: HashMap<_, _> = tracked.iter()
+            .map(|file| (path_identity_key(&file.relative), file))
+            .collect();
         let mut desired = HashMap::with_capacity(request.files.len());
-        let mut required_bytes = 0_u64;
-        for file in &request.files {
+        let mut staging = Staging::default();
+        let mut entries = Vec::with_capacity(request.files.len());
+        for (index, file) in request.files.into_iter().enumerate() {
             let relative = checked_relative_path(&file.relative_path)?;
             let key = path_identity_key(&relative);
             let target = root.join(&relative);
             validate_existing_ancestors(&root, &relative)?;
-            if desired.insert(key, relative).is_some() {
-                return Err(FileTransactionError::DuplicateTarget(file.relative_path.clone()));
-            }
-            let old_size = target_metadata(&target)?.map_or(0, |metadata| metadata.len());
-            required_bytes = required_bytes
-                .checked_add(file.artifact.descriptor.size)
-                .and_then(|value| value.checked_add(old_size))
-                .ok_or_else(|| {
-                    FileTransactionError::InvalidRequest("required byte count overflow".to_owned())
-                })?;
-        }
-        let available = fs2::available_space(&root).map_err(|source| io_error(&root, source))?;
-        if available < required_bytes {
-            return Err(FileTransactionError::InsufficientSpace {
-                required: required_bytes,
-                available,
-            });
-        }
-
-        let now = now_ms()?;
-        let mut entries = Vec::with_capacity(request.files.len());
-        for (index, file) in request.files.into_iter().enumerate() {
-            let relative = checked_relative_path(&file.relative_path)?;
-            let target = root.join(&relative);
             let (before_digest, original_mode) =
                 validate_expected_target(&target, &relative, &file.expected_target)?;
-            let staged_relative = format!("staged/{index:08}");
-            let staged = target_area.join(&staged_relative);
-            let mut input = file.artifact.open_read()?;
-            let (digest, size) = copy_and_hash(&mut input, &staged)?;
-            if digest != file.artifact.descriptor.digest || size != file.artifact.descriptor.size {
-                return Err(FileTransactionError::TargetMismatch {
-                    path: file.artifact.descriptor.path.clone(),
-                    reason: "artifact grant bytes changed".to_owned(),
-                });
+            let descriptor = &file.artifact.descriptor;
+            let unchanged = if let Some(previous) = owned.get(&key) {
+                if relative != previous.relative {
+                    return Err(FileTransactionError::DuplicateTarget(file.relative_path));
+                }
+                let newest = previous.newest;
+                if before_digest.as_ref() != Some(&newest.installed_digest)
+                    || original_mode != newest.installed_mode
+                {
+                    return Err(FileTransactionError::TargetMismatch {
+                        path: file.relative_path,
+                        reason: "managed file changed outside MintCat".to_owned(),
+                    });
+                }
+                newest.owner == file.owner && newest.installed_digest == descriptor.digest
+                    && newest.requested_mode == file.install_mode
+            } else {
+                false
+            };
+            let relative_path = relative_path_string(&relative);
+            let created_parent_dirs = missing_parent_dirs(&root, &relative)?;
+            if desired.insert(key, relative).is_some() {
+                return Err(FileTransactionError::DuplicateTarget(file.relative_path));
             }
-            let backup_relative = before_digest
-                .as_ref()
-                .map(|_| format!("backups/{index:08}"));
+            let staged_relative_path = if unchanged {
+                // Check the grant against its issued descriptor even when no bytes need copying.
+                file.artifact.open_read()?;
+                None
+            } else {
+                staging.artifact(index, file.artifact);
+                Some(format!("staged/{index:08}"))
+            };
+            let backup_relative_path = (!unchanged && before_digest.is_some())
+                .then(|| format!("backups/{index:08}"));
             entries.push(JournalEntry {
-                relative_path: relative_path_string(&relative),
+                relative_path,
                 owner: file.owner,
                 before_digest,
-                after_digest: Some(digest),
-                after_size: size,
-                staged_relative_path: Some(staged_relative),
+                after_digest: Some(descriptor.digest.clone()),
+                after_size: descriptor.size,
+                staged_relative_path,
                 retires_path: false,
-                backup_relative_path: backup_relative,
+                backup_relative_path,
                 original_mode,
                 install_mode: file.install_mode,
-                created_parent_dirs: missing_parent_dirs(&root, &relative)?,
+                created_parent_dirs,
                 state: EntryState::Prepared,
             });
         }
         let (preserved_prunes, pruned_parent_dirs) =
-            stage_prune(&root, &target_area, &receipts, &desired, &mut entries)?;
+            plan_prune(&root, &receipts, &tracked, &desired, &mut entries, &mut staging)?;
+        staging.execute(&root, &target_area)?;
+        let now = now_ms()?;
         sync_directory(&staged_root)?;
         sync_directory(&target_area)?;
+        sync_parent(&target_area)?;
 
         let journal = FileTransactionJournal {
             schema_version: 1,
@@ -532,6 +564,7 @@ impl FileTransactionManager {
             kind: FileTransactionKind::Install,
             state: FileTransactionState::Prepared,
             sequence: 0,
+            cleanup_pending: entries.iter().any(|entry| entry.backup_relative_path.is_some()),
             entries,
             preserved_prunes,
             pruned_parent_dirs,
@@ -558,6 +591,7 @@ impl FileTransactionManager {
         &self,
         process_guard: &dyn TargetProcessGuard,
     ) -> Result<Vec<RecoveryReport>, FileTransactionError> {
+        self.resume_cleanup();
         let rows = {
             let connection = self.database.connection()?;
             let mut statement = connection.prepare(
@@ -599,6 +633,9 @@ impl FileTransactionManager {
                 }
                 Err(error) => return Err(error),
             };
+            if !self.is_pending(&journal.transaction_id)? {
+                continue;
+            }
             if let Err(reason) = process_guard.ensure_stopped(&root) {
                 reports.push(RecoveryReport {
                     transaction_id: journal.transaction_id.clone(),
@@ -609,7 +646,14 @@ impl FileTransactionManager {
                 continue;
             }
             let marker = transaction_area(&journal).join("COMMITTED");
-            if marker.is_file() {
+            let decided = match validate_install_area(&journal).and_then(|()| target_metadata(&marker)) {
+                Ok(metadata) => metadata.is_some(),
+                Err(error) => {
+                    reports.push(self.mark_recovery_required(&mut journal, error.to_string())?);
+                    continue;
+                }
+            };
+            if decided {
                 match self.recover_committed(&mut journal) {
                     Ok(receipt) => reports.push(RecoveryReport {
                         transaction_id: journal.transaction_id.clone(),
@@ -687,6 +731,14 @@ impl FileTransactionManager {
             return Err(FileTransactionError::RecoveryRequired {
                 transaction_id: journal.transaction_id.clone(),
                 reason: "installation root identity changed after prepare".to_owned(),
+                source: None,
+            });
+        }
+        if let Err(error) = validate_install_area(journal) {
+            return Err(FileTransactionError::RecoveryRequired {
+                transaction_id: journal.transaction_id.clone(),
+                reason: error.to_string(),
+                source: Some(Box::new(error)),
             });
         }
         if cancellation.is_requested() {
@@ -713,57 +765,40 @@ impl FileTransactionManager {
             if matches!(error, FileTransactionError::SimulatedCrash) {
                 return Err(error);
             }
-            let reason = error.to_string();
-            return match self.rollback(journal) {
-                Ok(()) => Err(FileTransactionError::CommitRolledBack {
-                    transaction_id: journal.transaction_id.clone(),
-                    reason,
-                }),
-                Err(rollback_error) => {
-                    journal.state = FileTransactionState::RecoveryRequired;
-                    let _ = self.persist_journal(journal);
-                    Err(FileTransactionError::RecoveryRequired {
-                        transaction_id: journal.transaction_id.clone(),
-                        reason: format!("{reason}; rollback failed: {rollback_error}"),
-                    })
-                }
-            };
+            return Err(self.rollback_commit_error(journal, error));
         }
 
         let receipt = match build_receipt(journal) {
             Ok(receipt) => receipt,
             Err(error) => {
-                return Err(self.rollback_commit_error(journal, error.to_string()));
+                return Err(self.rollback_commit_error(journal, error));
             }
         };
         if let Err(error) = write_transaction_receipt(journal, &receipt) {
-            return Err(self.rollback_commit_error(journal, error.to_string()));
+            return Err(self.rollback_commit_error(journal, error));
         }
         let marker = transaction_area(journal).join("COMMITTED");
-        if let Err(error) = write_create_new(&marker, b"mintcat-file-transaction-v1\n") {
-            return Err(self.rollback_commit_error(journal, error.to_string()));
+        if let Err(error) = write_create_new(&marker, COMMIT_MARKER) {
+            return Err(self.rollback_commit_error(journal, error));
         }
         if let Err(error) = sync_directory(&transaction_area(journal)) {
-            return Err(self.commit_decision_recovery_error(journal, error.to_string()));
+            return Err(self.commit_decision_recovery_error(journal, error));
         }
         #[cfg(test)]
         if crash_after_mutation == Some(journal.entries.len() * 2 + 1) {
             return Err(FileTransactionError::SimulatedCrash);
         }
-        finish_prune(journal, &root);
         journal.state = FileTransactionState::Committed;
         journal.updated_at_ms = match now_ms() {
             Ok(now) => now,
             Err(error) => {
-                return Err(self.commit_decision_recovery_error(journal, error.to_string()));
+                return Err(self.commit_decision_recovery_error(journal, error));
             }
         };
         if let Err(error) = self.persist_committed(journal, &receipt) {
-            return Err(self.commit_decision_recovery_error(
-                journal,
-                format!("receipt index failed: {error}"),
-            ));
+            return Err(self.commit_decision_recovery_error(journal, error));
         }
+        self.finish_install(journal);
         Ok(CommitOutcome {
             transaction_id: journal.transaction_id.clone(),
             disposition: CommitDisposition::Committed,
@@ -775,23 +810,24 @@ impl FileTransactionManager {
     fn rollback_commit_error(
         &self,
         journal: &mut FileTransactionJournal,
-        reason: String,
+        error: FileTransactionError,
     ) -> FileTransactionError {
         match self.rollback(journal) {
             Ok(()) => FileTransactionError::CommitRolledBack {
                 transaction_id: journal.transaction_id.clone(),
-                reason,
+                source: Box::new(error),
             },
             Err(rollback_error) => {
                 journal.state = FileTransactionState::RecoveryRequired;
                 let persist_error = self.persist_journal(journal).err();
-                let mut detail = format!("{reason}; rollback failed: {rollback_error}");
+                let mut detail = format!("{error}; rollback failed: {rollback_error}");
                 if let Some(error) = persist_error {
                     detail.push_str(&format!("; recovery journal update failed: {error}"));
                 }
                 FileTransactionError::RecoveryRequired {
                     transaction_id: journal.transaction_id.clone(),
                     reason: detail,
+                    source: Some(Box::new(rollback_error)),
                 }
             }
         }
@@ -800,17 +836,18 @@ impl FileTransactionManager {
     fn commit_decision_recovery_error(
         &self,
         journal: &mut FileTransactionJournal,
-        reason: String,
+        error: FileTransactionError,
     ) -> FileTransactionError {
         journal.state = FileTransactionState::RecoveryRequired;
         let persist_error = self.persist_journal(journal).err();
-        let mut detail = format!("committed marker written but commit indexing failed: {reason}");
+        let mut detail = format!("committed marker written but commit indexing failed: {error}");
         if let Some(error) = persist_error {
             detail.push_str(&format!("; recovery journal update failed: {error}"));
         }
         FileTransactionError::RecoveryRequired {
             transaction_id: journal.transaction_id.clone(),
             reason: detail,
+            source: Some(Box::new(error)),
         }
     }
 
@@ -842,12 +879,20 @@ impl FileTransactionManager {
                 }
             }
             let target = root.join(&relative);
-            validate_before_digest(&target, &entry.before_digest, &entry.relative_path)?;
+            if entry.before_digest.is_some() && !matches!(target_metadata(&target)?,
+                Some(metadata) if metadata.is_file() && mode(&metadata) == entry.original_mode)
+            {
+                return Err(FileTransactionError::TargetMismatch {
+                    path: entry.relative_path,
+                    reason: "target or install mode changed after preparation".to_owned(),
+                });
+            }
+            if !entry.unchanged() {
+                validate_before_digest(&target, &entry.before_digest, &entry.relative_path)?;
+            }
             if let Some(backup_relative) = &entry.backup_relative_path {
                 let backup = area.join(backup_relative);
-                if let Some(parent) = backup.parent() {
-                    create_dir_all(parent)?;
-                }
+                validate_before_digest(&backup, &None, backup_relative)?;
                 fs::rename(&target, &backup).map_err(|source| io_error(&target, source))?;
                 sync_parent(&target)?;
                 sync_parent(&backup)?;
@@ -860,6 +905,11 @@ impl FileTransactionManager {
             if let Some(staged_relative) = &entry.staged_relative_path {
                 validate_before_digest(&target, &None, &entry.relative_path)?;
                 let staged = area.join(staged_relative);
+                if !matches!(target_metadata(&staged)?, Some(meta) if meta.is_file() && meta.len() == entry.after_size) {
+                    return Err(FileTransactionError::TargetMismatch {
+                        path: entry.relative_path, reason: "staged deployment file changed".to_owned(),
+                    });
+                }
                 fs::rename(&staged, &target).map_err(|source| io_error(&target, source))?;
                 set_mode(&target, entry.install_mode)?;
                 sync_file(&target)?;
@@ -892,11 +942,23 @@ impl FileTransactionManager {
     fn rollback(&self, journal: &mut FileTransactionJournal) -> Result<(), FileTransactionError> {
         let root = PathBuf::from(&journal.root_path);
         let area = transaction_area(journal);
+        validate_install_area(journal)?;
         for entry in journal.entries.iter().rev() {
+            // An unchanged entry never had a staged or quarantined file. Rollback
+            // cannot repair it and must not undo an external edit.
+            if entry.unchanged() {
+                continue;
+            }
             let relative = checked_relative_path(&entry.relative_path)?;
             validate_existing_ancestors(&root, &relative)?;
             let target = root.join(&relative);
             let target_digest = existing_file_digest(&target)?;
+            // A matching target is not proof of a rename. If our staged copy
+            // is still present, an independently created target is not ours.
+            let still_staged = match &entry.staged_relative_path {
+                Some(path) if target_digest.is_some() => target_metadata(&area.join(path))?.is_some(),
+                _ => false,
+            };
             match (&entry.before_digest, &entry.backup_relative_path) {
                 (Some(before), Some(backup_relative)) => {
                     let backup = area.join(backup_relative);
@@ -905,6 +967,9 @@ impl FileTransactionManager {
                             return Err(recovery_mismatch(journal, entry, "backup digest changed"));
                         }
                         if let Some(digest) = target_digest.as_deref() {
+                            if still_staged {
+                                return Err(recovery_mismatch(journal, entry, "target appeared before replacement"));
+                            }
                             if Some(digest) == entry.after_digest.as_deref() {
                                 fs::remove_file(&target)
                                     .map_err(|source| io_error(&target, source))?;
@@ -931,6 +996,7 @@ impl FileTransactionManager {
                     }
                 }
                 (None, None) => match target_digest.as_deref() {
+                    Some(_) if still_staged => continue,
                     Some(digest) if Some(digest) == entry.after_digest.as_deref() => {
                         fs::remove_file(&target).map_err(|source| io_error(&target, source))?;
                         sync_parent(&target)?;
@@ -966,22 +1032,29 @@ impl FileTransactionManager {
         &self,
         journal: &mut FileTransactionJournal,
     ) -> Result<InstallReceipt, FileTransactionError> {
-        let receipt_path = transaction_area(journal).join("receipt.json");
-        let receipt: InstallReceipt = serde_json::from_slice(
-            &fs::read(&receipt_path).map_err(|source| io_error(&receipt_path, source))?,
-        )?;
+        let receipt = cleanup::read_decision(journal)?;
         let root = PathBuf::from(&journal.root_path);
+        let mut files = receipt.files.iter();
         for entry in &journal.entries {
             let relative = checked_relative_path(&entry.relative_path)?;
             validate_existing_ancestors(&root, &relative)?;
-            if existing_file_digest(&root.join(relative))? != entry.after_digest {
+            let target = root.join(relative);
+            let expected_mode = if entry.retires_path {
+                entry.install_mode
+            } else {
+                files.next().ok_or_else(|| recovery_mismatch(journal, entry, "missing receipt file"))?.installed_mode
+            };
+            if existing_file_digest(&target)? != entry.after_digest
+                || target_metadata(&target)?.as_ref().and_then(mode) != expected_mode
+            {
                 return Err(recovery_mismatch(journal, entry, "committed target changed"));
             }
         }
-        finish_prune(journal, &root);
+        journal.cleanup_pending = journal.entries.iter().any(|entry| entry.backup_relative_path.is_some());
         journal.state = FileTransactionState::Committed;
         journal.updated_at_ms = now_ms()?;
         self.persist_committed(journal, &receipt)?;
+        self.finish_install(journal);
         Ok(receipt)
     }
 
@@ -1019,6 +1092,14 @@ impl FileTransactionManager {
         }
     }
 
+    fn is_pending(&self, id: &str) -> Result<bool, FileTransactionError> {
+        Ok(self.database.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_transactions WHERE transaction_id=?1
+             AND state IN ('prepared', 'applying', 'recovery-required'))",
+            [id], |row| row.get(0),
+        )?)
+    }
+
     fn ensure_no_active_transaction(
         &self,
         root_identity: &str,
@@ -1028,7 +1109,7 @@ impl FileTransactionManager {
             .query_row(
                 "SELECT transaction_id FROM file_transactions
                  WHERE root_identity = ?1
-                   AND state IN ('prepared', 'applying', 'recovery-required')",
+                   AND state NOT IN ('committed', 'rolled-back')",
                 [root_identity],
                 |row| row.get::<_, String>(0),
             )
@@ -1129,7 +1210,7 @@ impl FileTransactionManager {
             params![
                 journal.transaction_id,
                 journal_json,
-                serde_json::to_string(receipt)?,
+                receipt_json,
                 journal.sequence,
                 now,
             ],
@@ -1240,7 +1321,7 @@ fn checked_relative_path(value: &str) -> Result<PathBuf, FileTransactionError> {
         || clean
             .components()
             .next()
-            .is_some_and(|part| part.as_os_str() == TARGET_TRANSACTION_DIR)
+            .is_some_and(|part| part.as_os_str().to_string_lossy().eq_ignore_ascii_case(TARGET_TRANSACTION_DIR))
     {
         return Err(FileTransactionError::InvalidPath(value.to_owned()));
     }
@@ -1473,6 +1554,7 @@ fn build_receipt(journal: &FileTransactionJournal) -> Result<InstallReceipt, Fil
             })?,
             original_mode: entry.original_mode,
             installed_mode: mode(&metadata),
+            requested_mode: entry.install_mode,
             backup_relative_path: entry.backup_relative_path.clone(),
             created_parent_dirs: entry.created_parent_dirs.clone(),
         });
@@ -1523,6 +1605,20 @@ fn transaction_area(journal: &FileTransactionJournal) -> PathBuf {
         .join(&journal.transaction_id)
 }
 
+fn validate_install_area(journal: &FileTransactionJournal) -> Result<(), FileTransactionError> {
+    let root = Path::new(&journal.root_path);
+    let area = Path::new(TARGET_TRANSACTION_DIR).join(checked_relative_path(&journal.transaction_id)?);
+    for child in ["staged/file", "backups/file"] {
+        validate_existing_ancestors(root, &area.join(child))?;
+    }
+    for (index, entry) in journal.entries.iter().enumerate() {
+        if !entry.paths_match(index) {
+            return Err(recovery_mismatch(journal, entry, "unexpected transaction path"));
+        }
+    }
+    ensure_same_filesystem(root, &root.join(area))
+}
+
 fn recovery_mismatch(
     journal: &FileTransactionJournal,
     entry: &JournalEntry,
@@ -1531,6 +1627,7 @@ fn recovery_mismatch(
     FileTransactionError::RecoveryRequired {
         transaction_id: journal.transaction_id.clone(),
         reason: format!("{}: {reason}", entry.relative_path),
+        source: None,
     }
 }
 

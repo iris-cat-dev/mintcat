@@ -14,7 +14,7 @@ struct DiscoveryRoot {
     variant_id: String,
 }
 
-fn failure(id: &str, code: &str, key: &str, details: Value) -> Box<AppError> {
+pub(super) fn failure(id: &str, code: &str, key: &str, details: Value) -> Box<AppError> {
     Box::new(AppError { code: code.into(), message_key: key.into(), details, request_id: id.into(), job_id: None, retryable: false, recovery_actions: Vec::new() })
 }
 fn value<T: Serialize>(id: &str, value: T) -> Result<Value> {
@@ -28,6 +28,28 @@ fn updates<'a>(state: &'a DaemonState, id: &str) -> Result<&'a UpdatesCoordinato
 }
 fn update_error(id: &str, error: mintcat_runtime_updates::UpdateError) -> Box<AppError> {
     use mintcat_runtime_updates::UpdateError;
+    let storage = match &error {
+        UpdateError::Transfer(TransferError::InsufficientSpace { path, required, available }) => {
+            let mut details = json!({"reason":"insufficient_space","stage":"download"});
+            if let Some(volume) = mintcat_runtime_kernel::volume_for_path(path) { details["volume"] = volume.into(); }
+            if let Some(bytes) = required { details["requiredBytes"] = (*bytes).into(); }
+            if let Some(bytes) = available { details["availableBytes"] = (*bytes).into(); }
+            Some(details)
+        }
+        UpdateError::Artifact(ArtifactError::Write { path, source }) |
+        UpdateError::Transfer(TransferError::Write { path, source }) =>
+            Some(mintcat_runtime_kernel::filesystem_details("download", Some(path), source)),
+        UpdateError::Artifact(ArtifactError::CacheLocationRequired | ArtifactError::InvalidCacheDirectory(_)) |
+        UpdateError::Transfer(TransferError::Artifact(ArtifactError::CacheLocationRequired | ArtifactError::InvalidCacheDirectory(_))) =>
+            Some(json!({"reason":"cache_location_required","stage":"download"})),
+        UpdateError::Io(source) | UpdateError::Artifact(ArtifactError::Io(source)) |
+        UpdateError::Transfer(TransferError::Io(source)) =>
+            Some(mintcat_runtime_kernel::filesystem_details("download", None, source)),
+        _ => None,
+    };
+    if let Some(details) = storage {
+        return storage::write_failure(id, details, "UPDATE_FAILED", "updates.operation");
+    }
     let code = match &error {
         UpdateError::Busy(_) | UpdateError::Maintenance(mintcat_feature_backup::BackupError::Busy(_)) => "RESOURCE_BUSY",
         UpdateError::ArtifactRevoked(_) => "ARTIFACT_REVOKED",
@@ -86,6 +108,10 @@ pub(super) async fn handle_request(state: Arc<DaemonState>, request: ValidatedRe
             | "mods.importLocal"
             | "mods.setVersion"
             | "mods.updateBatch"
+            | "system.setCacheDirectory"
+            | "system.storagePreview"
+            | "system.storageCleanup"
+            | "system.migrateCache"
     ) {
         Some(state.composition_lock.lock().await)
     } else { None };
@@ -114,6 +140,11 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
         return update_command(state, &request).await;
     }
     match &request.command {
+        Command::SystemStoragePreview(_) | Command::SystemStorageCleanup(_) | Command::SystemMigrateCache(_) => {
+            let id2 = id.clone();
+            tokio::task::spawn_blocking(move || storage::run(&state, &id2, &request.command))
+                .await.map_err(|error| Box::new(internal_error(&id, error.to_string())))?
+        }
         Command::SystemSetCacheDirectory(input) => {
             let directory = input.directory.clone().map(PathBuf::from);
             let id2 = id.clone();
@@ -121,7 +152,14 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
                 let _admission = MaintenanceGate::enter_mutation(&state.layout)
                     .map_err(|error| failure(&id2, "RESOURCE_BUSY", "runtime.maintenance", json!({"message":error.to_string()})))?;
                 let cache_dir = state.artifacts.set_blob_directory(directory.as_deref())
-                    .map_err(|error| failure(&id2, "INVALID_ARGUMENT", "settings.cache_directory", json!({"message":error.to_string()})))?;
+                    .map_err(|error| {
+                        let details = match error {
+                            ArtifactError::Io(source) => mintcat_runtime_kernel::filesystem_details("cache", None, &source),
+                            ArtifactError::CacheLocationRequired => json!({"reason":"cache_location_required"}),
+                            _ => json!({"reason":"invalid_path"}),
+                        };
+                        storage::write_failure(&id2, details, "INVALID_ARGUMENT", "settings.cache_directory")
+                    })?;
                 value(&id2, json!({"cacheDir":cache_dir,"cacheIsDefault":directory.is_none()}))
             }).await.map_err(|error| Box::new(internal_error(&id, error.to_string())))?
         }
@@ -417,7 +455,7 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
                     "install.apply" => state.install.submit_apply(params(&request)?,&key),
                     "install.uninstall" => state.install.submit_uninstall(params(&request)?,&key),
                     _ => unreachable!(),
-                }.map_err(|error|Box::new(mintcat_install::install_app_error(&id2,&error)))?;
+                }.map_err(|error|Box::new(error.submission_error(&id2,&method)))?;
                 value(&id2,job)
             }).await.map_err(|error|Box::new(internal_error(&id,error.to_string())))?
         }
@@ -455,7 +493,7 @@ async fn action_command(state:Arc<DaemonState>,request:ValidatedRequest)->Result
             let result=tokio::task::spawn_blocking(move ||handle_core_request(&state2,request2)).await.map_err(|error|Box::new(internal_error(&id,error.to_string())))??;
             let approved=state.jobs.get_action(LOCAL_OWNER_SCOPE,&input.action_id).map_err(|error|Box::new(job_error(&id,error)))?;
             if backup::owns_action(&approved) {backup::resume_action(state.clone(),&approved)?;}
-            state.install.resume_action(&approved).map_err(|error|Box::new(mintcat_install::install_app_error(&id,&error)))?;
+            state.install.resume_action(&approved).map_err(|error|Box::new(error.submission_error(&id,"install.uninstall")))?;
             state.features.resume_action(&input.action_id).await?;
             Ok(result)
         }
@@ -490,18 +528,12 @@ async fn update_command(state:Arc<DaemonState>,request:&ValidatedRequest)->Resul
         let _serial=state.composition_lock.lock().await;
         sources::collect_obsolete(&state).await.map_err(|message|failure(&id,"RECOVERY_REQUIRED","source.collection",json!({"message":message})))?;
         let now = unix_seconds().map_err(|error| Box::new(internal_error(&id, error.to_string())))?;
+        let _lifecycle = coordinator.prepare_garbage_collection(now).await.map_err(|error| update_error(&id, error))?;
         let state2 = state.clone();
-        let retained = tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
-            let mut retained = std::collections::HashSet::new();
-            retained.extend(state2.library.retained_artifact_digests(&state2.library_authorization).map_err(|error| error.to_string())?);
-            retained.extend(state2.transfers.retained_artifact_digests().map_err(|error| error.to_string())?);
-            let now_ms = now.checked_mul(1_000).and_then(|value| i64::try_from(value).ok()).ok_or("GC timestamp overflows milliseconds")?;
-            retained.extend(state2.install.service().retained_artifact_digests(now_ms).map_err(|error| error.to_string())?);
-            Ok(retained)
-        })
-            .await.map_err(|error| Box::new(internal_error(&id, error.to_string())))?
-            .map_err(|message| Box::new(internal_error(&id, message)))?;
-        return value(&id, coordinator.collect_garbage(now, &retained).await.map_err(|error| update_error(&id, error))?);
+        let id2 = id.clone();
+        let command = request.command.clone();
+        return tokio::task::spawn_blocking(move || storage::run(&state2, &id2, &command))
+            .await.map_err(|error| Box::new(internal_error(&id, error.to_string())))?;
     }
     let key=request.envelope.idempotency_key.as_deref().expect("validated mutation key");
     let hash=request_hash(&request.envelope.params).map_err(|error|Box::new(job_error(&id,error)))?;

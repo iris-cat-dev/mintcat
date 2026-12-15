@@ -15,6 +15,7 @@ experimental-proxy = ["dep:mintcat-feature-proxy"]
 
 [dependencies]
 anyhow.workspace = true
+fs2.workspace = true
 parking_lot.workspace = true
 async-trait.workspace = true
 mintcat-install.workspace = true

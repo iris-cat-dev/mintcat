@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path},
 };
@@ -25,6 +25,7 @@ pub(crate) struct Candidate {
 
 #[derive(Clone)]
 pub(crate) enum CandidatePayload {
+    InspectionOnly,
     Pak {
         source_index: usize,
         stored_path: String,
@@ -45,6 +46,165 @@ struct PakSource {
 struct SnapshotSource {
     input_id: String,
     file: File,
+}
+
+enum Payloads<'a> {
+    Build,
+    Inspect,
+    Room(&'a mut Vec<File>),
+}
+
+pub(crate) struct RoomPakRequest<'a> {
+    pub artifacts: &'a ArtifactStore,
+    pub input: &'a ArtifactRef,
+    pub display_name: &'a str,
+}
+
+/// Validated ZIP metadata shared by PAK inspection and compatibility execution.
+/// Members are indexed without reading payloads and copied on demand.
+pub struct UnrealZipInput<R> {
+    archive: ZipArchive<R>,
+    input_id: String,
+    paks: Vec<(String, usize)>,
+    first_dll: Option<(String, usize)>,
+    has_asset_registry: bool,
+}
+
+impl<R: Read + Seek> UnrealZipInput<R> {
+    pub fn open(
+        reader: R,
+        input_id: &str,
+        limits: UnrealEngineLimits,
+    ) -> Result<Self, UnrealEngineError> {
+        let invalid = |reason| UnrealEngineError::InvalidInput {
+            input_id: input_id.to_owned(),
+            reason,
+        };
+        let limit = |limit| UnrealEngineError::LimitExceeded {
+            input_id: input_id.to_owned(),
+            limit,
+        };
+        let mut archive = ZipArchive::new(reader).map_err(|error| zip_error(input_id, error))?;
+        if archive.len() as u64 > limits.max_entries {
+            return Err(limit(format!("entry count exceeds {}", limits.max_entries)));
+        }
+        let mut paths = BTreeMap::new();
+        let mut paks = Vec::new();
+        let mut first_dll = None;
+        let mut has_asset_registry = false;
+        let mut expanded = 0_u64;
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index).map_err(|error| zip_error(input_id, error))?;
+            validate_zip_type(&entry).map_err(invalid)?;
+            let decoded = mintcat_loader_ue4ss::decode_zip_entry_name(entry.name_raw())
+                .map_err(invalid)?;
+            let path = checked_portable_path(&decoded, limits.max_path_bytes).map_err(invalid)?;
+            register_archive_path(&mut paths, &path, entry.is_dir())
+                .map_err(|reason| invalid(format!("ZIP {reason}")))?;
+            if entry.size() > limits.max_entry_bytes {
+                return Err(limit(format!("ZIP entry exceeds {} bytes", limits.max_entry_bytes)));
+            }
+            expanded = expanded.checked_add(entry.size())
+                .ok_or_else(|| limit("ZIP expanded byte count overflow".to_owned()))?;
+            if expanded > limits.max_expanded_bytes {
+                return Err(limit(format!("ZIP expanded bytes exceed {}", limits.max_expanded_bytes)));
+            }
+            if entry.size() > 0
+                && (entry.compressed_size() == 0
+                    || entry.size() > entry.compressed_size().saturating_mul(limits.max_compression_ratio))
+            {
+                return Err(limit("ZIP compression ratio".to_owned()));
+            }
+            if !entry.is_dir() {
+                if has_extension(&path, "pak") {
+                    paks.push((path, index));
+                } else if has_extension(&path, "dll") {
+                    if first_dll.as_ref().map_or(true, |(name, _): &(String, usize)| {
+                        zip_path_cmp(&path, name).is_lt()
+                    }) {
+                        first_dll = Some((path, index));
+                    }
+                } else if path.rsplit('/').next().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("AssetRegistry.bin")
+                }) {
+                    has_asset_registry = true;
+                }
+            }
+        }
+        paks.sort_unstable_by(|(a, _), (b, _)| zip_path_cmp(a, b));
+        Ok(Self {
+            archive,
+            input_id: input_id.to_owned(),
+            paks,
+            first_dll,
+            has_asset_registry,
+        })
+    }
+
+    pub fn pak_count(&self) -> usize {
+        self.paks.len()
+    }
+
+    pub fn has_dll(&self) -> bool {
+        self.first_dll.is_some()
+    }
+
+    pub fn has_asset_registry(&self) -> bool {
+        self.has_asset_registry
+    }
+
+    /// Copy the PAK at the given position in case-folded member-path order.
+    pub fn copy_pak(
+        &mut self,
+        position: usize,
+        output: &mut impl Write,
+    ) -> Result<(), UnrealEngineError> {
+        let (name, index) = self.paks.get(position).ok_or_else(|| {
+            UnrealEngineError::InvalidRequest("ZIP PAK member position".to_owned())
+        })?;
+        copy_zip_member(&mut self.archive, &self.input_id, name, *index, output)
+    }
+
+    pub fn copy_first_dll(&mut self, output: &mut impl Write) -> Result<(), UnrealEngineError> {
+        let (name, index) = self.first_dll.as_ref().ok_or_else(|| {
+            UnrealEngineError::InvalidRequest("ZIP DLL member is absent".to_owned())
+        })?;
+        copy_zip_member(&mut self.archive, &self.input_id, name, *index, output)
+    }
+}
+
+fn zip_path_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes().map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+fn zip_error(input_id: &str, error: zip::result::ZipError) -> UnrealEngineError {
+    UnrealEngineError::Archive {
+        input_id: input_id.to_owned(),
+        reason: error.to_string(),
+    }
+}
+
+fn copy_zip_member<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    input_id: &str,
+    name: &str,
+    index: usize,
+    output: &mut impl Write,
+) -> Result<(), UnrealEngineError> {
+    let mut entry = archive.by_index(index).map_err(|error| zip_error(input_id, error))?;
+    let declared_size = entry.size();
+    let copied = io::copy(
+        &mut Read::by_ref(&mut entry).take(declared_size.saturating_add(1)),
+        output,
+    ).map_err(|source| io_error(format!("extracting ZIP member {name}"), source))?;
+    if copied != declared_size {
+        return Err(UnrealEngineError::Archive {
+            input_id: input_id.to_owned(),
+            reason: format!("ZIP member {name} size does not match its declaration"),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) struct MaterializedInputs {
@@ -87,41 +247,48 @@ impl MaterializedInputs {
         }
 
         let mut materialized = Self::new(limits, inputs.len());
-        for (index, input) in inputs.into_iter().enumerate() {
-            materialized.open_input(index, input, workspace, false)?;
+        for input in inputs {
+            materialized.open_input(input, workspace, false, &mut Payloads::Build)?;
         }
         Ok(materialized)
     }
 
     pub fn open_game_input(
         &mut self,
-        index: usize,
         input: UnrealInput<'_>,
         workspace: &Path,
         drg_layout: bool,
-    ) -> Result<(), UnrealEngineError> {
+        room: Option<RoomPakRequest<'_>>,
+    ) -> Result<Vec<RoomPakInput>, UnrealEngineError> {
         validate_input_size(&input, self.limits)?;
-        let checkpoint = (
-            self.candidates.len(), self.pak_sources.len(),
-            self.snapshot_sources.len(), self.observed_entries,
-        );
-        let result = self.open_input(index, input, workspace, drg_layout);
+        let candidate_start = self.candidates.len();
+        let inspection_start = self.inspections.len();
+        let observed_entries = self.observed_entries;
+        let mut room_sources = Vec::new();
+        let mut payloads = if room.is_some() {
+            Payloads::Room(&mut room_sources)
+        } else {
+            Payloads::Inspect
+        };
+        let result = self.open_input(input, workspace, drg_layout, &mut payloads).and_then(|()| {
+            match room {
+                Some(room) => Self::room_paks(&self.inspections[inspection_start], room, room_sources),
+                None => Ok(Vec::new()),
+            }
+        });
         if result.is_err() {
-            self.candidates.truncate(checkpoint.0);
-            self.pak_sources.truncate(checkpoint.1);
-            self.snapshot_sources.truncate(checkpoint.2);
-            self.observed_entries = checkpoint.3;
+            self.inspections.truncate(inspection_start);
+            self.candidates.truncate(candidate_start);
+            self.observed_entries = observed_entries;
         }
         result
     }
 
-    pub fn room_paks(
-        &mut self,
-        artifacts: &ArtifactStore,
-        input: &ArtifactRef,
-        display_name: &str,
+    fn room_paks(
+        inspection: &InputInspection,
+        room: RoomPakRequest<'_>,
+        sources: Vec<File>,
     ) -> Result<Vec<RoomPakInput>, UnrealEngineError> {
-        let inspection = self.inspections.last().expect("inspect input before selecting PAKs");
         let count = inspection.pak_containers.len();
         if count == 0 {
             return Err(UnrealEngineError::InvalidInput {
@@ -143,14 +310,13 @@ impl MaterializedInputs {
             }
         }
         if inspection.format == UnrealInputFormat::Pak {
-            return Ok(vec![RoomPakInput { artifact: input.clone(), name: display_name.to_owned() }]);
+            return Ok(vec![RoomPakInput { artifact: room.input.clone(), name: room.display_name.to_owned() }]);
         }
-        let start = self.pak_sources.len() - count;
-        self.pak_sources[start..].iter_mut().zip(&inspection.pak_containers).map(|(source, container)| {
-            source.file.seek(SeekFrom::Start(0))
+        sources.into_iter().zip(&inspection.pak_containers).map(|(mut source, container)| {
+            source.seek(SeekFrom::Start(0))
                 .map_err(|error| io_error("rewinding room PAK payload", error))?;
             let name = container.source_name.rsplit(['/', '\\']).next().unwrap_or(&container.source_name).to_owned();
-            let artifact = artifacts.publish_blob_reader(&mut source.file, Some(OUTPUT_MEDIA_TYPE.into()))?;
+            let artifact = room.artifacts.publish_blob_reader(&mut source, Some(OUTPUT_MEDIA_TYPE.into()))?;
             Ok(RoomPakInput { artifact, name })
         }).collect()
     }
@@ -165,6 +331,9 @@ impl MaterializedInputs {
             .get(candidate_index)
             .ok_or_else(|| UnrealEngineError::InvalidRequest("candidate index".to_owned()))?;
         match candidate.payload.clone() {
+            CandidatePayload::InspectionOnly => Err(UnrealEngineError::InvalidRequest(
+                "candidate was only inspected".to_owned(),
+            )),
             CandidatePayload::Pak {
                 source_index,
                 stored_path,
@@ -175,9 +344,15 @@ impl MaterializedInputs {
                 source
                     .archive
                     .read_file_to(&stored_path, &mut source.file, output)
-                    .map_err(|error| UnrealEngineError::Archive {
-                        input_id: source.input_id.clone(),
-                        reason: error.to_string(),
+                    .map_err(|error| {
+                        if crate::game_inputs::io_source(&error).is_some() {
+                            UnrealEngineError::Pak(error)
+                        } else {
+                            UnrealEngineError::Archive {
+                                input_id: source.input_id.clone(),
+                                reason: error.to_string(),
+                            }
+                        }
                     })
             }
             CandidatePayload::Snapshot {
@@ -217,10 +392,10 @@ impl MaterializedInputs {
 
     fn open_input(
         &mut self,
-        index: usize,
         input: UnrealInput<'_>,
         workspace: &Path,
         drg_layout: bool,
+        payloads: &mut Payloads<'_>,
     ) -> Result<(), UnrealEngineError> {
         let candidate_start = self.candidates.len();
         let mut inspection = InputInspection {
@@ -239,11 +414,13 @@ impl MaterializedInputs {
                     "artifact.pak".to_owned(),
                     file,
                     &mut inspection,
+                    payloads,
+                    false,
                 )?;
             }
             UnrealInputFormat::Zip => {
                 reject_content_prefix(&input)?;
-                self.open_zip(index, &input.input_id, file, workspace, &mut inspection, drg_layout)?;
+                self.open_zip(&input.input_id, file, workspace, &mut inspection, payloads)?;
             }
             UnrealInputFormat::DirectorySnapshot => {
                 let prefix = input.content_prefix.as_deref().ok_or_else(|| {
@@ -259,22 +436,23 @@ impl MaterializedInputs {
                     }
                 })?;
                 self.open_snapshot(
-                    index,
                     &input.input_id,
                     prefix,
                     file,
                     workspace,
                     &mut inspection,
                     drg_layout,
+                    payloads,
                 )?;
             }
         }
+        let mut seen = BTreeSet::new();
         inspection.files = self.candidates[candidate_start..]
             .iter()
+            .filter(|candidate| seen.insert(candidate.key.as_str()))
             .map(|candidate| candidate.relative_path.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .collect();
+        inspection.files.sort_unstable();
         self.inspections.push(inspection);
         Ok(())
     }
@@ -285,6 +463,8 @@ impl MaterializedInputs {
         source_name: String,
         mut file: File,
         inspection: &mut InputInspection,
+        payloads: &mut Payloads<'_>,
+        nested: bool,
     ) -> Result<(), UnrealEngineError> {
         let archive = PakArchive::open(&mut file).map_err(|error| UnrealEngineError::Archive {
             input_id: input_id.to_owned(),
@@ -320,9 +500,10 @@ impl MaterializedInputs {
                 input_id: input_id.to_owned(),
                 relative_path,
                 key,
-                payload: CandidatePayload::Pak {
-                    source_index,
-                    stored_path: stored_path.clone(),
+                payload: if matches!(payloads, Payloads::Build) {
+                    CandidatePayload::Pak { source_index, stored_path: stored_path.clone() }
+                } else {
+                    CandidatePayload::InspectionOnly
                 },
             });
         }
@@ -330,148 +511,53 @@ impl MaterializedInputs {
             source_name,
             metadata,
         });
-        self.pak_sources.push(PakSource {
-            input_id: input_id.to_owned(),
-            file,
-            archive,
-        });
+        match payloads {
+            Payloads::Build => self.pak_sources.push(PakSource {
+                input_id: input_id.to_owned(),
+                file,
+                archive,
+            }),
+            Payloads::Room(sources) if nested => sources.push(file),
+            _ => {}
+        }
         Ok(())
     }
 
     fn open_zip(
         &mut self,
-        index: usize,
         input_id: &str,
         file: File,
         workspace: &Path,
         inspection: &mut InputInspection,
-        drg_layout: bool,
+        payloads: &mut Payloads<'_>,
     ) -> Result<(), UnrealEngineError> {
-        let mut archive = ZipArchive::new(file).map_err(|error| UnrealEngineError::Archive {
-            input_id: input_id.to_owned(),
-            reason: error.to_string(),
-        })?;
-        self.bump_entries(input_id, archive.len() as u64)?;
-        let mut paths = BTreeMap::new();
-        let mut pak_entries = Vec::new();
-        let mut expanded = 0_u64;
-        for entry_index in 0..archive.len() {
-            let entry =
-                archive
-                    .by_index(entry_index)
-                    .map_err(|error| UnrealEngineError::Archive {
-                        input_id: input_id.to_owned(),
-                        reason: error.to_string(),
-                    })?;
-            validate_zip_type(&entry).map_err(|reason| UnrealEngineError::InvalidInput {
-                input_id: input_id.to_owned(),
-                reason,
-            })?;
-            let decoded_name = if drg_layout {
-                // Match the ZIP name and case-folded ordering used by DRG host integration.
-                std::borrow::Cow::Borrowed(entry.name())
-            } else {
-                std::borrow::Cow::Owned(
-                    mintcat_loader_ue4ss::decode_zip_entry_name(entry.name_raw()).map_err(|reason| {
-                        UnrealEngineError::InvalidInput { input_id: input_id.to_owned(), reason }
-                    })?
-                )
-            };
-            let path = checked_portable_path(&decoded_name, self.limits.max_path_bytes).map_err(
-                |reason| UnrealEngineError::InvalidInput {
-                    input_id: input_id.to_owned(),
-                    reason,
-                },
-            )?;
-            register_archive_path(&mut paths, &path, entry.is_dir()).map_err(|reason| {
-                UnrealEngineError::InvalidInput {
-                    input_id: input_id.to_owned(),
-                    reason: format!("ZIP {reason}"),
-                }
-            })?;
-            if entry.size() > self.limits.max_entry_bytes {
-                return Err(UnrealEngineError::LimitExceeded {
-                    input_id: input_id.to_owned(),
-                    limit: format!("ZIP entry exceeds {} bytes", self.limits.max_entry_bytes),
-                });
-            }
-            expanded = expanded.checked_add(entry.size()).ok_or_else(|| {
-                UnrealEngineError::LimitExceeded {
-                    input_id: input_id.to_owned(),
-                    limit: "ZIP expanded byte count overflow".to_owned(),
-                }
-            })?;
-            if expanded > self.limits.max_expanded_bytes {
-                return Err(UnrealEngineError::LimitExceeded {
-                    input_id: input_id.to_owned(),
-                    limit: format!(
-                        "ZIP expanded bytes exceed {}",
-                        self.limits.max_expanded_bytes
-                    ),
-                });
-            }
-            if entry.size() > 0
-                && (entry.compressed_size() == 0
-                    || entry.size()
-                        > entry
-                            .compressed_size()
-                            .saturating_mul(self.limits.max_compression_ratio))
-            {
-                return Err(UnrealEngineError::LimitExceeded {
-                    input_id: input_id.to_owned(),
-                    limit: "ZIP compression ratio".to_owned(),
-                });
-            }
-            if !entry.is_dir() && has_extension(&path, "pak") {
-                pak_entries.push((entry_index, path));
-            } else {
-                inspection.ignored_entries += 1;
-            }
-        }
-        if pak_entries.is_empty() || (!drg_layout && pak_entries.len() != 1) {
+        let mut archive = UnrealZipInput::open(file, input_id, self.limits)?;
+        self.bump_entries(input_id, archive.archive.len() as u64)?;
+        if archive.pak_count() == 0 {
             return Err(UnrealEngineError::ZipPakCount {
                 input_id: input_id.to_owned(),
-                found: pak_entries.len(),
+                found: 0,
             });
         }
-        let (entry_index, source_name) = pak_entries.into_iter()
-            .min_by_key(|(_, path)| path.to_ascii_lowercase()).expect("at least one PAK entry");
-        let output_path = workspace.join(format!("zip-{index}.pak"));
-        let mut output = create_new(&output_path, "creating ZIP PAK staging")?;
-        let mut entry =
-            archive
-                .by_index(entry_index)
-                .map_err(|error| UnrealEngineError::Archive {
-                    input_id: input_id.to_owned(),
-                    reason: error.to_string(),
-                })?;
-        let declared_size = entry.size();
-        let copied = io::copy(
-            &mut Read::by_ref(&mut entry).take(declared_size.saturating_add(1)),
-            &mut output,
-        )
-            .map_err(|source| io_error("extracting ZIP PAK payload", source))?;
-        if copied != declared_size {
-            return Err(UnrealEngineError::Archive {
-                input_id: input_id.to_owned(),
-                reason: "ZIP PAK payload size does not match its declaration".to_owned(),
-            });
+        inspection.ignored_entries = (archive.archive.len() - archive.pak_count()) as u64;
+        for position in 0..archive.pak_count() {
+            let mut output = stage_pak(workspace, "creating ZIP PAK staging")?;
+            archive.copy_pak(position, &mut output)?;
+            output.rewind().map_err(|source| io_error("rewinding ZIP PAK payload", source))?;
+            self.add_pak_source(input_id, archive.paks[position].0.clone(), output, inspection, payloads, true)?;
         }
-        output
-            .seek(SeekFrom::Start(0))
-            .map_err(|source| io_error("rewinding ZIP PAK payload", source))?;
-        self.add_pak_source(input_id, source_name, output, inspection)
+        Ok(())
     }
 
     fn open_snapshot(
         &mut self,
-        index: usize,
         input_id: &str,
         content_prefix: &str,
         mut file: File,
         workspace: &Path,
         inspection: &mut InputInspection,
         drg_layout: bool,
+        payloads: &mut Payloads<'_>,
     ) -> Result<(), UnrealEngineError> {
         let snapshot = read_directory_snapshot_index(
             &mut file,
@@ -506,10 +592,6 @@ impl MaterializedInputs {
             }
         }
 
-        self.snapshot_sources.push(SnapshotSource {
-            input_id: input_id.to_owned(),
-            file,
-        });
         loose.sort_by(|left, right| {
             left.0
                 .to_ascii_lowercase()
@@ -521,23 +603,21 @@ impl MaterializedInputs {
                 input_id: input_id.to_owned(),
                 key: relative_path.to_ascii_lowercase(),
                 relative_path,
-                payload: CandidatePayload::Snapshot {
-                    source_index,
-                    offset,
-                    size,
+                payload: if matches!(payloads, Payloads::Build) {
+                    CandidatePayload::Snapshot { source_index, offset, size }
+                } else {
+                    CandidatePayload::InspectionOnly
                 },
             });
         }
 
         nested_paks.sort_by_key(|entry| entry.0.to_ascii_lowercase());
-        for (nested_index, (source_name, offset, size)) in nested_paks.into_iter().enumerate() {
-            let path = workspace.join(format!("snapshot-{index}-{nested_index}.pak"));
-            let mut output = create_new(&path, "creating snapshot PAK staging")?;
-            let source = &mut self.snapshot_sources[source_index].file;
-            source
+        for (source_name, offset, size) in nested_paks {
+            let mut output = stage_pak(workspace, "creating snapshot PAK staging")?;
+            file
                 .seek(SeekFrom::Start(offset))
                 .map_err(|source| io_error("seeking snapshot PAK", source))?;
-            let copied = io::copy(&mut Read::by_ref(source).take(size), &mut output)
+            let copied = io::copy(&mut Read::by_ref(&mut file).take(size), &mut output)
                 .map_err(|source| io_error("extracting snapshot PAK", source))?;
             if copied != size {
                 return Err(UnrealEngineError::Archive {
@@ -548,7 +628,10 @@ impl MaterializedInputs {
             output
                 .seek(SeekFrom::Start(0))
                 .map_err(|source| io_error("rewinding snapshot PAK", source))?;
-            self.add_pak_source(input_id, source_name, output, inspection)?;
+            self.add_pak_source(input_id, source_name, output, inspection, payloads, true)?;
+        }
+        if matches!(payloads, Payloads::Build) {
+            self.snapshot_sources.push(SnapshotSource { input_id: input_id.to_owned(), file });
         }
         Ok(())
     }
@@ -683,15 +766,10 @@ fn register_archive_path(
     if paths.contains_key(&key) {
         return Err(format!("contains duplicate or case-colliding path {path}"));
     }
-    let components = key.split('/').collect::<Vec<_>>();
-    let mut prefix = String::new();
-    for component in components.iter().take(components.len().saturating_sub(1)) {
-        if !prefix.is_empty() {
-            prefix.push('/');
-        }
-        prefix.push_str(component);
+    for (end, _) in key.match_indices('/') {
+        let prefix = &key[..end];
         if paths
-            .get(&prefix)
+            .get(prefix)
             .is_some_and(|existing_is_directory| !existing_is_directory)
         {
             return Err(format!("file {prefix} collides with child path {path}"));
@@ -700,8 +778,9 @@ fn register_archive_path(
     if !is_directory {
         let child_prefix = format!("{key}/");
         if paths
-            .keys()
-            .any(|existing| existing.starts_with(&child_prefix))
+            .range::<str, _>((std::ops::Bound::Included(child_prefix.as_str()), std::ops::Bound::Unbounded))
+            .next()
+            .is_some_and(|(existing, _)| existing.starts_with(&child_prefix))
         {
             return Err(format!("file {path} collides with an existing child path"));
         }
@@ -722,11 +801,6 @@ fn validate_zip_type<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Result<(), S
     }
 }
 
-fn create_new(path: &Path, scope: &str) -> Result<File, UnrealEngineError> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|source| io_error(scope, source))
+fn stage_pak(workspace: &Path, scope: &str) -> Result<File, UnrealEngineError> {
+    tempfile::tempfile_in(workspace).map_err(|source| io_error(scope, source))
 }

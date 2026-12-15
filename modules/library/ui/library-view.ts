@@ -2,18 +2,18 @@ import type * as React from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import type { MenuProps } from 'antd';
 import type { DownloadOverlay, GroupSummary, ModConflictItem, ModSummary, SourceSearchItem } from '@mintcat/sdk-ts';
-import { createDiagnosticExportControl, formatInstallProgressDetail, getSearchShortcutLabel, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, tr } from '@mintcat/sdk-ui';
-import type { DiagnosticIncident } from '@mintcat/sdk-ui';
+import { createDiagnosticExportControl, formatInstallProgressDetail, getSearchShortcutLabel, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, safeDiagnosticText, tr, UiErrorAction, UiErrorDetails, UiErrorNotice } from '@mintcat/sdk-ui';
+import type { DiagnosticIncident, UiErrorPresentation } from '@mintcat/sdk-ui';
 import {
-  canEditProfileContent,
   deploymentStatus,
-  describeDeployProgress,
   downloadPhaseLabel,
   sameDeployTarget,
   extractGameVersionTags,
   formatVersionText,
   groupDropTarget,
   indexDownloadOverlays,
+  libraryTaskError,
+  mustKeepLibraryTask,
   matchesModFacets,
   modApprovalLabel,
   modCategoryLabel,
@@ -22,19 +22,19 @@ import {
   modDropTarget,
   modHasUpdate,
   modMultiplayerLabel,
-  modMultiplayerRequirement,
+  modListTags,
   modSourceUrl,
   MULTIPLAYER_TAGS,
   overlayProgressPercent,
   parseModUrlLines,
   pendingDownloadRisk,
   pendingVersionLabel,
+  toggleModSelection,
 } from './library-model';
-import type { ModFacetFilters, ModSortMode, ModStatusFilter } from './library-model';
+import type { ModFacetFilters, ModGrouping, ModSortMode, ModStatusFilter } from './library-model';
 import type { LibraryActions, LibraryState, LibraryTask, UrlBatchAddReport } from './library';
 import { ProfileManager } from './profile-manager';
 import { useLibraryFileDrop, FileListArea } from './library-file-drop';
-import { GameBanner, type BannerActivity, type GameChange } from './game-banner';
 import { LibraryTableBody } from './library-table-body';
 
 export type LibraryPage = 'mods' | 'downloads';
@@ -46,7 +46,7 @@ interface LibraryViewProps {
   page: LibraryPage;
   toolbar?: HTMLElement;
 }
-type Dialog = { title: string; value: string; submit(value: string): Promise<void> };
+type Dialog = { title: string; value: string; submit(value: string): Promise<void>; mod?: ModSummary; error?: UiErrorPresentation };
 type ContextMenuState = { x: number; y: number; items: NonNullable<MenuProps['items']>; onClick: (key: string) => void };
 type DropSide = 'before' | 'after' | 'inside';
 type DragDrop = { targetKey: string; side: DropSide } & (
@@ -95,10 +95,16 @@ type LibraryRow =
 type ExpansionIntent = { expanded: boolean; save: boolean };
 
 const ROOT_GROUP_VALUE = '__root__';
-const MOD_COLUMNS = ['order', 'name', 'compat', 'version', 'category', 'multiplayer', 'approval', 'enabled', 'actions'];
+const MOD_COLUMNS = ['order', 'name', 'version', 'compat', 'tags', 'enabled', 'actions'];
 const ROOM_SYNC_COLUMNS = [...MOD_COLUMNS.slice(0, -1), 'room-sync', 'actions'];
 const sourceOrder = ['modio', 'nexusmods', 'modcat', 'local'];
 const terminalStates = ['succeeded', 'failed', 'cancelled', 'recovery-required'];
+type TaskFilter = 'all' | 'active' | 'attention' | 'done' | 'cancelled';
+function taskGroup(state: string): Exclude<TaskFilter, 'all'> {
+  if (state === 'failed' || state === 'awaiting-approval' || state === 'recovery-required') return 'attention';
+  if (state === 'cancelled') return 'cancelled';
+  return state === 'succeeded' ? 'done' : 'active';
+}
 const DEFAULT_FACETS: ModFacetFilters = {
   status: 'all',
   sourceId: '',
@@ -112,6 +118,9 @@ const BYTE_FORMATS = [0, 1, 2].map(digits => new Intl.NumberFormat(getUiLanguage
 const TASK_TIME_FORMAT = new Intl.DateTimeFormat(getUiLanguage(), {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
+const TASK_DATE = new Intl.DateTimeFormat(getUiLanguage(), {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
 
 function parseTaskTime(value: string): number {
   const timestamp = value.startsWith('unix-ms:') ? Number(value.slice('unix-ms:'.length)) : Date.parse(value);
@@ -119,7 +128,7 @@ function parseTaskTime(value: string): number {
 }
 
 function SourceMarker({ source, label, enabled }: { source: string; label: string; enabled: boolean }): ReactElement {
-  const { React, Antd } = getSharedRuntime();
+  const { React, Antd, Icons } = getSharedRuntime();
   const marker = React.useRef<HTMLSpanElement>(null);
   const previous = React.useRef(enabled);
   React.useLayoutEffect(() => {
@@ -130,14 +139,14 @@ function SourceMarker({ source, label, enabled }: { source: string; label: strin
   return React.createElement(Antd.Tooltip, { title: tr(`来源：${label}`, `Source: ${label}`) }, React.createElement('span', {
     ref: marker, className: `library-mod-source-dot library-source-${source}`, 'aria-label': tr(`来源：${label}`, `Source: ${label}`), role: 'img',
     onAnimationEnd: (event: React.AnimationEvent<HTMLSpanElement>) => { delete event.currentTarget.dataset.signal; },
-  }));
+  }, React.createElement(source === 'local' ? Icons.FileOutlined : Icons.InboxOutlined)));
 }
 
 export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: LibraryViewProps): ReactElement {
   const { React, Antd, Icons, createPortal } = getSharedRuntime();
   const h = React.createElement;
   const state = React.useSyncExternalStore(subscribe, getSnapshot);
-  const [multiSelect, setMultiSelect] = React.useState(false);
+  const [detailId, setDetailId] = React.useState<string>();
   const [selected, setSelected] = React.useState<string[]>([]);
   const [expansion, setExpansion] = React.useState(() => ({
     groups: state.groups, intents: new Map<string, ExpansionIntent>(),
@@ -160,22 +169,24 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const [urlInput, setUrlInput] = React.useState('');
   const [clipboardImport, setClipboardImport] = React.useState('');
   const [onlineSubmitting, setOnlineSubmitting] = React.useState(false);
+  const submittingOnline = React.useRef(false);
   const [urlReport, setUrlReport] = React.useState<UrlBatchAddReport | undefined>();
   const [subscribedSelected, setSubscribedSelected] = React.useState<string[]>([]);
+  const [submitError, setSubmitError] = React.useState<UiErrorPresentation>();
   const [conflictsOpen, setConflictsOpen] = React.useState(false);
   const [dialog, setDialog] = React.useState<Dialog | undefined>();
   const [dialogValue, setDialogValue] = React.useState('');
   const [selectionPaths, setSelectionPaths] = React.useState<Record<string, string>>({});
   const [facets, setFacets] = React.useState<ModFacetFilters>(DEFAULT_FACETS);
   const [facetsOpen, setFacetsOpen] = React.useState(false);
-  const [groupByPreference, setGroupByPreference] = React.useState<'source' | 'profile' | undefined>(() => {
+  const [groupByPreference, setGroupByPreference] = React.useState<ModGrouping | undefined>(() => {
     try {
       const saved = localStorage.getItem('mintcat.library.groupBy');
-      return saved === 'source' || saved === 'profile' ? saved : undefined;
+      return saved === 'source' || saved === 'profile' || saved === 'none' ? saved : undefined;
     } catch { return undefined; }
   });
   const groupBy = groupByPreference ?? (state.groups.length ? 'profile' : 'source');
-  const setGroupByPersisted = (next: 'source' | 'profile'): void => {
+  const setGroupByPersisted = (next: ModGrouping): void => {
     setGroupByPreference(next);
     try { localStorage.setItem('mintcat.library.groupBy', next); } catch { /* ignore storage errors */ }
   };
@@ -183,6 +194,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const [activeSort, setActiveSort] = React.useState<ModSortMode | undefined>(undefined);
   const [contextMenu, setContextMenu] = React.useState<ContextMenuState | undefined>(undefined);
   const [tasksOpen, setTasksOpen] = React.useState(false);
+  const [taskFilter, setTaskFilter] = React.useState<TaskFilter>('all');
   const tasksButton = React.useRef<HTMLButtonElement>(null);
   const tasksId = React.useId();
   const closeTasksOnEscape = (event: React.KeyboardEvent): void => {
@@ -222,26 +234,23 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const [dropTarget, setDropTarget] = React.useState<{ key: string; side: DropSide }>();
   const searchInput = React.useRef<HTMLInputElement>(null);
   const { modal } = Antd.App.useApp();
-  const writable = canEditProfileContent(state.content) && !state.pending && !!state.mods;
+  const writable = state.content?.writable === true && state.content.profileId === state.profileId
+    && !state.content.busyOperationId && !state.content.recoveryRequired && !state.pending
+    && state.mods?.profileId === state.profileId && !state.deployments.has(state.gameId);
   const searching = !!state.query.trim();
   const canDragMods = writable && (!searching || groupBy === 'profile');
   const items = state.mods?.items ?? [];
   const itemsById = React.useMemo(() => new Map(items.map(mod => [mod.profileModId, mod])), [items]);
-  const selectedIds = React.useMemo(() => selected.filter(id => itemsById.has(id)), [selected, itemsById]);
-  const selectedIdSet = React.useMemo(() => new Set(selectedIds), [selectedIds]);
-  const selectedMods = React.useMemo(() => items.filter(mod => selectedIdSet.has(mod.profileModId)), [items, selectedIdSet]);
+  const detail = detailId ? itemsById.get(detailId) : undefined;
   const profile = state.profiles.find(item => item.profileId === state.profileId);
   const currentGame = state.games.find(game => game.gameId === state.gameId);
-  const [gameChange, setGameChange] = React.useState<GameChange>();
-  React.useEffect(() => {
-    if (!gameChange?.revealing) return;
-    const timer = window.setTimeout(() => setGameChange(undefined), 350);
-    return () => window.clearTimeout(timer);
-  }, [gameChange]);
   const currentVariant = currentGame?.variants.find(item => item.variantId === state.variantId) ?? currentGame?.variants[0];
-  const roomSync = currentGame?.gameId === 'game:drg' && currentGame.roomPakSync && currentVariant?.variantId === 'steam';
+  const roomSync = currentGame?.gameId === 'game:drg' && currentVariant?.variantId === 'steam';
+  const canSetRoomSync = roomSync && currentGame.roomPakSync && writable;
   const modColumns = roomSync ? ROOM_SYNC_COLUMNS : MOD_COLUMNS;
-  const roomSyncHint = tr('一键安装后，房主只向加入房间且启用了 PakSync 的玩家同步勾选并启用的模组 Pak。', 'After installing, the host shares PAKs from checked and enabled mods with joining players who have PakSync enabled.');
+  const roomSyncHint = currentGame?.roomPakSync
+    ? tr('双方需使用兼容的 Windows Steam 版，并在游戏设置中开启 UE4SS 加载器。房主勾选并启用要分享的模组及依赖，双方再点「一键安装」。只同步 Pak 文件；仅接收时可使用空配置。', 'Both players need compatible Windows Steam builds and UE4SS enabled in Game settings. The host must check and enable the mods and dependencies to share. Both players then install mods. Only PAK files are shared; guests can use an empty profile.')
+    : tr('当前游戏支持包不含 PakSync。请从 MintCat 的发布渠道获取包含签名 PakSync 的 DRG 支持包，更新后重启 MintCat。双方都需开启 UE4SS 加载器并重新安装模组。', 'This game package does not include PakSync. Update to a DRG package with signed PakSync from the MintCat release channel and restart MintCat. Both players must enable UE4SS and reinstall mods.');
   const importSupported = !!currentGame?.localRemoteGameKey;
   const fileDrop = useLibraryFileDrop(page === 'mods' && writable && importSupported, importModalOpen, (paths, target) => {
     const groupId = target === 'modal' ? importTargetGroupId : undefined;
@@ -250,7 +259,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       setImportModalOpen(false);
       await actions.importLocalFiles(paths, groupId);
       if (groupId) setGroupByPersisted('profile');
-    });
+    }, tr('导入本地模组', 'Import local mods'));
   });
   const browseLocalImport = (kind: 'file' | 'directory') => {
     if (!writable || !importSupported) return;
@@ -259,7 +268,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     actions.run(async () => {
       await actions.importLocal(kind, groupId);
       if (groupId) setGroupByPersisted('profile');
-    });
+    }, tr('导入本地模组', 'Import local mods'));
   };
   const modioSupported = !!currentGame?.sourceIds.includes('modio');
   const canLaunchSteam = Boolean(currentVariant?.storeAppId);
@@ -294,34 +303,135 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const filterLabel = hasFacetFilter ? tr(`筛选（已启用 ${activeFacetCount} 项条件）`, `Filters (${activeFacetCount} active)`) : tr('筛选', 'Filters');
   const visibleItems = React.useMemo(() => items.filter(mod => matchesModFacets(mod, facets, pendingIds, updatableIds)),
     [items, facets, pendingIds, updatableIds]);
+  const { tableRows, visibleOrderIds } = React.useMemo(() => {
+    const tableRows: LibraryRow[] = [];
+    const visibleOrderIds: string[] = [];
+    if (page !== 'mods') return { tableRows, visibleOrderIds };
+    const ordered = [...visibleItems].sort((a, b) => a.sortOrder - b.sortOrder);
+    const addMods = (mods: readonly ModSummary[], depth: number) => {
+      for (const mod of mods) {
+        visibleOrderIds.push(mod.profileModId);
+        tableRows.push({ key: `mod:${mod.profileModId}`, kind: 'mod', mod, order: visibleOrderIds.length, depth });
+      }
+    };
+    const modsByBucket = new Map<string | undefined, ModSummary[]>();
+    for (const mod of ordered) {
+      const key = groupBy === 'source' ? mod.mod.sourceId : mod.groupId;
+      const bucket = modsByBucket.get(key);
+      if (bucket) bucket.push(mod);
+      else modsByBucket.set(key, [mod]);
+    }
+    if (groupBy !== 'source') {
+      const groupsByParent = new Map<string | undefined, GroupSummary[]>();
+      for (const group of state.groups) {
+        const bucket = groupsByParent.get(group.parentGroupId);
+        if (bucket) bucket.push(group);
+        else groupsByParent.set(group.parentGroupId, [group]);
+      }
+      const opened = new Set(expanded), visited = new Set<string>();
+      const walk = (parentId: string | undefined, depth: number) => {
+        const children = groupsByParent.get(parentId);
+        if (children) {
+          children.sort((a, b) => a.sortOrder - b.sortOrder);
+          for (const group of children) {
+            if (visited.has(group.groupId)) continue;
+            visited.add(group.groupId);
+            if (groupBy === 'profile') tableRows.push({ key: `group:${group.groupId}`, kind: 'group', group, depth });
+            if (groupBy === 'none' || opened.has(group.groupId)) walk(group.groupId, depth + 1);
+          }
+        }
+        const mods = modsByBucket.get(parentId);
+        if (mods) {
+          if (groupBy === 'profile' && parentId === undefined && children?.length) {
+            tableRows.push({ key: 'ungrouped-divider', kind: 'divider', count: mods.length });
+          }
+          addMods(mods, depth);
+        }
+      };
+      walk(undefined, 0);
+    } else {
+      const counts = new Map<string, number>();
+      for (const mod of items) counts.set(mod.mod.sourceId, (counts.get(mod.mod.sourceId) ?? 0) + 1);
+      const sources = Array.from(modsByBucket.keys()).filter((source): source is string => source !== undefined).sort((a, b) => {
+        const rankA = sourceOrder.indexOf(a), rankB = sourceOrder.indexOf(b);
+        return (rankA < 0 ? sourceOrder.length : rankA) - (rankB < 0 ? sourceOrder.length : rankB) || a.localeCompare(b);
+      });
+      for (const source of sources) {
+        const mods = modsByBucket.get(source)!;
+        const collapsed = collapsedSources.includes(source);
+        tableRows.push({ key: `source:${source}`, kind: 'source', source, mods, count: counts.get(source) ?? mods.length, collapsed });
+        if (!collapsed) addMods(mods, 1);
+      }
+    }
+    return { tableRows, visibleOrderIds };
+  }, [page, items, visibleItems, state.groups, groupBy, expanded, collapsedSources]);
+  const visibleIdSet = React.useMemo(() => new Set(visibleOrderIds), [visibleOrderIds]);
+  const revealed = React.useRef<LibraryState['revealTarget']>(undefined);
+  React.useLayoutEffect(() => {
+    const target = state.revealTarget;
+    if (!target || revealed.current === target || page !== 'mods' || state.mods?.profileId !== state.profileId) return;
+    const mod = itemsById.get(target.profileModId);
+    if (!mod || mod.modId !== target.modId || mod.incarnationId !== target.incarnationId) return;
+    if (visibleIdSet.has(mod.profileModId)) {
+      revealed.current = target;
+      revealMod.current?.(mod.profileModId);
+      return;
+    }
+    // Revealing a failed row must never persist group changes or start a batch selection.
+    if (!visibleItems.includes(mod)) setFacets(DEFAULT_FACETS);
+    if (groupBy === 'source' && collapsedSources.includes(mod.mod.sourceId)) {
+      setCollapsedSources(current => current.filter(source => source !== mod.mod.sourceId));
+    } else if (groupBy === 'profile') {
+      const intents = new Map(expansion.intents);
+      let changed = false;
+      const seen = new Set<string>();
+      for (let id = mod.groupId; id && !seen.has(id);) {
+        seen.add(id);
+        if (!expanded.includes(id)) {
+          intents.set(id, { expanded: true, save: false });
+          changed = true;
+        }
+        const parent = state.groups.find(group => group.groupId === id);
+        id = parent?.parentGroupId;
+      }
+      if (changed) setExpansion({ groups: state.groups, intents });
+    }
+  }, [state.revealTarget, state.mods, state.profileId, page, itemsById, visibleIdSet, visibleItems, groupBy, collapsedSources, expansion, expanded, state.groups]);
+  const selectedIds = React.useMemo(() => selected.filter(id => visibleIdSet.has(id)), [selected, visibleIdSet]);
+  const selectedIdSet = React.useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedMods = React.useMemo(() => selectedIds.map(id => itemsById.get(id)!), [itemsById, selectedIds]);
+  const allSelected = visibleOrderIds.length > 0 && selectedIds.length === visibleOrderIds.length;
+  React.useLayoutEffect(() => {
+    if (selectedIds.length !== selected.length) setSelected(selectedIds);
+    if (!selectedIds.length || !visibleIdSet.has(lastClickedId.current ?? '')) lastClickedId.current = undefined;
+  }, [selectedIds, selected.length, visibleIdSet]);
+  const selectMod = (id: string, shift: boolean): void => {
+    const anchor = shift ? lastClickedId.current : undefined;
+    if (!anchor) lastClickedId.current = id;
+    setSelected(current => toggleModSelection(current, visibleOrderIds, id, anchor));
+  };
   const deployment = deploymentStatus(state);
   const activeDeployment = state.deployments.get(state.gameId);
+  const pendingInstallRecovery = state.tasks.some(task => task.deployTarget?.installationId === state.installationId);
+  const unconfirmedInstall = state.unconfirmedInstalls?.has(state.installationId);
   const progress = activeDeployment && sameDeployTarget(state, activeDeployment.target) ? activeDeployment : undefined;
-  const deployHud = progress ? describeDeployProgress(progress) : undefined;
+  const installJobId = progress?.jobId;
   const deployFeedback = !progress && state.deployFeedback && sameDeployTarget(state, state.deployFeedback.target)
     ? state.deployFeedback : undefined;
   const isLaunching = deployFeedback?.kind === 'launching';
   const isApplied = !progress && deployment === 'applied';
   const needsApply = deployment === 'changed' || deployment === 'not-deployed';
   const missingInstallation = page === 'mods' && deployment === 'missing-installation';
-  const bannerActivity: BannerActivity | undefined = deployHud
-    ? (deployHud.kind === 'uninstall' ? 'uninstalling' : 'installing')
-    : deployFeedback?.kind === 'complete'
-      ? 'complete'
-      : deployFeedback?.kind === 'launching'
-        ? 'launching'
-        : undefined;
-  const bannerProgress = deployHud ? deployHud.percent : deployFeedback ? 100 : undefined;
   const enabledModCount = items.reduce((count, mod) => count + (mod.enabled ? 1 : 0), 0);
-  const toggleSelected = (id: string): void => setSelected(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
   const openContextMenu = (event: React.MouseEvent, menu: { items: NonNullable<MenuProps['items']>; onClick: (info: { key: string }) => void }): void => {
     event.preventDefault();
     event.stopPropagation();
-    const menuWidth = 236;
-    const estimatedHeight = menu.items.reduce((sum, item) => sum + (item && 'type' in item && item.type === 'divider' ? 9 : 34), 12);
-    const menuHeight = Math.min(window.innerHeight - 24, Math.max(160, estimatedHeight));
+    const menuWidth = 268;
+    const top = Math.max(8, (toolbar?.getBoundingClientRect().bottom ?? 0) + 8);
+    const bottom = document.getElementById('mc-profile-status')?.getBoundingClientRect().top || window.innerHeight;
+    const estimatedHeight = menu.items.reduce((sum, item) => sum + (item && 'type' in item && item.type === 'divider' ? 9 : 40), 12);
     const x = Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8));
-    const y = Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8));
+    const y = Math.max(top, Math.min(event.clientY, bottom - estimatedHeight - 8));
     setContextMenu({ x, y, items: menu.items, onClick: key => { setContextMenu(undefined); menu.onClick({ key }); } });
   };
   React.useEffect(() => {
@@ -358,12 +468,13 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     setImportTargetGroupId(targetGroupId);
     setUrlInput(text);
     setUrlReport(undefined);
+    setSubmitError(undefined);
     setSubscribedSelected([]);
     setImportModalOpen(true);
-    if (tab === 'subscribed') actions.run(() => actions.loadSubscribed(false));
+    if (tab === 'subscribed') actions.run(() => actions.loadSubscribed(false), tr('同步 mod.io 订阅', 'Sync mod.io subscriptions'));
   }, [actions]);
   React.useEffect(() => {
-    setSelected([]); setMultiSelect(false); setDialog(undefined); setProfilesOpen(false);
+    setSelected([]); setDetailId(undefined); setDialog(undefined); setProfilesOpen(false);
     setImportModalOpen(false); setConflictsOpen(false); setContextMenu(undefined);
     setSelectionPaths({}); setFacets(DEFAULT_FACETS); setFacetsOpen(false);
     lastClickedId.current = undefined;
@@ -391,35 +502,51 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     setClipboardImport('');
   }, [clipboardImport, state.initializing, onlineSubmitting, importModalOpen, openImportModal]);
   React.useEffect(() => { setCollapsedSources([]); }, [state.gameId]);
+  const icon = (name: keyof typeof Icons): ReactElement => h(Icons[name] as typeof Icons.HomeOutlined);
+  const ask = (title: string, value: string, submit: (value: string) => Promise<void>, mod?: ModSummary): void => {
+    setDialog({ title, value, submit, mod }); setDialogValue(value);
+  };
+  const confirm = (title: string, content: string, action: () => Promise<void>, okText?: string, mod?: ModSummary): void => {
+    modal.confirm({ title, content, okText: okText ?? tr('确认', 'Confirm'), cancelText: tr('取消', 'Cancel'), onOk: () => new Promise<void>((resolve, reject) => {
+      actions.run(async () => {
+        const current = getSnapshot();
+        if (current.profileId !== state.profileId || current.gameId !== state.gameId || current.generation !== state.generation) { resolve(); return; }
+        try { await action(); resolve(); } catch (error) { reject(error); throw error; }
+      }, title, mod);
+    }) });
+  };
+  const removeSelected = () => confirm(tr('批量移除模组', 'Remove selected mods'),
+    tr(`从当前配置中移除选中的 ${selectedIds.length} 个模组？`, `Remove ${selectedIds.length} selected ${selectedIds.length === 1 ? 'mod' : 'mods'} from this profile?`),
+    () => actions.removeMods(selectedIds), tr('移除', 'Remove'), selectedMods.length === 1 ? selectedMods[0] : undefined);
   React.useEffect(() => {
+    if (page !== 'mods') return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault(); searchInput.current?.focus();
+      if (event.defaultPrevented || contextMenu || document.querySelector('.ant-modal-wrap:not([style*="display: none"]), dialog[open]')) return;
+      const target = event.target instanceof HTMLElement ? event.target : undefined;
+      const command = event.ctrlKey || event.metaKey;
+      if (command && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        searchInput.current?.focus();
+        searchInput.current?.select();
         return;
       }
-      const target = event.target as HTMLElement | null;
-      const inEditable = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable));
-      if (!inEditable && page === 'mods' && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a' && visibleItems.length > 0) {
+      if (target?.matches('input:not([type="checkbox"]), textarea, select') || target?.isContentEditable) return;
+      if (command && event.key.toLowerCase() === 'a' && visibleOrderIds.length) {
         event.preventDefault();
-        setMultiSelect(true);
-        setSelected(visibleItems.map(item => item.profileModId));
-      } else if (event.key === 'Escape' && !inEditable) {
-        setContextMenu(undefined);
-        if (selected.length > 0) setSelected([]);
+        setSelected(visibleOrderIds);
+      } else if (event.key === 'Escape' && selectedIds.length) {
+        setSelected([]);
+      } else if (selectedIds.length && writable && event.key === 'Delete') {
+        event.preventDefault();
+        removeSelected();
+      } else if (selectedIds.length && writable && event.key === 'Enter' && !target?.closest('button, a, input, [role="menu"]')) {
+        event.preventDefault();
+        actions.run(() => actions.setBatchEnabled(selectedIds, !selectedMods.every(mod => mod.enabled)), tr('更改模组启用状态', 'Change enabled mods'), selectedMods.length === 1 ? selectedMods[0] : undefined);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [page, visibleItems, selected.length]);
-  const icon = (name: keyof typeof Icons): ReactElement => h(Icons[name] as typeof Icons.HomeOutlined);
-  const ask = (title: string, value: string, submit: (value: string) => Promise<void>): void => {
-    setDialog({ title, value, submit }); setDialogValue(value);
-  };
-  const confirm = (title: string, content: string, action: () => Promise<void>, okText?: string): void => {
-    modal.confirm({ title, content, okText: okText ?? tr('确认', 'Confirm'), cancelText: tr('取消', 'Cancel'), onOk: () => new Promise<void>((resolve, reject) => {
-      actions.run(async () => { try { await action(); resolve(); } catch (error) { reject(error); throw error; } });
-    }) });
-  };
+  }, [page, contextMenu, visibleOrderIds, selectedIds, selectedMods, writable, actions]);
   const openUrlBatchModal = (targetGroupId?: string): void => openImportModal('url', targetGroupId);
   const groupTreeData = React.useMemo<GroupTreeOption[]>(() => {
     const visited = new Set<string>();
@@ -456,20 +583,20 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     actions.run(async () => {
       await actions.sortMods(mode);
       setActiveSort(mode);
-    });
+    }, tr('排序模组', 'Sort mods'));
   };
   const groupChoices = [{ key: 'move:', label: tr('未分组', 'Ungrouped'), icon: icon('FolderOutlined') },
     ...state.groups.map(group => ({ key: `move:${group.groupId}`, label: group.name, icon: icon('FolderOutlined') }))];
   const moveWithin = (mod: ModSummary, offset: number): void => {
     const siblings = items.filter(item => item.groupId === mod.groupId).sort((a, b) => a.sortOrder - b.sortOrder);
     const position = siblings.findIndex(item => item.profileModId === mod.profileModId) + offset;
-    if (position >= 0 && position < siblings.length) actions.run(() => actions.moveMod(mod, position, mod.groupId));
+    if (position >= 0 && position < siblings.length) actions.run(() => actions.moveMod(mod, position, mod.groupId), tr('移动模组', 'Move mod'), mod);
   };
   const moveSelectedToGroup = (ids: string[], groupId?: string): void => {
     actions.run(async () => {
       await actions.moveModsBatch(ids, groupId);
       setGroupByPersisted('profile');
-    });
+    }, tr('移动模组到分组', 'Move mods to group'), ids.length === 1 ? itemsById.get(ids[0]) : undefined);
   };
   const modMenu = (mod: ModSummary) => {
     const url = modSourceUrl(mod);
@@ -487,6 +614,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     return {
       items: [
         ...batchItems,
+        { key: 'details', label: tr('模组详情', 'Mod details'), icon: icon('InfoCircleOutlined') },
+        ...(roomSync ? [{ key: 'room-sync', label: mod.syncToRoom ? tr('关闭房间同步', 'Turn off room sync') : tr('开启房间同步', 'Turn on room sync'), icon: icon('SyncOutlined'), disabled: !canSetRoomSync }] : []),
         { key: 'new-group', label: tr('新建分组', 'New group'), icon: icon('FolderAddOutlined'), disabled: !writable },
         ...(url ? [
           { key: 'open-url', label: tr('打开模组页面', 'Open mod page'), icon: icon('LinkOutlined') },
@@ -511,22 +640,24 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         { key: 'remove', label: tr('删除', 'Delete'), icon: icon('DeleteOutlined'), danger: true, disabled: !writable },
       ],
       onClick: ({ key }: { key: string }) => {
-        if (key === 'batch-enable') actions.run(() => actions.setBatchEnabled(selectedIds, true));
-        else if (key === 'batch-disable') actions.run(() => actions.setBatchEnabled(selectedIds, false));
-        else if (key === 'batch-update') actions.run(() => actions.updateMods(selectedMods.filter(m => m.mod.sourceId !== 'local').map(m => m.profileModId)));
+        if (key === 'batch-enable') actions.run(() => actions.setBatchEnabled(selectedIds, true), tr('批量启用模组', 'Enable selected mods'));
+        else if (key === 'batch-disable') actions.run(() => actions.setBatchEnabled(selectedIds, false), tr('批量禁用模组', 'Disable selected mods'));
+        else if (key === 'batch-update') actions.run(() => actions.updateMods(selectedMods.filter(m => m.mod.sourceId !== 'local').map(m => m.profileModId)), tr('更新所选模组', 'Update selected mods'));
         else if (key.startsWith('batch-move:')) moveSelectedToGroup(selectedIds, key.slice(11) || undefined);
-        else if (key === 'batch-copy') actions.run(() => actions.copyModLinks(selectedMods));
-        else if (key === 'batch-remove') confirm(tr('批量移除模组', 'Remove selected mods'), tr(`从当前配置中移除选中的 ${selectedIds.length} 个模组？`, `Remove ${selectedIds.length} selected ${selectedIds.length === 1 ? 'mod' : 'mods'} from this profile?`), () => actions.removeMods(selectedIds), tr('移除', 'Remove'));
+        else if (key === 'batch-copy') actions.run(() => actions.copyModLinks(selectedMods), tr('复制模组链接', 'Copy mod links'));
+        else if (key === 'batch-remove') removeSelected();
+        else if (key === 'details') setDetailId(mod.profileModId);
+        else if (key === 'room-sync') actions.run(() => actions.setRoomSync(mod, !mod.syncToRoom), tr('设置房间同步', 'Set room sync'), mod);
         else if (key === 'new-group') { setGroupByPersisted('profile'); ask(tr('新建分组', 'New group'), '', value => actions.createGroup(value)); }
-        else if (key === 'open-url') actions.run(() => actions.openModPage(mod));
-        else if (key === 'copy-url') actions.run(() => actions.copyModLinks([mod]));
-        else if (key === 'reveal-local') actions.run(() => actions.revealLocalMod(mod));
-        else if (key === 'check-update') actions.run(() => actions.checkUpdates([mod.profileModId]));
-        else if (key === 'update-latest') actions.run(() => actions.updateMods([mod.profileModId]));
-        else if (key === 'export') actions.run(() => actions.exportMod(mod));
-        else if (key === 'rename') ask(tr('重命名模组（所有配置共用）', 'Rename mod (shared across profiles)'), mod.displayName, value => actions.renameMod(mod, value));
-        else if (key === 'remove') confirm(tr('移除模组', 'Remove mod'), tr(`从当前配置中移除“${mod.displayName}”？`, `Remove “${mod.displayName}” from this profile?`), () => actions.removeMods([mod.profileModId]), tr('移除', 'Remove'));
-        else if (key === 'top') actions.run(() => actions.moveMod(mod, 0, mod.groupId));
+        else if (key === 'open-url') actions.run(() => actions.openModPage(mod), tr('打开模组页面', 'Open mod page'), mod);
+        else if (key === 'copy-url') actions.run(() => actions.copyModLinks([mod]), tr('复制模组链接', 'Copy mod link'), mod);
+        else if (key === 'reveal-local') actions.run(() => actions.revealLocalMod(mod), tr('打开本地模组位置', 'Show local mod file'), mod);
+        else if (key === 'check-update') actions.run(() => actions.checkUpdates([mod.profileModId]), tr('检查模组更新', 'Check for updates'), mod);
+        else if (key === 'update-latest') actions.run(() => actions.updateMods([mod.profileModId]), tr('下载最新版本', 'Download latest version'), mod);
+        else if (key === 'export') actions.run(() => actions.exportMod(mod), tr('导出模组', 'Export mod'), mod);
+        else if (key === 'rename') ask(tr('重命名模组（所有配置共用）', 'Rename mod (shared across profiles)'), mod.displayName, value => actions.renameMod(mod, value), mod);
+        else if (key === 'remove') confirm(tr('移除模组', 'Remove mod'), tr(`从当前配置中移除“${mod.displayName}”？`, `Remove “${mod.displayName}” from this profile?`), () => actions.removeMods([mod.profileModId]), tr('移除', 'Remove'), mod);
+        else if (key === 'top') actions.run(() => actions.moveMod(mod, 0, mod.groupId), tr('移动模组', 'Move mod'), mod);
         else if (key === 'up') moveWithin(mod, -1);
         else if (key === 'down') moveWithin(mod, 1);
         else if (key.startsWith('move:')) moveSelectedToGroup([mod.profileModId], key.slice(5) || undefined);
@@ -535,6 +666,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   };
   const sourceGroupMenu = (source: string, sourceMods: ModSummary[]) => {
     const ids = sourceMods.map(item => item.profileModId);
+    const visibleIds = ids.filter(id => visibleIdSet.has(id));
     const isLocal = source === 'local';
     const hasUrls = sourceMods.some(item => Boolean(modSourceUrl(item)));
     return {
@@ -555,21 +687,21 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         ] : []),
         ...(hasUrls ? [{ key: 'copy-all', label: tr('复制本组全部链接', 'Copy all links in group'), icon: icon('CopyOutlined') }] : []),
         { type: 'divider' as const },
-        { key: 'select-group', label: tr(`选中本组全部 (${ids.length})`, `Select all in group (${ids.length})`), icon: icon('CheckSquareOutlined'), disabled: !ids.length },
+        { key: 'select-group', label: tr(`选中本组可见模组 (${visibleIds.length})`, `Select visible mods in group (${visibleIds.length})`), icon: icon('CheckSquareOutlined'), disabled: !visibleIds.length },
         { key: 'switch-profile', label: tr('切换到自定义配置分组视图', 'Switch to profile groups'), icon: icon('FolderOutlined') },
         { key: 'sort', label: tr('排序', 'Sort'), icon: icon('SortAscendingOutlined'), disabled: !writable || !!state.query.trim(), children: sortMenuItems.map(item => item && 'key' in item && item.key ? { ...item, key: `sort:${String(item.key)}` } : item) },
       ],
       onClick: ({ key }: { key: string }) => {
-        if (key === 'import-file') actions.run(() => actions.importLocal('file'));
-        else if (key === 'import-dir') actions.run(() => actions.importLocal('directory'));
+        if (key === 'import-file') actions.run(() => actions.importLocal('file'), tr('导入本地模组', 'Import local mod'));
+        else if (key === 'import-dir') actions.run(() => actions.importLocal('directory'), tr('导入模组目录', 'Import mod folder'));
         else if (key === 'add-url') openUrlBatchModal(undefined);
         else if (key === 'new-group') { setGroupByPersisted('profile'); ask(tr('新建分组', 'New group'), '', value => actions.createGroup(value)); }
-        else if (key === 'enable-all') actions.run(() => actions.setBatchEnabled(ids, true));
-        else if (key === 'disable-all') actions.run(() => actions.setBatchEnabled(ids, false));
-        else if (key === 'check-all') actions.run(() => actions.checkUpdates(ids));
-        else if (key === 'update-all') actions.run(() => actions.updateMods(ids));
-        else if (key === 'copy-all') actions.run(() => actions.copyModLinks(sourceMods));
-        else if (key === 'select-group') { setMultiSelect(true); setSelected(current => [...new Set([...current, ...ids])]); }
+        else if (key === 'enable-all') actions.run(() => actions.setBatchEnabled(ids, true), tr('启用分组模组', 'Enable mods in group'));
+        else if (key === 'disable-all') actions.run(() => actions.setBatchEnabled(ids, false), tr('禁用分组模组', 'Disable mods in group'));
+        else if (key === 'check-all') actions.run(() => actions.checkUpdates(ids), tr('检查模组更新', 'Check for updates'));
+        else if (key === 'update-all') actions.run(() => actions.updateMods(ids), tr('更新分组模组', 'Update mods in group'));
+        else if (key === 'copy-all') actions.run(() => actions.copyModLinks(sourceMods), tr('复制模组链接', 'Copy mod links'));
+        else if (key === 'select-group') setSelected(current => [...new Set([...current, ...visibleIds])]);
         else if (key === 'switch-profile') setGroupByPersisted('profile');
         else if (key.startsWith('sort:')) triggerSort(key.slice(5) as ModSortMode);
       },
@@ -582,19 +714,19 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       { key: 'import-dir', label: tr('导入本地目录', 'Import local folder'), icon: icon('FolderOpenOutlined'), disabled: !writable || !importSupported },
       { type: 'divider' as const },
       { key: 'new-group', label: tr('新建配置分组', 'New profile group'), icon: icon('FolderAddOutlined'), disabled: !writable },
-      { key: 'toggle-multi', label: multiSelect ? tr('退出批量多选', 'Exit multi-select') : tr('开启批量多选', 'Enter multi-select'), icon: icon('CheckSquareOutlined') },
+      { key: 'select-all', label: allSelected ? tr('取消全选', 'Deselect all') : tr('全选可见模组', 'Select all visible mods'), icon: icon('CheckSquareOutlined'), disabled: !visibleOrderIds.length },
       { key: 'sort', label: tr('排序', 'Sort'), icon: icon('SortAscendingOutlined'), disabled: !writable || !!state.query.trim(), children: sortMenuItems.map(item => item && 'key' in item && item.key ? { ...item, key: `sort:${String(item.key)}` } : item) },
       { type: 'divider' as const },
       { key: 'refresh', label: tr('刷新列表', 'Refresh list'), icon: icon('SyncOutlined') },
     ],
     onClick: ({ key }: { key: string }) => {
       if (key === 'add-url') openUrlBatchModal(undefined);
-      else if (key === 'import-file') actions.run(() => actions.importLocal('file'));
-      else if (key === 'import-dir') actions.run(() => actions.importLocal('directory'));
+      else if (key === 'import-file') actions.run(() => actions.importLocal('file'), tr('导入本地模组', 'Import local mod'));
+      else if (key === 'import-dir') actions.run(() => actions.importLocal('directory'), tr('导入模组目录', 'Import mod folder'));
       else if (key === 'new-group') { setGroupByPersisted('profile'); ask(tr('新建分组', 'New group'), '', value => actions.createGroup(value)); }
-      else if (key === 'toggle-multi') { setMultiSelect(value => !value); setSelected([]); }
+      else if (key === 'select-all') setSelected(allSelected ? [] : visibleOrderIds);
       else if (key.startsWith('sort:')) triggerSort(key.slice(5) as ModSortMode);
-      else if (key === 'refresh') actions.run(actions.refresh);
+      else if (key === 'refresh') actions.run(actions.refresh, tr('刷新模组库', 'Refresh mod library'));
     },
   });
   const finishDrag = (): void => {
@@ -605,6 +737,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   };
   const beginPointerDrag = (event: React.PointerEvent, key: string, label: string, fromHandle = false): void => {
     if (event.button !== 0 || (key.startsWith('mod:') ? !canDragMods : !writable || searching)) return;
+    if (key.startsWith('mod:') && (event.shiftKey || event.ctrlKey || event.metaKey)) return;
     if (!fromHandle) {
       const target = event.target as HTMLElement | null;
       if (target?.closest('button, a, input, select, textarea, .ant-select, .ant-switch, .ant-checkbox-wrapper, .mod-row-menu')) {
@@ -616,7 +749,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       event.stopPropagation();
     }
     const batchIds = key.startsWith('mod:') && selectedIds.length >= 2 && selectedIdSet.has(key.slice(4)) ? selectedIds : undefined;
-    if (batchIds && groupBy === 'source') return;
+    if (batchIds && groupBy !== 'profile') return;
     pointerDrag.current = { pointerId: event.pointerId, key,
       label: batchIds ? tr(`${batchIds.length} 个模组`, `${batchIds.length} selected mods`) : label,
       startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, active: false, batchIds };
@@ -696,13 +829,13 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       }
       if (drop.kind === 'membership') {
         const ids = drag.batchIds ?? [dragKey.slice(4)];
-        actions.run(() => actions.moveModsBatch(ids, drop.groupId));
+        actions.run(() => actions.moveModsBatch(ids, drop.groupId), tr('移动模组到分组', 'Move mods to group'), ids.length === 1 ? itemsById.get(ids[0]) : undefined);
       } else if (drop.kind === 'mod') {
         const draggedMod = itemsById.get(dragKey.slice(4));
-        if (draggedMod) actions.run(() => actions.moveMod(draggedMod, drop.position, drop.groupId));
+        if (draggedMod) actions.run(() => actions.moveMod(draggedMod, drop.position, drop.groupId), tr('移动模组', 'Move mod'), draggedMod);
       } else if (drop.kind === 'group') {
         const draggedGroup = state.groups.find(item => `group:${item.groupId}` === dragKey);
-        if (draggedGroup) actions.run(() => actions.moveGroup(draggedGroup, drop.parentGroupId, drop.position));
+        if (draggedGroup) actions.run(() => actions.moveGroup(draggedGroup, drop.parentGroupId, drop.position), tr('移动分组', 'Move group'));
       }
     };
     const onCancel = (event: PointerEvent): void => {
@@ -730,6 +863,23 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     modcat: 'ModCat',
     local: tr('本地导入', 'Local import'),
   };
+  const metadataCell = (mod: ModSummary, labels: string[], versions: boolean) => {
+    const title = versions ? tr('适配游戏版本', 'Supported game versions') : tr('全部标签', 'All tags');
+    const limit = versions ? 1 : 2;
+    const more = labels.length - limit;
+    const hint = versions ? tr('仅列出作者标注的游戏版本。', 'Only versions marked by the author are listed.') : undefined;
+    const chip = (label: string) => h('span', { key: label, className: 'library-tag' }, label);
+    return h('td', { className: 'library-metadata-cell' }, !labels.length
+      ? h('span', { className: 'library-empty-dash', title: versions ? tr('作者未标注适配版本', 'No game version specified by the author') : undefined }, '—')
+      : h(Antd.Popover, {
+        trigger: 'click', placement: 'bottomLeft', destroyOnHidden: true,
+        title, content: h('div', { className: 'library-metadata-panel' },
+          h('span', null, mod.displayName), h('div', { className: 'library-tags' }, labels.map(chip)), hint),
+      }, h('button', { type: 'button', className: versions ? 'library-game-versions' : 'library-tags',
+        'aria-label': `${title}: ${labels.join(', ')}`, onClick: (event: React.MouseEvent) => event.stopPropagation() },
+        versions ? h('span', { className: more > 0 ? 'library-version-multiple' : undefined }, labels[0]) : labels.slice(0, limit).map(chip),
+        more > 0 ? h('small', { className: 'library-hidden-count', 'aria-hidden': true }, `+${more}`) : null)));
+  };
   const renderMod = (mod: ModSummary, order: number, depth: number, rowIndex: number): ReactElement => {
     const overlay = overlays?.get(mod.profileModId);
     const pending = pendingVersionLabel(overlay);
@@ -737,10 +887,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const details = state.versions[mod.profileModId];
     const version = mod.versionSelection.kind === 'pinned' ? `pinned:${mod.versionSelection.versionId}` : 'auto';
     const gameVersions = extractGameVersionTags(mod.tags);
-    const categories = modCategoryTags(mod.tags);
-    const multiplayer = modMultiplayerRequirement(mod.tags);
-    const multiplayerLabel = modMultiplayerLabel(multiplayer);
-    const approvalLabel = modApprovalLabel(mod.approvalStatus);
+    const tags = modListTags(mod);
     const isLocalSource = mod.mod.sourceId === 'local';
     const rawDisplayVer = modDisplayVersion(mod);
     const friendlyVersionLabel = (versionId?: string, displayVersion?: string): string => {
@@ -772,44 +919,26 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     return h('tr', {
       key: mod.profileModId,
       'aria-rowindex': rowIndex,
-      className: `library-mod-row${order % 2 === 0 ? ' library-row-alt' : ''}${!mod.enabled ? ' library-row-disabled' : ''}${selectedIdSet.has(mod.profileModId) ? ' library-row-selected' : ''}${pendingIds.has(mod.profileModId) ? ' library-row-busy' : ''}${progressPct !== undefined ? ' library-row-progress' : ''}${draggingKey === `mod:${mod.profileModId}` ? ' library-row-dragging' : ''}${depth > 0 ? ' library-row-nested' : ''}`,
+      className: `library-mod-row${!mod.enabled ? ' library-row-disabled' : ''}${selectedIdSet.has(mod.profileModId) ? ' library-row-selected' : ''}${progressPct !== undefined ? ' library-row-progress' : ''}${draggingKey === `mod:${mod.profileModId}` ? ' library-row-dragging' : ''}`,
       style: rowStyle,
       tabIndex: 0, 'data-mod-id': mod.profileModId, 'aria-selected': selectedIdSet.has(mod.profileModId),
       'data-import-new': state.newImportRowId === mod.profileModId || undefined,
       'data-drop-side': dropTarget?.key === `mod:${mod.profileModId}` ? dropTarget.side : undefined,
-      onContextMenu: (event: React.MouseEvent) => {
-        if (!selectedIdSet.has(mod.profileModId)) {
-          setSelected([mod.profileModId]);
-          lastClickedId.current = mod.profileModId;
-        }
-        openContextMenu(event, modMenu(mod));
-      },
+      onContextMenu: (event: React.MouseEvent) => openContextMenu(event, modMenu(mod)),
       onClick: (event: React.MouseEvent) => {
         if (Date.now() < suppressClickUntil.current) return;
-        if (event.shiftKey && lastClickedId.current) {
-          const from = visibleOrderIds.indexOf(lastClickedId.current);
-          const to = visibleOrderIds.indexOf(mod.profileModId);
-          if (from >= 0 && to >= 0) {
-            const [start, end] = from < to ? [from, to] : [to, from];
-            const range = visibleOrderIds.slice(start, end + 1);
-            setSelected(current => [...new Set([...current, ...range])]);
-            return;
-          }
-        }
-        lastClickedId.current = mod.profileModId;
-        if (multiSelect || event.ctrlKey || event.metaKey) toggleSelected(mod.profileModId);
-        else setSelected([mod.profileModId]);
+        if (selectedIds.length || event.ctrlKey || event.metaKey || event.shiftKey) selectMod(mod.profileModId, event.shiftKey);
+        else setDetailId(mod.profileModId);
       },
       onPointerDown: (event: React.PointerEvent) => beginPointerDrag(event, `mod:${mod.profileModId}`, mod.displayName, false),
       onKeyDown: (event: React.KeyboardEvent<HTMLTableRowElement>) => {
         if (event.target !== event.currentTarget) return;
-        if (event.key === ' ') {
+        if (event.key === ' ' || (event.key === 'Enter' && !selectedIds.length)) {
           event.preventDefault();
-          if (multiSelect) toggleSelected(mod.profileModId);
-          else if (writable) actions.run(() => actions.setEnabled(mod, !mod.enabled));
-        } else if (event.key === 'Enter') { event.preventDefault(); toggleSelected(mod.profileModId); }
-        else if (event.key === 'Delete' && writable) {
-          event.preventDefault(); confirm(tr('移除模组', 'Remove mod'), tr(`从当前配置中移除“${mod.displayName}”？`, `Remove “${mod.displayName}” from this profile?`), () => actions.removeMods([mod.profileModId]), tr('移除', 'Remove'));
+          if (selectedIds.length || event.ctrlKey || event.metaKey || event.shiftKey) selectMod(mod.profileModId, event.shiftKey);
+          else if (writable) actions.run(() => actions.setEnabled(mod, !mod.enabled), mod.enabled ? tr('禁用模组', 'Disable mod') : tr('启用模组', 'Enable mod'), mod);
+        } else if (event.key === 'Delete' && writable && !selectedIds.length) {
+          event.preventDefault(); confirm(tr('移除模组', 'Remove mod'), tr(`从当前配置中移除“${mod.displayName}”？`, `Remove “${mod.displayName}” from this profile?`), () => actions.removeMods([mod.profileModId]), tr('移除', 'Remove'), mod);
         } else if (event.altKey && writable && !state.query.trim() && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
           event.preventDefault(); moveWithin(mod, event.key === 'ArrowUp' ? -1 : 1);
         } else if (!event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
@@ -829,29 +958,22 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           onPointerDown: (event: React.PointerEvent) => beginPointerDrag(event, `mod:${mod.profileModId}`, mod.displayName, true),
         }, icon('HolderOutlined'))
         : null,
-      multiSelect
-        ? h(Antd.Checkbox, { checked: selectedIdSet.has(mod.profileModId),
-          onClick: (event: React.MouseEvent) => event.stopPropagation(), onChange: () => toggleSelected(mod.profileModId) },
-          h('span', { className: 'library-sr-only' }, tr(`选择 ${mod.displayName}`, `Select ${mod.displayName}`)))
-        : h('span', { className: 'mod-order' }, order))),
+      h('span', { className: 'mod-order', 'aria-hidden': true }, order),
+      h('input', { type: 'checkbox', className: 'library-row-check', checked: selectedIdSet.has(mod.profileModId),
+        'aria-label': tr(`选择 ${mod.displayName}`, `Select ${mod.displayName}`),
+        onClick: (event: React.MouseEvent) => event.stopPropagation(),
+        onChange: (event: React.ChangeEvent<HTMLInputElement>) => selectMod(mod.profileModId, (event.nativeEvent as MouseEvent).shiftKey) }))),
     h('td', { className: 'library-name-cell' },
       h('div', {
         className: 'library-mod-name',
-        style: depth > 0 ? { paddingLeft: Math.min(depth, 4) * 18 } : undefined,
+        style: depth > 0 && groupBy === 'profile' ? { paddingLeft: Math.min(depth, 4) * 12 } : undefined,
       },
         h(SourceMarker, { key: mod.incarnationId, source: sourceKey, label: sourceDisplayNames[mod.mod.sourceId] ?? mod.mod.sourceId, enabled: mod.enabled }),
-        url
-          ? h(Antd.Tooltip, { title: tr(`${mod.displayName} · 点击打开 ${sourceDisplayNames[mod.mod.sourceId] ?? mod.mod.sourceId} 主页`, `${mod.displayName} · Open on ${sourceDisplayNames[mod.mod.sourceId] ?? mod.mod.sourceId}`) },
-            h('button', {
-              type: 'button',
-              className: 'mod-name mod-name-link',
-              onClick: (event: React.MouseEvent) => {
-                event.stopPropagation();
-                actions.run(() => actions.openModPage(mod));
-              },
-            }, h('span', { className: 'mod-name-text' }, mod.displayName), h('span', { className: 'mod-name-ext', 'aria-hidden': true }, icon('ExportOutlined'))))
-          : h(Antd.Tooltip, { title: pending ?? `${mod.displayName} · ${sourceDisplayNames[mod.mod.sourceId] ?? mod.mod.sourceId}` },
-            h('span', { className: 'mod-name' }, mod.displayName)),
+        h('button', { type: 'button', className: 'mod-name', title: mod.displayName }, mod.displayName),
+        url ? h('button', { type: 'button', className: 'mod-name-ext',
+          title: tr('打开模组页面', 'Open mod page'), 'aria-label': tr(`打开 ${mod.displayName} 的来源页面`, `Open source page for ${mod.displayName}`),
+          onClick: (event: React.MouseEvent) => { event.stopPropagation(); actions.run(() => actions.openModPage(mod), tr('打开模组页面', 'Open mod page'), mod); },
+        }, icon('ExportOutlined')) : null,
         h('span', { className: 'library-row-indicators', onClick: (event: React.MouseEvent) => event.stopPropagation() },
           modConflicts.length > 0
             ? h(Antd.Tooltip, { title: tr(`存在 ${modConflicts.length} 处文件冲突（点击查看详情）：${modConflicts.slice(0, 3).map(c => c.relativePath).join('、')}`, `File conflicts (${modConflicts.length}). Click for details: ${modConflicts.slice(0, 3).map(c => c.relativePath).join(', ')}`) },
@@ -868,63 +990,48 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
                 className: 'library-warn-icon library-warn-update',
                 'aria-label': tr(`更新 ${mod.displayName}`, `Update ${mod.displayName}`),
                 disabled: !writable,
-                onClick: () => actions.run(() => actions.updateMods([mod.profileModId])),
+                onClick: () => actions.run(() => actions.updateMods([mod.profileModId]), tr('下载最新版本', 'Download latest version'), mod),
               }, icon('CloudDownloadOutlined'))) : null,
           isOffline
             ? h(Antd.Tooltip, { title: tr('在线源不可用或已下架', 'The online source is unavailable or the mod was removed') },
               h('span', { className: 'library-warn-icon library-warn-offline', 'aria-label': tr('在线源不可用', 'Online source unavailable') }, icon('DisconnectOutlined'))) : null,
           isLocalMissing
-            ? h(Antd.Tooltip, { title: tr('本地文件缺失', 'Local file missing') },
-              h('span', { className: 'library-warn-icon library-warn-missing', 'aria-label': tr('本地文件缺失', 'Local file missing') }, icon('ExclamationCircleOutlined'))) : null,
+            ? h(Antd.Tooltip, { title: tr('找不到本地文件。恢复原文件或重新导入；不再使用可禁用或移除。', 'Restore the original file or import it again. Disable or remove it if not needed.') },
+              h('button', { type: 'button', className: 'library-warn-icon library-warn-missing', 'aria-label': tr('本地文件缺失', 'Local file missing'), onClick: () => setDetailId(mod.profileModId) }, icon('ExclamationCircleOutlined'))) : null,
           progressPct !== undefined
             ? h(Antd.Tooltip, { title: pending ?? tr(`下载中 ${progressPct}%`, `Downloading ${progressPct}%`) },
               h('span', { className: 'library-progress-badge', 'aria-label': tr(`进度 ${progressPct}%`, `Progress: ${progressPct}%`) }, `${progressPct}%`))
             : pending
               ? h(Antd.Tooltip, { title: pending }, h('span', { className: 'library-pending-dot', 'aria-label': pending })) : null))),
-    h('td', null, gameVersions.length
-      ? h(Antd.Tooltip, { title: tr(`标注适配游戏版本：${gameVersions.join('、')}`, `Compatible game versions: ${gameVersions.join(', ')}`) },
-        h('span', { className: 'library-game-versions' },
-          h('span', { className: 'library-game-version' }, gameVersions[0]),
-          gameVersions.length > 1 ? h('small', null, `+${gameVersions.length - 1}`) : null))
-      : h('span', { className: 'library-empty-dash' }, '—')),
     h('td', { className: 'library-version-cell', onClick: (event: React.MouseEvent) => event.stopPropagation() },
       h(Antd.Select<string>, { size: 'small', variant: 'borderless', className: `library-version-select${mod.versionSelection.kind === 'pinned' ? ' is-pinned' : ''}`, value: version, options,
         popupMatchSelectWidth: false, disabled: !writable, loading: pendingIds.has(mod.profileModId),
         suffixIcon: !isLocalSource && mod.versionSelection.kind === 'pinned' ? icon('LockOutlined') : undefined,
         'aria-label': tr(`${mod.displayName} 版本`, `Version for ${mod.displayName}`),
-        onOpenChange: (open: boolean) => { if (open) actions.run(() => actions.loadVersions(mod, true)); },
+        onOpenChange: (open: boolean) => { if (open) actions.run(() => actions.loadVersions(mod, true), tr('读取模组版本', 'Load mod versions'), mod); },
         title: mod.appliedVersionId
           ? tr(`已应用 ${formatVersionText(mod.appliedVersionId, mod.appliedDisplayVersion)}`, `Applied: ${formatVersionText(mod.appliedVersionId, mod.appliedDisplayVersion)}`)
           : mod.currentVersionId
             ? tr(`库中最新 ${formatVersionText(mod.currentVersionId, mod.currentDisplayVersion)}；尚未下载或应用`, `Latest in library: ${formatVersionText(mod.currentVersionId, mod.currentDisplayVersion)} (not downloaded or applied)`)
             : tr('没有已知版本', 'No known version'),
         popupRender: (menu: ReactNode) => h('div', null, h('div', { className: 'library-version-hint' }, tr('自动最新 / 固定版本（展开时刷新远端）', 'Auto (latest) or pinned version. Opening this menu checks for updates.')), menu),
-        onChange: (value: string) => actions.run(() => actions.setVersion(mod, value)) })),
-    h('td', { className: 'library-category-cell' }, isLocalSource
-      ? h('span', { className: 'library-category library-category-local', 'data-category': 'local' }, tr('本地', 'Local'))
-      : !categories.length ? h('span', { className: 'library-empty-dash' }, '—')
-      : h(Antd.Tooltip, { title: categories.map(modCategoryLabel).join(' · ') },
-        h('div', { className: 'library-category-list' },
-          h('span', { className: 'library-category', 'data-category': categories[0] }, modCategoryLabel(categories[0])),
-          categories.length > 1 ? h('span', { className: 'library-category library-category-more' }, `+${categories.length - 1}`) : null))),
-    h('td', { className: 'library-metadata', title: multiplayerLabel }, !multiplayer ? h('span', { className: 'library-empty-dash' }, '—')
-      : h('span', { className: 'library-metadata-badge', 'data-requirement': multiplayer }, multiplayerLabel)),
-    h('td', { className: 'library-metadata', title: approvalLabel === '—' ? undefined : approvalLabel }, approvalLabel === '—' ? h('span', { className: 'library-empty-dash' }, '—')
-      : h('span', { className: 'library-metadata-badge', 'data-approval': mod.approvalStatus }, approvalLabel)),
+        onChange: (value: string) => actions.run(() => actions.setVersion(mod, value), tr('切换模组版本', 'Change mod version'), mod) })),
+    metadataCell(mod, gameVersions, true),
+    metadataCell(mod, tags, false),
     h('td', { className: 'library-switch-cell', onClick: (event: React.MouseEvent) => event.stopPropagation() },
       h(Antd.Switch, { size: 'small', checked: mod.enabled, disabled: !writable, ...{ 'aria-label': tr(`启用 ${mod.displayName}`, `Enable ${mod.displayName}`) },
-        onChange: (enabled: boolean) => actions.run(() => actions.setEnabled(mod, enabled)) })),
+        onChange: (enabled: boolean) => actions.run(() => actions.setEnabled(mod, enabled), enabled ? tr('启用模组', 'Enable mod') : tr('禁用模组', 'Disable mod'), mod) })),
     roomSync ? h('td', {
       className: 'library-switch-cell',
-      title: mod.enabled ? undefined : tr('此模组未启用，不会加入同步。', 'This mod is disabled and will not be shared.'),
+      title: mod.enabled || !currentGame.roomPakSync ? roomSyncHint : tr('此模组未启用，不会加入同步。', 'This mod is disabled and will not be shared.'),
       onClick: (event: React.MouseEvent) => event.stopPropagation(),
     }, h(Antd.Checkbox, {
-      checked: mod.syncToRoom ?? false, disabled: !writable,
-      onChange: event => actions.run(() => actions.setRoomSync(mod, event.target.checked)),
+      checked: mod.syncToRoom ?? false, disabled: !canSetRoomSync,
+      onChange: event => actions.run(() => actions.setRoomSync(mod, event.target.checked), tr('设置房间同步', 'Set room sync'), mod),
     }, h('span', { className: 'library-sr-only' }, tr(`同步 ${mod.displayName} 到房间`, `Sync ${mod.displayName} to room`)))) : null,
     h('td', { className: 'library-actions-cell', onClick: (event: React.MouseEvent) => event.stopPropagation() },
       h('span', { className: 'mod-row-menu' },
-        h(Antd.Dropdown, { menu: modMenu(mod), trigger: ['click'] }, h(Antd.Button, { size: 'small', type: 'text', icon: icon('MoreOutlined'), 'aria-label': tr(`${mod.displayName} 操作`, `Actions for ${mod.displayName}`) })))));
+        h(Antd.Dropdown, { menu: modMenu(mod), trigger: ['click'], classNames: { root: 'library-row-dropdown' } }, h(Antd.Button, { size: 'small', type: 'text', icon: icon('MoreOutlined'), 'aria-label': tr(`${mod.displayName} 操作`, `Actions for ${mod.displayName}`) })))));
   };
   const renderGroup = (group: GroupSummary, depth: number, rowIndex: number): ReactElement => {
     const descendants = new Set<string>([group.groupId]);
@@ -935,6 +1042,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const destinations = [{ key: 'parent:', label: tr('顶层', 'Top level') }, ...state.groups.filter(item => !descendants.has(item.groupId))
       .map(item => ({ key: `parent:${item.groupId}`, label: item.name }))];
     const groupModIds = visibleItems.filter(mod => mod.groupId && descendants.has(mod.groupId)).map(mod => mod.profileModId);
+    const visibleIds = groupModIds.filter(id => visibleIdSet.has(id));
     const menu = {
       items: [
         { key: 'add-url', label: tr('导入 / 添加模组到此分组', 'Import or add mods to this group'), icon: icon('PlusOutlined'), disabled: !writable },
@@ -943,7 +1051,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         { type: 'divider' as const },
         { key: 'enable-group', label: tr(`全部启用本组（${groupModIds.length}）`, `Enable all in group (${groupModIds.length})`), icon: icon('PlayCircleOutlined'), disabled: !writable || !groupModIds.length },
         { key: 'disable-group', label: tr(`全部禁用本组（${groupModIds.length}）`, `Disable all in group (${groupModIds.length})`), icon: icon('PauseCircleOutlined'), disabled: !writable || !groupModIds.length },
-        { key: 'select-group', label: tr(`选中本组全部（${groupModIds.length}）`, `Select all in group (${groupModIds.length})`), icon: icon('CheckSquareOutlined'), disabled: !groupModIds.length },
+        { key: 'select-group', label: tr(`选中本组可见模组（${visibleIds.length}）`, `Select visible mods in group (${visibleIds.length})`), icon: icon('CheckSquareOutlined'), disabled: !visibleIds.length },
         { type: 'divider' as const },
         { key: 'rename', label: tr('重命名分组', 'Rename group'), icon: icon('EditOutlined'), disabled: !writable },
         { key: 'move', label: tr('移动到', 'Move to'), icon: icon('DragOutlined'), children: destinations, disabled: !writable },
@@ -955,16 +1063,16 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         if (key === 'add-url') openImportModal('local', group.groupId);
         else if (key === 'add-root') ask(tr('新建分组', 'New group'), '', value => actions.createGroup(value));
         else if (key === 'add') ask(tr('添加子分组', 'Add subgroup'), '', value => actions.createGroup(value, group.groupId));
-        else if (key === 'enable-group') actions.run(() => actions.setBatchEnabled(groupModIds, true));
-        else if (key === 'disable-group') actions.run(() => actions.setBatchEnabled(groupModIds, false));
-        else if (key === 'select-group') { setMultiSelect(true); setSelected(current => [...new Set([...current, ...groupModIds])]); }
+        else if (key === 'enable-group') actions.run(() => actions.setBatchEnabled(groupModIds, true), tr('启用分组模组', 'Enable mods in group'));
+        else if (key === 'disable-group') actions.run(() => actions.setBatchEnabled(groupModIds, false), tr('禁用分组模组', 'Disable mods in group'));
+        else if (key === 'select-group') setSelected(current => [...new Set([...current, ...visibleIds])]);
         else if (key === 'rename') ask(tr('重命名分组', 'Rename group'), group.name, value => actions.renameGroup(group, value));
         else if (key === 'remove') confirm(tr('删除分组', 'Delete group'), tr(`删除分组“${group.name}”？其中的模组将保留并变为未分组。包含子分组的分组无法删除。`, `Delete “${group.name}”? Its mods will be kept and become ungrouped. Groups containing subgroups cannot be deleted.`), () => actions.deleteGroup(group), tr('删除分组', 'Delete group'));
-        else if (key.startsWith('parent:')) actions.run(() => actions.moveGroup(group, key.slice(7) || undefined, 0));
+        else if (key.startsWith('parent:')) actions.run(() => actions.moveGroup(group, key.slice(7) || undefined, 0), tr('移动分组', 'Move group'));
         else if (key === 'up' || key === 'down') {
           const siblings = state.groups.filter(item => item.parentGroupId === group.parentGroupId).sort((a, b) => a.sortOrder - b.sortOrder);
           const position = siblings.findIndex(item => item.groupId === group.groupId) + (key === 'up' ? -1 : 1);
-          if (position >= 0 && position < siblings.length) actions.run(() => actions.moveGroup(group, group.parentGroupId, position));
+          if (position >= 0 && position < siblings.length) actions.run(() => actions.moveGroup(group, group.parentGroupId, position), tr('移动分组', 'Move group'));
         }
       },
     };
@@ -1003,7 +1111,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
                 return { ...current, intents };
               });
             }
-          });
+          }, tr('保存分组展开状态', 'Save group expansion'));
         } },
         h('span', { className: `library-chevron${open ? ' is-open' : ''}`, 'aria-hidden': true }, icon('RightOutlined')),
         h('span', { className: 'library-group-icon-badge', 'aria-hidden': true }, icon(open ? 'FolderOpenOutlined' : 'FolderOutlined')),
@@ -1015,68 +1123,6 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         h('span', { className: 'mod-row-menu', onClick: (event: React.MouseEvent) => event.stopPropagation() }, h(Antd.Dropdown, { menu, trigger: ['click'] },
           h(Antd.Button, { type: 'text', size: 'small', icon: icon('MoreOutlined'), 'aria-label': tr(`${group.name} 分组操作`, `Group actions for ${group.name}`) }))))));
   };
-  const { tableRows, visibleOrderIds } = React.useMemo(() => {
-    const tableRows: LibraryRow[] = [];
-    const visibleOrderIds: string[] = [];
-    if (page !== 'mods') return { tableRows, visibleOrderIds };
-    const ordered = [...visibleItems].sort((a, b) => a.sortOrder - b.sortOrder);
-    const addMods = (mods: readonly ModSummary[], depth: number) => {
-      for (const mod of mods) {
-        visibleOrderIds.push(mod.profileModId);
-        tableRows.push({ key: `mod:${mod.profileModId}`, kind: 'mod', mod, order: visibleOrderIds.length, depth });
-      }
-    };
-    const modsByBucket = new Map<string | undefined, ModSummary[]>();
-    for (const mod of ordered) {
-      const key = groupBy === 'profile' ? mod.groupId : mod.mod.sourceId;
-      const bucket = modsByBucket.get(key);
-      if (bucket) bucket.push(mod);
-      else modsByBucket.set(key, [mod]);
-    }
-    if (groupBy === 'profile') {
-      const groupsByParent = new Map<string | undefined, GroupSummary[]>();
-      for (const group of state.groups) {
-        const bucket = groupsByParent.get(group.parentGroupId);
-        if (bucket) bucket.push(group);
-        else groupsByParent.set(group.parentGroupId, [group]);
-      }
-      const opened = new Set(expanded), visited = new Set<string>();
-      const walk = (parentId: string | undefined, depth: number) => {
-        const children = groupsByParent.get(parentId);
-        if (children) {
-          children.sort((a, b) => a.sortOrder - b.sortOrder);
-          for (const group of children) {
-            if (visited.has(group.groupId)) continue;
-            visited.add(group.groupId);
-            tableRows.push({ key: `group:${group.groupId}`, kind: 'group', group, depth });
-            if (opened.has(group.groupId)) walk(group.groupId, depth + 1);
-          }
-        }
-        const mods = modsByBucket.get(parentId);
-        if (mods) {
-          if (parentId === undefined && children?.length) {
-            tableRows.push({ key: 'ungrouped-divider', kind: 'divider', count: mods.length });
-          }
-          addMods(mods, depth);
-        }
-      };
-      walk(undefined, 0);
-    } else {
-      const counts = new Map<string, number>();
-      for (const mod of items) counts.set(mod.mod.sourceId, (counts.get(mod.mod.sourceId) ?? 0) + 1);
-      const sources = Array.from(modsByBucket.keys()).filter((source): source is string => source !== undefined).sort((a, b) => {
-        const rankA = sourceOrder.indexOf(a), rankB = sourceOrder.indexOf(b);
-        return (rankA < 0 ? sourceOrder.length : rankA) - (rankB < 0 ? sourceOrder.length : rankB) || a.localeCompare(b);
-      });
-      for (const source of sources) {
-        const mods = modsByBucket.get(source)!;
-        const collapsed = collapsedSources.includes(source);
-        tableRows.push({ key: `source:${source}`, kind: 'source', source, mods, count: counts.get(source) ?? mods.length, collapsed });
-        if (!collapsed) addMods(mods, 1);
-      }
-    }
-    return { tableRows, visibleOrderIds };
-  }, [page, items, visibleItems, state.groups, groupBy, expanded, collapsedSources]);
   const renderRow = (row: LibraryRow, rowIndex: number): ReactElement => {
     if (row.kind === 'mod') return renderMod(row.mod, row.order, row.depth, rowIndex);
     if (row.kind === 'group') return renderGroup(row.group, row.depth, rowIndex);
@@ -1110,9 +1156,28 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           h(Antd.Dropdown, { menu, trigger: ['click'] },
             h(Antd.Button, { type: 'text', size: 'small', icon: icon('MoreOutlined'), 'aria-label': tr(`${sourceDisplayNames[source] ?? source} 分组操作`, `Group actions for ${sourceDisplayNames[source] ?? source}`) }))))));
   };
-  const allSelected = visibleItems.length > 0 && visibleItems.every(mod => selectedIdSet.has(mod.profileModId));
-  const batchButton = (label: string, name: keyof typeof Icons, action: () => void, danger = false, disabledExtra = false): ReactElement => h(Antd.Button,
-    { type: 'text', size: 'small', danger, icon: icon(name), disabled: !writable || !selectedIds.length || disabledExtra, onClick: action }, label);
+  const batchBar = selectedIds.length ? h('th', { colSpan: modColumns.length - 1 },
+    h('div', { className: 'library-batch-bar', role: 'toolbar', 'aria-label': tr('批量操作栏', 'Bulk actions') },
+      h('strong', { role: 'status' }, tr(`已选 ${selectedIds.length}`, `${selectedIds.length} selected`)),
+      h(Antd.Button, { type: 'text', size: 'small', disabled: !writable, onClick: () => actions.run(() => actions.setBatchEnabled(selectedIds, true), tr('启用所选模组', 'Enable selected mods'), selectedMods.length === 1 ? selectedMods[0] : undefined) }, tr('启用', 'Enable')),
+      h(Antd.Button, { type: 'text', size: 'small', disabled: !writable, onClick: () => actions.run(() => actions.setBatchEnabled(selectedIds, false), tr('禁用所选模组', 'Disable selected mods'), selectedMods.length === 1 ? selectedMods[0] : undefined) }, tr('禁用', 'Disable')),
+      h(Antd.Dropdown, { trigger: ['click'], disabled: !writable, menu: {
+        items: groupChoices, onClick: ({ key }) => moveSelectedToGroup(selectedIds, key.slice(5) || undefined),
+      } }, h(Antd.Button, { type: 'text', size: 'small', disabled: !writable }, tr('移到分组', 'Move to group'), icon('DownOutlined'))),
+      h(Antd.Dropdown, { trigger: ['click'], menu: {
+        items: [
+          { key: 'update', label: tr('更新所选', 'Update selected'), disabled: !writable || !selectedMods.some(m => m.mod.sourceId !== 'local') },
+          { key: 'copy', label: tr('复制链接', 'Copy links'), disabled: !selectedMods.some(mod => Boolean(modSourceUrl(mod))) },
+          { key: 'invert', label: tr('反选', 'Invert selection') },
+        ],
+        onClick: ({ key }) => {
+          if (key === 'update') actions.run(() => actions.updateMods(selectedMods.filter(m => m.mod.sourceId !== 'local').map(m => m.profileModId)), tr('更新所选模组', 'Update selected mods'), selectedMods.length === 1 ? selectedMods[0] : undefined);
+          else if (key === 'copy') actions.run(() => actions.copyModLinks(selectedMods), tr('复制模组链接', 'Copy mod links'), selectedMods.length === 1 ? selectedMods[0] : undefined);
+          else if (key === 'invert') setSelected(visibleOrderIds.filter(id => !selectedIdSet.has(id)));
+        },
+      } }, h(Antd.Button, { type: 'text', size: 'small' }, tr('更多', 'More'), icon('DownOutlined'))),
+      h(Antd.Button, { size: 'small', type: 'text', danger: true, disabled: !writable, onClick: removeSelected }, tr('移除', 'Remove')),
+      h(Antd.Button, { size: 'small', type: 'text', icon: icon('CloseOutlined'), onClick: () => setSelected([]) }, tr('取消选择', 'Clear selection')))) : null;
   const formatByteSize = (bytes?: number): string => {
     if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
     if (bytes < 1024) return `${BYTE_FORMATS[0].format(bytes)} B`;
@@ -1124,38 +1189,44 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     const date = new Date(timestamp);
     if (Number.isNaN(date.getTime())) return null;
     const text = TASK_TIME_FORMAT.format(date);
-    return h('time', { className: 'library-task-time', dateTime: date.toISOString() }, tr(`创建于 ${text}`, `Created ${text}`));
+    return h('time', { className: 'library-task-time', dateTime: date.toISOString(), title: tr(`创建于 ${text}`, `Created ${text}`) }, TASK_DATE.format(date));
   };
-  const describeCommand = (command: string): { label: string; iconName: keyof typeof Icons } => {
-    const map: Record<string, { label: string; iconName: keyof typeof Icons }> = {
-      'mods.importLocal': { label: tr('导入本地模组', 'Import local mods'), iconName: 'ImportOutlined' },
-      'mods.add': { label: tr('添加在线模组', 'Add online mods'), iconName: 'CloudDownloadOutlined' },
-      'library.download.apply': { label: tr('下载模组到本地缓存', 'Download mods to cache'), iconName: 'CloudDownloadOutlined' },
-      'mods.updateBatch': { label: tr('批量更新模组', 'Update mods'), iconName: 'CloudSyncOutlined' },
-      'mods.setVersion': { label: tr('切换模组版本', 'Change mod version'), iconName: 'SwapOutlined' },
-      'mods.refreshVersions': { label: tr('刷新远端版本', 'Refresh online versions'), iconName: 'ReloadOutlined' },
-      'install.plan': { label: tr('准备安装包', 'Prepare mod package'), iconName: 'InboxOutlined' },
-      'mods.pack': { label: tr('打包模组', 'Package mods'), iconName: 'InboxOutlined' },
-      'install.apply': { label: tr('安装模组到游戏', 'Install mods to game'), iconName: 'DeploymentUnitOutlined' },
-      'install.uninstall': { label: tr('卸载已安装模组', 'Uninstall deployed mods'), iconName: 'DeleteOutlined' },
-    };
-    return map[command] ?? { label: tr('后台任务', 'Background task'), iconName: 'ThunderboltOutlined' };
+  const commandLabels: Record<string, string> = {
+    'mods.importLocal': tr('导入本地模组', 'Import local mods'),
+    'mods.add': tr('添加在线模组', 'Add online mods'),
+    'library.download.apply': tr('下载模组', 'Download mods'),
+    'mods.updateBatch': tr('批量更新模组', 'Update mods'),
+    'mods.setVersion': tr('切换模组版本', 'Change mod version'),
+    'mods.refreshVersions': tr('刷新远端版本', 'Refresh online versions'),
+    'install.plan': tr('准备安装包', 'Prepare mod package'),
+    'mods.pack': tr('打包模组', 'Package mods'),
+    'install.apply': tr('安装模组', 'Install mods'),
+    'install.uninstall': tr('卸载模组', 'Uninstall mods'),
   };
-  const describeJobState = (jobState: string): { label: string; color: string; tone: 'active' | 'success' | 'warning' | 'error' | 'muted' } => {
+  const describeJobState = (jobState: string): { label: string; iconName: keyof typeof Icons; tone: string } => {
     switch (jobState) {
-      case 'queued': return { label: tr('排队中', 'Queued'), color: 'default', tone: 'active' };
-      case 'preparing': return { label: tr('准备中', 'Preparing'), color: 'processing', tone: 'active' };
-      case 'awaiting-approval': return { label: tr('等待确认', 'Awaiting confirmation'), color: 'warning', tone: 'warning' };
-      case 'running': return { label: tr('执行中', 'Running'), color: 'processing', tone: 'active' };
-      case 'committing': return { label: tr('正在写入配置', 'Saving profile'), color: 'processing', tone: 'active' };
-      case 'succeeded': return { label: tr('已完成', 'Completed'), color: 'success', tone: 'success' };
-      case 'cancelling': return { label: tr('正在取消', 'Canceling'), color: 'warning', tone: 'warning' };
-      case 'cancelled': return { label: tr('已取消', 'Canceled'), color: 'default', tone: 'muted' };
-      case 'failed': return { label: tr('执行失败', 'Failed'), color: 'error', tone: 'error' };
-      case 'recovery-required': return { label: tr('需要恢复', 'Recovery required'), color: 'warning', tone: 'warning' };
-      default: return { label: tr('处理中', 'Processing'), color: 'default', tone: 'muted' };
+      case 'queued': return { label: tr('排队中', 'Queued'), iconName: 'ClockCircleOutlined', tone: 'muted' };
+      case 'preparing': return { label: tr('准备中', 'Preparing'), iconName: 'LoadingOutlined', tone: 'active' };
+      case 'awaiting-approval': return { label: tr('等待确认', 'Awaiting confirmation'), iconName: 'PauseCircleOutlined', tone: 'warning' };
+      case 'running': return { label: tr('进行中', 'Running'), iconName: 'LoadingOutlined', tone: 'active' };
+      case 'committing': return { label: tr('正在写入', 'Saving'), iconName: 'LoadingOutlined', tone: 'active' };
+      case 'succeeded': return { label: tr('已完成', 'Completed'), iconName: 'CheckCircleOutlined', tone: 'success' };
+      case 'cancelling': return { label: tr('正在取消', 'Canceling'), iconName: 'LoadingOutlined', tone: 'muted' };
+      case 'cancelled': return { label: tr('已取消', 'Canceled'), iconName: 'MinusCircleOutlined', tone: 'muted' };
+      case 'failed': return { label: tr('失败', 'Failed'), iconName: 'CloseCircleOutlined', tone: 'error' };
+      case 'recovery-required': return { label: tr('需要恢复', 'Recovery required'), iconName: 'ExclamationCircleOutlined', tone: 'warning' };
+      default: return { label: tr('处理中', 'Processing'), iconName: 'ClockCircleOutlined', tone: 'muted' };
     }
   };
+  const taskHead = (st: ReturnType<typeof describeJobState>, title: string, error: UiErrorPresentation | undefined, profile: string, createdAt: number, controls: ReactNode) =>
+    h('div', { className: 'library-task-head' },
+      h('span', { className: 'library-task-icon', role: 'img', 'aria-label': st.label, title: st.label }, icon(st.iconName)),
+      h('div', { className: 'library-task-title' }, error?.title ?? title,
+        !error ? h('span', { className: 'library-task-state' }, st.label) : null),
+      h('div', { className: 'library-task-sub' },
+        h('span', { className: 'library-task-profile', title: tr(`目标配置：${profile}`, `Target profile: ${profile}`) }, profile),
+        renderTaskTime(createdAt)),
+      controls);
   const profileLabelOf = (profileId: string): string => {
     const matched = state.profiles.find(item => item.profileId === profileId);
     return matched ? matched.displayName : tr('其他配置', 'Other profile');
@@ -1170,102 +1241,107 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           const total = formatByteSize(item.totalBytes);
           const sizeHint = downloaded && total ? `${downloaded} / ${total}` : downloaded;
           return h('div', { key: item.profileModId, className: 'library-operation-item' },
-            h('span', { className: 'library-operation-item-name' }, items.find(mod => mod.profileModId === item.profileModId)?.displayName ?? item.profileModId),
+            h('span', { className: 'library-operation-item-name' }, itemsById.get(item.profileModId)?.displayName ?? tr('模组文件', 'Mod file')),
             h('span', { className: 'library-operation-item-meta' },
               downloadPhaseLabel(item.transferState ?? operation.state),
               sizeHint ? ` · ${sizeHint}` : '',
               item.resolvedVersion ? ` · ${item.resolvedVersion}` : ''));
         })) : null);
   };
+  const locateButton = (identity: UiErrorPresentation['failedMod'], profileId: string): ReactElement | null => {
+    if (!identity || !profileId || profileId !== state.profileId || state.mods?.profileId !== profileId) return null;
+    const matches = !identity.profileModId && identity.modId && !state.query.trim() ? items.filter(mod => mod.modId === identity.modId) : [];
+    const mod = identity.profileModId ? itemsById.get(identity.profileModId) : matches.length === 1 ? matches[0] : undefined;
+    if ((!mod && !identity.profileModId) || (mod && identity.modId && identity.modId !== mod.modId)) return null;
+    return h(Antd.Button, { size: 'small', onClick: () => {
+      const current = getSnapshot();
+      if (current.profileId !== profileId || current.gameId !== state.gameId || current.generation !== state.generation) return;
+      setTasksOpen(false);
+      setImportModalOpen(false);
+      setSelected([]);
+      actions.run(() => actions.locateMod(identity, profileId), tr('定位模组', 'Locate mod'), mod);
+    } }, tr('定位模组', 'Locate mod'));
+  };
+  const taskAlert = (error: UiErrorPresentation, profileId: string, target: UiErrorPresentation['failedMod'], details: ReactNode) => {
+    const identity = error.failedMod?.profileModId || error.failedMod?.modId ? error.failedMod : target;
+    const locate = locateButton(identity, profileId);
+    const hideAction = (error.action === 'downloads' && page === 'downloads')
+      || (error.action === 'home' && (page === 'mods' || !!locate))
+      || (error.action === 'local' && (profileId !== state.profileId || !writable || !importSupported));
+    return h('div', { className: 'library-task-failure' },
+      h('p', { role: 'alert' }, error.description,
+        error.impact ? h('span', { className: 'library-task-impact' }, error.impact) : null),
+      h('div', { className: 'library-task-solutions' },
+        hideAction ? null : h(UiErrorAction, { error }),
+        locate ?? (hideAction || (!error.action && !error.gameDirectoryHref)
+          ? h(Antd.Button, { size: 'small', onClick: () => navigateUi('diagnostics') }, tr('诊断与恢复', 'Diagnostics & recovery')) : null),
+        details));
+  };
   const renderTask = (task: LibraryTask, createdAtMs: number, operation?: DownloadOverlay): ReactElement => {
-    const cmd = describeCommand(task.job.command);
-    const st = describeJobState(task.job.state);
+    const command = commandLabels[task.job.command] ?? tr('后台任务', 'Background task');
     const isTerminal = terminalStates.includes(task.job.state);
-    const enrichedJobError = (() => {
-      const err = task.job.error;
-      if (!err) return undefined;
-      const details = err.details && typeof err.details === 'object' ? err.details as Record<string, unknown> : undefined;
-      if (details?.failedMod) return err;
-      const reasonText = typeof details?.reason === 'string' ? details.reason : '';
-      if (!reasonText) return err;
-      const matched = items.find(mod => reasonText.includes(mod.profileModId) || reasonText.includes(mod.modId));
-      if (!matched) return err;
-      return {
-        ...err,
-        details: {
-          ...(details ?? {}),
-          failedMod: { profileModId: matched.profileModId, modId: matched.modId, displayName: matched.displayName },
-        },
-      };
-    })();
-    const errorInfo = enrichedJobError ? presentUiError(enrichedJobError, 'host') : undefined;
+    const keepRecord = mustKeepLibraryTask(task.job);
+    const overlayItem = operation?.items.length === 1 ? operation.items[0] : undefined;
+    const loaded = task.profileId === state.profileId && state.mods?.profileId === task.profileId
+      ? itemsById.get(task.targetMod?.profileModId ?? overlayItem?.profileModId ?? '') : undefined;
+    const target = loaded && (task.targetMod?.modId ? task.targetMod.modId === loaded.modId
+      : overlayItem?.incarnationId === loaded.incarnationId) ? loaded : task.targetMod;
+    const errorInfo = libraryTaskError(task.job, command, target?.displayName, task.downloadErrorCode);
+    const st = describeJobState(errorInfo?.kind === 'recovery-required' ? 'recovery-required' : task.downloadErrorCode ? 'failed' : task.job.state);
+    const title = target?.displayName ? `${command} · ${target.displayName}` : command;
     const isDownload = task.job.command === 'library.download.apply';
     const authorizationUrl = isDownload && task.action?.kind === 'browser-download' && task.action.state === 'pending'
       && typeof task.action.target.authorizationUrl === 'string' ? task.action.target.authorizationUrl : undefined;
     const riskApproval = pendingDownloadRisk(task);
-    const riskMod = riskApproval && items.find(mod => mod.profileModId === riskApproval.target.profileModId);
-    const riskFile = riskApproval && [riskMod?.displayName, riskApproval.target.displayVersion, riskApproval.target.filename]
+    const riskMod = riskApproval && task.profileId === state.profileId ? items.find(mod => mod.profileModId === riskApproval.target.profileModId) : undefined;
+    const riskFile = riskApproval && [riskMod?.displayName ?? target?.displayName, riskApproval.target.displayVersion, riskApproval.target.filename]
       .filter(value => typeof value === 'string' && value.trim()).join(' · ');
     const profileDisplay = profileLabelOf(task.profileId);
-    const progress = !isTerminal ? task.progress : undefined;
+    const progress = !isTerminal && !riskApproval && !authorizationUrl ? task.progress : undefined;
     const progressDetail = progress ? formatInstallProgressDetail(progress) : '';
     const techLines = [
-      tr(`任务命令：${task.job.command}`, `Command: ${task.job.command}`),
-      tr(`任务编号：${task.job.jobId}`, `Task ID: ${task.job.jobId}`),
-      tr(`目标配置：${profileDisplay !== task.profileId ? `${profileDisplay} (${task.profileId})` : task.profileId}`, `Target profile: ${profileDisplay !== task.profileId ? `${profileDisplay} (${task.profileId})` : task.profileId}`),
-      tr(`状态：${task.job.state}`, `State: ${task.job.state}`),
-      ...(task.downloadErrorCode ? [tr(`下载错误代码：${task.downloadErrorCode}`, `Download error code: ${task.downloadErrorCode}`)] : []),
+      tr('任务命令：', 'Command: ') + (safeDiagnosticText(task.job.command) ?? '—'),
+      tr('任务编号：', 'Task ID: ') + (safeDiagnosticText(task.job.jobId) ?? '—'),
+      tr('目标配置：', 'Target profile: ') + (safeDiagnosticText(task.profileId) ?? '—'),
+      tr('状态：', 'State: ') + (safeDiagnosticText(task.job.state) ?? '—'),
       ...(errorInfo?.diagnostics ?? []),
     ];
+    const dismiss = !keepRecord && (isTerminal || task.job.state === 'cancelling')
+      ? h(Antd.Button, { size: 'small', type: 'text', icon: icon('CloseOutlined'), className: 'library-task-dismiss',
+        'aria-label': tr('移除记录', 'Dismiss'), title: tr('移除这条记录，不删除文件', 'Dismiss this record without deleting files'),
+        onClick: () => actions.dismissTask(task.job.jobId) }) : null;
     return h('article', { className: `library-task-card library-task-card--${st.tone}`, key: task.job.jobId },
-      h('div', { className: 'library-task-head' },
-        h('div', { className: 'library-task-title-wrap' },
-          h('span', { className: `library-task-icon library-task-icon--${st.tone}`, 'aria-hidden': true }, icon(cmd.iconName)),
-          h('div', { className: 'library-task-meta' },
-            h('div', { className: 'library-task-title-row' },
-              h('span', { className: 'library-task-title' }, cmd.label),
-              h(Antd.Tag, { color: st.color, className: 'library-task-tag' }, st.label)),
-            h('div', { className: 'library-task-sub' },
-              h('span', null, tr(`目标配置：${profileDisplay}`, `Target profile: ${profileDisplay}`)),
-              renderTaskTime(createdAtMs)))),
+      taskHead(st, title, errorInfo, profileDisplay, createdAtMs,
         h('div', { className: 'library-task-actions' },
           !isTerminal
-            ? h(React.Fragment, null,
-              h(Antd.Button, { size: 'small', onClick: () => actions.run(() => actions.cancelTask(task)) },
-                task.job.state === 'cancelling' ? tr('强制结束', 'Force stop') : isDownload ? tr('取消下载', 'Cancel download') : tr('取消任务', 'Cancel task')),
-              task.job.state === 'cancelling'
-                ? h(Antd.Button, { size: 'small', type: 'text', icon: icon('CloseOutlined'),
-                  onClick: () => actions.dismissTask(task.job.jobId) }, tr('移除记录', 'Dismiss'))
-                : null)
-            : h(React.Fragment, null,
-              task.job.command === 'mods.importLocal' && (task.job.state === 'failed' || task.job.state === 'recovery-required') && writable && importSupported
+            ? h(Antd.Button, { size: 'small', onClick: () => actions.run(() => actions.cancelTask(task), isDownload ? tr('取消下载', 'Cancel download') : tr('取消任务', 'Cancel task')) },
+                task.job.state === 'cancelling' ? tr('强制结束', 'Force stop') : isDownload ? tr('取消下载', 'Cancel download') : tr('取消任务', 'Cancel task'))
+            : task.job.command === 'mods.importLocal' && task.job.state === 'failed' && task.profileId === state.profileId
+                && !keepRecord && writable && importSupported
                 ? h(Antd.Button, { size: 'small', type: 'primary', ghost: true, icon: icon('FileAddOutlined'),
-                  onClick: () => { actions.dismissTask(task.job.jobId); actions.run(() => actions.importLocal('file')); } }, tr('重新导入', 'Retry import'))
+                  onClick: () => {
+                    const current = getSnapshot();
+                    if (current.profileId !== task.profileId || current.generation !== state.generation || current.pending
+                      || !current.content?.writable || current.content.busyOperationId || current.content.recoveryRequired
+                      || current.deployments.has(current.gameId)) return;
+                    setTasksOpen(false);
+                    openImportModal('local');
+                  } }, tr('重新导入', 'Import again'))
                 : null,
-              h(Antd.Button, { size: 'small', type: 'text', icon: icon('CloseOutlined'),
-                onClick: () => actions.dismissTask(task.job.jobId) }, tr('移除记录', 'Dismiss'))))),
+          dismiss)),
       progress ? h('div', { className: 'library-task-sub', role: 'status' },
         progress.label, progressDetail ? ` · ${progressDetail}` : '') : null,
-      errorInfo ? h('div', { className: `library-task-alert library-task-alert--${st.tone === 'error' ? 'error' : 'warning'}` },
-        h('div', { className: 'library-task-alert-title' }, icon('InfoCircleOutlined'), ' ', errorInfo.title),
-        h('p', { className: 'library-task-alert-desc' }, errorInfo.description),
-        errorInfo.gameDirectoryHref ? h(Antd.Button, {
-          size: 'small', href: errorInfo.gameDirectoryHref,
-        }, tr('重新选择目录', 'Choose another folder')) : null) : null,
-      task.downloadErrorCode ? h('div', { className: 'library-task-alert' },
-        h('div', { className: 'library-task-alert-title' }, icon('InfoCircleOutlined'), tr(' 模组已添加，但未能启动缓存下载', ' Mods were added, but the cache download could not start')),
-        h('p', { className: 'library-task-alert-desc' }, tr('请重试下载，或展开下方技术详情查看原因。', 'Retry the download or expand Technical details below for more information.'))) : null,
       operation ? renderDownloadProgress(operation) : null,
-      riskApproval ? h('div', { className: 'library-task-alert library-task-alert--warning' },
-        h('div', { className: 'library-task-alert-title' }, icon('WarningOutlined'), ' ', tr('此文件可能有风险，下载已暂停', 'Potentially harmful file — download paused')),
+      riskApproval ? h('div', { className: 'library-task-alert' },
+        h('div', { className: 'library-task-alert-title' }, icon('WarningOutlined'), tr('mod.io 检测到文件可能有风险', 'mod.io flagged this file as potentially harmful')),
         riskFile ? h('p', { className: 'library-task-alert-desc' }, riskFile) : null,
         h('p', { className: 'library-task-alert-desc' },
-          tr('mod.io 扫描发现此文件可能包含有风险的内容。仅在信任发布者并了解风险时继续。', 'mod.io flagged this file as potentially harmful. Continue only if you trust the publisher and understand the risk.')),
-        h(Antd.Button, { size: 'small', style: { marginTop: 6 }, onClick: () => actions.run(() => actions.approveDownloadRisk(task)) },
+          tr('下载已暂停。仅在信任发布者并了解风险时继续。', 'Download paused. Continue only if you trust the publisher and understand the risk.')),
+        h(Antd.Button, { size: 'small', style: { marginTop: 6 }, onClick: () => actions.run(() => actions.approveDownloadRisk(task), tr('确认下载风险', 'Confirm download risk'), riskMod) },
           tr('了解风险，继续下载', 'I understand the risk — continue download'))) : null,
       authorizationUrl ? h('div', { className: 'library-input-selection' },
         h('div', { className: 'library-selection-title' }, tr('此文件需要先在来源网站完成下载授权。', 'Authorize the download on the source website first.')),
-        h(Antd.Button, { size: 'small', icon: icon('ExportOutlined'), onClick: () => actions.run(() => openExternalUrl(authorizationUrl)) }, tr('打开来源下载页面', 'Open source download page'))) : null,
+        h(Antd.Button, { size: 'small', icon: icon('ExportOutlined'), onClick: () => actions.run(() => openExternalUrl(authorizationUrl), tr('打开下载授权页面', 'Open download authorization page')) }, tr('打开来源下载页面', 'Open source download page'))) : null,
       task.job.command === 'mods.importLocal' && task.action?.state === 'pending' && ['select-file', 'select-directory'].includes(task.action.kind)
         ? h('div', { className: 'library-input-selection' },
           h('div', { className: 'library-selection-title' },
@@ -1277,43 +1353,35 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               const kind = task.action?.kind === 'select-directory' ? 'directory' : 'file';
               const picked = await pickLocalPath({ kind, title: kind === 'directory' ? tr('选择本地模组目录', 'Choose a local mod folder') : tr('选择本地模组文件', 'Choose a local mod file') });
               if (picked) setSelectionPaths(prev => ({ ...prev, [task.job.jobId]: picked }));
-            }) }, tr('浏览…', 'Browse…'))),
+            }, tr('选择本地模组', 'Choose local mod')) }, tr('浏览…', 'Browse…'))),
           h(Antd.Space, null,
             h(Antd.Button, { size: 'small', type: 'primary', className: 'glass-primary-action', disabled: !selectionPaths[task.job.jobId]?.trim(),
-              onClick: () => actions.run(() => actions.approveSelection(task, selectionPaths[task.job.jobId])) }, tr('确认导入', 'Confirm import')),
-            h(Antd.Button, { size: 'small', onClick: () => actions.run(() => actions.rejectSelection(task)) }, tr('取消选择', 'Cancel selection')))) : null,
-      (errorInfo || task.downloadErrorCode || task.job.state === 'failed' || task.job.state === 'recovery-required')
-        ? h(TaskDiagnosticExport, { incident: {
-          command: task.job.command,
-          jobId: task.job.jobId,
-          profileId: task.profileId,
-          state: task.job.state,
-          createdAtMs: createdAtMs > 0 ? createdAtMs : undefined,
-          reason: typeof enrichedJobError?.details?.reason === 'string' ? enrichedJobError.details.reason : undefined,
-          diagnostics: [
-            ...(task.downloadErrorCode ? [task.downloadErrorCode] : []),
-            ...(errorInfo?.diagnostics ?? []),
-          ],
-        } }) : null,
-      h('details', { className: 'library-task-details' },
-        h('summary', null, tr('查看技术详情（排障用）', 'Technical details (for troubleshooting)')),
+              onClick: () => actions.run(() => actions.approveSelection(task, selectionPaths[task.job.jobId]), tr('确认导入本地模组', 'Confirm local import')) }, tr('确认导入', 'Confirm import')),
+            h(Antd.Button, { size: 'small', onClick: () => actions.run(() => actions.rejectSelection(task), tr('取消导入', 'Cancel import')) }, tr('取消选择', 'Cancel selection')))) : null,
+      errorInfo ? taskAlert(errorInfo, task.profileId, target,
+        h(UiErrorDetails, { error: { ...errorInfo, diagnostics: techLines } },
+          h(TaskDiagnosticExport, { incident: {
+            command: task.job.command, jobId: task.job.jobId, profileId: task.profileId,
+            state: task.job.state, createdAtMs: createdAtMs > 0 ? createdAtMs : undefined,
+            reason: typeof task.job.error?.details?.reason === 'string' ? task.job.error.details.reason : undefined,
+            diagnostics: errorInfo.diagnostics,
+          } }))) : h('details', { className: 'library-task-details mc-error-details' },
+        h('summary', { className: 'mc-error-summary' }, tr('技术详情', 'Technical details')),
         h('pre', null, techLines.join('\n'))));
   };
   const renderUntrackedOperation = (operation: DownloadOverlay): ReactElement => {
     const st = describeJobState(operation.state);
+    const item = operation.items.length === 1 ? operation.items[0] : undefined;
+    const mod = item && itemsById.get(item.profileModId);
+    const target = mod && item?.incarnationId === mod.incarnationId ? mod : undefined;
+    const error = libraryTaskError(operation, tr('下载模组', 'Download mod'), target?.displayName);
     return h('article', { key: `operation:${operation.operationId}`, className: `library-task-card library-task-card--${st.tone}` },
-      h('div', { className: 'library-task-head' },
-        h('div', { className: 'library-task-title-wrap' },
-          h('span', { className: `library-task-icon library-task-icon--${st.tone}`, 'aria-hidden': true }, icon('CloudDownloadOutlined')),
-          h('div', { className: 'library-task-meta' },
-            h('div', { className: 'library-task-title-row' },
-              h('span', { className: 'library-task-title' }, downloadPhaseLabel(operation.phase, operation.state)),
-              h(Antd.Tag, { color: st.color, className: 'library-task-tag' }, st.label)),
-            h('div', { className: 'library-task-sub' },
-              h('span', null, tr(`进度：${operation.completedUnits} / ${operation.totalUnits} 个模组`, `Progress: ${operation.completedUnits} / ${operation.totalUnits} ${operation.totalUnits === 1 ? 'mod' : 'mods'}`)),
-              renderTaskTime(operation.createdAtMs)))),
+      taskHead(st, downloadPhaseLabel(operation.phase, operation.state), error, profileLabelOf(state.profileId), operation.createdAtMs,
         operation.jobId && !terminalStates.includes(operation.state)
-          ? h(Antd.Button, { size: 'small', onClick: () => actions.run(() => actions.cancelDownload(operation)) }, tr('取消下载', 'Cancel download')) : null),
+          ? h(Antd.Button, { size: 'small', onClick: () => actions.run(() => actions.cancelDownload(operation), tr('取消下载', 'Cancel download'), target) }, tr('取消下载', 'Cancel download')) : null),
+      h('div', { className: 'library-task-sub' },
+        tr(`进度：${operation.completedUnits} / ${operation.totalUnits} 个模组`, `Progress: ${operation.completedUnits} / ${operation.totalUnits} ${operation.totalUnits === 1 ? 'mod' : 'mods'}`)),
+      error ? taskAlert(error, state.profileId, target, h(UiErrorDetails, { error })) : null,
       renderDownloadProgress(operation));
   };
   const operations = state.content?.operations ?? [];
@@ -1321,28 +1389,41 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   for (const operation of operations) if (operation.jobId) operationByJobId.set(operation.jobId, operation);
   const taskIds = new Set(state.tasks.map(task => task.job.jobId));
   const untrackedOperations = operations.filter(operation => !operation.jobId || !taskIds.has(operation.jobId));
-  const hasTerminalTasks = state.tasks.some(task => terminalStates.includes(task.job.state));
+  const hasTerminalTasks = state.tasks.some(task => terminalStates.includes(task.job.state) && !mustKeepLibraryTask(task.job));
   const taskRows = [
-    ...state.tasks.map(task => ({ createdAtMs: parseTaskTime(task.job.createdAt), task })),
-    ...untrackedOperations.map(operation => ({ createdAtMs: operation.createdAtMs, operation })),
+    ...state.tasks.map(task => ({ createdAtMs: parseTaskTime(task.job.createdAt), task,
+      group: task.downloadErrorCode || mustKeepLibraryTask(task.job) ? 'attention' as const : taskGroup(task.job.state) })),
+    ...untrackedOperations.map(operation => ({ createdAtMs: operation.createdAtMs, operation, group: taskGroup(operation.state) })),
   ].sort((a, b) => b.createdAtMs - a.createdAtMs);
-  const taskContent = h('div', { className: 'library-task-list' }, taskRows.map(row =>
-    'task' in row ? renderTask(row.task, row.createdAtMs, operationByJobId.get(row.task.job.jobId)) : renderUntrackedOperation(row.operation)));
-  const hasTasks = state.tasks.length > 0 || operations.length > 0;
+  const hasTasks = taskRows.length > 0;
+  const counts = { all: taskRows.length, active: 0, attention: 0, done: 0, cancelled: 0 };
+  for (const row of taskRows) counts[row.group]++;
+  const filters: { value: TaskFilter; label: string }[] = [
+    { value: 'all', label: tr('全部', 'All') },
+    { value: 'active', label: tr('进行中', 'In progress') },
+    { value: 'attention', label: tr('待处理', 'Needs attention') },
+    { value: 'done', label: tr('已完成', 'Completed') },
+    { value: 'cancelled', label: tr('已取消', 'Canceled') },
+  ];
+  const activeFilter = page === 'downloads' ? taskFilter : 'all';
+  const taskContent = page === 'downloads' || tasksOpen ? h('div', { className: 'library-task-list', key: activeFilter },
+    counts[activeFilter] === 0
+      ? h('div', { className: 'library-tasks-empty' }, tr('没有符合条件的任务', 'No matching tasks'),
+        h(Antd.Button, { type: 'link', onClick: () => setTaskFilter('all') }, tr('查看全部任务', 'View all tasks')))
+      : taskRows.map(row => activeFilter !== 'all' && activeFilter !== row.group ? null :
+        'task' in row ? renderTask(row.task, row.createdAtMs, operationByJobId.get(row.task.job.jobId)) : renderUntrackedOperation(row.operation))) : null;
   React.useEffect(() => {
-    if (!hasTasks) setTasksOpen(false);
+    if (!hasTasks) { setTasksOpen(false); setTaskFilter('all'); }
   }, [hasTasks]);
   const hasPendingDownloadRisk = state.tasks.some(task => pendingDownloadRisk(task) !== undefined);
-  const activeTaskCount = state.tasks.filter(task => !terminalStates.includes(task.job.state) && task.job.state !== 'awaiting-approval').length
-    + untrackedOperations.filter(op => !terminalStates.includes(op.state) && op.state !== 'awaiting-approval').length;
-  const awaitingTaskCount = state.tasks.filter(task => task.job.state === 'awaiting-approval').length
-    + untrackedOperations.filter(operation => operation.state === 'awaiting-approval').length;
-  const succeededTaskCount = state.tasks.filter(task => task.job.state === 'succeeded' && !task.downloadErrorCode).length;
-  const problemTaskCount = state.tasks.filter(task => task.downloadErrorCode || task.job.state === 'failed' || task.job.state === 'recovery-required').length;
-  const activeJobs = new Set([
-    ...state.tasks.filter(task => !terminalStates.includes(task.job.state)).map(task => task.job.jobId),
-    ...operations.filter(operation => !terminalStates.includes(operation.state)).map(operation => operation.jobId ?? operation.operationId),
-  ]);
+  const taskSummary = [
+    counts.attention ? tr(`${counts.attention} 待处理`, `${counts.attention} need attention`) : '',
+    counts.active ? tr(`${counts.active} 进行中`, `${counts.active} active`) : '',
+  ].filter(Boolean).join(' · ') || tr(`任务 ${taskRows.length}`, `Tasks ${taskRows.length}`);
+  const clearTasks = hasTerminalTasks ? h(Antd.Button, {
+    size: 'small', type: 'text', icon: icon('ClearOutlined'), onClick: actions.clearCompletedTasks,
+    title: tr('清除已完成、已取消和失败的记录，不删除文件。待恢复的任务会保留。', 'Clear completed, canceled and failed records without deleting files. Keep tasks that need recovery.'),
+  }, tr('清除已结束记录', 'Clear finished tasks')) : null;
   const toolbarSelect = {
     variant: 'borderless' as const,
     placement: 'bottomLeft' as const,
@@ -1350,32 +1431,37 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     classNames: { popup: { root: 'library-picker-menu' } },
     menuItemSelectedIcon: icon('CheckOutlined'),
   };
-  const toolbarNode = h('div', { className: 'library-toolbar', role: 'group', 'aria-label': tr('游戏与配置操作', 'Game and profile controls') },
+  const gameHost = document.getElementById('mc-game-switcher');
+  const gameName = currentGame?.displayName || tr('选择游戏', 'Select game');
+  const drg = currentGame?.gameId === 'game:drg';
+  const gamePicker = h('div', { className: 'library-game-picker', title: gameName, role: 'group', 'aria-label': gameName },
     h(Antd.Select<string>, { ...toolbarSelect, className: 'library-picker library-game-select', 'aria-label': tr('游戏', 'Game'), value: state.gameId || undefined,
-      labelRender: item => item.value === 'game:drg' ? h('span', { className: 'library-sr-only' }, item.label) : item.label,
-      prefix: h('span', { className: `library-game-emblem${currentGame?.gameId === 'game:drg' ? ' library-game-emblem--drg' : ''}`, 'aria-hidden': true }),
-      options: state.games.map(game => ({ value: game.gameId, label: game.displayName })), onChange: (id: string) => actions.run(async () => {
-        if (id === currentGame?.gameId) return;
-        const change = currentGame && page === 'mods' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          ? { from: currentGame, to: id, revealing: false } : undefined;
-        setGameChange(change);
-        let selected = false;
-        try { await actions.selectGame(id); selected = getSnapshot().gameId === id; }
-        finally { if (change) setGameChange(active => active !== change ? active : selected ? { ...change, revealing: true } : undefined); }
-      }), placeholder: tr('选择游戏', 'Select game') }),
-    h('span', { className: 'library-context-slash', 'aria-hidden': true }, '/'),
+      prefix: h('span', { className: `library-game-emblem${drg ? ' library-game-emblem--drg' : ''}`, 'aria-hidden': true }, drg ? null : icon('AppstoreOutlined')),
+      options: state.games.map(game => ({ value: game.gameId, label: game.displayName })),
+      onChange: (id: string) => actions.run(() => actions.selectGame(id), tr('切换游戏', 'Switch game')), placeholder: tr('选择游戏', 'Select game') }));
+  const toolbarNode = h('div', { className: 'library-toolbar', role: 'group', 'aria-label': tr('配置操作', 'Profile controls') },
     h('div', { className: 'library-profile-switcher' },
       h(Antd.Select<string>, { ...toolbarSelect, className: 'library-picker library-profile-select', 'aria-label': tr('配置', 'Profile'), value: state.profileId || undefined,
         prefix: h('span', { className: 'library-profile-label', 'aria-hidden': true }, tr('配置', 'Profile')),
-        options: state.profiles.map(item => ({ value: item.profileId, label: item.displayName })), onChange: (id: string) => actions.run(() => actions.selectProfile(id)), placeholder: tr('选择配置', 'Select profile') }),
+        options: state.profiles.map(item => ({ value: item.profileId, label: item.displayName })), onChange: (id: string) => actions.run(() => actions.selectProfile(id), tr('切换配置', 'Switch profile')), placeholder: tr('选择配置', 'Select profile') }),
       h(Antd.Button, { type: 'text', className: 'library-profile-edit', icon: icon('EditOutlined'),
-        title: tr('管理配置', 'Manage profiles'), 'aria-label': tr('管理配置', 'Manage profiles'), disabled: !state.gameId, onClick: () => setProfilesOpen(true) })),
+        title: tr('管理配置', 'Manage profiles'), 'aria-label': tr('管理配置', 'Manage profiles'), disabled: !state.gameId, onClick: () => setProfilesOpen(true) })));
+  const pageHeading = h('div', { className: 'library-page-heading' },
+    h('h1', null, page === 'mods' ? tr('模组管理', 'Mod Library') : tr('任务中心', 'Task Center')),
     h('div', { className: 'library-toolbar-actions' },
+      modioSupported ? h(Antd.Button, { type: 'text', icon: icon('SyncOutlined'), disabled: !state.profileId,
+        title: tr('从 mod.io 读取订阅列表，勾选后才会添加。', 'Load mod.io subscriptions. Only selected mods will be added.'),
+        onClick: () => openImportModal('subscribed') }, tr('同步订阅', 'Sync subscriptions')) : null,
       h(Antd.Button, { icon: icon('PlusOutlined'), className: 'library-add-button', 'aria-label': tr('导入 / 添加模组', 'Import or add mods'),
         disabled: !state.profileId || !writable, onClick: () => openImportModal(importSupported ? 'local' : 'url') }, tr('添加模组', 'Add mods')),
+      installJobId && progress && progress.kind !== 'uninstall' ? h(Antd.Button, {
+        disabled: progress.cancelRequested,
+        title: tr('若已经开始替换文件，会先安全完成写入。', 'If file replacement has begun, the current write finishes safely.'),
+        onClick: () => actions.run(() => actions.cancelInstall(installJobId), tr('取消安装', 'Cancel installation')),
+      }, progress.cancelRequested ? tr('已请求取消', 'Cancellation requested') : tr('取消安装', 'Cancel installation')) : null,
       h(Antd.Button, {
         type: 'primary',
-        className: `library-install-button glass-primary-action${progress ? ' is-busy' : ''}${isLaunching ? ' is-launching' : ''}${isApplied && state.deploySweep ? ' library-deploy-sweep' : ''}`,
+        className: 'library-install-button',
         'aria-live': 'polite', 'aria-atomic': true,
         title: activeDeployment && !progress ? tr('此游戏的另一配置正在处理模组', 'Another profile for this game is deploying mods') : undefined,
         icon: progress
@@ -1383,35 +1469,35 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           : isLaunching
             ? icon('RocketOutlined')
             : icon(isApplied ? 'CaretRightOutlined' : 'DeploymentUnitOutlined'),
-        disabled: !!activeDeployment || (isApplied ? !canLaunchSteam || state.pending : !needsApply || !writable || !state.variantId),
-        onClick: () => actions.run(isApplied ? actions.launchGame : actions.quickInstall),
+        disabled: !!activeDeployment || isLaunching || (isApplied ? !canLaunchSteam || state.pending
+          : !needsApply || !writable || !state.variantId || pendingInstallRecovery || unconfirmedInstall),
+        onClick: () => actions.run(isApplied ? actions.launchGame : actions.quickInstall, isApplied ? tr('启动游戏', 'Launch game') : tr('安装模组', 'Install mods')),
       }, progress
         ? `${progress.label}${progress.percent === undefined ? '' : ` ${progress.percent}%`}`
         : isLaunching
           ? tr('正在启动…', 'Launching…')
           : isApplied
             ? tr('启动游戏', 'Launch game')
-            : tr('一键安装', 'Install mods'),
-      deployHud?.percent !== undefined ? h('i', { className: 'library-deploy-meter', 'aria-hidden': true, style: { width: `${deployHud.percent}%` } }) : null)));
-  const showBannerMessage = Boolean(state.message && state.games.length && (page !== 'mods' || state.profileId));
+            : tr('一键安装', 'Install mods'))));
+  const showMessage = Boolean(state.message && (typeof state.message !== 'string' || (state.games.length && (page !== 'mods' || state.profileId))));
   const statusPills: Array<{ value: ModStatusFilter; label: string; count: number }> = [
     { value: 'all', label: tr('全部', 'All'), count: items.length },
-    { value: 'enabled', label: tr('已启用', 'Enabled'), count: items.filter(mod => mod.enabled).length },
-    { value: 'disabled', label: tr('已禁用', 'Disabled'), count: items.filter(mod => !mod.enabled).length },
+    { value: 'enabled', label: tr('已启用', 'Enabled'), count: enabledModCount },
+    { value: 'disabled', label: tr('已禁用', 'Disabled'), count: items.length - enabledModCount },
     { value: 'pending', label: tr('待处理', 'Pending'), count: pendingIds.size },
   ];
   const statusHost = document.getElementById('mc-profile-status');
   const taskStatusNode = page === 'mods' && hasTasks ? h(Antd.Popover, {
     trigger: 'click', placement: 'topLeft', open: tasksOpen, onOpenChange: setTasksOpen, destroyOnHidden: true,
     content: h('section', { id: tasksId, className: 'library-task-popup', 'data-module': 'mintcat.library',
-      'aria-label': tr('后台任务与下载', 'Background tasks and downloads'), onKeyDown: closeTasksOnEscape },
+      'aria-label': tr('模组任务', 'Mod tasks'), onKeyDown: closeTasksOnEscape },
       h('div', { className: 'library-task-popup-header' },
-        h(Antd.Button, { size: 'small', type: 'link', onClick: () => navigateUi('downloads') }, tr('打开下载管理', 'Open downloads')),
-        hasTerminalTasks ? h(Antd.Button, { size: 'small', type: 'link', onClick: actions.clearCompletedTasks }, tr('清除已完成', 'Clear completed')) : null),
+        h(Antd.Button, { size: 'small', type: 'link', onClick: () => navigateUi('downloads') }, tr('打开任务中心', 'Open Task Center')),
+        clearTasks),
       taskContent),
   }, h('button', { type: 'button', ref: tasksButton, className: 'library-task-status-button',
     'aria-expanded': tasksOpen, 'aria-controls': tasksOpen ? tasksId : undefined, onKeyDown: closeTasksOnEscape },
-    icon('CloudDownloadOutlined'), tr(`后台任务 ${state.tasks.length} · 下载操作 ${operations.length}`, `Background tasks ${state.tasks.length} · Downloads ${operations.length}`))) : null;
+    icon('ProfileOutlined'), taskSummary)) : null;
   const activeTransfer = progress?.messageKey === 'download.transferring' && progress.profileModId
     ? operationByJobId.get(progress.jobId ?? '')?.items.find(item => item.profileModId === progress.profileModId && item.transferState === 'downloading')
     : undefined;
@@ -1419,50 +1505,27 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
   const transferTotal = formatByteSize(activeTransfer?.totalBytes);
   const deployDetail = progress && [formatInstallProgressDetail(progress),
     transferred && transferTotal ? `${transferred} / ${transferTotal}` : transferred].filter(Boolean).join(' · ');
-  const deployHudNode = page === 'mods' && (deployHud || deployFeedback) ? h('section', {
-    className: 'library-deploy-hud',
-    'data-state': deployHud ? (deployHud.kind === 'uninstall' ? 'uninstalling' : 'installing') : deployFeedback?.kind,
-    role: 'status',
-    'aria-live': 'polite',
-  },
-    h('div', { className: 'library-deploy-hud-head' },
-      h('div', { className: 'library-deploy-hud-main' },
-        h('span', { className: 'library-deploy-hud-emblem', 'aria-hidden': true },
-          deployHud
-            ? h(Icons.LoadingOutlined, { spin: true })
-            : deployFeedback?.kind === 'launching'
-              ? icon('RocketOutlined')
-              : icon('CheckCircleFilled')),
-        h('div', { className: 'library-deploy-hud-copy' },
-          h('div', { className: 'library-deploy-hud-title-row' },
-            h('strong', { className: 'library-deploy-hud-title' }, deployHud ? deployHud.label : deployFeedback?.title),
-            deployHud ? h('span', { className: 'library-deploy-hud-step-pill' }, tr(`步骤 ${deployHud.stepIndex} / ${deployHud.totalSteps}`, `Step ${deployHud.stepIndex} / ${deployHud.totalSteps}`)) : null),
-          h('span', { className: 'library-deploy-hud-sub', title: deployDetail || undefined }, deployHud
-            ? (deployDetail || (deployHud.kind === 'uninstall'
-              ? tr(`${profile?.displayName ?? ''} · 正在清理已安装的模组文件并还原目录`, `${profile?.displayName ?? ''} · Cleaning installed mod files and restoring folder`)
-              : tr(`${profile?.displayName ?? ''} · ${enabledModCount} 个已启用模组`, `${profile?.displayName ?? ''} · ${enabledModCount} enabled ${enabledModCount === 1 ? 'mod' : 'mods'}`)))
-            : deployFeedback?.subtitle))),
-      h('div', { className: 'library-deploy-hud-aside' },
-        deployHud?.percent !== undefined ? h('span', { className: 'library-deploy-hud-percent' }, `${deployHud.percent}%`) : null,
-        deployFeedback?.kind === 'complete' && canLaunchSteam && isApplied
-          ? h(Antd.Button, {
-            size: 'small',
-            type: 'primary',
-            className: 'glass-primary-action library-deploy-hud-launch',
-            icon: icon('CaretRightOutlined'),
-            onClick: () => actions.run(actions.launchGame),
-          }, tr('立即启动', 'Launch now'))
-          : deployFeedback?.kind === 'complete'
-            ? h('span', { className: 'library-deploy-hud-percent library-deploy-hud-percent--done' }, '100%')
-            : null)),
-    bannerProgress !== undefined ? h('div', { className: 'library-deploy-hud-track', 'aria-hidden': true },
-      h('span', { className: 'library-deploy-hud-fill', style: { width: `${bannerProgress}%` } })) : null,
-    deployHud ? h('ol', { className: 'library-deploy-hud-steps' },
-      ...deployHud.steps.map(step => h('li', { key: step.key, className: `library-deploy-hud-step is-${step.status}` },
-        h('span', { className: 'library-deploy-hud-dot', 'aria-hidden': true }, step.status === 'done' ? icon('CheckOutlined') : null),
-        h('span', null, step.label)))) : null) : null;
+  const missingMod = items.find(mod => mod.enabled && mod.mod.sourceId === 'local' && mod.localMissing);
+  const profileStatus = state.loading ? tr('正在加载', 'Loading') : state.pending ? tr('正在保存', 'Saving')
+    : state.checkingUpdates ? tr('正在检查更新', 'Checking for updates') : state.checkingConflicts ? tr('正在检测冲突', 'Checking for conflicts')
+    : state.content?.recoveryRequired ? tr('配置需要恢复', 'Profile needs recovery')
+    : missingInstallation ? tr('未关联游戏目录', 'No game folder linked')
+    : activeDeployment ? tr('另一配置正在安装或卸载', 'Deploying another profile')
+    : state.content?.busyOperationId ? tr('下载任务正在修改配置', 'Download in progress')
+    : needsApply ? tr('有尚未安装的更改', 'Changes not installed') : isApplied ? tr('已安装', 'Installed')
+    : !state.profileId ? tr('等待选择配置', 'Select a profile') : tr('安装状态未知', 'Unknown installation status');
+  const statusNode = h('span', { className: 'library-profile-status' },
+    progress || deployFeedback ? h('span', { className: 'library-deploy-hud', role: 'status',
+      'data-state': progress ? (progress.kind === 'uninstall' ? 'uninstalling' : 'installing') : deployFeedback?.kind,
+      title: deployDetail || deployFeedback?.subtitle || progress?.label,
+    }, deployDetail || deployFeedback?.title || progress?.label)
+    : missingMod ? h('button', { type: 'button', className: 'library-file-missing', onClick: () => setDetailId(missingMod.profileModId) },
+      tr(`文件缺失：${missingMod.displayName}`, `Missing file: ${missingMod.displayName}`))
+    : h('span', { role: 'status', className: needsApply ? 'library-unsaved-badge' : undefined, title: profileStatus }, profileStatus),
+    taskStatusNode,
+    state.mods ? h('span', { className: 'count-label' }, searching ? tr('搜索结果 · ', 'Results · ') : '',
+      tr(`${enabledModCount} / ${items.length} 已启用`, `${enabledModCount} / ${items.length} enabled`)) : null);
   const listTools = state.games.length ? h(React.Fragment, null,
-    deployHudNode,
     h('div', { className: 'library-view-bar' },
         h('div', { className: 'library-filter-pills', role: 'group', 'aria-label': tr('模组筛选', 'Mod filters') },
           ...statusPills.map(item =>
@@ -1481,21 +1544,16 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
             disabled: !items.length && !hasFacetFilter, onClick: () => setFacetsOpen(open => !open),
           })),
         h('div', { className: 'library-view-controls' },
-          h('div', { className: 'library-groupby-segmented', role: 'group', 'aria-label': tr('分组方式', 'Group by') },
-            h('button', {
-              type: 'button',
-              className: `library-groupby-opt${groupBy === 'source' ? ' is-active' : ''}`,
-              'aria-pressed': groupBy === 'source',
-              title: tr('按模组来源自动归类，支持同组拖动排序', 'Group by mod source. Drag within a group to reorder.'),
-              onClick: () => { finishDrag(); setGroupByPersisted('source'); },
-            }, tr('按来源', 'By source')),
-            h('button', {
-              type: 'button',
-              className: `library-groupby-opt${groupBy === 'profile' ? ' is-active' : ''}`,
-              'aria-pressed': groupBy === 'profile',
-              title: tr('自定义文件夹分组，支持拖动排序与 Shift 嵌套', 'Use custom groups. Drag to reorder; Shift-drag to nest groups.'),
-              onClick: () => { finishDrag(); setGroupByPersisted('profile'); },
-            }, tr('自定义分组', 'Custom groups'))),
+          h(Antd.Select<ModGrouping>, {
+            className: 'library-groupby-select', 'aria-label': tr('分组方式', 'Group by'),
+            variant: 'borderless', value: groupBy, popupMatchSelectWidth: false,
+            options: [
+              { value: 'source', label: tr('按来源', 'By source') },
+              { value: 'profile', label: tr('自定义分组', 'Custom groups') },
+              { value: 'none', label: tr('不分组', 'No grouping') },
+            ],
+            onChange: next => { finishDrag(); setGroupByPersisted(next); },
+          }),
           h(Antd.Dropdown, {
             trigger: ['click'],
             disabled: !items.length || !writable || !!state.query.trim(),
@@ -1520,19 +1578,20 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               { key: 'cleanup', label: tr('清理缺失的本地模组', 'Remove missing local mods'), icon: icon('ClearOutlined'), disabled: !writable },
               ...((state.receipts?.items.length ?? 0) > 0 ? [
                 { type: 'divider' as const },
-                { key: 'uninstall', label: tr('卸载已安装模组', 'Uninstall deployed mods'), icon: icon('DeleteOutlined'), danger: true, disabled: !!activeDeployment || !state.installationId },
+                { key: 'uninstall', label: tr('卸载已安装模组', 'Uninstall deployed mods'), icon: icon('DeleteOutlined'), danger: true,
+                  disabled: !!activeDeployment || !state.installationId || pendingInstallRecovery || unconfirmedInstall },
               ] : []),
             ],
             onClick: ({ key }: { key: string }) => {
-              if (key === 'update') actions.run(() => actions.checkUpdates());
-              else if (key === 'update-all') actions.run(() => actions.updateMods([...updatableIds]));
+              if (key === 'update') actions.run(() => actions.checkUpdates(), tr('检查模组更新', 'Check for updates'));
+              else if (key === 'update-all') actions.run(() => actions.updateMods([...updatableIds]), tr('批量更新模组', 'Update mods'));
               else if (key === 'view-conflicts') setConflictsOpen(true);
-              else if (key === 'conflicts') actions.run(() => actions.checkConflicts());
-              else if (key === 'refresh') actions.run(actions.refresh);
+              else if (key === 'conflicts') actions.run(() => actions.checkConflicts(), tr('检查模组冲突', 'Check mod conflicts'));
+              else if (key === 'refresh') actions.run(actions.refresh, tr('刷新模组库', 'Refresh mod library'));
               else if (key === 'new-group') { setGroupByPersisted('profile'); ask(tr('新建分组', 'New group'), '', value => actions.createGroup(value)); }
-              else if (key === 'copy-list') actions.run(() => actions.copyModLinks(visibleItems));
+              else if (key === 'copy-list') actions.run(() => actions.copyModLinks(visibleItems), tr('复制模组链接', 'Copy mod links'));
               else if (key === 'cleanup') confirm(tr('移除缺失的本地模组', 'Remove missing local mods'), tr('检查并移除当前配置中已丢失的本地模组，不影响在线模组。', 'Remove missing local mods from this profile. Online mods are not affected.'), actions.cleanupMissing, tr('移除', 'Remove'));
-              else if (key === 'uninstall') actions.run(actions.quickUninstall);
+              else if (key === 'uninstall') actions.run(actions.quickUninstall, tr('卸载模组', 'Uninstall mods'));
             },
           } }, h(Antd.Button, { type: 'text', size: 'small', className: 'library-tool-icon', icon: icon('ToolOutlined'),
             title: tr('模组维护', 'Mod maintenance'), 'aria-label': tr('模组维护', 'Mod maintenance'), 'aria-haspopup': 'menu' })))),
@@ -1586,18 +1645,38 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           size: 'small', type: 'text', className: 'library-facet-close',
           onClick: () => setFacetsOpen(false),
         }, tr('收起', 'Collapse'))) : null) : null;
+  const filtered = searching || facets.status !== 'all' || hasFacetFilter;
+  const detailVersions = detail ? extractGameVersionTags(detail.tags) : [];
+  const detailTags = detail ? modListTags(detail) : [];
   return h('div', { className: `mod-list-page-card library-page-${page}` },
+    gameHost ? createPortal(gamePicker, gameHost) : gamePicker,
     toolbar ? createPortal(toolbarNode, toolbar, `library-toolbar:${state.generation}`) : toolbarNode,
-    needsApply && statusHost ? createPortal(h('span', { className: 'library-unsaved-badge', role: 'status' }, tr('有尚未安装的更改', 'Changes not installed')), statusHost) : null,
-    taskStatusNode && statusHost ? createPortal(taskStatusNode, statusHost) : null,
-    showBannerMessage ? typeof state.message === 'string'
-      ? h(Antd.Alert, { type: 'info', title: state.message, showIcon: true, closable: true, className: 'library-status' })
-      : h(Antd.Alert, { type: 'error', title: state.message.title, description: state.message.description, showIcon: true, className: 'library-status',
-        action: h(Antd.Button, { size: 'small', href: state.message.gameDirectoryHref }, tr('重新选择目录', 'Choose another folder')) }) : null,
+    statusHost ? createPortal(statusNode, statusHost) : statusNode,
+    pageHeading,
+    showMessage ? typeof state.message === 'string'
+      ? h(Antd.Alert, { type: 'info', title: state.message, showIcon: true, closable: true, onClose: actions.dismissMessage, className: 'library-status' })
+      : h(UiErrorNotice, { error: state.message, className: 'library-status', onClose: actions.dismissMessage,
+        hideAction: (page === 'downloads' && state.message.action === 'downloads') || (page === 'mods' && state.message.action === 'home')
+          || (state.message.action === 'local' && (!writable || !importSupported)),
+        actions: state.message.manualCopyText ? h(Antd.Input.TextArea, {
+          'aria-label': tr('手动复制模组链接', 'Copy mod links manually'), value: state.message.manualCopyText, readOnly: true,
+          autoSize: { minRows: 1, maxRows: 5 }, onFocus: (event: React.FocusEvent<HTMLTextAreaElement>) => event.target.select(),
+        }) : locateButton(state.message.failedMod, state.profileId) ?? (
+          state.message.action === (page === 'downloads' ? 'downloads' : 'home')
+          || (state.message.action === 'local' && (!writable || !importSupported))
+          || (!state.message.action && !state.message.gameDirectoryHref)
+            ? h(Antd.Button, { size: 'small', onClick: () => navigateUi('diagnostics') }, tr('诊断与恢复', 'Diagnostics & recovery')) : null) }) : null,
+    page === 'mods' && (pendingInstallRecovery || unconfirmedInstall) && !showMessage ? h(Antd.Alert, {
+      type: 'warning', showIcon: true, className: 'library-status',
+      title: tr('上次安装结果需要核对', 'The previous installation needs verification'),
+      description: tr('处理上次安装前，请不要再次安装或卸载此目录。', 'Do not install or uninstall in this folder until the previous installation has been checked.'),
+      action: h(Antd.Button, { size: 'small', onClick: () => navigateUi(pendingInstallRecovery ? 'downloads' : 'diagnostics') },
+        pendingInstallRecovery ? tr('打开任务中心', 'Open Task Center') : tr('诊断与恢复', 'Diagnostics & recovery')),
+    }) : null,
     page !== 'downloads' && hasPendingDownloadRisk ? h(Antd.Alert, {
       type: 'warning', showIcon: true, className: 'library-status',
       title: tr('有模组下载正在等待风险确认', 'A mod download is awaiting risk confirmation'),
-      action: h(Antd.Button, { size: 'small', onClick: () => navigateUi('downloads') }, tr('前往下载管理', 'Open downloads')),
+      action: h(Antd.Button, { size: 'small', onClick: () => navigateUi('downloads') }, tr('打开任务中心', 'Open Task Center')),
     }) : null,
     missingInstallation ? h(Antd.Alert, {
       type: 'warning', showIcon: true, className: 'library-status',
@@ -1607,32 +1686,29 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     }) : null,
     state.content?.recoveryRequired ? h(Antd.Alert, { type: 'warning', showIcon: true, className: 'library-status',
       title: tr('配置需要恢复，内容修改已锁定', 'This profile needs recovery. Editing is locked.'),
-      description: tr('搜索、切换配置和修改所有配置共用的模组名称仍然可用。', 'You can still search, switch profiles, and rename mods across profiles.') }) : null,
+      description: tr('打开诊断与恢复，处理未完成的任务后再修改配置。', 'Open Diagnostics and recovery and resolve unfinished operations before editing.'),
+      action: h(Antd.Button, { size: 'small', onClick: () => navigateUi('diagnostics') }, tr('诊断与恢复', 'Diagnostics and recovery')) }) : null,
     page === 'mods' ? h(FileListArea, {
       targetRef: fileDrop.listRef, scanning: fileDrop.hover === 'list',
       scrollKey: `${state.gameId}/${state.profileId}`,
       restoreReady: state.mods?.profileId === state.profileId,
       initialScrollTop: actions.getScrollTop(`${state.gameId}/${state.profileId}`),
       onScrollTop: actions.setScrollTop,
-      className: `library-table-area${items.length > 0 && (multiSelect || selectedIds.length >= 2) ? ' library-table-area--dock-open' : ''}`,
-      'data-deploy-activity': bannerActivity || undefined,
+      className: `library-table-area${selectedIds.length ? ' is-selecting' : ''}`,
       onContextMenu: (event: React.MouseEvent) => {
         if (state.profileId) openContextMenu(event, tableAreaMenu());
       },
-      banner: h(GameBanner, { game: currentGame, change: gameChange, activity: bannerActivity, progressPercent: bannerProgress }),
       tools: listTools,
     },
         (state.initializing || state.loading) && !tableRows.length ? h('div', { className: 'library-loading', role: 'status' }, h(Antd.Spin, { size: 'small' }), tr(' 加载中…', ' Loading…')) : null,
         tableRows.length ? h('table', { className: 'library-mod-table', 'aria-label': tr('模组列表', 'Mod list'), 'aria-rowcount': tableRows.length + 1 },
           h('colgroup', null, ...modColumns.map(name => h('col', { key: name, className: `library-col-${name}` }))),
           h('thead', null, h('tr', null,
-            h('th', { scope: 'col' }, multiSelect
-              ? h(Antd.Checkbox, {
-                checked: allSelected,
-                indeterminate: selectedIds.length > 0 && !allSelected,
-                onChange: () => setSelected(allSelected ? [] : visibleItems.map(mod => mod.profileModId)),
-              }, h('span', { className: 'library-sr-only' }, tr('全选可见模组', 'Select all visible mods')))
-              : '#'),
+            h('th', { scope: 'col', className: 'library-th-center' }, h(Antd.Checkbox, {
+              checked: allSelected, disabled: !visibleOrderIds.length, indeterminate: selectedIds.length > 0 && !allSelected,
+              onChange: () => setSelected(allSelected ? [] : visibleOrderIds),
+            }, h('span', { className: 'library-sr-only' }, tr('全选可见模组', 'Select all visible mods')))),
+            batchBar ?? h(React.Fragment, null,
             h('th', { scope: 'col' }, h('button', {
               type: 'button',
               className: 'library-sortable-th',
@@ -1640,112 +1716,65 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
               title: tr('点击按名称排序', 'Sort by name'),
               onClick: () => triggerSort(activeSort === 'name-asc' ? 'name-desc' : 'name-asc'),
             }, tr('名称', 'Name'), icon(activeSort === 'name-desc' ? 'SortDescendingOutlined' : 'SortAscendingOutlined'))),
-            h('th', { scope: 'col' }, tr('适配游戏', 'Game version')),
             h('th', { scope: 'col' }, tr('模组版本', 'Mod version')),
-            h('th', { scope: 'col' }, tr('类别', 'Category')),
-            h('th', { scope: 'col' }, tr('多人联机', 'Multiplayer')),
-            h('th', { scope: 'col' }, h('button', {
-              type: 'button',
-              className: 'library-sortable-th',
-              disabled: !writable || !!state.query.trim(),
-              title: tr('点击按认证状态排序', 'Sort by approval status'),
-              onClick: () => triggerSort(activeSort === 'approval-asc' ? 'approval-desc' : 'approval-asc'),
-            }, tr('认证', 'Approval'), icon(activeSort === 'approval-desc' ? 'SortDescendingOutlined' : 'SortAscendingOutlined'))),
+            h('th', { scope: 'col' }, tr('适配游戏', 'Game version')),
+            h('th', { scope: 'col' }, tr('标签', 'Tags')),
             h('th', { scope: 'col', className: 'library-th-center' }, tr('启用', 'Enable')),
-            roomSync ? h('th', { scope: 'col', className: 'library-th-center', title: roomSyncHint }, tr('房间同步', 'Room sync')) : null,
-            h('th', { scope: 'col', 'aria-label': tr('操作', 'Actions') }))),
+            roomSync ? h('th', { scope: 'col', className: 'library-th-center' },
+              h(Antd.Popover, { trigger: 'click', content: h('div', { className: 'library-metadata-panel' },
+                roomSyncHint, h('a', { href: '#/mintcat.library/game-directories' }, tr('前往游戏设置', 'Open game settings'))) },
+                h('button', { type: 'button', className: 'library-sync-help', 'aria-label': tr('房间同步说明', 'Room sync requirements') },
+                  tr('房间同步', 'Room sync'), icon('QuestionCircleOutlined')))) : null,
+            h('th', { scope: 'col', 'aria-label': tr('操作', 'Actions') })))),
           h(LibraryTableBody<LibraryRow>, { rows: tableRows, renderRow, bodyRef: tableBody, revealModRef: revealMod,
             columnCount: modColumns.length, newModId: state.newImportRowId })) : null,
-        !tableRows.length && !state.loading && !state.initializing ? h('div', { className: 'mc-empty-hero' },
-          h('div', { className: 'mc-empty-hero-card' },
-            h('div', { className: 'mc-empty-hero-orb', 'aria-hidden': true }, icon(!state.games.length ? 'AppstoreAddOutlined' : state.profileId ? 'InboxOutlined' : 'FolderOpenOutlined')),
-            h('h3', { className: 'mc-empty-hero-title' }, !state.games.length ? tr('尚未安装游戏支持插件', 'No game support plugin installed') : state.profileId ? (facets.status === 'all' && !hasFacetFilter ? tr('当前配置暂无模组', 'This profile has no mods') : tr('没有符合筛选的模组', 'No mods match these filters')) : tr('开始配置您的游戏目录', 'Set up your game folder')),
-            h('p', { className: 'mc-empty-hero-desc' }, !state.games.length
-              ? tr('尚未安装游戏支持插件。安装游戏支持插件后即可关联游戏安装目录并管理模组配置；备份与恢复和 Agent 助手仍可使用。', 'Install a game support plugin to link a game folder and manage mod profiles. Backup & restore and Agent assistant are still available.')
-              : state.profileId
-                ? (facets.status === 'all' && !hasFacetFilter ? tr('您可以从在线模组来源一键添加、粘贴链接批量添加，或直接拖入、导入本地模组文件。', 'Add mods from an online source, paste multiple mod links, or drag or import local mod files.') : tr('当前筛选条件下没有匹配的模组，请切换或重置筛选条件查看。', 'No mods match these filters. Change or reset the filters to see other mods.'))
-                : (state.installations.length ? tr('点击配置选择器旁的编辑按钮，新建或选择配置。', 'Click the edit button next to the profile selector to create or select a profile.') : tr('请先在游戏设置中关联游戏安装目录，再创建配置。', 'Link your game installation folder in Game settings, then create a profile.'))),
-            h('div', { className: 'mc-empty-hero-actions' },
-              !state.games.length ? h(Antd.Button, { icon: icon('CloudOutlined'), onClick: () => navigateUi('cloud') }, tr('备份与恢复', 'Backup & restore')) : null,
-              state.games.length && state.profileId ? h(Antd.Button, { icon: icon('CompassOutlined'), onClick: () => navigateUi('search') }, tr('浏览在线模组', 'Browse online mods')) : null,
-              state.games.length && !state.profileId && !state.installations.length ? h(React.Fragment, null,
-                h(Antd.Button, { type: 'primary', className: 'glass-primary-action', icon: icon('ThunderboltOutlined'), onClick: () => {
-                  window.dispatchEvent(new CustomEvent('mintcat-open-setup', { detail: { step: 'games' } }));
-                } }, tr('打开快速设置向导', 'Open quick setup')),
-                h(Antd.Button, { icon: icon('ImportOutlined'), onClick: () => {
-                  window.dispatchEvent(new CustomEvent('mintcat-open-setup', { detail: { step: 'import', importMode: 'legacy' } }));
-                } }, tr('导入旧版数据', 'Import legacy data')),
-                h(Antd.Button, { href: '#/mintcat.library/game-directories' }, tr('前往游戏设置', 'Open game settings'))) : null),
-            !state.games.length ? h('div', { className: 'mc-empty-bento' },
-              h('div', { className: 'mc-empty-bento-item' },
-                h('div', { className: 'mc-empty-bento-head' }, icon('AppstoreOutlined'), tr('多配置隔离管理', 'Separate mod profiles')),
-                h('span', { className: 'mc-empty-bento-text' }, tr('安装游戏支持插件后支持多套配置切换、拖拽排序与版本固定。', 'Install a game support plugin to switch profiles, drag to reorder mods, and pin versions.'))),
-              h('button', { type: 'button', className: 'mc-empty-bento-item', onClick: () => navigateUi('cloud') },
-                h('div', { className: 'mc-empty-bento-head' }, icon('CloudUploadOutlined'), tr('备份与旧版导入', 'Backup and legacy import')),
-                h('span', { className: 'mc-empty-bento-text' }, tr('可从旧版数据库或便携备份恢复已有模组清单。', 'Restore an existing mod list from a legacy database or a portable backup.')))) : null)) : null) :
+        !tableRows.length && !state.loading && !state.initializing && typeof state.message === 'string' ? h('div', { className: 'library-empty' },
+          h('h2', null, !state.games.length ? tr('尚未安装游戏支持插件', 'No game support plugin installed')
+            : state.profileId ? (filtered ? tr('没有符合筛选的模组', 'No mods match these filters') : tr('当前配置暂无模组', 'This profile has no mods'))
+            : state.installations.length ? tr('请选择或新建配置', 'Select or create a profile') : tr('开始配置您的游戏目录', 'Set up your game folder')),
+          h('p', null, !state.games.length ? tr('安装游戏支持插件后即可关联游戏目录、管理模组。', 'Install a game support plugin to link a game folder and manage mods.')
+            : !state.profileId ? state.message : filtered ? tr('清除搜索或筛选条件以查看全部模组。', 'Clear search and filters to see all mods.')
+              : tr('从在线来源添加模组、粘贴链接，或拖入本地文件。', 'Browse online mods, paste links, or drop local files here.')),
+          h(Antd.Space, { wrap: true },
+            !state.games.length ? h(Antd.Button, { onClick: () => navigateUi('cloud') }, tr('备份与恢复', 'Backup & restore')) : null,
+            state.profileId && filtered ? h(Antd.Button, { onClick: () => { actions.search(''); setFacets(DEFAULT_FACETS); } }, tr('显示全部', 'Show all')) : null,
+            state.profileId ? h(Antd.Button, { onClick: () => navigateUi('search') }, tr('浏览在线模组', 'Browse online mods')) : null,
+            state.gameId && !state.profileId && state.installations.length ? h(Antd.Button, { onClick: () => setProfilesOpen(true) }, tr('管理配置', 'Manage profiles')) : null,
+            state.gameId && !state.profileId && !state.installations.length ? h(React.Fragment, null,
+              h(Antd.Button, { type: 'primary', onClick: () => window.dispatchEvent(new CustomEvent('mintcat-open-setup', { detail: { step: 'games' } })) }, tr('打开快速设置向导', 'Open quick setup')),
+              h(Antd.Button, { href: '#/mintcat.library/game-directories' }, tr('前往游戏设置', 'Open game settings'))) : null,
+            !filtered ? h(Antd.Button, { onClick: () => window.dispatchEvent(new CustomEvent('mintcat-open-setup', { detail: { step: 'import', importMode: 'legacy' } })) }, tr('导入旧版数据', 'Import legacy data')) : null)) : null) :
       h('div', { className: 'library-management-page' },
-        h('div', { className: 'library-management-heading' },
-          h('div', null, h('h2', null, tr('下载管理', 'Downloads')),
-            h('p', null, tr('查看模组下载、更新与本地导入的实时进度，支持取消进行中的任务或清理历史记录。', 'Track mod downloads, updates, and local imports. Cancel active tasks or clear their history.')))),
-        h('div', { className: 'library-task-stats' },
-          h('div', { className: 'library-task-stat' },
-            h('span', { className: 'library-task-stat-label' }, tr('正在进行', 'In progress')),
-            h('strong', { className: 'library-task-stat-value library-task-stat-value--active' }, activeTaskCount)),
-          h('div', { className: 'library-task-stat' },
-            h('span', { className: 'library-task-stat-label' }, tr('等待确认', 'Awaiting confirmation')),
-            h('strong', { className: 'library-task-stat-value library-task-stat-value--warning' }, awaitingTaskCount)),
-          h('div', { className: 'library-task-stat' },
-            h('span', { className: 'library-task-stat-label' }, tr('已完成', 'Completed')),
-            h('strong', { className: 'library-task-stat-value library-task-stat-value--success' }, succeededTaskCount)),
-          h('div', { className: 'library-task-stat' },
-            h('span', { className: 'library-task-stat-label' }, tr('异常 / 已中断', 'Failed / interrupted')),
-            h('strong', { className: 'library-task-stat-value library-task-stat-value--error' }, problemTaskCount))),
         h('section', { className: 'library-jobs-panel' },
-          h('div', { className: 'library-panel-header' },
-            h('h3', null, tr(`后台任务（${state.tasks.length}）· 活跃下载（${operations.length}）`, `Background tasks (${state.tasks.length}) · Active downloads (${operations.length})`)),
-            hasTerminalTasks ? h(Antd.Button, { size: 'small', icon: icon('ClearOutlined'), onClick: () => actions.clearCompletedTasks() }, tr('清除已结束记录', 'Clear finished tasks')) : null),
+          hasTasks ? h('div', { className: 'library-panel-header' },
+            h('div', { className: 'library-filter-pills', role: 'group', 'aria-label': tr('筛选任务', 'Filter tasks') },
+              ...filters.map(({ value, label }) => h('button', {
+                key: value, type: 'button', className: `library-filter-pill${value === taskFilter ? ' library-filter-active' : ''}`,
+                'aria-pressed': value === taskFilter, onClick: () => setTaskFilter(value),
+              }, label, h('span', null, counts[value])))),
+            taskFilter === 'all' ? clearTasks : null) : null,
           hasTasks ? taskContent : h('div', { className: 'library-tasks-empty' },
-            h('div', { className: 'library-tasks-empty-orb', 'aria-hidden': true }, icon('CloudDownloadOutlined')),
-            h('div', { className: 'library-tasks-empty-title' }, tr('当前没有进行中的下载或后台任务', 'No active downloads or background tasks')),
-            h('div', { className: 'library-tasks-empty-desc' }, tr('在线添加、批量更新或本地导入的进度会在这里实时显示。', 'Progress appears here when you add online mods, update mods, or import local files.')),
+            icon('ProfileOutlined'),
+            h('div', { className: 'library-tasks-empty-title' }, tr('暂无模组任务', 'No mod tasks yet')),
+            h('div', { className: 'library-tasks-empty-desc' }, tr('下载、导入、更新和安装的进度与结果会显示在这里。', 'Track downloads, imports, updates and installations here.')),
             h(Antd.Space, { size: 8 },
               h(Antd.Button, { size: 'small', type: 'primary', className: 'glass-primary-action', icon: icon('CompassOutlined'), onClick: () => navigateUi('search') }, tr('浏览在线模组', 'Browse online mods')),
               h(Antd.Button, { size: 'small', icon: icon('ImportOutlined'), onClick: () => navigateUi('local') }, tr('导入本地模组', 'Import local mods')))))),
-    page === 'mods' && items.length > 0 && (multiSelect || selectedIds.length >= 2) ? h('div', { className: 'library-floating-dock-wrap' },
-      h('div', { className: 'library-floating-dock', role: 'toolbar', 'aria-label': tr('批量操作栏', 'Bulk actions') },
-        h('span', { className: 'library-dock-count' }, tr(`已选 ${selectedIds.length} / ${visibleItems.length}`, `Selected ${selectedIds.length} / ${visibleItems.length}`)),
-        h(Antd.Button, { size: 'small', type: 'text', icon: icon(allSelected ? 'MinusSquareOutlined' : 'CheckSquareOutlined'),
-          onClick: () => setSelected(allSelected ? [] : visibleItems.map(mod => mod.profileModId)) }, allSelected ? tr('取消全选', 'Deselect all') : tr('全选', 'Select all')),
-        h(Antd.Button, { size: 'small', type: 'text',
-          onClick: () => setSelected(visibleItems.filter(mod => !selectedIdSet.has(mod.profileModId)).map(mod => mod.profileModId)) }, tr('反选', 'Invert selection')),
-        h('span', { className: 'library-controls-divider', 'aria-hidden': true }),
-        batchButton(tr('启用', 'Enable'), 'PlayCircleOutlined', () => actions.run(() => actions.setBatchEnabled(selectedIds, true))),
-        batchButton(tr('禁用', 'Disable'), 'PauseCircleOutlined', () => actions.run(() => actions.setBatchEnabled(selectedIds, false))),
-        batchButton(tr('更新', 'Update'), 'CloudDownloadOutlined', () => actions.run(() => actions.updateMods(selectedMods.filter(m => m.mod.sourceId !== 'local').map(m => m.profileModId))), false, !selectedMods.some(m => m.mod.sourceId !== 'local')),
-        h(Antd.Dropdown, {
-          trigger: ['click'],
-          disabled: !writable || !selectedIds.length,
-          menu: {
-            items: groupChoices,
-            onClick: ({ key }: { key: string }) => {
-              if (key.startsWith('move:')) moveSelectedToGroup(selectedIds, key.slice(5) || undefined);
-            },
-          },
-        }, h(Antd.Button, { type: 'text', size: 'small', icon: icon('DragOutlined'), disabled: !writable || !selectedIds.length }, tr('移动到分组', 'Move to group'))),
-        batchButton(tr('复制链接', 'Copy link'), 'CopyOutlined', () => actions.run(() => actions.copyModLinks(selectedMods)), false, !selectedMods.some(mod => Boolean(modSourceUrl(mod)))),
-        batchButton(tr('移除', 'Remove'), 'DeleteOutlined', () => confirm(tr('批量移除模组', 'Remove selected mods'), tr(`从当前配置中移除选中的 ${selectedIds.length} 个模组？`, `Remove ${selectedIds.length} selected ${selectedIds.length === 1 ? 'mod' : 'mods'} from this profile?`), () => actions.removeMods(selectedIds), tr('移除', 'Remove')), true),
-        h('span', { className: 'library-controls-divider', 'aria-hidden': true }),
-        h(Antd.Button, { size: 'small', type: 'text', icon: icon('CloseOutlined'), onClick: () => { setMultiSelect(false); setSelected([]); } }, tr('退出', 'Exit')))) : null,
-    page === 'mods' && (state.games.length || (!statusHost && taskStatusNode)) ? h('div', { className: 'home-footer-bar' },
-      items.length ? h(Antd.Checkbox, { checked: multiSelect, onChange: (event: { target: { checked: boolean } }) => { setMultiSelect(event.target.checked); setSelected([]); } }, tr('批量选择', 'Multi-select')) : null,
-      !statusHost ? taskStatusNode : null,
-      h('span', { className: 'library-footer-spacer' }),
-      h('span', { className: 'library-footer-status', role: 'status' },
-        state.loading ? tr('正在加载', 'Loading') : state.pending ? tr('正在保存', 'Saving') : state.checkingUpdates ? tr('正在检查更新', 'Checking for updates') : state.checkingConflicts ? tr('正在检测冲突', 'Checking for conflicts') : activeJobs.size ? tr(`${activeJobs.size} 个后台任务进行中`, `Background tasks in progress: ${activeJobs.size}`) : state.content?.recoveryRequired ? tr('配置需要恢复', 'Profile needs recovery') : state.mods ? tr('配置已加载', 'Profile loaded') : tr('等待选择配置', 'Waiting for profile selection')),
-      items.length > 0 ? h('span', { className: 'library-enabled-meter', title: tr(`已启用 ${items.filter(mod => mod.enabled).length} / ${items.length}`, `Enabled: ${items.filter(mod => mod.enabled).length} / ${items.length}`) },
-        h('span', { className: 'library-enabled-meter-fill', style: { width: `${Math.round(items.filter(mod => mod.enabled).length / items.length * 100)}%` } })) : null,
-      h('span', { className: 'count-label' }, tr(`${items.filter(mod => mod.enabled).length} 已启用 · ${state.mods?.total ?? 0} 个模组`, `${items.filter(mod => mod.enabled).length} enabled · ${state.mods?.total ?? 0} ${(state.mods?.total ?? 0) === 1 ? 'mod' : 'mods'}`),
-        state.query || facets.status !== 'all' || hasFacetFilter ? tr(` · 显示 ${visibleItems.length}`, ` · Showing ${visibleItems.length}`) : '')) : null,
+    detail ? h(Antd.Modal, { open: true, title: detail.displayName, onCancel: () => setDetailId(undefined), footer: null },
+      h('div', { className: 'library-mod-detail' },
+        h('div', null, tr('来源：', 'Source: '), sourceDisplayNames[detail.mod.sourceId] ?? detail.mod.sourceId),
+        h('div', null, tr('模组版本：', 'Mod version: '), modDisplayVersion(detail)),
+        h('div', null, tr('适配游戏版本：', 'Game versions: '), detailVersions.join(', ') || '—'),
+        h('div', null, tr('标签：', 'Tags: '), detailTags.join(' · ') || '—'),
+        roomSync ? h('div', null, h(Antd.Checkbox, { checked: !!detail.syncToRoom, disabled: !canSetRoomSync,
+          onChange: event => actions.run(() => actions.setRoomSync(detail, event.target.checked), tr('设置房间同步', 'Set room sync'), detail) }, tr('房间同步', 'Room sync')),
+          h('p', null, roomSyncHint)) : null,
+        detail.localMissing ? h(Antd.Alert, { type: 'warning', showIcon: true, title: tr('本地文件缺失', 'Local file missing'),
+          description: tr('将文件放回原处，或重新导入。若不再使用，请禁用或移除本项。', 'Restore the file to its original location or import it again. Disable or remove the entry if it is no longer needed.') }) : null,
+        h(Antd.Space, { wrap: true },
+          modSourceUrl(detail) ? h(Antd.Button, { onClick: () => actions.run(() => actions.openModPage(detail), tr('打开模组页面', 'Open mod page'), detail) }, tr('打开模组页面', 'Open mod page')) : null,
+          detail.localMissing && importSupported ? h(Antd.Button, { disabled: !writable, onClick: () => { setDetailId(undefined); openImportModal('local', detail.groupId); } }, tr('重新导入', 'Import again')) : null,
+          h(Antd.Button, { disabled: !writable, onClick: () => actions.run(() => actions.setEnabled(detail, !detail.enabled), detail.enabled ? tr('禁用模组', 'Disable mod') : tr('启用模组', 'Enable mod'), detail) }, detail.enabled ? tr('禁用', 'Disable') : tr('启用', 'Enable'))))) : null,
     profilesOpen ? h(ProfileManager, { key: state.gameId, state, actions, writable, onClose: () => setProfilesOpen(false),
       onDelete: () => confirm(tr('删除配置', 'Delete profile'), tr(`删除配置“${profile!.displayName}”？`, `Delete “${profile!.displayName}”?`), actions.deleteProfile, tr('删除配置', 'Delete profile')) }) : null,
     h(Antd.Modal, {
@@ -1769,20 +1798,33 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           ? parseModUrlLines(urlInput).length === 0
           : subscribedSelected.length === 0),
       },
-      onCancel: () => setImportModalOpen(false),
+      onCancel: onlineSubmitting ? undefined : () => setImportModalOpen(false),
+      closable: !onlineSubmitting,
+      keyboard: !onlineSubmitting,
       onOk: () => {
-        if (onlineSubmitting) return;
+        const isCurrent = () => {
+          const current = getSnapshot();
+          return current.profileId === state.profileId && current.gameId === state.gameId && current.generation === state.generation;
+        };
+        if (submittingOnline.current || !writable || !isCurrent()) return;
+        setSubmitError(undefined);
         if (importTab === 'url') {
           const urls = parseModUrlLines(urlInput);
           if (!urls.length) return;
+          submittingOnline.current = true;
           setOnlineSubmitting(true);
           actions.run(async () => {
             try {
               const report = await actions.addModsFromUrls(urls, importTargetGroupId);
+              if (!isCurrent()) return;
+              setUrlInput(report.remaining.join('\n'));
               setUrlReport(report);
               if (importTargetGroupId && report.added > 0) setGroupByPersisted('profile');
               if (report.failed.length === 0) setImportModalOpen(false);
+            } catch (cause) {
+              if (isCurrent()) setSubmitError(presentUiError(cause, 'host', { operation: tr('从链接添加模组', 'Add mods from links') }));
             } finally {
+              submittingOnline.current = false;
               setOnlineSubmitting(false);
             }
           });
@@ -1791,13 +1833,24 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
         if (importTab === 'subscribed') {
           const chosen = state.subscribedItems.filter(item => subscribedSelected.includes(item.reference.remoteModId));
           if (!chosen.length) return;
+          submittingOnline.current = true;
           setOnlineSubmitting(true);
           actions.run(async () => {
             try {
-              await actions.addSubscribedMods(chosen, importTargetGroupId);
+              const remaining = await actions.addSubscribedMods(chosen, importTargetGroupId);
+              if (!isCurrent()) return;
+              if (getSnapshot().subscriptionError) {
+                setSubscribedSelected(remaining);
+                return;
+              }
               if (importTargetGroupId) setGroupByPersisted('profile');
               setImportModalOpen(false);
+            } catch (cause) {
+              if (!isCurrent()) return;
+              setSubscribedSelected([]);
+              setSubmitError(presentUiError(cause, 'host', { operation: tr('添加订阅模组', 'Add subscribed mods'), modName: chosen.length === 1 ? chosen[0].displayName : undefined }));
             } finally {
+              submittingOnline.current = false;
               setOnlineSubmitting(false);
             }
           });
@@ -1808,23 +1861,24 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
       h('div', { className: 'library-import-modal' },
         h('div', { className: 'library-import-tabs', role: 'tablist', 'aria-label': tr('导入方式', 'Import method') },
           h('button', {
-            type: 'button', role: 'tab', 'aria-selected': importTab === 'local',
+            type: 'button', role: 'tab', disabled: onlineSubmitting, 'aria-selected': importTab === 'local',
             className: `library-import-tab${importTab === 'local' ? ' is-active' : ''}`,
             onClick: () => setImportTab('local'),
           }, icon('FileAddOutlined'), tr('本地文件', 'Local files')),
           h('button', {
-            type: 'button', role: 'tab', 'aria-selected': importTab === 'url',
+            type: 'button', role: 'tab', disabled: onlineSubmitting, 'aria-selected': importTab === 'url',
             className: `library-import-tab${importTab === 'url' ? ' is-active' : ''}`,
             onClick: () => setImportTab('url'),
           }, icon('LinkOutlined'), tr('链接添加', 'From links')),
           modioSupported ? h('button', {
-            type: 'button', role: 'tab', 'aria-selected': importTab === 'subscribed',
+            type: 'button', role: 'tab', disabled: onlineSubmitting, 'aria-selected': importTab === 'subscribed',
             className: `library-import-tab${importTab === 'subscribed' ? ' is-active' : ''}`,
             onClick: () => {
               setImportTab('subscribed');
-              if (!state.subscribedItems.length && !state.loadingSubscribed) actions.run(() => actions.loadSubscribed(false));
+              if (!state.subscribedItems.length && !state.loadingSubscribed) actions.run(() => actions.loadSubscribed(false), tr('同步 mod.io 订阅', 'Sync mod.io subscriptions'));
             },
           }, icon('StarOutlined'), tr('mod.io 订阅', 'mod.io subscriptions')) : null),
+        submitError ? h(UiErrorNotice, { error: submitError, onClose: () => setSubmitError(undefined) }) : null,
         (state.groups.length > 0 || Boolean(importTargetGroupId)) ? h('div', { className: 'library-import-target-row' },
           h('span', { className: 'library-import-target-label' }, icon('FolderOutlined'), tr('目标分组', 'Target group')),
           h(Antd.TreeSelect<string>, {
@@ -1872,30 +1926,35 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
           h(Antd.Input.TextArea, {
             rows: 5,
             value: urlInput,
+            disabled: onlineSubmitting,
             placeholder: tr('每行粘贴一个 mod.io / ModCat / Nexus Mods 链接…', 'Paste one mod.io, ModCat, or Nexus Mods link per line…'),
             'aria-label': tr('模组链接列表', 'List of mod links'),
-            onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => setUrlInput(event.target.value),
+            onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => { setUrlInput(event.target.value); setUrlReport(undefined); },
           }),
           h('div', { className: 'library-import-hint' }, tr('添加后将自动下载到本地缓存，稍后点「一键安装」即可写入游戏。', 'Mods download to the local cache automatically. Click Install mods when ready.')),
-          urlReport ? h(Antd.Alert, {
-            type: urlReport.failed.length ? 'warning' : 'success',
-            showIcon: true,
-            title: tr(`已添加 ${urlReport.added} 个模组${urlReport.failed.length ? `，${urlReport.failed.length} 个失败` : ''}`, `Added: ${urlReport.added}${urlReport.failed.length ? `, Failed: ${urlReport.failed.length}` : ''}`),
-            description: urlReport.failed.length
-              ? h('ul', { style: { margin: 0, paddingLeft: 18 } },
-                ...urlReport.failed.map(item => h('li', { key: item.url }, tr(`${item.url}：${item.reason}`, `${item.url}: ${item.reason}`))))
-              : undefined,
-          }) : null,
-          urlReport?.added ? h(Antd.Button, { size: 'small', type: 'link', className: 'library-import-downloads-link', onClick: () => navigateUi('downloads') }, tr('查看下载管理', 'View downloads')) : null) : null,
+          urlReport ? h('div', null,
+            h('p', { role: 'status' }, tr(`已添加 ${urlReport.added} 个模组。`, `Added ${urlReport.added} mods.`)),
+            ...urlReport.failed.map(item => h(UiErrorNotice, { key: item.index, error: item.error, actions: locateButton(item.error.failedMod, state.profileId) }))) : null,
+          urlReport?.added ? h(Antd.Button, { size: 'small', type: 'link', className: 'library-import-downloads-link', onClick: () => navigateUi('downloads') }, tr('打开任务中心', 'Open Task Center')) : null) : null,
         importTab === 'subscribed' ? h('div', { className: 'library-import-tab-body' },
-          h('div', { className: 'library-subscribed-toolbar' },
+          state.subscriptionError ? h(UiErrorNotice, {
+            error: state.subscriptionError.kind === 'source-unauthorized'
+              ? { ...state.subscriptionError, description: tr('在「网络与来源」中关联或重新授权 mod.io，再回到这里同步订阅。', 'Connect or reauthorize mod.io in Network & Sources, then return here to sync.') }
+              : state.subscriptionError,
+            hideAction: state.subscriptionError.kind === 'source-unauthorized' || state.subscriptionError.kind === 'source-credential-invalid',
+            actions: state.subscriptionError.kind === 'source-unauthorized' || state.subscriptionError.kind === 'source-credential-invalid'
+              ? h(Antd.Button, { size: 'small', onClick: () => navigateUi('proxy') }, tr('关联 mod.io 账号', 'Connect mod.io account'))
+              : !state.subscribedItems.length ? h(Antd.Button, { size: 'small', loading: state.loadingSubscribed,
+                onClick: () => actions.run(() => actions.loadSubscribed(false), tr('同步 mod.io 订阅', 'Sync mod.io subscriptions')) }, tr('重新同步', 'Sync again')) : locateButton(state.subscriptionError.failedMod, state.profileId),
+          }) : null,
+          state.subscriptionError && !state.subscribedItems.length ? null : h('div', { className: 'library-subscribed-toolbar' },
             h('span', { className: 'library-subscribed-summary' }, state.subscribedItems.length
               ? tr(`共 ${state.subscribedItems.length} 项 · 已选 ${subscribedSelected.length} 项`, `${state.subscribedItems.length} total · ${subscribedSelected.length} selected`)
               : tr('从已关联的 mod.io 账号同步订阅模组', 'Sync subscribed mods from your mod.io account')),
             h(Antd.Space, { size: 6 },
               h(Antd.Button, {
                 size: 'small',
-                disabled: !state.subscribedItems.length,
+                disabled: onlineSubmitting || !state.subscribedItems.length,
                 onClick: () => {
                   const availableIds = state.subscribedItems
                     .filter(item => !items.some(mod => mod.mod.sourceId === item.reference.sourceId && mod.mod.remoteModId === item.reference.remoteModId))
@@ -1903,15 +1962,16 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
                   setSubscribedSelected(subscribedSelected.length === availableIds.length ? [] : availableIds);
                 },
               }, subscribedSelected.length > 0 && subscribedSelected.length === state.subscribedItems.filter(item => !items.some(mod => mod.mod.sourceId === item.reference.sourceId && mod.mod.remoteModId === item.reference.remoteModId)).length ? tr('取消全选', 'Deselect all') : tr('全选', 'Select all')),
-              h(Antd.Button, { size: 'small', icon: icon('ReloadOutlined'), loading: state.loadingSubscribed, onClick: () => actions.run(() => actions.loadSubscribed(false)) }, tr('刷新', 'Refresh')))),
-          h('div', { className: 'library-subscribed-box' },
+              h(Antd.Button, { size: 'small', icon: icon('ReloadOutlined'), loading: state.loadingSubscribed, disabled: onlineSubmitting,
+                onClick: () => { setSubscribedSelected([]); actions.run(() => actions.loadSubscribed(false), tr('同步 mod.io 订阅', 'Sync mod.io subscriptions')); } }, tr('刷新', 'Refresh')))),
+          state.subscriptionError && !state.subscribedItems.length ? null : h('div', { className: 'library-subscribed-box' },
             state.loadingSubscribed && !state.subscribedItems.length
               ? h('div', { className: 'library-subscribed-loading' }, h(Antd.Spin, { size: 'small' }), tr('正在读取订阅…', 'Loading subscriptions…'))
               : h(Antd.List<SourceSearchItem>, {
                 size: 'small',
                 className: 'library-subscribed-list',
                 dataSource: state.subscribedItems,
-                locale: { emptyText: tr('暂无订阅模组（请先在在线模组或设置中配置 mod.io 凭据）', 'No subscribed mods. Configure your mod.io credential first.') },
+                locale: { emptyText: tr('此游戏暂无订阅模组。', 'No subscriptions for this game.') },
                 renderItem: (item: SourceSearchItem) => {
                   const id = item.reference.remoteModId;
                   const alreadyInProfile = items.some(mod => mod.mod.sourceId === item.reference.sourceId && mod.mod.remoteModId === id);
@@ -1921,7 +1981,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
                   },
                     h(Antd.Checkbox, {
                       checked,
-                      disabled: alreadyInProfile,
+                      disabled: onlineSubmitting || alreadyInProfile,
                       onChange: () => setSubscribedSelected(current => checked ? current.filter(v => v !== id) : [...current, id]),
                     }, h('span', null, item.displayName)));
                 },
@@ -1930,7 +1990,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
             block: true,
             size: 'small',
             loading: state.loadingSubscribed,
-            onClick: () => actions.run(() => actions.loadSubscribed(true)),
+            onClick: () => actions.run(() => actions.loadSubscribed(true), tr('加载更多订阅', 'Load more subscriptions')),
           }, tr('加载更多', 'Load more')) : null) : null)),
     h(Antd.Modal, {
       title: tr(`文件覆盖冲突详情（${state.conflicts.length} 处）`, `File overwrite conflicts (${state.conflicts.length})`),
@@ -1959,8 +2019,15 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar }: 
     h(Antd.Modal, { title: dialog?.title, open: !!dialog, okText: tr('保存', 'Save'), cancelText: tr('取消', 'Cancel'), onCancel: () => setDialog(undefined),
       okButtonProps: { disabled: !dialogValue.trim() }, onOk: () => {
         const current = dialog; if (!current) return;
-        actions.run(async () => { await current.submit(dialogValue.trim()); setDialog(undefined); });
-      } }, h(Antd.Input, { value: dialogValue, autoFocus: true, 'aria-label': dialog?.title, onChange: (event: React.ChangeEvent<HTMLInputElement>) => setDialogValue(event.target.value) })),
+        actions.run(async () => {
+          try { await current.submit(dialogValue.trim()); setDialog(undefined); }
+          catch (cause) {
+            const error = presentUiError(cause, 'host', { operation: current.title, modName: current.mod?.displayName });
+            setDialog(active => active === current ? { ...current, error } : active);
+          }
+        });
+      } }, h(Antd.Input, { value: dialogValue, autoFocus: true, 'aria-label': dialog?.title, onChange: (event: React.ChangeEvent<HTMLInputElement>) => setDialogValue(event.target.value) }),
+      dialog?.error ? h(UiErrorNotice, { error: dialog.error }) : null),
     contextMenu ? createPortal(
       h('div', {
         className: 'library-context-menu',

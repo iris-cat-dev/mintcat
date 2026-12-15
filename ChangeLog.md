@@ -53,8 +53,34 @@
 - 重新应用模组时，清理有效安装收据中已不在新计划里的受管 DLL、脚本及其他独立文件；有原始备份时恢复原件，外部改动保留并记录在收据中。
 - 迁移配置可恢复不含 `.pak` 的有效 UE4SS DLL / JS 缓存 ZIP，无需重导入模组；实际部署仍需安装批准。
 - DRG 首次应用会列出未被接管的 UE4SS 模组入口，提醒它们可能继续加载，不自动删除第三方文件。
+- 修复 DRG 和 Rogue Core 打包 ZIP 模组时只读取第一个 PAK 的问题。现在会合并全部 PAK；同一路径冲突时，按 ZIP 内路径排序靠前的 PAK 优先。
+- 重新打包或准备安装时会读取已授权的本地模组原文件或目录，使用最新内容。找不到原件时仍可用导入时的副本；旧记录没有保存原件路径的，需要重新导入一次。
+- 减少 DRG 和 Rogue Core 的打包磁盘占用：直接读取游戏主 PAK 和已授权的模组包，不再整包复制；准备安装时只计算旧文件的校验值。保留最终产物校验和安装回滚备份。
+- 修复旧任务记录失效时，模组已经安装完成却仍显示「写入目录」的问题。安装进度条增加「取消安装」；若文件替换已经开始，则等待后台安全完成，不强行中断。
 
 ## 模块化重构（工作区）
+
+### 桌面工作台与磁盘占用（未发布）
+
+- 左栏可折叠，游戏设置、存储、备份、网络与外观直接可达。保留顶栏快捷工具和底栏诊断；按 F1 查看当前页面的操作步骤。
+- 模组列表分开显示模组版本、适配游戏与精简标签。勾选行首或表头即可批量操作。添加旁的「同步订阅」读取 mod.io 订阅，启用旁的「房间同步」选择 DRG 联机要分享的模组。
+- 「下载管理」更名为「任务中心」。模组下载、导入、更新和安装共用紧凑列表，按进行中、待处理、已完成、已取消筛选。失败原因和解决入口直接显示在任务下方，底栏任务列表滚动时仍可打开任务中心。
+- Windows 新增模组缓存避开 C 盘和系统卷。更改目录不搬旧文件；可单独校验搬迁，或按盘预览并确认清理。在线旧版本默认保留。
+- 相同受管文件跳过重复写入，安全提交后释放中间备份；保留恢复和卸载所需原件。下载断点和打包工作区跟随缓存位置。
+- 空间不足时显示已知的盘符、缺口及清理入口。区分授权失效、目录占用、后台断开和失效任务记录。修复 Windows 代理子进程因缺少系统目录环境变量无法启动的问题。
+- 下载和安装失败时，显示已知的模组名、原因及处理方法。可从任务定位原配置中的模组，或直接打开授权、存储、恢复页面。只有确认过写入结果才说明版本未变、未写入游戏或已回滚。需要恢复或结果未确认的记录不会被清空。
+- 搜索授权可在原页完成，设置保存冲突保留草稿。后台断开不再误报加载成功，同一次断连只通知一次。技术详情默认收起，诊断包默认不含数据库快照。
+
+**Workbench and disk usage (unreleased)**
+
+- Collapsible navigation, page-specific F1 help, top shortcuts and status-bar diagnostics. Select rows in the table header for batch actions. Game compatibility and mod versions are separate; tags expand on demand.
+- Sync mod.io subscriptions next to Add mods. Choose DRG Room sync separately next to Enable.
+- Downloads is now Task Center. Filter mod downloads, imports, updates and installations by status. Failed tasks show the cause and next action inline. The shortcut to Task Center stays visible while scrolling the status-bar task list.
+- New Windows mod caches avoid C: and the system volume. Moving verified files is separate from changing the destination. Preview cleanup by drive; older online versions are optional.
+- Skip unchanged managed files and release intermediate backups after a safe commit. Keep originals for uninstall and recovery. New partial downloads and build scratch follow the cache location.
+- Show actionable storage, authorization, lock and task errors. Keep Windows socket initialization working in the isolated proxy process.
+- Failed downloads and installs name the affected mod when known and link to the original profile, authorization, storage or recovery. File and version changes are reported only when confirmed. Clearing finished tasks keeps records with an unknown outcome or pending recovery.
+- Authorize a source directly in search. Keep settings drafts on a save conflict. A disconnected service no longer reports a successful load or sends repeated alerts. Technical details start collapsed; diagnostic exports exclude database snapshots by default.
 
 ### 桌面包标识
 

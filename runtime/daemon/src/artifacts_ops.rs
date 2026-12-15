@@ -65,7 +65,9 @@ fn is_audio_only_files(files: &[String]) -> bool {
 }
 
 fn open_engine(state: &DaemonState, request_id: &str) -> Result<UnrealPakEngine, Box<AppError>> {
-    let staging = state.layout.runtime_dir.join("engine-inspect");
+    let staging = state.artifacts.writable_blob_directory()
+        .map_err(|error| Box::new(internal_error(request_id, error.to_string())))?
+        .join("engine-inspect");
     UnrealPakEngine::open(
         state.artifacts.clone(),
         staging,
@@ -133,7 +135,7 @@ pub(crate) fn detect_install_inputs(
                         content_prefix: None,
                     })
                     .ok()
-                    .map(|inspection| is_audio_only_files(&inspection.files))
+                    .map(|inspection| inspection.pak_containers.len() == 1 && is_audio_only_files(&inspection.files))
             })
             .unwrap_or(false);
         detected.push(DetectedInstallInput {

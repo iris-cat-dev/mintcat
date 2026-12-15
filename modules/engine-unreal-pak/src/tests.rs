@@ -192,7 +192,7 @@ fn build_is_deterministic_first_wins_and_verifies_compressed_output() {
 }
 
 #[test]
-fn generated_pak_with_changed_payload_is_rejected_before_publication() {
+fn generated_pak_is_verified_before_moving_it_to_the_cache() {
     let fixture = Fixture::new();
     let source = fixture._sandbox.path().join("generated.pak");
     let path = "FSD/Content/payload.bin";
@@ -215,6 +215,18 @@ fn generated_pak_with_changed_payload_is_rejected_before_publication() {
         media_type: None,
     };
     assert!(fixture.artifacts.grant_blob(&rejected).is_err());
+
+    let verified = PakFileDigest {
+        relative_path: path.to_owned(),
+        size: 6,
+        digest: format!("sha256:{:x}", Sha256::digest(b"actual")),
+    };
+    let (output, _) = fixture.engine
+        .publish_generated_pak(&source, &PakBuildTarget::default(), &[verified])
+        .unwrap();
+    assert!(!source.exists(), "publication should not leave a second copy on the same volume");
+    let grant = fixture.artifacts.grant_blob(&output).unwrap();
+    assert_eq!(fs::read(grant.descriptor.path).unwrap(), bytes);
 }
 
 #[test]
@@ -259,6 +271,124 @@ fn zip_and_directory_artifacts_are_inspected_without_raw_paths() {
         ]
     );
     assert_eq!(inspection.ignored_entries, 1);
+}
+
+#[test]
+fn zip_merges_all_paks_in_case_folded_filename_order() {
+    let fixture = Fixture::new();
+    let earlier = pak(
+        &[
+            ("FSD/Content/Shared.bin", b"earlier"),
+            ("FSD/Content/Earlier.bin", b"earlier-only"),
+        ],
+        PakBuildCodec::None,
+    );
+    let later = pak(
+        &[
+            ("FSD/Content/shared.bin", b"later"),
+            ("FSD/Content/Later.bin", b"later-only"),
+        ],
+        PakBuildCodec::None,
+    );
+    let zip = fixture.grant(&zip_with_entries(&[
+        ("z-folder/A.PaK", &later),
+        ("B-folder/z.pak", &earlier),
+    ]));
+    let input = || UnrealInput {
+        input_id: "zip".to_owned(),
+        artifact: &zip,
+        format: UnrealInputFormat::Zip,
+        content_prefix: None,
+    };
+    let inspection = fixture.engine.inspect(input()).unwrap();
+    assert_eq!(
+        inspection
+            .pak_containers
+            .iter()
+            .map(|container| container.source_name.as_str())
+            .collect::<Vec<_>>(),
+        ["B-folder/z.pak", "z-folder/A.PaK"]
+    );
+    assert_eq!(
+        inspection.files,
+        ["FSD/Content/Earlier.bin", "FSD/Content/Later.bin", "FSD/Content/Shared.bin"]
+    );
+
+    let shadowed = fixture.grant(&pak(
+        &[("FSD/Content/SHARED.bin", b"later mod")],
+        PakBuildCodec::None,
+    ));
+    let result = fixture
+        .engine
+        .build(UnrealBuildRequest {
+            plan_hash: "sha256:multi-pak-fixture".to_owned(),
+            inputs: vec![
+                input(),
+                UnrealInput {
+                    input_id: "shadowed".to_owned(),
+                    artifact: &shadowed,
+                    format: UnrealInputFormat::Pak,
+                    content_prefix: None,
+                },
+            ],
+            reference_paths: Vec::new(),
+            target: PakBuildTarget::default(),
+        })
+        .unwrap();
+    assert_eq!(result.conflicts.len(), 1);
+    assert_eq!(result.conflicts[0].winner_input_id, "zip");
+    assert_eq!(result.conflicts[0].shadowed_input_ids, ["shadowed"]);
+    let output = fixture.artifacts.grant_blob(&result.artifact).unwrap();
+    assert_eq!(read_pak_file(&output, "FSD/Content/Shared.bin"), b"earlier");
+    assert_eq!(read_pak_file(&output, "FSD/Content/Earlier.bin"), b"earlier-only");
+    assert_eq!(read_pak_file(&output, "FSD/Content/Later.bin"), b"later-only");
+}
+
+#[test]
+fn game_input_room_paks_keep_sorted_container_names_and_exact_bytes() {
+    let fixture = Fixture::new();
+    let first = pak(&[("FSD/Content/First.bin", b"first")], PakBuildCodec::None);
+    let last = pak(&[("FSD/Content/Last.bin", b"last")], PakBuildCodec::None);
+    let entries = [("pak/z.PAK", last.as_slice()), ("pak/A.pak", first.as_slice())];
+    let workspace = fixture.engine.workspace().unwrap();
+    let mut materialized = MaterializedInputs::new(fixture.engine.limits, 4);
+
+    for (format, bytes) in [
+        (UnrealInputFormat::Zip, zip_with_entries(&entries)),
+        (UnrealInputFormat::DirectorySnapshot, directory_snapshot(&entries)),
+    ] {
+        let artifact = fixture.artifacts.publish_blob_reader(&mut Cursor::new(bytes), None).unwrap();
+        let grant = fixture.artifacts.grant_blob(&artifact).unwrap();
+        let input = |id: &str| UnrealInput {
+            input_id: id.to_owned(),
+            artifact: &grant,
+            format,
+            content_prefix: (format == UnrealInputFormat::DirectorySnapshot).then(|| "FSD".to_owned()),
+        };
+        let not_selected = materialized
+            .open_game_input(input("inspection"), workspace.path(), true, None)
+            .unwrap();
+        assert!(not_selected.is_empty());
+        assert_eq!(materialized.inspections.last().unwrap().pak_containers.len(), 2);
+        assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 0);
+
+        let selected = materialized
+            .open_game_input(input("room"), workspace.path(), true, Some(input::RoomPakRequest {
+                artifacts: &fixture.artifacts,
+                input: &artifact,
+                display_name: "room",
+            }))
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        for (room_pak, (name, bytes)) in selected.iter().zip([("A.pak", &first), ("z.PAK", &last)]) {
+            let mut actual = Vec::new();
+            let grant = fixture.artifacts.grant_blob(&room_pak.artifact).unwrap();
+            std::io::Read::read_to_end(&mut grant.open_read().unwrap(), &mut actual).unwrap();
+            assert_eq!(room_pak.name, name);
+            assert_eq!(&actual, bytes);
+        }
+        assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 0);
+    }
 }
 
 #[test]

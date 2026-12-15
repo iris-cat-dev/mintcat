@@ -484,12 +484,24 @@ async fn exhausted_reconnects_keep_the_checkpoint_for_a_later_download() {
         .manager
         .detach_consumer(&transfer.transfer_id, "profile:a")
         .unwrap();
+    let [part]: [TransferPart; 1] = fixture.manager.part_usage().unwrap().try_into().unwrap();
+    assert_eq!(part.bytes, 4);
+    assert!(!part.reclaimable);
+    assert_eq!(fixture.manager.cleanup_parts(&HashSet::from([part.path.clone()])).unwrap(), 0);
+    assert!(!fixture.staging.exists());
+    // Simulate an unsynced suffix after a hard stop and a cache change before the retry.
+    fs::write(&part.path, b"AAAAxx").unwrap();
+    let selected = fixture.artifacts.set_blob_directory(Some(fixture._sandbox.path())).unwrap();
     let retried = fixture.manager.attach("profile:b", &request).unwrap();
     let artifact = fixture
         .manager
         .run(&retried.transfer_id, &request)
         .await
         .unwrap();
+    assert!(!part.path.exists());
+    assert!(fixture.manager.part_usage().unwrap().is_empty());
+    let grant = fixture.artifacts.grant_blob(&artifact).unwrap();
+    assert_eq!(Path::new(&grant.descriptor.path).parent(), Some(selected.as_path()));
     assert_eq!(
         artifact.digest,
         format!("sha256:{:x}", Sha256::digest(body))
@@ -645,6 +657,12 @@ async fn restart_recovers_incomplete_attempt_without_exposing_a_part_file() {
     assert!(reopened
         .artifact_for_consumer(&transfer.transfer_id, "profile:a")
         .is_err());
+    let parts = reopened.part_usage().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert!(!parts[0].reclaimable);
+    reopened.detach_consumer(&transfer.transfer_id, "profile:a").unwrap();
+    assert!(!parts[0].path.exists());
+    assert_eq!(reopened.get(&transfer.transfer_id).unwrap().state, TransferState::Cancelled);
     server.abort();
 }
 
@@ -680,4 +698,191 @@ async fn unshareable_transfers_deduplicate_only_after_digest_publication() {
         .unwrap();
     assert_eq!(first_artifact.digest, second_artifact.digest);
     assert_eq!(server.await.unwrap().len(), 2);
+}
+
+fn reopen(fixture: &Fixture) -> TransferManager {
+    TransferManager::open(
+        fixture.database.clone(), fixture.artifacts.clone(), fixture.broker.clone(),
+        &fixture.staging, fixture.manager.config,
+    ).unwrap()
+}
+
+#[tokio::test]
+async fn checksum_rejection_never_publishes_and_waits_for_the_last_consumer() {
+    let fixture = fixture(1);
+    let selected = fixture.artifacts.set_blob_directory(Some(fixture._sandbox.path())).unwrap();
+    let body = b"trusted prefix, wrong digest";
+    let (url, server) = scripted_server(vec![ResponseScript::complete(body, "\"v1\"")]).await;
+    let mut request = request(url, "v1", "file", body, TransferSharing::StableFileIdentity);
+    request.validation.expected_sha256 = Some(format!("sha256:{:x}", Sha256::digest(b"different")));
+    let id = fixture.manager.attach("a", &request).unwrap().transfer_id;
+    fixture.manager.attach("b", &request).unwrap();
+    assert!(matches!(fixture.manager.run(&id, &request).await,
+        Err(TransferError::ChecksumMismatch { algorithm: "sha256" })));
+    assert!(!selected.join(format!("{:x}", Sha256::digest(body))).exists());
+    fixture.manager.detach_consumer(&id, "a").unwrap();
+    let [part]: [TransferPart; 1] = fixture.manager.part_usage().unwrap().try_into().unwrap();
+    assert_eq!(part.path.parent(), Some(selected.as_path()));
+    assert!(!part.reclaimable);
+    fixture.manager.detach_consumer(&id, "b").unwrap();
+    assert!(!part.path.exists());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_part_resumes_and_a_replacement_is_not_removed_before_a_durable_checkpoint() {
+    let fixture = fixture(1);
+    let manager = &fixture.manager;
+    let body = b"AAAABBBB";
+    let (url, server) = scripted_server(vec![ResponseScript::partial(&body[4..], 4, 8, "\"v1\"")]).await;
+    let request = request(url, "v1", "file", body, TransferSharing::StableFileIdentity);
+    let id = manager.attach("a", &request).unwrap().transfer_id;
+    let first = manager.claim_attempt(&id).unwrap();
+    let validator = ResponseValidator { kind: "etag".into(), value: "\"v0\"".into() };
+    fs::write(&first.part_path, b"old").unwrap();
+    manager.update_attempt_checkpoint(&id, &first.attempt_id, 3, Some(&validator)).unwrap();
+    manager.fail_attempt(&id, &first.attempt_id, &TransferError::AuthorizationExpired).unwrap();
+
+    // A second attempt received a full response instead of a valid Range.
+    let second = manager.claim_attempt(&id).unwrap();
+    fs::create_dir(&fixture.staging).unwrap();
+    let legacy = fixture.staging.canonicalize().unwrap().join(second.part_path.file_name().unwrap());
+    fixture.database.connection().unwrap().execute(
+        "UPDATE transfer_attempts SET part_path = ?1 WHERE attempt_id = ?2",
+        params![legacy.to_string_lossy(), second.attempt_id],
+    ).unwrap();
+    fs::write(&legacy, &body[..4]).unwrap();
+    let validator = ResponseValidator { kind: "etag".into(), value: "\"v1\"".into() };
+    manager.update_attempt_checkpoint(&id, &second.attempt_id, 0, Some(&validator)).unwrap();
+    assert!(first.part_path.exists());
+    File::options().write(true).open(&legacy).unwrap().sync_all().unwrap();
+    manager.update_attempt_checkpoint(&id, &second.attempt_id, 4, Some(&validator)).unwrap();
+    assert!(!first.part_path.exists());
+    manager.fail_attempt(&id, &second.attempt_id, &TransferError::AuthorizationExpired).unwrap();
+    let selected = fixture.artifacts.set_blob_directory(Some(fixture._sandbox.path())).unwrap();
+    let artifact = reopen(&fixture).run(&id, &request).await.unwrap();
+    assert!(selected.join(&artifact.digest[7..]).is_file());
+    assert!(!legacy.exists());
+    assert!(server.await.unwrap()[0].to_ascii_lowercase().contains("range: bytes=4-"));
+}
+
+#[tokio::test]
+async fn restart_between_publication_and_accounting_restores_the_lease_and_invalidates_only_idle_indices() {
+    let fixture = fixture(1);
+    let manager = &fixture.manager;
+    let body = b"journaled";
+    let request = request(Url::parse("https://example.org/file").unwrap(),
+                          "v1", "file", body, TransferSharing::StableFileIdentity);
+    let id = manager.attach("a", &request).unwrap().transfer_id;
+    let attempt = manager.claim_attempt(&id).unwrap();
+    let bytes = body.len() as u64;
+    fs::write(&attempt.part_path, body).unwrap();
+    manager.update_attempt_checkpoint(&id, &attempt.attempt_id, bytes, None).unwrap();
+    #[cfg(unix)]
+    let original_inode = std::os::unix::fs::MetadataExt::ino(&attempt.part_path.metadata().unwrap());
+    let (artifact, lease) = fixture.artifacts.publish_staged_blob_checked(
+        &attempt.part_path, request.validation.media_type.clone(),
+        |artifact| manager.mark_phase(&id, &attempt.attempt_id, TransferState::Publishing,
+                                      Some(&artifact.digest), bytes, bytes),
+    ).unwrap();
+    assert!(!attempt.part_path.exists());
+    let report = fixture.artifacts.collect_garbage(&HashSet::new()).unwrap();
+    assert_eq!(report.leased, vec![format!("blob:{}", artifact.digest)]);
+    drop(lease);
+    let digests = HashSet::from([artifact.digest.clone()]);
+    assert_eq!(manager.retained_artifact_digests().unwrap(), digests);
+    let restarted = reopen(&fixture);
+    assert_eq!(restarted.get(&id).unwrap().state, TransferState::Succeeded);
+    let grant = restarted.artifact_for_consumer(&id, "a").unwrap();
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::MetadataExt::ino(&grant.open_read().unwrap().metadata().unwrap()), original_inode);
+    drop(grant);
+    let invalidate = || -> Result<(), TransferError> {
+        let mut connection = fixture.database.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        invalidate_transfer_artifacts(&transaction, &digests)?;
+        transaction.commit()?;
+        Ok(())
+    };
+    assert!(invalidate().is_err());
+    restarted.detach_consumer(&id, "a").unwrap();
+    invalidate().unwrap();
+    fixture.artifacts.collect_garbage(&HashSet::new()).unwrap();
+    assert!(restarted.get(&id).unwrap().artifact.is_none());
+    assert_eq!(restarted.attach("b", &request).unwrap().state, TransferState::Queued);
+}
+
+#[tokio::test]
+async fn restart_before_rename_revalidates_the_complete_part_without_requesting_more_bytes() {
+    let fixture = fixture(1);
+    let body = b"fully-downloaded";
+    let mut request = request(Url::parse("https://example.org/file").unwrap(),
+                              "v1", "file", body, TransferSharing::StableFileIdentity);
+    request.descriptor.expires_at = Some(0);
+    let manager = &fixture.manager;
+    let id = manager.attach("a", &request).unwrap().transfer_id;
+    let attempt = manager.claim_attempt(&id).unwrap();
+    let bytes = body.len() as u64;
+    fs::write(&attempt.part_path, body).unwrap();
+    manager.update_attempt_checkpoint(&id, &attempt.attempt_id, bytes, None).unwrap();
+    manager.mark_phase(&id, &attempt.attempt_id, TransferState::Publishing,
+                       request.validation.expected_sha256.as_deref(), bytes, bytes).unwrap();
+    let restarted = reopen(&fixture);
+    assert!(restarted.get(&id).unwrap().artifact.is_none());
+    let artifact = restarted.run(&id, &request).await.unwrap();
+    assert_eq!(Some(artifact.digest), request.validation.expected_sha256);
+    assert!(restarted.part_usage().unwrap().is_empty());
+}
+
+#[test]
+fn cleanup_rechecks_consumers_and_declines_unowned_files() {
+    let fixture = fixture(1);
+    let manager = &fixture.manager;
+    let request = request(Url::parse("https://example.org/file").unwrap(),
+                          "v1", "file", b"abc", TransferSharing::StableFileIdentity);
+    let id = manager.attach("a", &request).unwrap().transfer_id;
+    let attempt = manager.claim_attempt(&id).unwrap();
+    fs::write(&attempt.part_path, b"abc").unwrap();
+    manager.fail_attempt(&id, &attempt.attempt_id, &TransferError::FormatMismatch).unwrap();
+    // Historical state: detach committed but the process exited before unlinking.
+    let release = || {
+        fixture.database.connection().unwrap().execute(
+            "UPDATE transfer_consumers SET state = 'released' WHERE transfer_id = ?1", [&id],
+        ).unwrap();
+    };
+    release();
+    let [part]: [TransferPart; 1] = manager.part_usage().unwrap().try_into().unwrap();
+    assert!(part.reclaimable);
+    let unowned = part.path.with_file_name(format!("{}.part", Uuid::new_v4()));
+    fs::write(&unowned, b"not a registered transfer").unwrap();
+    let selection = HashSet::from([part.path.clone(), unowned.clone()]);
+    manager.attach("b", &request).unwrap();
+    assert_eq!(manager.cleanup_parts(&selection).unwrap(), 0);
+    assert!(part.path.exists());
+    release();
+    #[cfg(any(unix, windows))]
+    {
+        let alias = fixture._sandbox.path().join("external-copy");
+        fs::hard_link(&part.path, &alias).unwrap();
+        assert_eq!(manager.cleanup_parts(&selection).unwrap(), 0);
+        assert!(part.path.exists());
+        fs::remove_file(alias).unwrap();
+    }
+    assert_eq!(manager.cleanup_parts(&selection).unwrap(), 3);
+    assert_eq!(manager.cleanup_parts(&selection).unwrap(), 0);
+    assert_eq!(fs::read(unowned).unwrap(), b"not a registered transfer");
+}
+
+#[test]
+fn preflight_reports_only_the_actual_destination_and_known_bytes() {
+    let fixture = fixture(1);
+    let directory = fixture.artifacts.writable_blob_directory().unwrap();
+    let err = check_space(&directory, u64::MAX).unwrap_err();
+    assert!(matches!(err, TransferError::InsufficientSpace {
+        path, required: Some(u64::MAX), available: Some(_)
+    } if path == directory));
+    assert_eq!(remaining(0, 10), None);
+    assert_eq!(remaining(100, 10), Some(90));
+    let error = write_error(&directory, io::Error::from(io::ErrorKind::PermissionDenied), Some(5));
+    assert!(matches!(error, TransferError::Write { source, .. } if source.kind() == io::ErrorKind::PermissionDenied));
 }

@@ -20,7 +20,7 @@ const OVERSCAN = 5;
 const WINDOW_STEP = 4;
 const INITIAL_WINDOW = 32;
 // Defaults mirror the table CSS before the scroll container has been measured.
-const DEFAULT_HEIGHTS = { mod: 43, group: 34, source: 34, divider: 36 };
+const DEFAULT_HEIGHTS = { mod: 56, group: 38, source: 38, divider: 36 };
 
 function rowAt(offsets: readonly number[], pixel: number): number {
   let low = 0, high = offsets.length - 1;
@@ -92,7 +92,7 @@ export function LibraryTableBody<Row extends LibraryRowLayout>({
     };
     const observer = new ResizeObserver(resize);
     observer.observe(scroll);
-    for (const chrome of scroll.querySelectorAll('.library-scroll-tools, .library-scroll-banner, thead')) observer.observe(chrome);
+    for (const chrome of scroll.querySelectorAll('.library-scroll-tools, thead')) observer.observe(chrome);
     scroll.addEventListener('scroll', schedule, { passive: true });
     resize();
     return () => {

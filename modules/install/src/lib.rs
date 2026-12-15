@@ -34,7 +34,61 @@ pub trait GameInstallAdapter: Send + Sync {
         variant_id: &str,
     ) -> Result<LegacyInstallReport, String>;
 
-    fn build(&self, request: AdapterBuildRequest<'_>) -> Result<AdapterBuildProduct, String>;
+    fn build(&self, request: AdapterBuildRequest<'_>) -> Result<AdapterBuildProduct, AdapterBuildError>;
+}
+
+#[derive(Debug, Error)]
+pub enum AdapterBuildError {
+    #[error("{0}")]
+    Message(String),
+    #[error(transparent)]
+    Artifact(#[from] mintcat_runtime_artifacts::ArtifactError),
+    #[error("reading deployment target {path}: {source}")]
+    Target { path: std::path::PathBuf, source: std::io::Error },
+    #[error("worker build failed: {0}")]
+    Worker(serde_json::Value),
+}
+
+impl From<String> for AdapterBuildError {
+    fn from(message: String) -> Self { Self::Message(message) }
+}
+
+impl From<mintcat_runtime_supervisor::SupervisorError> for AdapterBuildError {
+    fn from(error: mintcat_runtime_supervisor::SupervisorError) -> Self {
+        use mintcat_runtime_supervisor::SupervisorError;
+        match error {
+            SupervisorError::CacheDirectoryChanged => Self::Worker(
+                serde_json::json!({"stage":"pack","reason":"cache_directory_changed"})
+            ),
+            SupervisorError::Artifact(error) => Self::Artifact(error),
+            SupervisorError::Io(source) => Self::Worker(
+                mintcat_runtime_kernel::filesystem_details("pack", None, &source)
+            ),
+            SupervisorError::WorkerApplication { code, details, .. }
+                if matches!(code.as_str(), "INSUFFICIENT_SPACE" | "PERMISSION_DENIED" | "IO_ERROR") => {
+                // A plugin may attach local paths or credentials. Only persist the
+                // bounded storage fields in the host's job snapshot.
+                let reason = match (code.as_str(), details["reason"].as_str()) {
+                    ("INSUFFICIENT_SPACE", Some("quota_exceeded")) => "quota_exceeded",
+                    ("INSUFFICIENT_SPACE", _) => "insufficient_space",
+                    ("PERMISSION_DENIED", _) => "permission_denied",
+                    (_, Some(reason @ ("file_busy" | "path_not_found" | "read_only"))) => reason,
+                    _ => "io_error",
+                };
+                let mut safe = serde_json::json!({"stage":"pack", "reason":reason});
+                for key in ["requiredBytes", "availableBytes", "osError"] {
+                    if let Some(count) = details[key].as_u64() { safe[key] = count.into(); }
+                }
+                if let Some(volume) = details["volume"].as_str() {
+                    let drive = matches!(volume.as_bytes(), [b'A'..=b'Z', b':']);
+                    let device = volume.strip_prefix("dev:").is_some_and(|id| id.parse::<u64>().is_ok());
+                    if drive || device || volume == "/" { safe["volume"] = volume.into(); }
+                }
+                Self::Worker(safe)
+            }
+            other => Self::Message(other.to_string()),
+        }
+    }
 }
 
 type AdapterBindings = BTreeMap<String, BTreeMap<String, Arc<dyn GameInstallAdapter>>>;
@@ -128,6 +182,8 @@ pub enum InstallError {
     Artifact(#[from] mintcat_runtime_artifacts::ArtifactError),
     #[error(transparent)]
     FileTransaction(#[from] mintcat_runtime_file_transactions::FileTransactionError),
+    #[error(transparent)]
+    Build(#[from] AdapterBuildError),
     #[error(transparent)]
     GameContract(#[from] mintcat_game_api::GameContractError),
     #[error(transparent)]

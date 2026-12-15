@@ -15,7 +15,8 @@ export interface AvailableGame {
 }
 
 export function librarySession(context: UiContext) {
-  return context.state('library', 1, { gameId: '', profileId: '', query: '', jobs: [] as Array<{ jobId: string; profileId: string; deployTarget?: DeployTarget }> });
+  const saved = context.state('library', 1, { gameId: '', profileId: '', query: '', jobs: [] as Array<{ jobId: string; profileId: string; deployTarget?: DeployTarget }> });
+  return typeof saved.query === 'string' ? saved : { ...saved, query: '' };
 }
 
 type GameTarget = { variantId: string; installationId: string };

@@ -663,7 +663,7 @@ impl JobStore {
             });
         }
         transaction.execute(
-            "UPDATE jobs SET commit_state = 'committed' WHERE job_id = ?1",
+            "UPDATE jobs SET commit_state = 'committed', error_json = NULL WHERE job_id = ?1",
             [job_id],
         )?;
         let mut update = EventUpdate::state("recovered-commit-finished", JobState::Succeeded);
@@ -704,17 +704,23 @@ impl JobStore {
     }
 
     pub fn mark_commit_unknown(&self, job_id: &str) -> Result<JobSnapshot, JobError> {
+        self.mark_commit_unknown_with_error(job_id, None)
+    }
+
+    pub fn mark_commit_unknown_with_error(
+        &self,
+        job_id: &str,
+        failure: Option<AppError>,
+    ) -> Result<JobSnapshot, JobError> {
         let mut connection = self.database.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "UPDATE jobs SET commit_state = 'unknown' WHERE job_id = ?1",
             [job_id],
         )?;
-        let snapshot = self.transition(
-            &transaction,
-            job_id,
-            EventUpdate::state("commit-state-unknown", JobState::RecoveryRequired),
-        )?;
+        let mut update = EventUpdate::state("commit-state-unknown", JobState::RecoveryRequired);
+        update.error = failure;
+        let snapshot = self.transition(&transaction, job_id, update)?;
         transaction.commit()?;
         Ok(snapshot)
     }
@@ -1580,7 +1586,7 @@ fn timestamp(milliseconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use mintcat_runtime_kernel::{KernelDatabase, RuntimeEnvironment, RuntimePaths};
-    use mintcat_sdk::{ActionState, JobState};
+    use mintcat_sdk::{ActionState, AppError, JobState};
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -1827,6 +1833,27 @@ mod tests {
             store.get_action("owner", &action.action_id).unwrap().state,
             ActionState::Consumed
         );
+    }
+
+    #[test]
+    fn unknown_commit_preserves_the_cause_until_recovery_confirms_success() {
+        let (_sandbox, store) = store(64);
+        let job = register(&store, "interrupted", ConfirmationPolicy::None);
+        store.append_event(&job, EventUpdate::state("prepare", JobState::Preparing)).unwrap();
+        store.append_event(&job, EventUpdate::state("run", JobState::Running)).unwrap();
+        store.begin_commit(&job).unwrap();
+        let failure = AppError {
+            code: "RECOVERY_REQUIRED".into(), message_key: "install.operation.failed".into(),
+            details: json!({"cause":{"reason":"insufficient_space", "stage":"install"}}),
+            request_id: job.clone(), job_id: Some(job.clone()), retryable: false, recovery_actions: vec![],
+        };
+        store.mark_commit_unknown_with_error(&job, Some(failure)).unwrap();
+        let pending = store.get_job("owner", &job).unwrap();
+        assert_eq!(pending.state, JobState::RecoveryRequired);
+        assert_eq!(pending.error.unwrap().details["cause"]["reason"], "insufficient_space");
+        let recovered = store.finish_recovered_commit(&job, json!({})).unwrap();
+        assert_eq!(recovered.state, JobState::Succeeded);
+        assert!(recovered.error.is_none());
     }
 
     #[test]

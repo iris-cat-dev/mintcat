@@ -1,8 +1,10 @@
 mod database;
 mod packaging;
+mod storage;
 
 pub use database::{KernelDatabase, KernelDatabaseError};
 pub use packaging::{packaged_resource_directory, DESKTOP_PRODUCT_NAME};
+pub use storage::{filesystem_details, is_private_file, is_system_volume, physical_volume, volume_for_path};
 
 use std::{
     fs::{self, OpenOptions},

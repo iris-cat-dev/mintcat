@@ -1969,13 +1969,61 @@ pub fn retained_artifact_digests(
 ) -> Result<Vec<String>, LibraryError> {
     authorization.require_content_write()?;
     let connection = self.connection()?;
-    let mut statement = connection.prepare(
-        "SELECT digest FROM library_content_refs WHERE verified = 1 ORDER BY digest",
+    retained_digests(&connection)
+}
+
+pub(crate) fn with_locked_artifact_retention<T>(
+    &self,
+    authorization: &LibraryAuthorization,
+    collect: impl FnOnce(HashSet<String>) -> T,
+) -> Result<T, LibraryError> {
+    authorization.require_content_write()?;
+    let connection = self.connection()?;
+    Ok(collect(retained_digests(&connection)?))
+}
+
+pub(crate) fn online_cleanup_candidates(
+    &self,
+    authorization: &LibraryAuthorization,
+) -> Result<HashSet<String>, LibraryError> {
+    authorization.require_content_write()?;
+    let connection = self.connection()?;
+    unused_online_digests(&connection, authorization.owner_scope())
+}
+
+pub(crate) fn invalidate_online_artifacts(
+    &self,
+    authorization: &LibraryAuthorization,
+    requested: &HashSet<String>,
+) -> Result<HashSet<String>, LibraryError> {
+    authorization.require_content_write()?;
+    let mut connection = self.connection()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut eligible = unused_online_digests(&transaction, authorization.owner_scope())?;
+    eligible.retain(|digest| requested.contains(digest));
+    if eligible.is_empty() {
+        return Ok(eligible);
+    }
+    // Keep operation results and remote file identities for history and re-download,
+    // but retire every reusable pointer in the same durable commit.
+    let digests = serde_json::to_string(&eligible)?;
+    transaction.execute(
+        "UPDATE library_mod_versions SET artifact_digest = NULL
+         WHERE artifact_digest IN (SELECT value FROM json_each(?1))",
+        [&digests],
     )?;
-    let digests = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(digests)
+    transaction.execute(
+        "UPDATE library_download_operation_items SET artifact_digest = NULL, state = 'pending'
+         WHERE artifact_digest IN (SELECT value FROM json_each(?1))",
+        [&digests],
+    )?;
+    transaction.execute(
+        "DELETE FROM library_content_refs WHERE digest IN (SELECT value FROM json_each(?1))",
+        [&digests],
+    )?;
+    crate::import_outcome::advance(self.database_path())?;
+    transaction.commit()?;
+    Ok(eligible)
 }
 
 pub fn profile_content_capability(
@@ -2366,6 +2414,63 @@ fn query_operation(
         created_at_ms: stored.11,
         updated_at_ms: stored.12,
     })
+}
+
+fn retained_digests<T: FromIterator<String>>(connection: &rusqlite::Connection) -> Result<T, LibraryError> {
+    let mut statement = connection.prepare(
+        "SELECT digest FROM library_content_refs WHERE verified = 1
+         UNION SELECT artifact_digest FROM library_mod_versions WHERE artifact_digest IS NOT NULL
+         UNION SELECT i.expected_digest FROM library_download_operation_items i
+               JOIN library_download_operations o USING (operation_id)
+               WHERE i.expected_digest IS NOT NULL AND o.state IN ('queued', 'running', 'recovery-required')
+         ORDER BY 1",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<T, _>>()?)
+}
+
+fn unused_online_digests(
+    connection: &rusqlite::Connection,
+    owner_scope: &str,
+) -> Result<HashSet<String>, LibraryError> {
+    // A digest can back several versions or even different sources. Require positive
+    // remote provenance and subtract *all* protected uses, not just visible profiles.
+    let mut statement = connection.prepare(
+        "WITH versions AS (
+            SELECT v.artifact_digest AS digest, v.mod_id, v.version_id,
+                   (v.current = 0 AND v.availability = 'remote' AND v.legacy_location IS NULL
+                    AND v.legacy_download_status IS NULL AND length(trim(coalesce(v.remote_file_id, ''))) > 0
+                    AND m.online_available = 1 AND m.source_id NOT IN ('', 'local')
+                    AND length(trim(m.remote_mod_id)) > 0 AND length(trim(m.remote_game_key)) > 0
+                   ) AS redownloadable
+            FROM library_mod_versions v LEFT JOIN library_mods m USING (mod_id)
+            WHERE v.artifact_digest IS NOT NULL
+         ), busy AS (
+            SELECT i.* FROM library_download_operation_items i
+            JOIN library_download_operations o USING (operation_id)
+            LEFT JOIN library_operation_leases l USING (operation_id)
+            WHERE o.state IN ('queued', 'running', 'recovery-required') OR l.state IN ('active', 'suspect')
+         )
+         SELECT c.digest FROM library_content_refs c JOIN versions v USING (digest)
+            WHERE c.verified = 1 AND c.grant_id <> c.digest AND v.redownloadable
+         EXCEPT SELECT digest FROM versions WHERE redownloadable IS NOT TRUE
+         EXCEPT SELECT remote_mod_id FROM library_mods WHERE source_id = 'local'
+         EXCEPT SELECT artifact_digest FROM library_profile_content_bindings
+         EXCEPT SELECT v.digest FROM versions v JOIN library_profile_mods p USING (mod_id)
+                WHERE v.version_id = p.used_version OR v.version_id = p.selected_version_id
+         EXCEPT SELECT i.artifact_digest FROM library_download_operation_items i
+                JOIN library_download_operations o USING (operation_id)
+                WHERE i.source_id = 'local' OR o.idempotency_scope IN (?1, ?2) OR o.owner_scope <> ?3
+         EXCEPT SELECT artifact_digest FROM busy
+         EXCEPT SELECT expected_digest FROM busy
+         EXCEPT SELECT v.digest FROM versions v JOIN busy b USING (mod_id)
+                WHERE b.resolved_version = v.version_id",
+    )?;
+    let rows = statement.query_map(
+        [crate::legacy_cache::RESTORE_SCOPE, crate::legacy_cache::AUTO_RESTORE_SCOPE, owner_scope],
+        |row| row.get::<_, String>(0),
+    )?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn load_operation_items(

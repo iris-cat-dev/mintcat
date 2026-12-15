@@ -113,7 +113,6 @@ fn fixture(limits: LocalImportLimits) -> Fixture {
     let local = LocalSource::new(
         artifacts.clone(),
         interactions,
-        sandbox.path().join("local-staging"),
         limits,
     )
     .unwrap();

@@ -455,6 +455,35 @@ impl LibraryStore {
 ) -> Result<Vec<String>, LibraryError> {
         self.owner.retained_artifact_digests(authorization)
     }
+    pub fn online_cleanup_candidates(
+        &self,
+        authorization: &LibraryAuthorization,
+    ) -> Result<HashSet<String>, LibraryError> {
+        self.owner.online_cleanup_candidates(authorization)
+    }
+
+    /// Only an explicit online cleanup may retire previously verified content.
+    pub fn invalidate_online_artifacts(
+        &self,
+        authorization: &LibraryAuthorization,
+        requested: &HashSet<String>,
+    ) -> Result<HashSet<String>, LibraryError> {
+        let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
+        self.owner.ensure_writable()?;
+        self.owner.invalidate_online_artifacts(authorization, requested)
+    }
+
+    /// Hold the Library writer gate through the final reference check and blob deletion.
+    /// The callback must not re-enter the Library.
+    pub fn with_locked_artifact_retention<T>(
+        &self,
+        authorization: &LibraryAuthorization,
+        collect: impl FnOnce(HashSet<String>) -> T,
+    ) -> Result<T, LibraryError> {
+        let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
+        self.owner.ensure_writable()?;
+        self.owner.with_locked_artifact_retention(authorization, collect)
+    }
     pub fn profile_content_capability(
     &self,
     authorization: &LibraryAuthorization,
@@ -512,10 +541,14 @@ impl LibraryStore {
         self.advance_epoch()?;
         self.owner.commit_source_add(authorization, idempotency_key, request, target, metadata)
     }
-    pub fn commit_local_source_add(&self, authorization: &LibraryAuthorization, idempotency_key: &str, request: &SourceAddRequest, target: &SourceAddTarget, metadata: &SourceAddMetadata, artifact: &ArtifactRef, owner_generation: &str) -> Result<SourceAddResult, LibraryError> {
+    pub fn commit_local_source_add(&self, authorization: &LibraryAuthorization, idempotency_key: &str, request: &SourceAddRequest, target: &SourceAddTarget, metadata: &SourceAddMetadata, artifact: &ArtifactRef, source_path: &Path, owner_generation: &str) -> Result<SourceAddResult, LibraryError> {
         let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
         self.advance_epoch()?;
-        self.owner.commit_local_source_add(authorization, idempotency_key, request, target, metadata, artifact, owner_generation)
+        self.owner.commit_local_source_add(authorization, idempotency_key, request, target, metadata, artifact, source_path, owner_generation)
+    }
+    /// Host-only paths recorded after explicit file or directory selection, not backup metadata.
+    pub fn local_sources(&self, authorization: &LibraryAuthorization, profile_id: &str, expected_content_revision: u64) -> Result<std::collections::BTreeMap<String, std::path::PathBuf>, LibraryError> {
+        self.owner.local_sources(authorization, profile_id, expected_content_revision)
     }
     pub fn sync_remote_mod_metadata(&self, authorization: &LibraryAuthorization, update: &RemoteModMetadataUpdate) -> Result<(), LibraryError> {
         let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;

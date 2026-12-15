@@ -2,12 +2,13 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex, RwLock}};
 
 use mintcat_feature_backup::MaintenanceGate;
 use mintcat_game_api::{canonical_digest, GameBuildProgress, GameDescriptor, LegacyFileDisposition};
+use mintcat_runtime_artifacts::ArtifactError;
 use mintcat_runtime_file_transactions::{FileCancellation, FileTransactionError};
 use mintcat_runtime_jobs::{
     request_hash, ActionBinding, ActionSpec, ConfirmationPolicy, EventUpdate, JobStore,
     RecoveryDisposition, RecoveryRecord, RegisterJob, ResumePolicy, WorkerCheckpoint,
 };
-use mintcat_runtime_kernel::RuntimeLayout;
+use mintcat_runtime_kernel::{filesystem_details, volume_for_path, KernelDatabaseError, RuntimeLayout};
 use mintcat_runtime_supervisor::ModuleSupervisor;
 use mintcat_runtime_updates::{LeaseKind, UpdatesCoordinator};
 use mintcat_sdk::{ActionRequired, AppError, InstallApplyParams, InstallPlanParams, InstallUninstallParams, JobRef, JobState};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    ApplyDisposition, ApprovalGrant, BuildRequest, ContentInputMetadata, GameAdapterRegistry,
+    AdapterBuildError, ApplyDisposition, ApprovalGrant, BuildRequest, ContentInputMetadata, GameAdapterRegistry,
     ImmutableInstallPlan, InstallError, InstallService, ModuleClosure, PlanInstallRequest,
     ProfileInputSnapshot, UnifiedUninstallDisposition, UninstallRequest, WorkerGameAdapter,
 };
@@ -179,7 +180,7 @@ impl InstallCoordinator {
             if !matches!(target, InstallJobTarget::Uninstall { .. }) {
                 return Err(InstallError::Approval("uninstall action has another job target".to_owned()));
             }
-            self.spawn(job.job_id, Some(action.action_id.clone()));
+            self.spawn(job.job_id, Some(action.action_id.clone()), job_context("install.uninstall"));
         }
         Ok(())
     }
@@ -199,7 +200,10 @@ impl InstallCoordinator {
                     if record.snapshot.state == JobState::AwaitingApproval {
                         JobState::AwaitingApproval
                     } else { JobState::RecoveryRequired });
-                event.error = Some(install_app_error(&record.snapshot.job_id, &error));
+                let failure = job_error(&record.snapshot.job_id, &error, job_context(&record.snapshot.command));
+                event.error = Some(if record.disposition == RecoveryDisposition::InspectCommit {
+                    recovery_error(failure)
+                } else { failure });
                 self.jobs.append_event(&record.snapshot.job_id, event)?;
                 continue;
             }
@@ -215,12 +219,11 @@ impl InstallCoordinator {
             .map_err(|error| InstallError::InvalidRequest(error.to_string()))??;
         for record in recoverable {
             if record.disposition == RecoveryDisposition::InspectCommit {
-                let failure = install_app_error(&record.snapshot.job_id, &InstallError::InvalidRequest(
-                    "interrupted commit was rolled back; submit a new job".to_owned(),
-                ));
+                let failure = interrupted_commit(&record.snapshot.job_id, job_context(&record.snapshot.command),
+                    record.snapshot.error.as_ref());
                 self.reconcile_commit(&record.snapshot.job_id, failure, true)?;
             } else if record.disposition == RecoveryDisposition::ResumeCheckpoint {
-                self.spawn(record.snapshot.job_id.clone(), None);
+                self.spawn(record.snapshot.job_id.clone(), None, job_context(&record.snapshot.command));
             }
         }
         self.service.release_recovered_content_guards()?;
@@ -280,7 +283,7 @@ impl InstallCoordinator {
                 step: "install-inputs-pinned".to_owned(), payload: serde_json::to_value(target)?,
                 resume_policy: ResumePolicy::ResumeFromCheckpoint,
             })?;
-            self.spawn(registration.job.job_id.clone(), None);
+            self.spawn(registration.job.job_id.clone(), None, job_context(command));
         }
         Ok(registration.job)
     }
@@ -335,7 +338,7 @@ impl InstallCoordinator {
         Ok(())
     }
 
-    fn spawn(&self, job_id: String, action_id: Option<String>) {
+    fn spawn(&self, job_id: String, action_id: Option<String>, context: JobContext) {
         let cancellation = FileCancellation::default();
         let mut running = self.running.lock().expect("install running map poisoned");
         if let Some(entry) = running.get_mut(&job_id) {
@@ -354,7 +357,7 @@ impl InstallCoordinator {
             let mut current_action = action_id;
             loop {
                 let result = coordinator.execute(&job_id, current_action.as_deref(), &cancellation);
-                if let Err(error) = result { coordinator.record_failure(&job_id, &error); }
+                if let Err(error) = result { coordinator.record_failure(&job_id, &error, context); }
                 let pending_before_park = coordinator
                     .running
                     .lock()
@@ -366,7 +369,7 @@ impl InstallCoordinator {
                     continue;
                 }
                 if let Err(error) = coordinator.park_job_lease(&job_id) {
-                    coordinator.record_failure(&job_id, &error);
+                    coordinator.record_failure(&job_id, &error, context);
                 }
                 let mut running = coordinator.running.lock().expect("install running map poisoned");
                 if let Some(next_action) = running.get_mut(&job_id).and_then(|entry| entry.pending_resume_action.take()) {
@@ -489,8 +492,8 @@ impl InstallCoordinator {
         Ok(())
     }
 
-    fn record_failure(&self, job_id: &str, error: &InstallError) {
-        let app_error = install_app_error(job_id, error);
+    fn record_failure(&self, job_id: &str, error: &InstallError, context: JobContext) {
+        let app_error = job_error(job_id, error, context);
         let persisted = match self.jobs.commit_state(&self.owner, job_id) {
             Ok(mintcat_runtime_jobs::CommitState::InProgress | mintcat_runtime_jobs::CommitState::Unknown) =>
                 self.reconcile_commit(job_id, app_error, false),
@@ -514,9 +517,13 @@ impl InstallCoordinator {
         failure: AppError,
         recovered: bool,
     ) -> Result<mintcat_sdk::JobSnapshot, InstallError> {
+        let unknown = |failure: AppError| {
+            self.jobs.mark_commit_unknown_with_error(job_id, Some(recovery_error(failure)))
+                .map_err(InstallError::from)
+        };
         let target = match target_from_record(&self.jobs, &self.owner, job_id) {
             Ok(target) => target,
-            Err(_) => return Ok(self.jobs.mark_commit_unknown(job_id)?),
+            Err(_) => return unknown(failure),
         };
         let inspected: Result<(Option<Value>, bool), InstallError> = match target {
             InstallJobTarget::Apply { params } => self.service.committed_result(&params.plan_id)
@@ -525,14 +532,14 @@ impl InstallCoordinator {
             InstallJobTarget::Uninstall { request } => self.service.committed_uninstall_result(&request)
                 .and_then(|result| Ok((result.map(serde_json::to_value).transpose()?,
                     self.service.has_unresolved_uninstall(&request.installation_id)?))),
-            InstallJobTarget::Build { .. } => return Ok(self.jobs.mark_commit_unknown(job_id)?),
+            InstallJobTarget::Build { .. } => return unknown(failure),
         };
         match inspected {
             Ok((Some(result), _)) => Ok(if recovered {
                 self.jobs.finish_recovered_commit(job_id, result)?
             } else { self.jobs.finish_commit(job_id, result)? }),
             Ok((None, false)) => Ok(self.jobs.finish_uncommitted(job_id, Some(failure))?),
-            Ok((None, true)) | Err(_) => Ok(self.jobs.mark_commit_unknown(job_id)?),
+            Ok((None, true)) | Err(_) => unknown(failure),
         }
     }
 }
@@ -605,7 +612,223 @@ fn build_progress_event(progress: GameBuildProgress, inputs: &[ProfileInputSnaps
 fn is_install_command(command: &str) -> bool {
     matches!(command, "install.plan" | "install.apply" | "install.uninstall" | "mods.pack")
 }
+
+#[derive(Clone, Copy)]
+struct JobContext {
+    operation: Option<&'static str>,
+    stage: &'static str,
+}
+
+fn job_context(command: &str) -> JobContext {
+    match command {
+        "install.plan" => JobContext { operation: Some("install"), stage: "pack" },
+        "mods.pack" => JobContext { operation: Some("pack"), stage: "pack" },
+        "install.uninstall" => JobContext { operation: Some("uninstall"), stage: "uninstall" },
+        "install.apply" => JobContext { operation: Some("install"), stage: "install" },
+        // The same service also handles discovery, settings and receipt queries.
+        _ => JobContext { operation: None, stage: "install" },
+    }
+}
+
+fn database_failure(error: &rusqlite::Error) -> Option<Value> {
+    // SQLITE_FULL also covers a database page limit. It doesn't identify a disk.
+    (error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+        .then(|| json!({"stage":"database", "reason":"insufficient_space"}))
+}
+
+fn artifact_failure(stage: &str, error: &ArtifactError) -> Option<Value> {
+    match error {
+        ArtifactError::Write { path, source } => Some(filesystem_details(stage, Some(path), source)),
+        ArtifactError::Io(source) => Some(filesystem_details(stage, None, source)),
+        ArtifactError::CacheLocationRequired | ArtifactError::InvalidCacheDirectory(_) =>
+            Some(json!({"stage":stage, "reason":"cache_location_required"})),
+        _ => None,
+    }
+}
+
+fn transaction_failure(stage: &str, error: &FileTransactionError) -> Option<Value> {
+    match error {
+        FileTransactionError::InsufficientSpace { path, required, available } => {
+            let mut details = json!({
+                "stage":stage, "reason":"insufficient_space",
+                "requiredBytes":required, "availableBytes":available,
+            });
+            if let Some(volume) = volume_for_path(path) { details["volume"] = volume.into(); }
+            Some(details)
+        }
+        FileTransactionError::Io { path, source } => Some(filesystem_details(stage, Some(path), source)),
+        FileTransactionError::CommitRolledBack { source, .. }
+        | FileTransactionError::RecoveryRequired { source: Some(source), .. } => transaction_failure(stage, source),
+        FileTransactionError::Database(error)
+        | FileTransactionError::Kernel(KernelDatabaseError::Sqlite(error)) => database_failure(error),
+        FileTransactionError::Artifact(error) => artifact_failure(stage, error),
+        _ => None,
+    }
+}
+
+fn storage_failure(stage: &str, error: &InstallError) -> Option<Value> {
+    use mintcat_library_service::LibraryError;
+    use mintcat_runtime_jobs::JobError;
+    match error {
+        InstallError::Database(error)
+        | InstallError::Kernel(KernelDatabaseError::Sqlite(error))
+        | InstallError::Job(JobError::Sqlite(error) | JobError::Kernel(KernelDatabaseError::Sqlite(error)))
+        | InstallError::Library(LibraryError::Sqlite(error)) => database_failure(error),
+        InstallError::Library(LibraryError::Io(source)) => Some(filesystem_details(stage, None, source)),
+        InstallError::Artifact(error) => artifact_failure(stage, error),
+        InstallError::FileTransaction(error) => transaction_failure(stage, error),
+        InstallError::Build(AdapterBuildError::Artifact(error)) => artifact_failure("pack", error),
+        InstallError::Build(AdapterBuildError::Target { path, source }) =>
+            Some(filesystem_details("install", Some(path), source)),
+        InstallError::Build(AdapterBuildError::Worker(details)) => Some(details.clone()),
+        _ => None,
+    }
+}
+
 pub fn install_app_error(job_id: &str, error: &InstallError) -> AppError {
+    job_error(job_id, error, job_context(""))
+}
+
+impl InstallError {
+    pub fn submission_error(&self, request_id: &str, command: &str) -> AppError {
+        let mut failure = job_error(request_id, self, job_context(command));
+        failure.job_id = None;
+        failure
+    }
+}
+
+fn storage_error(job_id: &str, details: Value) -> AppError {
+    let (code, key) = match details["reason"].as_str() {
+        Some("cache_directory_changed") => ("CACHE_DIRECTORY_CHANGED", "storage.cache_directory_changed"),
+        Some("insufficient_space" | "quota_exceeded") => ("INSUFFICIENT_SPACE", "storage.insufficient_space"),
+        Some("permission_denied") => ("PERMISSION_DENIED", "storage.permission_denied"),
+        Some("cache_location_required") => ("CACHE_LOCATION_REQUIRED", "settings.cache_directory"),
+        _ => ("IO_ERROR", "storage.io_error"),
+    };
+    AppError {
+        code: code.to_owned(), message_key: key.to_owned(),
+        details,
+        request_id: job_id.to_owned(), job_id: Some(job_id.to_owned()),
+        retryable: false, recovery_actions: Vec::new(),
+    }
+}
+
+fn recovery_error(mut failure: AppError) -> AppError {
+    // A journal or receipt inspection can fail even after a successful rollback.
+    // Never carry an earlier impact assertion into an unresolved commit.
+    if failure.details.get("stage").is_some() {
+        let operation = failure.details.as_object_mut().and_then(|map| {
+            map.remove("impact");
+            map.remove("operation")
+        });
+        let cause = std::mem::take(&mut failure.details);
+        failure.details["cause"] = cause;
+        if let Some(operation) = operation { failure.details["operation"] = operation; }
+    }
+    failure.details["impact"] = "unknown".into();
+    failure.code = "RECOVERY_REQUIRED".into();
+    failure.message_key = "install.operation.failed".into();
+    failure
+}
+
+fn interrupted_commit(job_id: &str, context: JobContext, previous: Option<&AppError>) -> AppError {
+    // No surviving commit does not establish whether rollback was needed.
+    let mut failure = match previous.and_then(|error| error.details.get("cause")) {
+        Some(cause) if cause.get("stage").is_some() => storage_error(job_id, cause.clone()),
+        _ => AppError {
+            code: "INSTALL_FAILED".into(), message_key: "install.operation.failed".into(),
+            details: json!({"reason":"commit_interrupted"}),
+            request_id: job_id.into(), job_id: Some(job_id.into()),
+            retryable: false, recovery_actions: Vec::new(),
+        },
+    };
+    if let Some(operation) = context.operation { failure.details["operation"] = operation.into(); }
+    failure
+}
+
+fn job_error(job_id: &str, error: &InstallError, context: JobContext) -> AppError {
+    let mut failure = if let Some(details) = storage_failure(context.stage, error) {
+        storage_error(job_id, details)
+    } else {
+        operation_error(job_id, error, context.operation)
+    };
+    if let Some(operation) = context.operation { failure.details["operation"] = operation.into(); }
+    match error {
+        InstallError::FileTransaction(FileTransactionError::RecoveryRequired { .. }) =>
+            return recovery_error(failure),
+        InstallError::FileTransaction(FileTransactionError::CommitRolledBack { .. }) =>
+            failure.details["impact"] = "rolled_back".into(),
+        // Planning and packing only read the game directory. File staging, by
+        // contrast, can write under the game root even on a space-check failure.
+        InstallError::FileTransaction(FileTransactionError::TargetRunning(_) | FileTransactionError::RootBusy(_))
+        | InstallError::ProfileChanged { .. } | InstallError::PlanExpired(_)
+        | InstallError::Approval(_) | InstallError::InvalidGameDirectory { .. }
+        | InstallError::ModInput { .. } | InstallError::Build(_) =>
+            failure.details["impact"] = "game_unchanged".into(),
+        _ if context.stage == "pack" => failure.details["impact"] = "game_unchanged".into(),
+        _ => {}
+    }
+    failure
+}
+
+fn failure_reason(error: &InstallError, operation: Option<&str>) -> &'static str {
+    // Older game workers return a chain of error messages, not a typed cause.
+    // Translate only recognized failures; the chain may contain absolute paths
+    // or plugin-supplied secrets and must never be copied into the job.
+    let message = match error {
+        InstallError::Adapter { message, .. } | InstallError::Build(AdapterBuildError::Message(message)) =>
+            Some(message.as_str()),
+        InstallError::ModInput { reason, .. } => Some(reason.as_str()),
+        _ => None,
+    };
+    if let Some(message) = message {
+        if message.contains("Failed to populate asset registry for:")
+            && message.contains("failed to get game path") {
+            return "mod_asset_path";
+        }
+        if message.contains("ZIP entry name is not UTF-8") || message.contains("archive entry path is not UTF-8") {
+            return "archive_filename_encoding";
+        }
+        if message.contains("duplicate or case-colliding") || message.contains("collides with child path")
+            || message.contains("collides with an existing child path") {
+            return "archive_path_conflict";
+        }
+        if message.contains("no approved Oodle codec") || message.contains("unsupported Oodle") {
+            return "unsupported_oodle";
+        }
+        if message.contains("not verified") || message.contains("no verified content binding")
+            || message.contains("no immutable input metadata")
+            || (message.contains("artifact ") && message.contains("was not found")) {
+            return "mod_content_missing";
+        }
+        if ["corrupt", "invalid archive", "invalid ZIP", "invalid loader input",
+            "invalid Unreal input", "local archive is invalid"].iter().any(|text| message.contains(*text)) {
+            return "mod_archive_invalid";
+        }
+    }
+    match error {
+        InstallError::ModInput { .. } => "mod_input_invalid",
+        InstallError::AdapterUnavailable(_) => "module_unavailable",
+        InstallError::InvalidGameDirectory { .. } => "invalid_game_directory",
+        InstallError::ProfileChanged { .. } => "revision_conflict",
+        InstallError::PlanNotFound(_) => "plan_not_found",
+        InstallError::Approval(_) | InstallError::PlanExpired(_) => "stale_plan",
+        InstallError::FileTransaction(FileTransactionError::TargetRunning(_)) => "game_running",
+        InstallError::FileTransaction(FileTransactionError::RootBusy(_)) => "resource_busy",
+        InstallError::FileTransaction(FileTransactionError::RecoveryRequired { .. }) => "recovery_required",
+        InstallError::FileTransaction(FileTransactionError::TargetMismatch { .. }) => "target_changed",
+        InstallError::FileTransaction(FileTransactionError::CommitRolledBack { source, .. })
+            if matches!(source.as_ref(), FileTransactionError::TargetMismatch { .. }) => "target_changed",
+        InstallError::FileTransaction(FileTransactionError::DuplicateTarget(_)) => "duplicate_target",
+        _ => match operation {
+            Some("pack") => "pack_failed",
+            Some("uninstall") => "uninstall_failed",
+            _ => "install_failed",
+        },
+    }
+}
+
+fn operation_error(job_id: &str, error: &InstallError, operation: Option<&str>) -> AppError {
     let code = match error {
         InstallError::AdapterUnavailable(_) => "MODULE_UNAVAILABLE",
         InstallError::ProfileChanged { .. } => "REVISION_CONFLICT",
@@ -613,11 +836,10 @@ pub fn install_app_error(job_id: &str, error: &InstallError) -> AppError {
         InstallError::Approval(_) | InstallError::PlanExpired(_) => "STALE_PLAN",
         InstallError::FileTransaction(FileTransactionError::RootBusy(_)) => "RESOURCE_BUSY",
         InstallError::FileTransaction(FileTransactionError::TargetRunning(_)) => "GAME_RUNNING",
-        InstallError::FileTransaction(FileTransactionError::RecoveryRequired { .. }) => "RECOVERY_REQUIRED",
         _ => "INSTALL_FAILED",
     };
     let mut details = serde_json::Map::new();
-    details.insert("reason".to_owned(), Value::String(error.to_string()));
+    details.insert("reason".to_owned(), failure_reason(error, operation).into());
     let message_key = if let InstallError::InvalidGameDirectory { game_id, .. } = error {
         details.insert("gameId".to_owned(), Value::String(game_id.clone()));
         "game.installation.invalid_directory"
@@ -632,4 +854,106 @@ pub fn install_app_error(job_id: &str, error: &InstallError) -> AppError {
     AppError { code: code.to_owned(), message_key: message_key.to_owned(),
         details: Value::Object(details), request_id: job_id.to_owned(), job_id: Some(job_id.to_owned()),
         retryable: false, recovery_actions: Vec::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_operation_survives_storage_stage_and_only_read_only_steps_claim_no_writes() {
+        let error = InstallError::Database(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None,
+        ));
+        for (command, operation) in [("install.plan", "install"), ("mods.pack", "pack")] {
+            let failure = job_error("job", &error, job_context(command));
+            assert_eq!(failure.details["operation"], operation);
+            assert_eq!(failure.details["stage"], "database");
+            assert_eq!(failure.details["impact"], "game_unchanged");
+        }
+        for (command, operation) in [("install.apply", "install"), ("install.uninstall", "uninstall")] {
+            let failure = job_error("job", &error, job_context(command));
+            assert_eq!(failure.details["operation"], operation);
+            assert!(failure.details.get("impact").is_none());
+            let blocked = job_error("job", &FileTransactionError::TargetRunning("private".into()).into(),
+                job_context(command));
+            assert_eq!(blocked.details["impact"], "game_unchanged");
+            assert!(!blocked.details.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn unknown_commit_overrides_rollback_and_preserves_disk_cause_across_inspection() {
+        let context = job_context("install.uninstall");
+        let error = FileTransactionError::CommitRolledBack {
+            transaction_id: "tx".into(),
+            source: Box::new(FileTransactionError::Io {
+                path: "private".into(), source: std::io::ErrorKind::PermissionDenied.into(),
+            }),
+        };
+        let failure = job_error("job", &error.into(), context);
+        assert_eq!(failure.details["impact"], "rolled_back");
+        let unresolved = recovery_error(failure);
+        assert_eq!(unresolved.code, "RECOVERY_REQUIRED");
+        assert_eq!(unresolved.details["impact"], "unknown");
+        assert_eq!(unresolved.details["operation"], "uninstall");
+        assert_eq!(unresolved.details["cause"]["reason"], "permission_denied");
+        assert!(unresolved.details["cause"].get("impact").is_none());
+
+        let inspected = interrupted_commit("job", context, Some(&unresolved));
+        assert_eq!(inspected.code, "PERMISSION_DENIED");
+        assert_eq!(inspected.details["operation"], "uninstall");
+        assert!(inspected.details.get("impact").is_none());
+        let interrupted = interrupted_commit("job", context, None);
+        assert_eq!(interrupted.details["reason"], "commit_interrupted");
+        assert!(interrupted.details.get("impact").is_none());
+        assert_eq!(recovery_error(interrupted).details["impact"], "unknown");
+    }
+
+    #[test]
+    fn game_target_mismatch_only_reports_rollback_when_the_transaction_confirms_it() {
+        let context = job_context("install.apply");
+        let mismatch = || FileTransactionError::TargetMismatch {
+            path: "D:/private/game".into(), reason: "token=secret".into(),
+        };
+        let failed = job_error("job", &mismatch().into(), context);
+        assert_eq!(failed.details["reason"], "target_changed");
+        assert!(failed.details.get("impact").is_none());
+        let rolled_back = FileTransactionError::CommitRolledBack {
+            transaction_id: "tx".into(), source: Box::new(mismatch()),
+        };
+        let failed = job_error("job", &rolled_back.into(), context);
+        assert_eq!(failed.details["reason"], "target_changed");
+        assert_eq!(failed.details["impact"], "rolled_back");
+        assert!(!failed.details.to_string().contains("private"));
+        assert!(!failed.details.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn disk_full_mid_restore_stays_recoverable_and_does_not_claim_known_byte_counts() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let path = sandbox.path().join("private-original");
+        let volume = volume_for_path(&path);
+        let os_error = if cfg!(windows) { 112 } else { 28 };
+        let error = FileTransactionError::RecoveryRequired {
+            transaction_id: "restore".into(),
+            reason: "rollback failed".into(),
+            source: Some(Box::new(FileTransactionError::Io {
+                path, source: std::io::Error::from_raw_os_error(os_error),
+            })),
+        };
+        let failure = job_error("restore", &error.into(), job_context("install.uninstall"));
+        assert_eq!(failure.details["operation"], "uninstall");
+        assert_eq!(failure.details["impact"], "unknown");
+        assert_eq!(failure.code, "RECOVERY_REQUIRED");
+        assert!(!failure.retryable);
+        let cause = &failure.details["cause"];
+        assert_eq!(cause["stage"], "uninstall");
+        assert_eq!(cause["reason"], "insufficient_space");
+        assert_eq!(cause["volume"].as_str(), volume.as_deref());
+        assert_eq!(cause["osError"], os_error);
+        assert!(cause.get("requiredBytes").is_none());
+        assert!(cause.get("availableBytes").is_none());
+        assert!(!cause.to_string().contains("private-original"));
+    }
 }

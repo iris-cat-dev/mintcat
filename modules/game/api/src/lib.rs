@@ -16,6 +16,8 @@ pub const GAME_PLAN_SCHEMA_VERSION: u32 = 1;
 pub enum GameContractError {
     #[error("invalid game contract: {0}")]
     Invalid(String),
+    #[error("game input preparation failed: {0}")]
+    Input(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("game plan target collision: {0}")]
     TargetCollision(String),
     #[error(transparent)]

@@ -291,10 +291,45 @@ impl UpdatesCoordinator {
         }
         Ok(ModuleInventory { generation_id: environment.generation_id.clone(), modules: modules.into_values().collect() })
     }
+    /// Read inside the caller's kernel transaction, without advancing any lifecycle
+    /// state. An absent updates runtime is only empty if it has never been provisioned.
+    pub fn storage_retained_in(
+        coordinator: Option<&Self>,
+        connection: &rusqlite::Connection,
+    ) -> Result<HashSet<String>> {
+        if let Some(coordinator) = coordinator {
+            require(coordinator.inner.recovered.load(Ordering::Acquire)
+                && coordinator.inner.leases_reconciled.load(Ordering::Acquire),
+                "GC waits for durable incomplete jobs and receipts reconciliation")?;
+        } else if !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='update_state')",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(HashSet::new());
+        }
+        let json: String = connection.query_row("SELECT state_json FROM update_state WHERE id=1", [], |row| row.get(0))?;
+        let state: UpdateState = serde_json::from_str(&json)?;
+        require(state.recovery_required.is_none() && state.schema_version == UpdateState::default().schema_version,
+            "update state requires recovery")?;
+        Ok(state.retained_digests())
+    }
+
     pub async fn collect_garbage(&self, now: u64, external_retained: &HashSet<String>) -> Result<GarbageCollectionReport> {
+        let _lifecycle = self.prepare_garbage_collection(now).await?;
+        self.change("artifact-gc", |state| {
+            let mut retained = state.retained_digests();
+            retained.extend(external_retained.iter().cloned());
+            Ok(self.inner.artifacts.collect_garbage(&retained)?)
+        })
+    }
+
+    /// The daemon also needs to fence its independent library writer and commit
+    /// transfer invalidations before releasing bytes. Keep lifecycle admission
+    /// closed through that pass, not just through supervisor shutdown.
+    pub async fn prepare_garbage_collection(&self, now: u64) -> Result<impl Drop + '_> {
         self.available()?;
         require(self.inner.leases_reconciled.load(Ordering::Acquire), "GC waits for durable incomplete jobs and receipts reconciliation")?;
-        let _lifecycle = self.inner.lifecycle.lock().await;
+        let lifecycle = self.inner.lifecycle.lock().await;
         self.change("expired-idle-leases-collected", |s| { s.leases.retain(|_, l| l.running || l.expires_at.is_none_or(|expiry| expiry > now)); Ok(()) })?;
         let state = self.read_state()?;
         let mut live_generations = HashSet::new();
@@ -307,18 +342,22 @@ impl UpdatesCoordinator {
         let stale: Vec<_> = { let mut supervisors = self.inner.supervisors.lock().expect("supervisor registry poisoned"); let stale: Vec<_> = supervisors.keys().filter(|g| !live_generations.contains(*g)).cloned().collect(); stale.into_iter().filter_map(|g| supervisors.remove(&g)).collect() };
         self.inner.verified_generations.lock().expect("verified generation registry poisoned").retain(|g| live_generations.contains(g));
         for supervisor in stale { supervisor.shutdown_all().await?; }
-        // race the deletion pass. ArtifactStore also rechecks live process grants.
-        self.change("artifact-gc", |s| {
-            let mut retained = external_retained.clone();
-            for generation in s.environment.scopes.values() { retained.extend(generation.digests()); }
-            for generation in s.archived_scopes.values() { retained.extend(generation.digests()); }
-            for lease in s.leases.values() { retained.extend(lease.digests.iter().cloned()); }
-            for op in s.operations.values().filter(|op| !matches!(op.phase, UpdatePhase::Confirmed | UpdatePhase::Rejected | UpdatePhase::RolledBack)) {
-                retained.extend(op.generation.digests());
-                if let Some(previous) = &op.previous { retained.extend(previous.digests()); }
-            }
-            Ok(self.inner.artifacts.collect_garbage(&retained)?)
-        })
+        Ok(lifecycle)
+    }
+}
+
+impl UpdateState {
+    fn retained_digests(&self) -> HashSet<String> {
+        let mut retained = HashSet::new();
+        for generation in self.environment.scopes.values().chain(self.archived_scopes.values()) {
+            retained.extend(generation.digests());
+        }
+        for lease in self.leases.values() { retained.extend(lease.digests.iter().cloned()); }
+        for op in self.operations.values().filter(|op| !matches!(op.phase, UpdatePhase::Confirmed | UpdatePhase::Rejected | UpdatePhase::RolledBack)) {
+            retained.extend(op.generation.digests());
+            if let Some(previous) = &op.previous { retained.extend(previous.digests()); }
+        }
+        retained
     }
 }
 

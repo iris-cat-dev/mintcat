@@ -77,7 +77,7 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
         target.module_lock_digest = Some(module_lock(&state).map_err(|e| error(request_id, e))?);
         let source = required_path(&target.params, "sourcePath", request_id)?;
         let directory = state.layout.state_dir.join("mintcat.feature-backup").join("inputs");
-        fs::create_dir_all(&directory).map_err(|e| error(request_id, e.into()))?;
+        fs::create_dir_all(&directory).map_err(|e| file_error(request_id, "restore", Some(&directory), e.into()))?;
         let frozen = directory.join(format!("{}.input", target.operation_id));
         if legacy(&target) {
             let freeze = if replaces_library(&target) {
@@ -85,7 +85,7 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
             } else {
                 mintcat_library_service::LibraryStore::snapshot_legacy_source
             };
-            freeze(&source, &frozen).map_err(|e| error(request_id, e.into()))?;
+            freeze(&source, &frozen).map_err(|e| file_error(request_id, "restore", None, e.into()))?;
             let (digest, profiles) = match mintcat_library_service::LibraryStore::inspect_legacy_source(&frozen) {
                 Ok(preview) => preview,
                 Err(failure) => {
@@ -96,13 +96,13 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
             target.source_digest = Some(digest);
             target.profile_summaries = Some(profiles);
         } else {
-            let bytes = fs::read(source).map_err(|e| error(request_id, e.into()))?;
+            let bytes = fs::read(&source).map_err(|e| file_error(request_id, "restore", Some(&source), e.into()))?;
             let (_,decoded)=codec2.decode(&bytes,&runtime.modules).map_err(|e|error(request_id,e))?;
             state.features.validate(&decoded.owners).map_err(|e|error(request_id,e))?;
             if decoded.owners.keys().ne(state.features.snapshot().map_err(|e|error(request_id,e))?.keys()) {return Err(error(request_id,BackupError::Module("portable owner scope mismatch".into())));}
             target.source_digest = Some(digest(&bytes));
             target.profile_summaries = Some(decoded.library.import_profile_summaries());
-            write_new(&frozen, &bytes).map_err(|e| error(request_id, e))?;
+            write_new(&frozen, &bytes).map_err(|e| file_error(request_id, "restore", Some(&frozen), e))?;
         }
         target.frozen_source = Some(frozen);
         drop(gate);
@@ -188,9 +188,7 @@ fn spawn(state: Arc<DaemonState>, job: JobRef, target: Target, action: Option<St
             if committing && target.method == "backup.recover" {
                 let _ = state.jobs.finish_uncommitted(&job_id, update.error);
             } else if committing {
-                let _ = state.jobs.mark_commit_unknown(&job_id);
-                update.state=JobState::RecoveryRequired; update.phase="backup-inspection-required".into();
-                let _ = state.jobs.append_event(&job_id,update);
+                let _ = state.jobs.mark_commit_unknown_with_error(&job_id, update.error);
             }
             else { let _ = state.jobs.append_event(&job_id, update); }
         }
@@ -354,7 +352,7 @@ fn commit_output(state:&DaemonState,job_id:&str,path:&Path,bytes:&[u8],result:Va
         resume_policy:mintcat_runtime_jobs::ResumePolicy::InspectBeforeResume,
     }).map_err(|e|Box::new(super::job_error(job_id,e)))?;
     state.jobs.begin_commit(job_id).map_err(|e|Box::new(super::job_error(job_id,e)))?;
-    write_new(path,bytes).map_err(|e|error(job_id,e))?;
+    write_new(path, bytes).map_err(|e| file_error(job_id, "backup", Some(path), e))?;
     Ok(result)
 }
 
@@ -734,6 +732,16 @@ impl LibraryVault for ImportVault<'_> {
         self.credentials.delete(&reference).map_err(|_| "credential vault cleanup failed".into())
     }
 }
+fn file_error(request_id: &str, stage: &str, path: Option<&Path>, failure: BackupError) -> Box<AppError> {
+    let source = match &failure {
+        BackupError::Io(io) | BackupError::Library(mintcat_library_service::LibraryError::Io(io))
+            if io.kind() != std::io::ErrorKind::AlreadyExists => io,
+        _ => return error(request_id, failure),
+    };
+    let details = mintcat_runtime_kernel::filesystem_details(stage, path, source);
+    super::storage::write_failure(request_id, details, "INTERNAL", "backup.failed")
+}
+
 fn error(request_id: &str, failure: BackupError) -> Box<AppError> {
     let (code, key, retryable) = match &failure {
         BackupError::Busy(_) => ("BUSY", "backup.busy", true), BackupError::RecoveryRequired => ("RECOVERY_REQUIRED", "backup.recovery_required", false),

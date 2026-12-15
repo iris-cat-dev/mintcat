@@ -15,11 +15,13 @@ import {
   modDisplayVersion,
   modDropTarget,
   modHasUpdate,
+  modListTags,
   modMultiplayerRequirement,
   modSourceUrl,
   overlayProgressPercent,
   parseModUrlLines,
   shouldRefreshLibrary,
+  toggleModSelection,
 } from '../../../modules/library/ui/library-model';
 
 const busyState: ProfilesContentStateResult = {
@@ -122,6 +124,27 @@ describe('actual mod metadata labels', () => {
     expect(modCategoryTags(tags)).toEqual(['QoL']);
     expect(modMultiplayerRequirement(tags)).toBe('RequiredByAll');
   });
+
+  it('prioritizes restrictions, keeps distinct labels and separates author-provided versions', () => {
+    const mod = { tags: ['A', 'A', 'B', 'v1.9', 'v1.10', 'v1.9', 'RequiredByAll', 'Verified'], approvalStatus: 'Verified' };
+    const labels = modListTags(mod);
+    expect(labels.slice(2)).toEqual(['A', 'B']);
+    expect(labels[1]).toBe(modApprovalLabel('Verified'));
+    expect(extractGameVersionTags(mod.tags)).toEqual(['v1.10', 'v1.9']);
+    expect(modListTags({ tags: [], approvalStatus: 'unavailable' })).toEqual([]);
+  });
+});
+
+describe('visible mod selection', () => {
+  const visible = ['a', 'd', 'c', 'g'];
+  it('extends in displayed order in either direction, skipping hidden items', () => {
+    expect(toggleModSelection(['g', 'c'], visible, 'a', 'c')).toEqual(['g', 'c', 'a', 'd']);
+    expect(toggleModSelection(['a'], visible, 'c', 'a')).toEqual(['a', 'd', 'c']);
+  });
+  it('toggles without a visible anchor', () => {
+    expect(toggleModSelection(['g'], visible, 'a', 'b')).toEqual(['g', 'a']);
+    expect(toggleModSelection(['g'], visible, 'g')).toEqual([]);
+  });
 });
 
 describe('list drag sorting', () => {
@@ -145,6 +168,8 @@ describe('list drag sorting', () => {
     expect(modDropTarget(items, items[0], items[1], 'after', 'source')).toEqual({ groupId: 'group-a', position: 1 });
     expect(modDropTarget(items, items[0], items[2], 'after', 'source')).toBeUndefined();
     expect(modDropTarget(items, items[0], items[3], 'after', 'source')).toBeUndefined();
+    expect(modDropTarget(items, items[0], items[3], 'after', 'none')).toBeUndefined();
+    expect(modDropTarget(items, items[0], items[2], 'after', 'none')).toEqual({ groupId: 'group-a', position: 2 });
     expect(modDropTarget(items, items[0], items[3], 'after', 'profile')).toEqual({ groupId: 'group-b', position: 1 });
   });
 

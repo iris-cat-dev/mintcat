@@ -1,24 +1,22 @@
 //! Rogue Core (UE 5.6) mod 整合：仅合并 mod pak / unpacked，不做 FSD 专用 patch
 
-use mintcat_integrator_core::common::audio_pak::{
-    audio_pak_filename, verify_audio_only_from_bytes,
-    verify_audio_only_pak_file, zip_contains_file_name,
-};
+use mintcat_engine_unreal_pak::{UnrealEngineLimits, UnrealZipInput};
+use mintcat_integrator_core::common::audio_pak::{audio_pak_filename, verify_audio_only_pak};
 use mintcat_integrator_core::common::mod_bundle_writer::ModBundleWriter;
 use mintcat_integrator_core::common::ue4ss::{
     dir_contains_js_mod, install_ue4ss, install_ue4ss_js_mod_from_dir,
     install_ue4ss_js_mod_from_zip_targeted, install_ue4ss_mod, zip_contains_js_mod,
 };
 use mintcat_integrator_core::common::unpacked_mod::UnpackedMod;
-use mintcat_integrator_core::common::zip::read_files_from_zip_by_extension;
 use mintcat_game_api::GameBuildProgress;
 use mintcat_integrator_core::uasset_utils::paths::PakPath;
-use mintcat_integrator_core::{ModInfo, ReadSeek};
+use mintcat_integrator_core::ReadSeek;
+use mintcat_runtime_artifacts::ArtifactGrant;
 use mintcat_unreal_pak::{PakBuildTarget, PakFileDigest};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{BufReader, BufWriter, Cursor, Read};
+use std::io::{self, BufReader, BufWriter, Read, Seek};
 use std::path::{Path, PathBuf};
 use zip::read::ZipArchive;
 
@@ -26,7 +24,19 @@ use crate::integrator::{
     installation::RcInstallation, ue4ss::ensure_rogue_core_ue4ss_settings_file,
 };
 
-type ModFileReaders = (Option<Box<dyn ReadSeek>>, Option<Box<dyn ReadSeek>>);
+pub(crate) struct ModInput<'a> {
+    pub name: &'a str,
+    pub source: ModSource<'a>,
+    pub audio_only: bool,
+}
+
+pub(crate) enum ModSource<'a> {
+    Archive {
+        grant: &'a ArtifactGrant,
+        declared_zip: bool,
+    },
+    Directory(PathBuf),
+}
 
 pub struct RcPakIntegrator {
     installation: RcInstallation,
@@ -97,10 +107,10 @@ impl RcPakIntegrator {
         Ok(())
     }
 
-    pub fn install(
+    pub(crate) fn install(
         mut self,
         report: &dyn Fn(GameBuildProgress),
-        mods: &mut [ModInfo],
+        mods: &[ModInput<'_>],
         skip_ue4ss: bool,
         ue4ss_zip_path: Option<&Path>,
         rc_zip_path: Option<&Path>,
@@ -115,9 +125,10 @@ impl RcPakIntegrator {
             }
         }
 
-        for (index, mod_info) in mods.iter_mut().enumerate() {
+        for (index, mod_info) in mods.iter().enumerate() {
             report(GameBuildProgress::Merge(index));
-            self.process_mod(mod_info, ue4ss_enabled)?;
+            self.process_mod(mod_info, ue4ss_enabled)
+                .with_context(|| format!("Mod install failed: {}", mod_info.name))?;
         }
 
         // RC.zip：将 Paks/ 目录下全部文件写入 mod pak（RogueCore/Content/...）
@@ -139,9 +150,7 @@ impl RcPakIntegrator {
         self.bundle.finish().context("Failed to finalize mod pak")
     }
 
-    /// Direct-copy an audio-only mod pak to the game Paks directory, bypassing the full
-    /// repackaging pipeline. Returns `Ok(true)` if direct copy succeeded, `Ok(false)` if
-    /// verification failed and the mod should fall back to normal processing.
+    /// The stem used for naming standalone audio PAK outputs.
     fn game_pak_stem(&self) -> &str {
         self.installation
             .pak_path
@@ -150,101 +159,97 @@ impl RcPakIntegrator {
             .unwrap_or("RogueCore-Windows")
     }
 
-    fn try_direct_copy_audio_mod(&self, mod_info: &ModInfo) -> Result<bool> {
-        let pak_path = Path::new(&mod_info.pak_path);
+    fn try_direct_copy_audio_mod(
+        &self,
+        name: &str,
+        grant: &ArtifactGrant,
+        reader: &mut BufReader<fs::File>,
+        is_zip: bool,
+    ) -> Result<bool> {
         let target_path = self
             .installation
             .paks_path()
-            .join(audio_pak_filename(self.game_pak_stem(), &mod_info.name));
+            .join(audio_pak_filename(self.game_pak_stem(), name));
 
-        let mut header_buf = [0u8; 4];
-        let mut file = fs::File::open(pak_path)
-            .with_context(|| format!("Failed to open mod file: {:?}", pak_path))?;
-        file.read_exact(&mut header_buf)
-            .with_context(|| format!("Failed to read mod file header: {:?}", pak_path))?;
-        drop(file);
-
-        if header_buf == [0x50, 0x4B, 0x03, 0x04] {
-            if let Ok(dlls) = read_files_from_zip_by_extension(pak_path.to_str().unwrap(), "dll") {
-                if !dlls.is_empty() {
-                    return Ok(false);
-                }
-            }
-            if zip_contains_js_mod(pak_path) {
+        if is_zip {
+            let mut zip = UnrealZipInput::open(&mut *reader, name, UnrealEngineLimits::default())?;
+            if zip.pak_count() != 1 || zip.has_dll() || zip.has_asset_registry()
+                || zip_contains_js_mod(grant.open_read()?)
+            {
                 return Ok(false);
             }
-            if zip_contains_file_name(pak_path, "AssetRegistry.bin")? {
+            let mut staged = tempfile::NamedTempFile::new_in(self.installation.paks_path())?;
+            zip.copy_pak(0, staged.as_file_mut())?;
+            staged.as_file_mut().rewind()?;
+            if !verify_audio_only_pak(&mut BufReader::new(staged.as_file_mut()))? {
                 return Ok(false);
             }
-            if let Ok(paks) = read_files_from_zip_by_extension(pak_path.to_str().unwrap(), "pak") {
-                if let Some((_, pak_data)) = paks.first() {
-                    if !verify_audio_only_from_bytes(pak_data)? {
-                        return Ok(false);
-                    }
-                    fs::write(&target_path, pak_data)
-                        .with_context(|| format!("Failed to write audio pak: {:?}", target_path))?;
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            staged.persist(&target_path)
+                .with_context(|| format!("Failed to publish audio pak: {:?}", target_path))?;
+            Ok(true)
         } else {
-            if !verify_audio_only_pak_file(pak_path)? {
+            if !verify_audio_only_pak(reader)? {
                 return Ok(false);
             }
-            fs::copy(pak_path, &target_path)
+            reader.rewind()?;
+            let mut output = fs::File::create(&target_path)
+                .with_context(|| format!("Failed to create audio pak: {:?}", target_path))?;
+            io::copy(reader, &mut output)
                 .with_context(|| format!("Failed to copy audio pak to: {:?}", target_path))?;
             Ok(true)
         }
     }
 
-    fn process_mod(&mut self, mod_info: &mut ModInfo, ue4ss_enabled: bool) -> Result<()> {
-        let pak_path_str = mod_info.pak_path.clone();
-        let path = Path::new(&pak_path_str);
+    fn process_mod(&mut self, mod_info: &ModInput<'_>, ue4ss_enabled: bool) -> Result<()> {
+        let name = mod_info.name;
+        let (grant, declared_zip) = match &mod_info.source {
+            ModSource::Directory(path) => {
+                return self
+                    .process_directory_mod(name, path, ue4ss_enabled)
+                    .with_context(|| format!("Failed to process directory mod: {name}"));
+            }
+            ModSource::Archive { grant, declared_zip } => (*grant, *declared_zip),
+        };
+        let mut reader = BufReader::new(grant.open_read().context("Failed to open mod file")?);
+        let mut header = [0; 4];
+        reader.read_exact(&mut header).context("Failed to read mod file header")?;
+        reader.rewind()?;
+        // Declared ZIPs include empty or prefixed archives; retain local-header sniffing
+        // for ZIPs handed to the compatibility builder as PAKs.
+        let is_zip = declared_zip || header == *b"PK\x03\x04";
 
-        if mod_info.is_unpacked {
-            return self
-                .process_directory_mod(mod_info, path, ue4ss_enabled)
-                .with_context(|| format!("Failed to process directory mod: {}", mod_info.name));
-        }
-
-        if mod_info.is_audio_only {
-            match self.try_direct_copy_audio_mod(mod_info) {
+        if mod_info.audio_only {
+            match self.try_direct_copy_audio_mod(name, grant, &mut reader, is_zip) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
                     log::info!(
                         "Audio-only verification failed for '{}', falling back to normal processing",
-                        mod_info.name
+                        name
                     );
                 }
                 Err(e) => {
                     log::warn!(
                         "Audio direct copy failed for '{}', falling back: {:#}",
-                        mod_info.name,
+                        name,
                         e
                     );
                 }
             }
+            reader.rewind()?;
         }
 
-        let (mut pak_buf, mut dll_buf) = self
-            .load_mod_files(path)
-            .with_context(|| format!("Failed to load mod files: {:?}", path))?;
-        if let Some(ref mut pak) = pak_buf {
-            self.process_pak_files(pak)
-                .with_context(|| format!("Failed to process pak for mod: {}", mod_info.name))?;
-        }
+        self.process_archive_mod(name, &mut reader, is_zip, ue4ss_enabled)?;
         if ue4ss_enabled {
-            if let Some(ref mut dll) = dll_buf {
-                install_ue4ss_mod(&self.installation.binaries_directory(), &mod_info.name, dll)?;
+            reader.rewind()?;
+            if zip_contains_js_mod(&mut reader) {
+                reader.rewind()?;
+                install_ue4ss_js_mod_from_zip_targeted(
+                    &self.installation.binaries_directory(),
+                    name,
+                    reader,
+                )
+                .with_context(|| format!("Failed to install JS mod: {name}"))?;
             }
-        }
-        if ue4ss_enabled && zip_contains_js_mod(path) {
-            install_ue4ss_js_mod_from_zip_targeted(
-                &self.installation.binaries_directory(),
-                &mod_info.name,
-                path,
-            )
-            .with_context(|| format!("Failed to install JS mod: {}", mod_info.name))?;
         }
         Ok(())
     }
@@ -253,7 +258,7 @@ impl RcPakIntegrator {
     /// Content/ (unpacked UE assets), pak/ (.pak files), js/ (UE4SS scripts), dll/ (UE4SS native mods)
     fn process_directory_mod(
         &mut self,
-        mod_info: &mut ModInfo,
+        name: &str,
         path: &Path,
         ue4ss_enabled: bool,
     ) -> Result<()> {
@@ -261,7 +266,7 @@ impl RcPakIntegrator {
 
         if UnpackedMod::is_valid_unpacked_mod(path) {
             self.process_unpacked_mod(path).with_context(|| {
-                format!("Failed to process unpacked content: {}", mod_info.name)
+                format!("Failed to process unpacked content: {name}")
             })?;
             processed_any = true;
         }
@@ -282,8 +287,7 @@ impl RcPakIntegrator {
                 {
                     let file = fs::File::open(&entry_path)
                         .with_context(|| format!("Failed to open pak: {:?}", entry_path))?;
-                    let mut reader: Box<dyn ReadSeek> = Box::new(BufReader::new(file));
-                    self.process_pak_files(&mut reader)
+                    self.process_pak_files(&mut BufReader::new(file))
                         .with_context(|| format!("Failed to process pak: {:?}", entry_path))?;
                     processed_any = true;
                 }
@@ -294,10 +298,10 @@ impl RcPakIntegrator {
             if ue4ss_enabled {
                 install_ue4ss_js_mod_from_dir(
                     &self.installation.binaries_directory(),
-                    &mod_info.name,
+                    name,
                     path,
                 )
-                .with_context(|| format!("Failed to install JS mod: {}", mod_info.name))?;
+                .with_context(|| format!("Failed to install JS mod: {name}"))?;
             }
             processed_any = true;
         }
@@ -323,7 +327,7 @@ impl RcPakIntegrator {
                     let mut reader: Box<dyn ReadSeek> = Box::new(BufReader::new(file));
                     install_ue4ss_mod(
                         &self.installation.binaries_directory(),
-                        &mod_info.name,
+                        name,
                         &mut reader,
                     )?;
                     processed_any = true;
@@ -364,33 +368,37 @@ impl RcPakIntegrator {
         Ok(())
     }
 
-    fn load_mod_files(&self, path: &Path) -> Result<ModFileReaders> {
-        let mut buf = [0u8; 4];
-        let mut file =
-            fs::File::open(path).with_context(|| format!("Failed to open mod file: {:?}", path))?;
-        file.read_exact(&mut buf)
-            .with_context(|| format!("Failed to read mod file header: {:?}", path))?;
-
-        if buf == [0x50, 0x4B, 0x03, 0x04] {
-            let mut pak: Option<Box<dyn ReadSeek>> = None;
-            let mut dll: Option<Box<dyn ReadSeek>> = None;
-            if let Ok(paks) = read_files_from_zip_by_extension(path.to_str().unwrap(), "pak") {
-                if let Some((_, data)) = paks.first() {
-                    pak = Some(Box::new(Cursor::new(data.clone())));
-                }
-            }
-            if let Ok(dlls) = read_files_from_zip_by_extension(path.to_str().unwrap(), "dll") {
-                if let Some((_, data)) = dlls.first() {
-                    dll = Some(Box::new(Cursor::new(data.clone())));
-                }
-            }
-            Ok((pak, dll))
-        } else {
-            Ok((Some(Box::new(BufReader::new(file))), None))
+    fn process_archive_mod(
+        &mut self,
+        name: &str,
+        reader: &mut BufReader<fs::File>,
+        is_zip: bool,
+        ue4ss_enabled: bool,
+    ) -> Result<()> {
+        let process_context = || format!("Failed to process pak for mod: {name}");
+        if !is_zip {
+            return self.process_pak_files(reader).with_context(process_context);
         }
+
+        let mut zip = UnrealZipInput::open(reader, name, UnrealEngineLimits::default())?;
+        for position in 0..zip.pak_count() {
+            let mut staged = tempfile::tempfile_in(self.installation.paks_path())?;
+            zip.copy_pak(position, &mut staged)?;
+            staged.rewind()?;
+            self.process_pak_files(&mut BufReader::new(staged)).with_context(process_context)?;
+        }
+        if ue4ss_enabled && zip.has_dll() {
+            let mut staged = tempfile::tempfile_in(self.installation.paks_path())?;
+            zip.copy_first_dll(&mut staged)?;
+            staged.rewind()?;
+            let mut dll: Box<dyn ReadSeek> = Box::new(staged);
+            install_ue4ss_mod(&self.installation.binaries_directory(), name, &mut dll)
+                .with_context(|| format!("Failed to process DLL for mod: {name}"))?;
+        }
+        Ok(())
     }
 
-    fn process_pak_files(&mut self, pak_buf: &mut Box<dyn ReadSeek>) -> Result<()> {
+    fn process_pak_files(&mut self, pak_buf: &mut (impl Read + Seek)) -> Result<()> {
         let pak = repak::PakBuilder::new()
             .reader(pak_buf)
             .context("Failed to parse mod pak")?;
@@ -421,7 +429,7 @@ impl RcPakIntegrator {
         &mut self,
         pak: repak::PakReader,
         pak_files: BTreeMap<PathBuf, String>,
-        pak_buf: &mut Box<dyn ReadSeek>,
+        pak_buf: &mut (impl Read + Seek),
     ) -> Result<()> {
         for (pak_file, pak_path) in pak_files {
             let lowercase = pak_file.to_str().unwrap().to_lowercase();

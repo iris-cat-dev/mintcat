@@ -4,8 +4,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use mintcat_engine_unreal_pak::{UnrealEngineLimits, UnrealZipInput};
 use mintcat_game_api::{
-    canonical_digest, DeployPrecondition, GameBuildProgress, LegacyFileDisposition, LegacyInstallReport,
+    canonical_digest, DeployPrecondition, GameBuildProgress, GameInputFormat, LegacyFileDisposition, LegacyInstallReport,
     ValidatedGameInstallation,
 };
 use mintcat_library_service::{
@@ -19,16 +20,17 @@ use mintcat_runtime_file_transactions::{
     FileTransactionError, FileTransactionManager, UninstallDisposition,
 };
 use mintcat_runtime_kernel::KernelDatabase;
+use mintcat_source_local::LocalSource;
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    profile::{capture_profile, verify_profile_snapshot},
+    profile::{capture_profile, profile_digest, verify_profile_snapshot},
     store::{InstallPlanStore, StoredPlanState},
     validation::{valid_digest, validate_build_product, verify_artifacts},
     AdapterBuildProduct, AdapterBuildRequest, ApplyDisposition, ApplyResult, ApprovalGrant,
     BuildProgressObserver, BuildPurpose, BuildRequest, BuildSummary, GameAdapterRegistry, ImmutableInstallPlan,
-    InstallError, ModuleClosure, PackResult, PlanInstallRequest, ProfileBuildSnapshot,
+    InstallError, ModuleClosure, PackResult, PlanInstallRequest, ProfileBuildSnapshot, ProfileInputSnapshot,
     UnifiedUninstallDisposition, UnifiedUninstallResult, UninstallRequest,
 };
 
@@ -44,10 +46,13 @@ pub struct InstallService {
     transactions: FileTransactionManager,
     plans: InstallPlanStore,
     adapters: GameAdapterRegistry,
+    local_source: LocalSource,
 }
 
 struct ExecutedBuild {
     profile: ProfileBuildSnapshot,
+    library_profile_digest: Option<String>,
+    _input_grants: Vec<ArtifactGrant>,
     product: AdapterBuildProduct,
     summary: BuildSummary,
 }
@@ -86,6 +91,7 @@ impl InstallService {
         artifacts: ArtifactStore,
         transactions: FileTransactionManager,
         adapters: GameAdapterRegistry,
+        local_source: LocalSource,
     ) -> Result<Self, InstallError> {
         let owner_scope = owner_scope.into();
         if owner_scope.trim().is_empty() {
@@ -110,6 +116,7 @@ impl InstallService {
             transactions,
             plans,
             adapters,
+            local_source,
         })
     }
 
@@ -222,6 +229,7 @@ impl InstallService {
             expires_at_ms,
             variant_id: request.build.variant_id,
             profile: executed.profile,
+            library_profile_digest: executed.library_profile_digest,
             input_metadata: request.build.input_metadata,
             module_closure: request.build.module_closure,
             settings: request.build.settings,
@@ -572,13 +580,43 @@ impl InstallService {
     }
 
     pub fn retained_artifact_digests(&self, now_ms: i64) -> Result<BTreeSet<String>, InstallError> {
+        let connection = self.plans.connection()?;
+        Self::retained_install_digests(&connection, now_ms, true)
+    }
+
+    pub fn storage_retained_artifact_digests(&self, now_ms: i64) -> Result<BTreeSet<String>, InstallError> {
+        let connection = self.plans.connection()?;
+        self.storage_retained_artifact_digests_in(&connection, now_ms)
+    }
+
+    /// Used under the kernel write lock during the final reference check.
+    pub fn storage_retained_artifact_digests_in(
+        &self,
+        connection: &rusqlite::Connection,
+        now_ms: i64,
+    ) -> Result<BTreeSet<String>, InstallError> {
+        Self::retained_install_digests(connection, now_ms, false)
+    }
+
+    fn retained_install_digests(
+        connection: &rusqlite::Connection,
+        now_ms: i64,
+        keep_receipt_builds: bool,
+    ) -> Result<BTreeSet<String>, InstallError> {
         let mut retained = BTreeSet::new();
-        for plan in self.plans.retained_plans(now_ms)? {
+        InstallPlanStore::visit_retained_plans(connection, now_ms, |plan, history_only| {
             verify_install_plan(&plan)?;
             retained.extend(plan.module_closure.entries.into_iter().map(|entry| entry.package_digest));
-            retained.extend(plan.profile.ordered_inputs.into_iter().map(|input| input.input.artifact.digest));
-            retained.extend(plan.deploy_plan.files.into_iter().map(|file| file.artifact.digest));
-        }
+            // Applied plans resolve uninstall via receipts, not the old build. The
+            // Library independently owns configured inputs and local imports.
+            if keep_receipt_builds || !history_only {
+                retained.extend(plan.profile.ordered_inputs.into_iter().map(|input| input.input.artifact.digest));
+                retained.extend(plan.deploy_plan.files.into_iter().map(|file| file.artifact.digest));
+            }
+            Ok(())
+        })?;
+        // A standalone pack has no deployed copy: the job result owns its outputs.
+        InstallPlanStore::retain_pack_outputs(connection, &mut retained)?;
         Ok(retained)
     }
 
@@ -601,7 +639,7 @@ impl InstallService {
                 "build was cancelled before snapshot capture".to_owned(),
             ));
         }
-        let profile = capture_profile(&self.library.snapshot()?, request)?;
+        let mut profile = capture_profile(&self.library.snapshot()?, request)?;
         verify_profile_snapshot(&profile)?;
         let adapter = self.adapters.get(&profile.game_id, &request.module_closure.digest)?;
         report(GameBuildProgress::Game, &[]);
@@ -610,22 +648,7 @@ impl InstallService {
         let installation = adapter.validate_installation(root, &request.variant_id)?;
         validate_installation_identity(&profile, &installation, &request.variant_id)?;
         report(GameBuildProgress::Prepare, &[]);
-        let grants = profile
-            .ordered_inputs
-            .iter()
-            .map(|input| {
-                self.artifacts
-                    .grant_blob(&input.input.artifact)
-                    .map_err(|error| InstallError::ModInput {
-                        failed_mod: crate::FailedModContext {
-                            profile_mod_id: input.profile_mod_id.clone(),
-                            mod_id: input.mod_id.clone(),
-                            display_name: input.input.display_name.clone(),
-                        },
-                        reason: error.to_string(),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let (library_profile_digest, grants) = self.resolve_build_inputs(&mut profile, cancellation)?;
         let product = adapter
             .build(AdapterBuildRequest {
                 purpose,
@@ -637,7 +660,10 @@ impl InstallService {
                 cancellation,
                 report,
             })
-            .map_err(|message| adapter_error_for_profile(&profile, message))?;
+            .map_err(|error| match error {
+                crate::AdapterBuildError::Message(message) => adapter_error_for_profile(&profile, message),
+                error => InstallError::Build(error),
+            })?;
         if cancellation.is_requested() {
             return Err(InstallError::InvalidRequest(
                 "build was cancelled before output publication".to_owned(),
@@ -672,9 +698,59 @@ impl InstallService {
         verify_artifacts(&self.artifacts, artifacts)?;
         Ok(ExecutedBuild {
             profile,
+            library_profile_digest,
+            _input_grants: grants,
             product,
             summary,
         })
+    }
+
+    fn resolve_build_inputs(
+        &self,
+        profile: &mut ProfileBuildSnapshot,
+        cancellation: &FileCancellation,
+    ) -> Result<(Option<String>, Vec<ArtifactGrant>), InstallError> {
+        let mut sources = self.library.local_sources(
+            &self.authorization, &profile.profile_id, profile.content_revision,
+        )?;
+        let mut changed = false;
+        let mut grants = Vec::with_capacity(profile.ordered_inputs.len());
+        for input in &mut profile.ordered_inputs {
+            if cancellation.is_requested() {
+                return Err(InstallError::InvalidRequest("build was cancelled before input capture".into()));
+            }
+            if let Some(path) = sources.remove(&input.profile_mod_id) {
+                let directory = input.input.format == GameInputFormat::DirectorySnapshot;
+                if let Some(artifact) = self.local_source.resnapshot(path, directory, &input.input.artifact.digest)
+                    .map_err(|error| mod_input_error(input, error))?
+                {
+                    input.input.artifact = artifact;
+                    // The hint described the original bytes, not this new snapshot.
+                    input.input.audio_only_hint = false;
+                    changed = true;
+                }
+            }
+            let grant = self.artifacts.grant_blob(&input.input.artifact)
+                .map_err(|error| mod_input_error(input, error))?;
+            if input.input.audio_only_hint && input.input.format == GameInputFormat::Zip {
+                let reader = grant.open_read().map_err(|error| mod_input_error(input, error))?;
+                let zip = UnrealZipInput::open(reader, &input.profile_mod_id, UnrealEngineLimits::default())
+                    .map_err(|error| mod_input_error(input, error))?;
+                if zip.pak_count() > 1 {
+                    // One direct-copy output cannot represent multiple PAKs.
+                    input.input.audio_only_hint = false;
+                    changed = true;
+                }
+            }
+            grants.push(grant);
+        }
+        let library_profile_digest = if changed {
+            let digest = profile_digest(profile)?;
+            Some(std::mem::replace(&mut profile.digest, digest))
+        } else {
+            None
+        };
+        Ok((library_profile_digest, grants))
     }
 
     fn acquire_content_guard(
@@ -723,7 +799,7 @@ impl InstallService {
                 input_metadata: plan.input_metadata.clone(),
             },
         )?;
-        if current != plan.profile {
+        if current.digest != plan.library_profile_digest.as_deref().unwrap_or(&plan.profile.digest) {
             return Err(InstallError::InvalidRequest(
                 "Profile order, content closure, or installation changed after planning".to_owned(),
             ));
@@ -740,6 +816,21 @@ impl InstallService {
             .active_receipts_for_installation(&plan.profile.installation_id)?
             .into_iter()
             .find(|receipt| receipt.plan_hash == plan.plan_hash))
+    }
+}
+
+fn failed_mod_context(input: &ProfileInputSnapshot) -> crate::FailedModContext {
+    crate::FailedModContext {
+        profile_mod_id: input.profile_mod_id.clone(),
+        mod_id: input.mod_id.clone(),
+        display_name: input.input.display_name.clone(),
+    }
+}
+
+fn mod_input_error(input: &ProfileInputSnapshot, error: impl std::fmt::Display) -> InstallError {
+    InstallError::ModInput {
+        failed_mod: failed_mod_context(input),
+        reason: error.to_string(),
     }
 }
 
@@ -889,6 +980,7 @@ fn verify_install_plan(plan: &ImmutableInstallPlan) -> Result<(), InstallError> 
         || plan.owner_scope.trim().is_empty()
         || plan.expires_at_ms <= plan.created_at_ms
         || plan.plan_hash != install_plan_hash(plan)?
+        || plan.library_profile_digest.as_ref().is_some_and(|digest| !valid_digest(digest))
         || plan.build_plan.plan_hash != plan.deploy_plan.build_plan_hash
         || plan.profile.game_id != plan.build_plan.game_id
         || plan.profile.profile_revision != plan.build_plan.profile_revision
@@ -912,6 +1004,8 @@ fn install_plan_hash(plan: &ImmutableInstallPlan) -> Result<String, InstallError
         expires_at_ms: i64,
         variant_id: &'a str,
         profile: &'a ProfileBuildSnapshot,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        library_profile_digest: Option<&'a str>,
         input_metadata: &'a [crate::ContentInputMetadata],
         module_closure: &'a ModuleClosure,
         settings: &'a mintcat_game_api::GameSettingsSnapshot,
@@ -929,6 +1023,7 @@ fn install_plan_hash(plan: &ImmutableInstallPlan) -> Result<String, InstallError
         expires_at_ms: plan.expires_at_ms,
         variant_id: &plan.variant_id,
         profile: &plan.profile,
+        library_profile_digest: plan.library_profile_digest.as_deref(),
         input_metadata: &plan.input_metadata,
         module_closure: &plan.module_closure,
         settings: &plan.settings,
@@ -1009,9 +1104,7 @@ fn contains_identifier_token(haystack: &str, needle: &str) -> bool {
         return false;
     }
     let bytes = haystack.as_bytes();
-    let mut start = 0;
-    while let Some(offset) = haystack[start..].find(needle) {
-        let index = start + offset;
+    haystack.match_indices(needle).any(|(index, _)| {
         let end = index + needle.len();
         let before_ok = index == 0
             || (!is_id_word_char(bytes[index - 1])
@@ -1023,55 +1116,49 @@ fn contains_identifier_token(haystack: &str, needle: &str) -> bool {
                 && !(bytes[end] == b':'
                     && end + 1 < bytes.len()
                     && is_id_word_char(bytes[end + 1])));
-        if before_ok && after_ok {
-            return true;
-        }
-        start = index + 1;
-    }
-    false
+        before_ok && after_ok
+    })
 }
 
 fn identify_failed_mod(
     inputs: &[crate::ProfileInputSnapshot],
     message: &str,
 ) -> Option<crate::FailedModContext> {
-    // Prefer exact profileModId / modId matches (longest first to avoid prefix collisions).
-    let mut candidates: Vec<(usize, &str, &crate::ProfileInputSnapshot)> = Vec::new();
-    for input in inputs {
-        candidates.push((input.profile_mod_id.len(), input.profile_mod_id.as_str(), input));
-        if input.mod_id != input.profile_mod_id {
-            candidates.push((input.mod_id.len(), input.mod_id.as_str(), input));
+    // Both compatibility builders put the profile display name here. Resolve it
+    // back to a unique host input; never pass a worker-supplied name through.
+    if let Some((_, context)) = message.split_once("Mod install failed: ") {
+        let mut matches = inputs.iter().filter(|input| {
+            let name = input.input.display_name.as_str();
+            !name.is_empty() && context.strip_prefix(name).is_some_and(|rest| rest.starts_with(": "))
+        });
+        if let Some(input) = matches.next() {
+            return matches.next().is_none().then(|| failed_mod_context(input));
         }
     }
-    candidates.sort_by(|left, right| right.0.cmp(&left.0));
-    for (_, needle, input) in candidates {
-        if contains_identifier_token(message, needle) {
-            return Some(crate::FailedModContext {
-                profile_mod_id: input.profile_mod_id.clone(),
-                mod_id: input.mod_id.clone(),
-                display_name: input.input.display_name.clone(),
-            });
+    // Prefer a unique profileModId to the shared modId. Token boundaries
+    // prevent a shorter identifier from matching a longer one.
+    for profile_id in [true, false] {
+        let mut matches = inputs.iter().filter(|input| {
+            contains_identifier_token(message, if profile_id { &input.profile_mod_id } else { &input.mod_id })
+        });
+        if let Some(input) = matches.next() {
+            return matches.next().is_none().then(|| failed_mod_context(input));
         }
     }
-    // Fall back to staged compatibility-builder paths such as `inputs/3.zip`, `inputs/3.pak`, or `directory-3`.
-    for (index, input) in inputs.iter().enumerate() {
-        for marker in [
-            format!("inputs/{index}.zip"),
-            format!("inputs/{index}.pak"),
-            format!("inputs\\{index}.zip"),
-            format!("inputs\\{index}.pak"),
-            format!("directory-{index}"),
-        ] {
-            if message.contains(&marker) {
-                return Some(crate::FailedModContext {
-                    profile_mod_id: input.profile_mod_id.clone(),
-                    mod_id: input.mod_id.clone(),
-                    display_name: input.input.display_name.clone(),
-                });
+    // Staged filenames are indexed, e.g. inputs/3.zip, inputs\3.pak or directory-3.
+    let mut staged = ["inputs/", "inputs\\", "directory-"].into_iter().flat_map(|marker| {
+        message.match_indices(marker).filter_map(move |(offset, _)| {
+            let rest = &message[offset + marker.len()..];
+            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            let index = rest[..end].parse::<usize>().ok()?;
+            if marker != "directory-" && !rest[end..].starts_with(".zip") && !rest[end..].starts_with(".pak") {
+                return None;
             }
-        }
-    }
-    None
+            inputs.get(index)
+        })
+    });
+    let input = staged.next()?;
+    staged.all(|other| other.profile_mod_id == input.profile_mod_id).then(|| failed_mod_context(input))
 }
 
 fn annotate_mod_identifier(message: &str, failed: &crate::FailedModContext) -> String {

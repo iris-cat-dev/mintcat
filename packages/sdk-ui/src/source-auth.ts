@@ -26,7 +26,7 @@ export const SOURCE_AUTH_GUIDES: Readonly<Record<RemoteSourceId, SourceAuthGuide
   modio: Object.freeze({
     sourceId: 'modio',
     sourceName: 'mod.io',
-    description: tr('官方合作模组仓库连接器', 'Official partner mod repository connector'),
+    description: tr('浏览 mod.io 模组，读取已订阅的模组。', 'Browse mod.io mods and view your subscriptions.'),
     credentialLabel: tr('个人访问令牌', 'Personal access token'),
     placeholder: tr('粘贴 mod.io 个人访问令牌', 'Paste your mod.io personal access token'),
     portalName: tr('mod.io 个人访问令牌页面', 'mod.io personal access tokens'),
@@ -34,8 +34,8 @@ export const SOURCE_AUTH_GUIDES: Readonly<Record<RemoteSourceId, SourceAuthGuide
     actionLabel: tr('前往 mod.io 获取凭据', 'Get a token from mod.io'),
     steps: Object.freeze([
       tr('打开 mod.io 个人访问令牌页面并登录你的账号。', 'Open the mod.io personal access tokens page and sign in.'),
-      tr('点击 Generate Token，按需勾选 Read（浏览）或 Read + Write 权限，生成后复制完整令牌。', 'Click Generate Token, choose Read (browsing) or Read + Write as needed, then copy the entire token.'),
-      tr('将完整令牌粘贴到凭据输入框，点击保存即可加密存入本机系统凭据库并立即生效。', 'Paste the entire personal access token into the credential field and select Save. It is stored securely in the system credential store and takes effect immediately.'),
+      tr('点击 Generate Token。仅浏览或读取订阅时选择 Read，复制完整令牌。', 'Choose Generate Token. For browsing or reading subscriptions, select Read and copy the entire token.'),
+      tr('只粘贴令牌本身，不要带 Bearer 前缀。保存到系统凭据库后，请勿在聊天或截图中分享。', 'Paste only the token, without a Bearer prefix. Save it to the system credential store and keep it out of chats and screenshots.'),
     ]),
   }),
   nexusmods: Object.freeze({
@@ -50,7 +50,7 @@ export const SOURCE_AUTH_GUIDES: Readonly<Record<RemoteSourceId, SourceAuthGuide
     steps: Object.freeze([
       tr('打开 Nexus Mods 账号的 API 访问设置页面并登录你的账号。', 'Open the Nexus Mods API access settings page and sign in.'),
       tr('在页面底部的个人 API 密钥区域生成或复制你的 API 密钥。', 'Generate or copy your key in the Personal API Key section at the bottom of the page.'),
-      tr('将 API 密钥粘贴到凭据输入框，点击保存即可加密存入本机系统凭据库并立即生效。', 'Paste the API key into the credential field and select Save. It is stored securely in the system credential store and takes effect immediately.'),
+      tr('只粘贴个人 API 密钥，不要粘贴网页地址。保存在系统凭据库中，不要分享给他人。', 'Paste only your personal API key, not the page URL. Save it to the system credential store and keep it private.'),
     ]),
   }),
   modcat: Object.freeze({
@@ -65,7 +65,7 @@ export const SOURCE_AUTH_GUIDES: Readonly<Record<RemoteSourceId, SourceAuthGuide
     steps: Object.freeze([
       tr('打开 ModCat 官网并登录你的账号。', 'Open the ModCat website and sign in.'),
       tr('在个人中心或账号授权页面获取并复制你的 ModCat OAuth 访问令牌。', 'Get and copy your ModCat OAuth access token from your account dashboard or authorization page.'),
-      tr('将令牌粘贴到凭据输入框，点击保存即可加密存入本机系统凭据库并立即生效。', 'Paste the token into the credential field and select Save. It is stored securely in the system credential store and takes effect immediately.'),
+      tr('只粘贴访问令牌，不要粘贴账户密码。保存在系统凭据库中，不要分享给他人。', 'Paste only the access token, not your account password. Save it to the system credential store and keep it private.'),
     ]),
   }),
 });
@@ -89,6 +89,9 @@ export function validateSourceCredentialInput(raw: string): { ok: true; value: s
   }
   if (trimmed.length > MAX_SOURCE_CREDENTIAL_LENGTH) {
     return { ok: false, message: tr('凭据长度超出限制，请确认仅粘贴令牌本身。', 'The credential is too long. Make sure you pasted only the token itself.') };
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return { ok: false, message: tr('这是网址。请在授权页面复制令牌或 API 密钥本身。', 'This is a URL. Copy the token or API key itself from the authorization page.') };
   }
   if (/[^\x21-\x7E]/.test(trimmed)) {
     return { ok: false, message: tr('凭据不能包含空格、换行或非 ASCII 字符，请仅粘贴官方生成的令牌或 API 密钥本身。', 'Credentials cannot contain spaces, line breaks, or non-ASCII characters. Paste only the token or API key issued by the source.') };

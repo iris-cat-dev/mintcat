@@ -1,6 +1,6 @@
 import type { GameInstallationCandidate } from '@mintcat/sdk-ts';
 import type { Disposable, UiContext, UiErrorPresentation } from '@mintcat/sdk-ui';
-import { getSharedRuntime, mountReactView, pickLocalPath, presentUiError, tr } from '@mintcat/sdk-ui';
+import { getSharedRuntime, mountReactView, pickLocalPath, presentUiError, tr, UiErrorNotice, UserFacingError } from '@mintcat/sdk-ui';
 import type { ChangeEvent, ReactNode } from 'react';
 import { librarySession, loadAvailableGames, saveTarget, selectedTarget } from './game-inventory';
 import type { AvailableGame } from './game-inventory';
@@ -21,22 +21,30 @@ export async function mountGameDirectories(
   options: GameDirectoriesOptions = {},
 ): Promise<Disposable> {
   const { gameId: fixedGameId, embedded = false } = options;
-  const initialGames = await loadAvailableGames(context);
+  let initialGames: AvailableGame[] = [], initialError: UiErrorPresentation | undefined;
+  const readOperation = tr('读取已关联的游戏目录', 'Read linked game folders');
+  try { initialGames = await loadAvailableGames(context); }
+  catch (cause) { initialError = presentUiError(cause, 'host', { operation: readOperation }); }
   const { React, Antd, Icons } = getSharedRuntime();
   const h = React.createElement;
   const row = (title: string, control: ReactNode) => h('label', { className: 'game-settings-field' },
     h('span', { className: 'game-settings-field-title' }, title), control);
   const option = (value: string, label: string) => h('option', { value, key: value }, label);
 
-  function DirectoryForm({ game, refresh }: { game: AvailableGame; refresh(): Promise<void> }) {
+  function DirectoryForm({ game, refresh, unconfirmed, setLinking }: {
+    game: AvailableGame; refresh(impact?: string): Promise<AvailableGame[] | undefined>;
+    unconfirmed: Set<string>; setLinking(value: boolean): void;
+  }) {
     const [draft, setDraft] = React.useState({ path: '', text: '' });
     const rootPath = draft.path;
     const [candidates, setCandidates] = React.useState<GameInstallationCandidate[]>();
     const [directoryError, setDirectoryError] = React.useState<UiErrorPresentation>();
     const [busy, setBusy] = React.useState(false);
+    const running = React.useRef(false);
     const [, redraw] = React.useReducer(value => value + 1, 0);
-    const { installations } = game;
+    const installations = game.installations.filter(item => item.state === 'configured' && item.rootPath);
     const target = selectedTarget(context, game);
+    const registrationKey = JSON.stringify([game.gameId, target.variantId, rootPath.trim()]);
     const setDraftPath = (path: string, text = path): void => {
       setDirectoryError(undefined);
       setDraft({ path, text });
@@ -44,34 +52,47 @@ export async function mountGameDirectories(
     const choose = (patch: Partial<typeof target>): void => {
       saveTarget(context, game.gameId, { ...target, ...patch }); redraw();
     };
-    const run = (action: () => Promise<void>) => context.guard(async () => {
+    const run = (operation: string, action: () => Promise<void>) => context.guard(async () => {
+      if (running.current || context.signal.aborted) return;
+      running.current = true;
       setBusy(true);
-      try { await action(); } finally { setBusy(false); }
+      try { await action(); }
+      catch (cause) {
+        if (!context.signal.aborted) setDirectoryError(presentUiError(cause, 'host', { operation }));
+      } finally { running.current = false; setBusy(false); }
     });
-    const discover = run(async () => {
+    const discover = run(tr('查找安装目录', 'Find installations'), async () => {
+      setDirectoryError(undefined);
       const path = rootPath.trim();
       const result = await context.call('games.discover', { gameId: game.gameId, includeSteam: true,
         roots: path ? [{ rootPath: path, variantId: target.variantId }] : [] });
       setCandidates(result.items);
     });
-    const register = run(async () => {
+    const register = run(tr('验证并关联游戏目录', 'Verify and link game folder'), async () => {
+      if (unconfirmed.has(registrationKey)) return;
       setDirectoryError(undefined);
-      const result = await context.call('games.register', {
-        gameId: game.gameId, variantId: target.variantId, rootPath: rootPath.trim(),
-      }, crypto.randomUUID()).catch((cause: unknown) => {
-        const error = presentUiError(cause);
-        if (error.kind !== 'game-directory') throw cause;
-        if (!context.signal.aborted) setDirectoryError(error);
-        return undefined;
-      });
-      if (!result) return;
-      const { installation } = result;
-      if (context.signal.aborted) return;
-      if (!installation || typeof installation !== 'object' || !('installationId' in installation) || typeof installation.installationId !== 'string') {
-        throw new Error(tr('目录关联结果不完整，请重新打开游戏设置后重试。', 'Folder linking did not return an installation ID. Reopen Game settings and try again.'));
-      }
-      saveTarget(context, game.gameId, { ...target, installationId: installation.installationId });
-      await refresh(); setDraftPath(''); setCandidates(undefined); context.notify(tr('游戏安装目录已关联并选中。', 'The game installation folder was linked and selected.'), tr('游戏安装目录已关联', 'Game installation folder linked'));
+      setLinking(true);
+      unconfirmed.add(registrationKey);
+      try {
+        const { installation } = await context.call('games.register', {
+          gameId: game.gameId, variantId: target.variantId, rootPath: rootPath.trim(),
+        }, crypto.randomUUID());
+        if (context.signal.aborted) return;
+        if (!installation || typeof installation !== 'object' || !('installationId' in installation)
+          || typeof installation.installationId !== 'string' || !installation.installationId) {
+          throw new UserFacingError(tr('后台没有返回目录关联结果。请刷新已关联目录，核对结果前不要再次提交。', 'No folder link result was returned. Refresh linked folders before submitting again.'), undefined, 'diagnostics');
+        }
+        unconfirmed.delete(registrationKey);
+        saveTarget(context, game.gameId, { ...target, installationId: installation.installationId });
+        setDraftPath(''); setCandidates(undefined);
+        if (!await refresh(tr('后台已确认目录关联。', 'The background service confirmed the folder link.'))) return;
+        context.notify(tr('游戏安装目录已关联并选中。', 'The game installation folder was linked and selected.'), tr('游戏安装目录已关联', 'Game installation folder linked'));
+      } catch (cause) {
+        if (context.signal.aborted) return;
+        const error = presentUiError(cause, 'host', { operation: tr('验证并关联游戏目录', 'Verify and link game folder') });
+        if (error.kind === 'game-directory') unconfirmed.delete(registrationKey);
+        setDirectoryError(error);
+      } finally { setLinking(false); }
     });
     const selectedInstall = installations.find(item => item.installationId === target.installationId);
     return h('section', { className: 'settings-group-card' },
@@ -85,23 +106,30 @@ export async function mountGameDirectories(
       game.variants.length ? game.variants.map(v => option(v.variantId, v.displayName)) : option('', tr('无可用版本', 'No variants available')))),
       row(tr('已关联目录', 'Linked folders'), h('select', {
         className: 'game-settings-control',
-        value: target.installationId,
-        title: selectedInstall && displayGamePath(selectedInstall.rootPath ?? selectedInstall.installationId),
+        value: selectedInstall?.installationId ?? '',
+        title: selectedInstall?.rootPath && displayGamePath(selectedInstall.rootPath),
         disabled: busy || !installations.length,
         'aria-label': tr('已关联目录', 'Linked folders'),
         onChange: (e: ChangeEvent<HTMLSelectElement>) => choose({ installationId: e.target.value }),
       },
-      installations.length ? installations.map(i => option(i.installationId, displayGamePath(i.rootPath ?? i.installationId))) : option('', tr('尚未关联游戏安装目录', 'No linked folders')))),
+      !selectedInstall ? option('', installations.length ? tr('请选择已关联目录', 'Choose a linked folder') : tr('尚未关联游戏安装目录', 'No linked folders')) : null,
+      installations.map(i => option(i.installationId, displayGamePath(i.rootPath!))))),
       game.variants.length ? h('div', { className: 'settings-card-divider' },
         h(Antd.Space, { orientation: 'vertical', style: { width: '100%' } },
           h(Antd.Space.Compact, { style: { width: '100%' } },
             h(Antd.Input, { value: draft.text, disabled: busy, 'aria-label': tr('游戏安装目录', 'Game installation folder'), placeholder: tr('输入游戏安装目录的绝对路径', 'Absolute path to the game installation folder'),
               onChange: (e: ChangeEvent<HTMLInputElement>) => setDraftPath(e.target.value) }),
-            h(Antd.Button, { icon: h(Icons.FolderOpenOutlined), disabled: busy, onClick: run(async () => {
+            h(Antd.Button, { icon: h(Icons.FolderOpenOutlined), disabled: busy, onClick: run(tr('选择游戏安装目录', 'Choose game folder'), async () => {
               const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏安装目录', 'Select a game installation folder') });
               if (picked) setDraftPath(picked, displayGamePath(picked));
             }) }, directoryError ? tr('重新选择目录', 'Choose another folder') : tr('浏览目录', 'Browse'))),
-          directoryError ? h(Antd.Alert, { type: 'error', showIcon: true, title: directoryError.title, description: directoryError.description }) : null,
+          directoryError ? h(UiErrorNotice, {
+            error: directoryError, hideAction: directoryError.kind === 'game-directory', onClose: () => setDirectoryError(undefined),
+          }) : null,
+          unconfirmed.has(registrationKey) ? h(Antd.Button, { size: 'small', disabled: busy,
+            // The inventory does not attest the registration's variant. Refresh for manual review, not automatic selection.
+            onClick: run(readOperation, async () => { await refresh(); }),
+          }, tr('刷新已关联目录', 'Refresh linked folders')) : null,
           candidates?.length ? row(tr('查找到的安装目录', 'Detected installations'), h('select', { className: 'game-settings-control', 'aria-label': tr('查找到的安装目录', 'Detected installations'), disabled: busy,
             value: candidates.findIndex(c => c.rootPath === rootPath && c.variantId === target.variantId),
             onChange: (e: ChangeEvent<HTMLSelectElement>) => { const candidate = candidates[Number(e.target.value)]; choose({ variantId: candidate.variantId }); setDraftPath(candidate.rootPath, displayGamePath(candidate.rootPath)); } },
@@ -109,38 +137,50 @@ export async function mountGameDirectories(
           ...candidates.map((c, i) => option(String(i), `${displayGamePath(c.rootPath)} · ${game.variants.find(v => v.variantId === c.variantId)?.displayName ?? c.variantId}`))))
             : candidates ? h('p', { className: 'settings-group-subtitle', role: 'status' }, tr('未查找到安装目录，请浏览或手动填写游戏安装目录。', 'No installations found. Browse for the game folder or enter its path.')) : null,
           h(Antd.Space, { wrap: true }, h(Antd.Button, { disabled: busy, onClick: discover }, tr('查找安装目录', 'Find installations')),
-            h(Antd.Button, { type: 'primary', className: 'glass-primary-action', disabled: busy || !rootPath.trim(), onClick: register }, tr('验证并关联', 'Verify and link'))))) : null);
+            h(Antd.Button, { type: 'primary', className: 'glass-primary-action', disabled: busy || !rootPath.trim() || unconfirmed.has(registrationKey), onClick: register }, tr('验证并关联', 'Verify and link'))))) : null);
   }
 
   function DirectorySettings() {
     const [games, setGames] = React.useState(initialGames);
+    const [inventoryError, setInventoryError] = React.useState(initialError);
+    const [linking, setLinking] = React.useState(false);
+    const unconfirmed = React.useRef(new Set<string>()).current;
     const [gameId, setGameId] = React.useState(() => fixedGameId ?? librarySession(context).gameId);
     const activeGameId = fixedGameId ?? gameId;
     const game = games.find(item => item.gameId === activeGameId) ?? (fixedGameId ? undefined : games[0]);
     const generation = React.useRef(0);
-    const refresh = React.useCallback(async () => {
+    const refresh = React.useCallback(async (impact?: string) => {
       const current = ++generation.current;
-      const next = await loadAvailableGames(context);
-      if (current === generation.current) setGames(next);
+      try {
+        const next = await loadAvailableGames(context);
+        if (current === generation.current && !context.signal.aborted) { setGames(next); setInventoryError(undefined); }
+        return next;
+      } catch (cause) {
+        if (current === generation.current && !context.signal.aborted) setInventoryError(presentUiError(cause, 'host', { operation: readOperation, impact }));
+        return undefined;
+      }
     }, []);
     React.useEffect(() => {
-      const sub = context.onInventoryChanged(refresh);
+      const sub = context.onInventoryChanged(async () => { await refresh(); });
       return () => sub.dispose();
     }, [refresh]);
     const content = game ? h(React.Fragment, null,
       !fixedGameId ? h('section', { className: 'settings-group-card settings-row-list' }, row(tr('游戏', 'Game'), h('select', {
-        className: 'game-settings-control', 'aria-label': tr('游戏', 'Game'), value: game.gameId, onChange: (e: ChangeEvent<HTMLSelectElement>) => {
+        className: 'game-settings-control', 'aria-label': tr('游戏', 'Game'), value: game.gameId, disabled: linking, onChange: (e: ChangeEvent<HTMLSelectElement>) => {
           const nextGameId = e.target.value;
           context.saveState('library', 1, { ...librarySession(context), gameId: nextGameId }); setGameId(nextGameId);
         },
       }, ...games.map(item => option(item.gameId, item.displayName))))) : null,
-      h(DirectoryForm, { key: game.gameId, game, refresh }))
+      h(DirectoryForm, { key: game.gameId, game, refresh, unconfirmed, setLinking }))
       : h('section', { className: 'settings-group-card' }, h('h3', { className: 'settings-group-title' }, tr('尚未安装游戏支持插件', 'No game support plugins installed')),
         h('p', { className: 'settings-section-desc' }, tr('安装并启用游戏支持插件后，即可查找或关联游戏安装目录。', 'Install and enable a game support plugin to find or link game installation folders.')));
-    if (embedded) return content;
+    const notice = inventoryError ? h(UiErrorNotice, { error: inventoryError,
+      actions: h(Antd.Button, { size: 'small', onClick: context.guard(async () => { await refresh(); }) }, tr('刷新已关联目录', 'Refresh linked folders')),
+    }) : null;
+    if (embedded) return h(React.Fragment, null, notice, !inventoryError || game ? content : null);
     return h('div', { className: 'settings-page-shell' },
       h('div', { className: 'settings-section-header' }, h('h2', { className: 'settings-section-title' }, tr('游戏设置', 'Game settings'))),
-      content);
+      notice, !inventoryError || game ? content : null);
   }
   return mountReactView(root, h(DirectorySettings));
 }

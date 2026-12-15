@@ -270,7 +270,7 @@ fn metadata_by_profile_mod(
     Ok(result)
 }
 
-fn profile_digest(snapshot: &ProfileBuildSnapshot) -> Result<String, InstallError> {
+pub(crate) fn profile_digest(snapshot: &ProfileBuildSnapshot) -> Result<String, InstallError> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct HashableProfile<'a> {

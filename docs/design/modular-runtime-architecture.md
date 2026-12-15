@@ -497,7 +497,7 @@ Action 状态至少区分 `pending/approved/executing/succeeded/failed/rejected/
 
 工作台负责窗口布局、菜单/路由插槽、主题、语言、通知、通用任务/确认 UI、模块错误边界、快捷键和系统状态。
 
-后续 UI 指令以用户给出的深/浅参考图为准，替代原视觉保留方案：172px 文字侧栏、72px 游戏/搜索/Profile 顶部工具栏、38px 状态栏、毛玻璃圆角框架、粉色强调与紧凑来源分组表格；Agent 保留右侧 680px 抽屉。导航贡献用 `icon` 和 `placement`（sidebar/titlebar/settings）描述纯 UI 位置，包含 Library 的真实本地导入/下载管理页面；游戏设置仍收进底部设置入口，框架不写死业务页面或样例 Mods。
+后续 UI 指令以用户给出的深/浅参考图为准，替代原视觉保留方案：可折叠侧栏、顶部游戏/配置工具栏、底栏任务与诊断入口、粉色强调与紧凑来源分组表格；Agent 保留右侧 680px 抽屉。导航贡献用 `icon` 和 `placement`（sidebar/titlebar/settings）描述纯 UI 位置。Library 的「任务中心」沿用 `/mintcat.library/downloads` 路由和 `downloads` 导航标识，展示模组下载、导入、更新、打包和安装任务。备份与恢复等功能保留各自的任务面板，框架不写死业务页面或样例 Mods。
 
 模组列表、搜索、Agent、游戏设置、Proxy、备份页面均由模块贡献。卸载一个可选模块后，它的菜单/命令/快捷键一并消失，框架不能留下固定 import。
 

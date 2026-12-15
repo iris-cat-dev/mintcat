@@ -3,10 +3,11 @@ import {
   foldInstallJobProgressEvent,
   formatInstallJobProgress,
   formatInstallProgressDetail,
+  getLastUiSelection,
   getSharedRuntime,
   getUiLanguage,
-  isUserFacingError,
   mountReactView,
+  navigateUi,
   openConfirmDialog,
   prepareInstallInputs,
   presentUiError,
@@ -14,7 +15,9 @@ import {
   renderPreservedUe4ssModWarning,
   runOneClickInstall,
   runOneClickUninstall,
+  subscribeUiSelection,
   tr,
+  UiErrorNotice,
   UserFacingError,
   waitForInstallJob,
 } from '@mintcat/sdk-ui';
@@ -56,6 +59,14 @@ const jobCommandLabels: Partial<Record<string, string>> = {
   'library.download.apply': tr('下载缺失模组', 'Download missing mods'),
 };
 
+function jobFailure(snapshot: JobSnapshot): UiErrorPresentation {
+  const operation = jobCommandLabels[snapshot.command] ?? tr('执行后台任务', 'Run background task');
+  const cause = snapshot.error ?? (snapshot.state === 'recovery-required'
+    ? { code: 'RECOVERY_REQUIRED' }
+    : new UserFacingError(tr('后台没有返回具体原因。请检查任务记录和后台连接，核对结果后再继续。', 'The service did not report a cause. Check the task history and connection, then confirm the outcome before continuing.'), undefined, 'diagnostics'));
+  return presentUiError(cause, 'host', { operation });
+}
+
 function formatReceiptFiles(item: InstallReceiptSummary): string {
   const language = getUiLanguage();
   const date = new Date(item.committedAtMs).toLocaleString(language);
@@ -69,10 +80,8 @@ function formatModInputFormat(format: string | undefined): string {
   return format.toUpperCase();
 }
 
-function formatCause(cause: unknown): string {
-  if (isUserFacingError(cause)) return cause.message;
-  const failure = presentUiError(cause);
-  return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
+function finished(snapshot?: JobSnapshot): boolean {
+  return snapshot?.state === 'succeeded' || snapshot?.state === 'failed' || snapshot?.state === 'cancelled';
 }
 
 export async function mountInstall(root: HTMLElement, context: UiContext): Promise<Disposable> {
@@ -88,19 +97,25 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   });
   let alive = true, busy = false, loading = false, selectionGeneration = 0, pollPending = false;
   const active = (): boolean => alive && !context.signal.aborted;
-  let gameId = saved.gameId, profileId = saved.profileId, installationId = saved.installationId, variantId = saved.variantId;
+  const current = getLastUiSelection();
+  let gameId = current?.gameId ?? saved.gameId, profileId = current?.profileId ?? saved.profileId;
+  let installationId = saved.installationId, variantId = saved.variantId;
   let descriptors: GameUiDescriptor[] = [], profiles: ProfileSummary[] = [], mods: ModSummary[] = [];
   let installations: InstallationSummary[] = [];
-  let receipts: InstallReceiptSummary[] = [];
+  let receipts: InstallReceiptSummary[] | undefined;
+  let receiptFailure: UiErrorPresentation | undefined;
+  let detectionFailure: UiErrorPresentation | undefined;
   let detectedInputs: Record<string, DetectedInstallInput> = {};
   let metadataProfileId = '', status = '', existingJob = '';
-  let error: string | UiErrorPresentation = '';
+  let error: UiErrorPresentation | undefined;
+  let failedTaskId: string | undefined;
   let activeProgress: InstallFlowProgress | undefined;
   const metadata: Record<string, InputMetadata> = {};
   const tracked = saved.jobs;
+  const savedTasks = new WeakSet(tracked);
   const snapshots: Record<string, JobSnapshot> = {};
   const progressEvents: Record<string, JobEvent> = {};
-  const taskErrors: Record<string, string> = {};
+  const taskErrors: Record<string, UiErrorPresentation> = {};
   let redraw = (): void => {};
   const update = (): void => { if (active()) redraw(); };
   const persist = (): void => context.saveState('install', 1, {
@@ -117,21 +132,34 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const descriptor = descriptors.find(item => item.gameId === gameId);
     if (descriptor) publishUiSelection({ gameId, gameName: descriptor.displayName, profileId: profileId || undefined });
   };
-  const showJobFailure = (snapshot: JobSnapshot): void => {
-    const failure = snapshot.error ? presentUiError(snapshot.error) : undefined;
-    error = failure?.gameDirectoryHref ? failure : formatInstallJobProgress(snapshot).label;
+  const rememberSnapshot = (snapshot: JobSnapshot): void => {
+    if (tracked.some(task => task.jobId === snapshot.jobId)) {
+      snapshots[snapshot.jobId] = snapshot;
+      delete taskErrors[snapshot.jobId];
+    }
   };
-  const run = (action: () => Promise<void>): void => {
+  const showJobFailure = (snapshot: JobSnapshot): void => {
+    rememberSnapshot(snapshot);
+    if (snapshot.state === 'cancelled') {
+      status = jobStateLabels.cancelled;
+      return;
+    }
+    failedTaskId = snapshot.jobId;
+    error = jobFailure(snapshot);
+  };
+  const run = (action: () => Promise<void>, operation = tr('读取安装信息', 'Load installation information')): void => {
     if (busy || !active()) return;
     busy = true;
-    error = '';
+    error = undefined;
+    failedTaskId = undefined;
+    status = '';
     update();
     context.guard(async () => {
       try { await action(); }
       catch (cause) {
         if (active()) {
-          const failure = presentUiError(cause);
-          error = failure.gameDirectoryHref ? failure : formatCause(cause);
+          const command = activeProgress?.command;
+          error = presentUiError(cause, 'host', { operation: command ? jobCommandLabels[command] ?? operation : operation });
           update();
         }
       }
@@ -146,17 +174,22 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   };
   const loadReceipts = async (): Promise<void> => {
     const currentInstallation = installationId;
-    if (!currentInstallation) { receipts = []; return; }
+    receipts = undefined;
+    receiptFailure = undefined;
+    if (!currentInstallation) return;
     try {
       const result = await context.call('install.receipts', { installationId: currentInstallation });
       if (!active() || installationId !== currentInstallation) return;
       receipts = result.items;
-    } catch {
-      if (active() && installationId === currentInstallation) receipts = [];
+    } catch (cause) {
+      if (active() && installationId === currentInstallation) {
+        receiptFailure = presentUiError(cause, 'host', { operation: tr('读取安装记录', 'Load installation records') });
+      }
     }
   };
   const loadProfile = async (): Promise<void> => {
     const current = profileId, generation = ++selectionGeneration;
+    detectionFailure = undefined;
     loading = true;
     update();
     try {
@@ -180,8 +213,9 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
         const detected = await context.call('install.detectInputs', { profileId: current });
         if (!active() || generation !== selectionGeneration || profileId !== current) return;
         detectedMap = Object.fromEntries(detected.items.map(item => [item.profileModId, item]));
-      } catch {
-        detectedMap = {};
+      } catch (cause) {
+        if (!active() || generation !== selectionGeneration || profileId !== current) return;
+        detectionFailure = presentUiError(cause, 'host', { operation: tr('检查模组文件', 'Check mod files') });
       }
       const previous = metadataProfileId === current ? { ...metadata } : saved.profileId === current ? saved.inputMetadata ?? {} : {};
       mods = loaded;
@@ -210,6 +244,9 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const previousProfile = metadataProfileId;
     const previousMetadata = structuredClone(metadata);
     loading = true;
+    receipts = undefined;
+    receiptFailure = undefined;
+    detectionFailure = undefined;
     profiles = [];
     installations = [];
     profileId = '';
@@ -284,10 +321,14 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     }
   };
   const poll = async (): Promise<void> => {
-    if (pollPending || !active()) return;
+    if (pollPending || !active() || !tracked.length) return;
+    const watched = tracked.filter(task => !finished(snapshots[task.jobId])
+      && taskErrors[task.jobId]?.kind !== 'job-not-found'
+      && activeProgress?.jobId !== task.jobId);
+    if (!watched.length) return;
     pollPending = true;
     try {
-      for (const task of tracked.slice()) {
+      for (const task of watched) {
         try {
           let afterSeq = snapshots[task.jobId]?.lastSeq ?? 0;
           let lastEvent: JobEvent | undefined = progressEvents[task.jobId];
@@ -302,12 +343,19 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
             afterSeq = page.nextAfterSeq;
             page = await context.call('jobs.watch', { jobId: task.jobId, afterSeq, limit: 200 });
           }
-          if (!tracked.includes(task)) continue;
+          if (!tracked.includes(task) || finished(snapshots[task.jobId])) continue;
           if (lastEvent) progressEvents[task.jobId] = lastEvent;
-          snapshots[task.jobId] = page.snapshot;
-          taskErrors[task.jobId] = '';
+          // Show failures observed here, not every historical failure on page load.
+          if (page.snapshot.state === 'failed' && !error && !activeProgress && (snapshots[task.jobId] || !savedTasks.has(task))) {
+            showJobFailure(page.snapshot);
+          } else {
+            snapshots[task.jobId] = page.snapshot;
+            delete taskErrors[task.jobId];
+          }
         } catch (cause) {
-          if (active()) taskErrors[task.jobId] = formatCause(cause);
+          if (active() && tracked.includes(task) && !finished(snapshots[task.jobId])) {
+            taskErrors[task.jobId] = presentUiError(cause, 'host', { operation: tr('查询安装任务', 'Check installation task') });
+          }
         }
       }
       if (active()) { persist(); update(); }
@@ -340,7 +388,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const content = await context.call('profiles.contentState', { profileId: selected.profileId });
     if (!active() || generation !== selectionGeneration) return;
     if (!content.writable) {
-      throw new UserFacingError(tr('配置当前有其他任务正在执行，请稍后再试。', 'Another task is modifying this profile. Try again later.'));
+      throw new UserFacingError(tr('其他任务正在修改此配置。请先完成或取消该任务，再安装。', 'Another task is modifying this profile. Finish or cancel that task before installing.'));
     }
     status = '';
     activeProgress = { label: tr('准备模组', 'Preparing mods') };
@@ -371,19 +419,27 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       return;
     }
     if (outcome.outcome === 'aborted') {
-      status = outcome.reason === 'content-changed'
-        ? tr('配置内容已变化，请重试安装。', 'The profile contents changed. Try installing again.')
-        : '';
+      if (outcome.reason === 'content-changed') {
+        throw new UserFacingError(tr('配置内容已变化，请刷新配置并核对启用的模组后再安装。', 'The profile changed. Refresh and review the enabled mods before installing.'));
+      }
       update();
       return;
     }
-    await Promise.all([loadReceipts(), loadProfile(), poll()]);
+    if (outcome.finalSnapshot && outcome.finalSnapshot.state !== 'succeeded') {
+      showJobFailure(outcome.finalSnapshot);
+      return;
+    }
+    if (outcome.finalSnapshot) rememberSnapshot(outcome.finalSnapshot);
+    activeProgress = undefined;
+    try {
+      await Promise.all([loadReceipts(), loadProfile(), poll()]);
+    } catch (cause) {
+      if (active()) error = presentUiError(cause, 'host', { operation: tr('刷新安装后的配置', 'Refresh profile after installation') });
+    }
     if (!active()) return;
     if (outcome.finalSnapshot?.state === 'succeeded') {
       status = tr(`已将「${selected.displayName}」成功安装到游戏目录。`, `Installed “${selected.displayName}” to your game folder.`);
       context.notify(status, tr('安装完成', 'Installation complete'));
-    } else if (outcome.finalSnapshot) {
-      showJobFailure(outcome.finalSnapshot);
     }
     update();
   };
@@ -399,7 +455,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const content = await context.call('profiles.contentState', { profileId: selected.profileId });
     if (!active() || generation !== selectionGeneration) return;
     if (!content.writable) {
-      throw new UserFacingError(tr('配置当前有其他任务正在执行，请稍后再试。', 'Another task is modifying this profile. Try again later.'));
+      throw new UserFacingError(tr('其他任务正在修改此配置。请先完成或取消该任务，再打包。', 'Another task is modifying this profile. Finish or cancel that task before packaging.'));
     }
     status = '';
     activeProgress = { label: tr('准备模组', 'Preparing mods') };
@@ -441,9 +497,9 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       stopOnAwaitingApproval: false,
       maxAttempts: Infinity,
     });
-    await poll();
     if (!active()) return;
     if (snapshot.state === 'succeeded') {
+      rememberSnapshot(snapshot);
       status = tr(`已完成「${selected.displayName}」的独立打包（未写入游戏目录）。`, `Packaged “${selected.displayName}” without modifying the game folder.`);
       context.notify(status, tr('打包完成', 'Packaging complete'));
     } else {
@@ -464,13 +520,14 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       waitForCompletion: true,
     });
     if (!active() || outcome.outcome === 'cancelled') return;
+    if (outcome.finalSnapshot) rememberSnapshot(outcome.finalSnapshot);
     await Promise.all([loadReceipts(), poll()]);
     if (!active()) return;
     if (outcome.finalSnapshot?.state === 'succeeded') {
       status = tr('已卸载模组并恢复游戏目录。', 'Mods were uninstalled and the game folder was restored.');
       context.notify(status, tr('卸载完成', 'Uninstall complete'));
     } else if (outcome.finalSnapshot) {
-      error = formatInstallJobProgress(outcome.finalSnapshot).label;
+      showJobFailure(outcome.finalSnapshot);
     }
     update();
   };
@@ -480,11 +537,11 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     if (action.state !== 'pending'
       || !['install-approval', 'uninstall-approval'].includes(action.kind)
       || (action.kind === 'install-approval' ? snapshot.command !== 'install.plan' : snapshot.command !== 'install.uninstall')) {
-      throw new UserFacingError(tr('此待确认操作已过期或不匹配。', 'This pending operation is expired or mismatched.'));
+      throw new UserFacingError(tr('此确认请求已过期或与任务不符，请刷新任务状态并核对当前请求。', 'This approval expired or does not match the task. Refresh task status and check the current request.'));
     }
     const plan = snapshot.result as InstallPlanResult | undefined;
     if (action.kind === 'install-approval' && (!plan?.planId || plan.planHash !== action.planHash)) {
-      throw new UserFacingError(tr('安装计划已失效，请直接点击「一键安装到游戏」重新执行。', 'The installation plan is out of date. Click Install mods to game to run again.'));
+      throw new UserFacingError(tr('安装计划已失效。请刷新任务，确认旧任务已结束或取消后再安装。', 'This installation plan is out of date. Refresh and check that the old task has finished or been canceled before installing again.'));
     }
     const isInstall = action.kind === 'install-approval';
     const { confirmed } = await openConfirmDialog({
@@ -525,6 +582,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   };
 
   function renderModStatusTag(mod: ModSummary) {
+    if (detectionFailure) return h(Antd.Tag, null, tr('未能检查', 'Not checked'));
     const info = detectedInputs[mod.profileModId];
     const overrideFormat = metadata[mod.profileModId]?.format;
     if (info?.verified) {
@@ -550,28 +608,30 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const selectedInstallation = installations.find(item => item.installationId === installationId);
     const hasInstallation = selectedInstallation?.state === 'configured' && Boolean(selectedInstallation.rootPath?.trim());
     const canInstall = Boolean(descriptor && profileId && hasInstallation && variantId && metadataProfileId === profileId && !loading);
-    const pendingTasks = tracked.filter(task => {
-      const state = snapshots[task.jobId]?.state;
-      return !state || !['succeeded', 'failed', 'cancelled'].includes(state);
-    });
-    const hasFinishedTasks = tracked.some(task => ['succeeded', 'failed', 'cancelled'].includes(snapshots[task.jobId]?.state ?? ''));
+    const pendingTasks = tracked.filter(task => !finished(snapshots[task.jobId])
+      && task.jobId !== activeProgress?.jobId && task.jobId !== failedTaskId);
+    const hasFinishedTasks = tracked.some(task => finished(snapshots[task.jobId]));
     const activeDetail = activeProgress ? formatInstallProgressDetail(activeProgress) : '';
 
     return h('div', { className: 'mintcat-install-page' },
       h('div', { className: 'mintcat-install-header' },
-        h('div', { className: 'mintcat-install-heading' },
-          h('h2', { className: 'mintcat-install-title' }, h(Icons.DeploymentUnitOutlined), h('span', null, tr('安装与打包', 'Install & package'))),
-          h('span', { className: 'mintcat-install-subtitle' }, tr('一键将当前配置安装到游戏目录、生成独立模组包，或恢复纯净游戏。', 'Install the current profile in one click, create a standalone mod package, or restore a clean game.'))),
-        h(Antd.Button, { icon: h(Icons.ReloadOutlined), disabled: busy, onClick: () => run(async () => { await loadGame(); await poll(); }) }, tr('刷新', 'Refresh'))),
-      error ? h(Antd.Alert, {
-        type: 'error', showIcon: true, closable: true, onClose: () => { error = ''; update(); },
-        title: typeof error === 'string' ? error : error.title,
-        description: typeof error === 'string' ? undefined : error.description,
-        action: typeof error !== 'string' ? h(Antd.Button, { size: 'small', href: error.gameDirectoryHref },
-          tr('重新选择目录', 'Choose another folder')) : null,
-      }) : null,
-      status ? h(Antd.Alert, { type: 'success', showIcon: true, role: 'status', title: status }) : h('span', { role: 'status', className: 'mintcat-install-sr-status' }),
-      activeProgress ? h('div', { className: 'mintcat-install-progress-banner', role: 'status', 'aria-live': 'polite' },
+        h('h2', { className: 'mintcat-install-title' }, tr('安装与打包', 'Install & package')),
+        h(Antd.Space, { wrap: true },
+          h(Antd.Button, { icon: h(Icons.ReloadOutlined), disabled: busy, onClick: () => run(async () => { await loadGame(); await poll(); }) }, tr('刷新', 'Refresh')),
+          h(Antd.Button, {
+            icon: h(Icons.InboxOutlined),
+            disabled: busy || !canInstall,
+            onClick: () => run(oneClickPack, jobCommandLabels['mods.pack']),
+          }, tr('仅打包', 'Package only')),
+          h(Antd.Button, {
+            type: 'primary',
+            icon: h(Icons.DownloadOutlined),
+            disabled: busy || !canInstall,
+            onClick: () => run(oneClickInstall, jobCommandLabels['install.apply']),
+          }, tr('一键安装到游戏', 'Install mods to game')))),
+      error ? h(UiErrorNotice, { error, onClose: () => { error = undefined; failedTaskId = undefined; update(); } })
+        : status ? h('div', { role: 'status', className: 'mintcat-install-status' }, status) : null,
+      activeProgress && !error ? h('div', { className: 'mintcat-install-progress-banner', role: 'status', 'aria-live': 'polite' },
         h('div', { className: 'mintcat-install-progress-row' },
           h(Antd.Spin, { size: 'small' }),
           h('span', { className: 'mintcat-install-progress-label' }, activeProgress.label),
@@ -580,21 +640,17 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
         activeProgress.percent !== undefined
           ? h(Antd.Progress, { percent: activeProgress.percent, size: 'small', showInfo: false })
           : null) : null,
-      h(Antd.Card, {
-        size: 'small',
-        title: tr('一键安装到游戏', 'One-click installation'),
-        extra: h('span', { className: 'mintcat-install-count-meta' }, tr(`已启用 ${enabledMods.length} 个模组`, `${enabledMods.length} enabled`)),
-      },
+      h('section', { className: 'mintcat-install-section' },
       h(Antd.Form, { layout: 'vertical' },
         h('div', { className: 'mintcat-install-targets' },
-          h(Antd.Form.Item, { label: tr('游戏', 'Game') }, h(Antd.Select<string>, {
+          !document.getElementById('mc-game-switcher') ? h(Antd.Form.Item, { label: tr('游戏', 'Game') }, h(Antd.Select<string>, {
             value: gameId || undefined,
             disabled: busy || loading,
             options: descriptors.map(item => ({ value: item.gameId, label: item.displayName })),
             placeholder: tr('没有可用游戏插件', 'No game plugins'),
             'aria-label': tr('游戏', 'Game'),
             onChange: (value: string) => { gameId = value; run(loadGame); },
-          })),
+          })) : null,
           h(Antd.Form.Item, { label: tr('配置', 'Profile') }, h(Antd.Select<string>, {
             value: profileId || undefined,
             disabled: busy || loading || !profiles.length,
@@ -617,44 +673,38 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
             options: (descriptor?.variants ?? []).map(item => ({ value: item.variantId, label: item.displayName })),
             placeholder: tr('请选择游戏版本', 'Select a game variant'),
             'aria-label': tr('游戏版本', 'Game variant'),
-            onChange: (value: string) => { variantId = value; persist(); update(); },
+            onChange: (value: string) => { variantId = value; error = undefined; failedTaskId = undefined; status = ''; persist(); update(); },
           })))),
-      descriptor && !loading && !hasInstallation ? h(Antd.Alert, {
+      !error && descriptor && !loading && !hasInstallation ? h(Antd.Alert, {
         type: 'warning',
         showIcon: true,
         title: tr('尚未设置游戏安装目录', 'No game installation folder linked'),
-        description: tr('请在设置中打开当前游戏的页面，选择游戏所在的文件夹并点击「验证并关联」，再回来安装模组。', 'Open this game’s page in Settings, select the folder where the game is installed, and click “Verify and link.” Then return to install mods.'),
-      }) : !canInstall && !loading && !status ? h(Antd.Alert, {
+        description: tr('选择游戏所在的文件夹，验证并关联后即可安装。', 'Choose the game folder, then verify and link it before installing.'),
+        action: h(Antd.Button, { size: 'small', href: `#/mintcat.library/game-directories?gameId=${encodeURIComponent(gameId)}` },
+          tr('关联游戏', 'Link game')),
+      }) : !error && !canInstall && !loading && !status ? h(Antd.Alert, {
         type: 'info',
         showIcon: true,
         style: { marginBottom: 12 },
         title: tr('请先关联游戏安装目录并选择配置，即可一键安装。', 'Link a game installation folder and select a profile to enable one-click installation.'),
       }) : null,
-      enabledMods.length ? h('div', { className: 'mintcat-install-mod-list' }, ...enabledMods.map(mod =>
+      detectionFailure && !error ? h(UiErrorNotice, {
+        error: detectionFailure,
+        actions: h(Antd.Button, { size: 'small', disabled: busy || loading, onClick: () => run(loadProfile) }, tr('重新检查文件', 'Check files again')),
+      }) : null,
+      enabledMods.length ? h('details', { className: 'mintcat-install-inputs' },
+        h('summary', null, tr(`已启用 ${enabledMods.length} 个模组`, `${enabledMods.length} enabled mods`)),
+        h('div', { className: 'mintcat-install-mod-list' }, ...enabledMods.map(mod =>
         h('div', { key: mod.profileModId, className: 'mintcat-install-mod-row' },
           h('span', { className: 'mintcat-install-mod-name' }, mod.displayName),
-          renderModStatusTag(mod))))
-        : canInstall ? h('div', { className: 'mintcat-install-empty-hint' }, tr('当前配置没有已启用的模组；点击一键安装将应用纯净配置。', 'No enabled mods in this profile. Installing now will apply a clean setup.')) : null,
-      h(Antd.Space, { wrap: true, style: { marginTop: 14 } },
-        h(Antd.Button, {
-          type: 'primary',
-          className: 'glass-primary-action',
-          icon: h(Icons.ThunderboltOutlined),
-          loading: busy && Boolean(activeProgress),
-          disabled: busy || !canInstall,
-          onClick: () => run(oneClickInstall),
-        }, tr('一键安装到游戏', 'Install mods to game')),
-        h(Antd.Button, {
-          icon: h(Icons.InboxOutlined),
-          disabled: busy || !canInstall,
-          onClick: () => run(oneClickPack),
-        }, tr('仅打包', 'Package only')))),
-      h(Antd.Card, {
-        size: 'small',
-        title: tr('当前游戏安装状态', 'Game installation status'),
-        extra: h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined), disabled: busy || !installationId, onClick: () => run(loadReceipts) }, tr('刷新状态', 'Refresh')),
-      },
-      receipts.length ? h(Antd.List<InstallReceiptSummary>, {
+          renderModStatusTag(mod)))))
+        : canInstall ? h('div', { className: 'mintcat-install-empty-hint' }, tr('当前配置没有已启用的模组。安装前请确认是否要应用空配置。', 'No mods are enabled. Check that you want to apply an empty profile before installing.')) : null),
+      hasInstallation ? h('section', { className: 'mintcat-install-section' },
+      h('div', { className: 'mintcat-install-section-head' },
+        h('h3', null, tr('安装状态', 'Installation status')),
+        h(Antd.Button, { size: 'small', type: 'text', icon: h(Icons.ReloadOutlined), disabled: busy, onClick: () => run(loadReceipts) }, tr('刷新状态', 'Refresh status'))),
+      receiptFailure && !error ? h(UiErrorNotice, { error: receiptFailure })
+        : !receipts ? null : receipts.length ? h(Antd.List<InstallReceiptSummary>, {
         size: 'small',
         dataSource: receipts,
         renderItem: (item: InstallReceiptSummary, index: number) => h(Antd.List.Item, {
@@ -665,7 +715,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
               danger: true,
               icon: h(Icons.DeleteOutlined),
               disabled: busy || !installationId,
-              onClick: () => run(() => oneClickUninstall(item)),
+              onClick: () => run(() => oneClickUninstall(item), jobCommandLabels['install.uninstall']),
             }, tr('一键卸载', 'Uninstall')),
           ],
         }, h(Antd.List.Item.Meta, {
@@ -674,13 +724,25 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
             h('span', null, formatReceiptFiles(item))),
         })),
       }) : h('div', { className: 'mintcat-install-clean-state' },
-        h(Icons.CheckCircleOutlined),
-        h('span', null, tr('当前游戏目录未安装模组（纯净状态）', 'No mods are currently installed in this game folder (clean state).')))),
-      pendingTasks.length ? h(Antd.Card, {
-        size: 'small',
-        title: tr('进行中 / 待处理任务', 'Active & pending tasks'),
-      }, h('div', { className: 'mintcat-install-task-list' }, ...pendingTasks.map(task => {
+        tr('当前游戏目录未安装模组', 'No mods installed in this game folder.'))) : null,
+      pendingTasks.length ? h('section', { className: 'mintcat-install-section' },
+        h('h3', null, tr('待处理任务', 'Pending tasks')),
+        h('div', { className: 'mintcat-install-task-list' }, ...pendingTasks.map(task => {
         const snapshot = snapshots[task.jobId];
+        const issue = taskErrors[task.jobId];
+        const missing = issue?.kind === 'job-not-found';
+        const protectedTask = task.actionId || (snapshot && ['awaiting-approval', 'recovery-required', 'committing'].includes(snapshot.state));
+        if (issue) {
+          const removable = missing && !protectedTask;
+          return h(UiErrorNotice, {
+            key: task.jobId, error: issue, hideAction: missing,
+            actions: removable ? h(Antd.Button, { size: 'small', onClick: () => { untrack(task.jobId); update(); } },
+              tr('移除本地记录', 'Dismiss local record'))
+              : missing || issue.action !== 'diagnostics'
+                ? h(Antd.Button, { size: 'small', onClick: () => navigateUi('diagnostics') }, tr('检查后台', 'Check connection')) : null,
+          });
+        }
+        if (snapshot?.state === 'recovery-required') return h(UiErrorNotice, { key: task.jobId, error: jobFailure(snapshot) });
         const progress = snapshot ? formatInstallJobProgress(snapshot, progressEvents[task.jobId]) : undefined;
         const detail = progress ? formatInstallProgressDetail(progress) : '';
         return h('div', { key: task.jobId, className: 'mintcat-install-task-item' },
@@ -691,13 +753,15 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
             }, progress?.messageKey ? progress.label : snapshot ? jobStateLabels[snapshot.state] : tr('读取中', 'Loading')),
             detail ? h('span', null, detail) : null),
           h(Antd.Space, { size: 8 },
-            snapshot?.state === 'awaiting-approval' && task.actionId
+            snapshot?.state === 'awaiting-approval' && snapshot.command === 'library.download.apply'
+              ? h(Antd.Button, { size: 'small', onClick: () => navigateUi('downloads') }, tr('查看并确认', 'Review download'))
+              : snapshot?.state === 'awaiting-approval' && task.actionId
               ? h(Antd.Button, {
                 size: 'small',
                 type: 'primary',
-                className: 'glass-primary-action',
                 disabled: busy,
-                onClick: () => run(() => approveExternal(task, snapshot)),
+                onClick: () => run(() => approveExternal(task, snapshot), snapshot.command === 'install.plan'
+                  ? tr('确认安装', 'Confirm installation') : tr('确认卸载', 'Confirm uninstall')),
               }, tr('确认执行', 'Confirm')) : null,
             snapshot && !['succeeded', 'cancelled', 'failed', 'recovery-required'].includes(snapshot.state)
               ? h(Antd.Button, {
@@ -706,7 +770,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
                 onClick: () => run(async () => {
                   await context.call('jobs.cancel', { jobId: task.jobId, expectedRevision: snapshot.lastSeq }, crypto.randomUUID());
                   await poll();
-                }),
+                }, tr('取消任务', 'Cancel task')),
               }, tr('取消', 'Cancel')) : null));
       }))) : null,
       h('details', { className: 'mintcat-install-advanced' },
@@ -760,7 +824,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
                 onClick: () => {
                   for (let index = tracked.length - 1; index >= 0; index--) {
                     const { jobId } = tracked[index];
-                    if (!['succeeded', 'failed', 'cancelled'].includes(snapshots[jobId]?.state ?? '')) continue;
+                    if (!finished(snapshots[jobId])) continue;
                     tracked.splice(index, 1);
                     delete snapshots[jobId];
                     delete progressEvents[jobId];
@@ -786,12 +850,13 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
                   const snapshot = await context.call('jobs.get', { jobId: existingJob.trim() });
                   if (!active()) return;
                   if (!['install.plan', 'mods.pack', 'install.apply', 'install.uninstall'].includes(snapshot.command)) {
-                    throw new Error(tr('此任务不是安装或打包操作。', 'This is not an installation or packaging job.'));
+                    throw new UserFacingError(tr('此任务不是安装或打包操作，请核对要查询的任务编号。', 'This is not an installation or packaging job. Check the task number.'));
                   }
                   track(snapshot);
                   existingJob = '';
+                  if (snapshot.state === 'failed') showJobFailure(snapshot);
                   await poll();
-                }),
+                }, tr('查询安装任务', 'Check installation task')),
               }, tr('查询', 'Inspect'))),
             tracked.length ? h(Antd.Collapse, {
               size: 'small',
@@ -803,10 +868,11 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
                     h('strong', null, snapshot ? jobCommandLabels[snapshot.command] ?? tr('后台任务', 'Background task') : tr('后台任务', 'Background task')),
                     h(Antd.Tag, {
                       color: snapshot?.state === 'awaiting-approval' ? 'warning' : snapshot?.state === 'succeeded' ? 'success' : snapshot?.state === 'failed' ? 'error' : 'processing',
-                    }, snapshot ? jobStateLabels[snapshot.state] ?? snapshot.state : tr('读取中', 'Loading'))),
+                    }, taskErrors[task.jobId] ? tr('状态未知', 'Status unknown') : snapshot ? jobStateLabels[snapshot.state] : tr('读取中', 'Loading'))),
                   children: h('div', null,
-                    taskErrors[task.jobId] ? h(Antd.Alert, { type: 'error', title: taskErrors[task.jobId], style: { marginBottom: 8 } }) : null,
-                    h('pre', null, JSON.stringify(snapshot, null, 2))),
+                    snapshot ? h('p', null, tr('更新时间：', 'Updated: '), new Date(snapshot.updatedAt).toLocaleString(getUiLanguage())) : null,
+                    snapshot?.state === 'failed' && failedTaskId !== task.jobId
+                      ? h(UiErrorNotice, { error: jobFailure(snapshot) }) : null),
                 };
               }),
             }) : h(Antd.Typography.Text, { type: 'secondary' }, tr('暂无任务记录', 'No recent jobs'))))));
@@ -823,6 +889,13 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     update();
   };
   const subscription = context.onInventoryChanged(refreshModules);
+  const unsubscribe = subscribeUiSelection(next => {
+    if (!active() || next.gameId === gameId || !descriptors.some(game => game.gameId === next.gameId)) return;
+    if (busy || loading) { selection(); return; }
+    gameId = next.gameId;
+    profileId = next.profileId ?? '';
+    run(loadGame);
+  });
   const timer = context.interval(poll, 1000);
   run(async () => { await refreshModules(); await poll(); });
   return {
@@ -831,6 +904,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
       alive = false;
       ++selectionGeneration;
       subscription.dispose();
+      unsubscribe();
       timer.dispose();
       view.dispose();
     },

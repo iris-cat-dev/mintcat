@@ -62,8 +62,8 @@ pub enum RogueCoreError {
     InvalidInput { input_id: String, reason: String },
     #[error("Rogue Core archive {input_id} is invalid: {reason}")]
     Archive { input_id: String, reason: String },
-    #[error("Rogue Core compatibility builder failed: {0}")]
-    CompatibilityBuild(String),
+    #[error("Rogue Core compatibility builder failed: {0:#}")]
+    CompatibilityBuild(#[source] anyhow::Error),
     #[error("Rogue Core output verification failed: {0}")]
     Verification(String),
 }

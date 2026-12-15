@@ -167,6 +167,9 @@ pub struct ImmutableInstallPlan {
     pub expires_at_ms: i64,
     pub variant_id: String,
     pub profile: ProfileBuildSnapshot,
+    /// Library snapshot before live sources were re-read or an audio shortcut was dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) library_profile_digest: Option<String>,
     pub input_metadata: Vec<ContentInputMetadata>,
     pub module_closure: ModuleClosure,
     pub settings: GameSettingsSnapshot,

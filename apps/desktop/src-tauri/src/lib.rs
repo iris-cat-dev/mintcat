@@ -15,6 +15,9 @@ use window_placement::MainWindowPlacement;
 
 // Allow the same bounded cold-start budget exercised by the standalone CLI.
 const APPLICATION_REQUEST_DEADLINE_MS: u64 = 120_000;
+// These synchronous commands can verify or copy many GiB. A request is sent
+// once: a transport timeout cannot establish whether a mutation completed.
+const STORAGE_REQUEST_DEADLINE_MS: u64 = 3_600_000;
 
 pub async fn request_running_daemon(
     data_dir: impl Into<PathBuf>,
@@ -66,7 +69,10 @@ async fn request(
             method: method.to_owned(),
             contract_version: 1,
             session_generation: client.generation_id.clone(),
-            deadline_ms: APPLICATION_REQUEST_DEADLINE_MS,
+            deadline_ms: match method {
+                "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" => STORAGE_REQUEST_DEADLINE_MS,
+                _ => APPLICATION_REQUEST_DEADLINE_MS,
+            },
             idempotency_key,
             params,
         })
@@ -882,7 +888,7 @@ fn data_directories(data_dir: String) -> Result<Value, String> {
     let (cache_dir, cache_is_default) =
         ArtifactStore::cache_directory_for_layout(&layout).map_err(|error| error.to_string())?;
     Ok(json!({
-        "cacheDir": cache_dir,
+        "cacheDir": (!mintcat_runtime_kernel::is_system_volume(&cache_dir)).then_some(cache_dir),
         "cacheIsDefault": cache_is_default,
         "configDir": layout.state_dir.join("mintcat.library"),
     }))

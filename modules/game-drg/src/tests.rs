@@ -28,6 +28,24 @@ use crate::{
 const TEST_PAKSYNC_KEY_ID: &str = "test-room-pak-sync";
 const TEST_PAKSYNC_SIGNER: [u8; 32] = [37; 32];
 
+#[test]
+fn pack_writer_failure_survives_compatibility_context_without_private_paths() {
+    #[cfg(windows)]
+    let os_error = 112;
+    #[cfg(not(windows))]
+    let os_error = 28;
+    let cause = repak::Error::Io(std::io::Error::from_raw_os_error(os_error));
+    let error = DrgError::CompatibilityBuild(
+        anyhow::Error::new(mintcat_unreal_pak::PakAlgorithmError::from(cause)).context("private/mod.pak"),
+    );
+    let report = mintcat_engine_unreal_pak::game_inputs::build_io_error("worker", &error).unwrap();
+    assert_eq!(report.code, "INSUFFICIENT_SPACE");
+    assert_eq!(report.details["stage"], "pack");
+    assert_eq!(report.details["osError"], os_error);
+    assert!(report.details.get("requiredBytes").is_none());
+    assert!(!report.details.to_string().contains("private"));
+}
+
 struct Fixture {
     _sandbox: TempDir,
     root: PathBuf,
@@ -342,9 +360,10 @@ fn room_sync_prepares_only_selected_integrated_paks_and_an_empty_receiver_invent
     let package = signed_room_package(&fixture, Some("1.1.0"));
     let raw = pak(&[("FSD/Content/Raw.txt", b"room raw")]);
     let zip_pak = pak(&[("FSD/Content/Zip.txt", b"first integrated ZIP PAK")]);
+    let second_zip_pak = pak(&[("FSD/Content/SecondZip.txt", b"second integrated ZIP PAK")]);
     let directory_pak = pak(&[("FSD/Content/Directory.txt", b"second directory PAK")]);
     let zip_path = fixture._sandbox.path().join("archive.zip");
-    zip(&zip_path, &[("z-ignored.pak", b"not integrated"), ("A-first.pak", &zip_pak), ("js/main.js", b"// local only")]);
+    zip(&zip_path, &[("z-second.pak", &second_zip_pak), ("A-first.pak", &zip_pak), ("js/main.js", b"// local only")]);
     let js_only = fixture._sandbox.path().join("scripts.zip");
     zip(&js_only, &[("js/main.js", b"// script-only host mod")]);
     let mut snapshot = DIRECTORY_SNAPSHOT_MAGIC.to_vec();
@@ -408,6 +427,7 @@ fn room_sync_prepares_only_selected_integrated_paks_and_an_empty_receiver_invent
     let mut digests = [
         (raw_digest.clone(), "自定义难度 组合.pak"),
         (fixture.blob(&zip_pak, "application/vnd.unreal.pak").0.digest, "A-first.pak"),
+        (fixture.blob(&second_zip_pak, "application/vnd.unreal.pak").0.digest, "z-second.pak"),
         (fixture.blob(&directory_pak, "application/vnd.unreal.pak").0.digest, "second.pak"),
     ];
     digests.sort_unstable();
@@ -451,6 +471,7 @@ fn room_sync_prepares_only_selected_integrated_paks_and_an_empty_receiver_invent
     let ordered_digests = [
         (raw_digest.as_str(), "自定义难度 组合.pak"),
         (&fixture.blob(&zip_pak, "application/vnd.unreal.pak").0.digest, "A-first.pak"),
+        (&fixture.blob(&second_zip_pak, "application/vnd.unreal.pak").0.digest, "z-second.pak"),
         (&fixture.blob(&directory_pak, "application/vnd.unreal.pak").0.digest, "second.pak"),
     ];
     let mut ordered_inventory = "#paksync-order-v1\n".to_owned();

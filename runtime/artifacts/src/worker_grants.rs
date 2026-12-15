@@ -72,7 +72,7 @@ impl ArtifactStore {
         let mut authenticated = descriptor.clone();
         authenticated.grant_id = Uuid::new_v4().to_string();
         Ok(ArtifactGrant {
-            _lease: detached_lease(format!("produced:{}", authenticated.digest)),
+            _lease: None,
             issued_descriptor: authenticated.clone(), descriptor: authenticated, path,
         })
     }
@@ -85,7 +85,7 @@ impl ArtifactStore {
             || format_digest(hash_file(&grant.path)?) != grant.descriptor.digest {
             return Err(ArtifactError::UnverifiedArtifact(grant.descriptor.digest.clone()));
         }
-        let destination = self.active_blob_directory()?.join(digest_hex(&grant.descriptor.digest)?);
+        let destination = self.writable_blob_directory()?.join(digest_hex(&grant.descriptor.digest)?);
         match fs::hard_link(&grant.path, &destination) {
             Ok(()) => {
                 set_payload_permissions(&destination, false)?;
@@ -157,7 +157,7 @@ impl ArtifactGrant {
             });
         }
         Ok(Self {
-            _lease: detached_lease(format!("blob:{}", descriptor.digest)),
+            _lease: None,
             issued_descriptor: descriptor.clone(), descriptor, path,
         })
     }

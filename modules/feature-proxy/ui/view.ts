@@ -1,4 +1,4 @@
-import { getSharedRuntime, tr } from '@mintcat/sdk-ui';
+import { getSharedRuntime, presentUiError, safeDiagnosticText, tr, UiErrorNotice, type UiErrorPresentation } from '@mintcat/sdk-ui';
 import type { ActionRequired, JobEvent, JobSnapshot } from '@mintcat/sdk-ts';
 import type { ChangeEvent, CSSProperties, ReactElement } from 'react';
 
@@ -7,13 +7,14 @@ export interface ProxyModel {
   status: null | { running: boolean; identity: null | { moduleDigest: string; moduleVersion: string; protocol: string }; address: string | null; pid: number | null };
   loading: boolean;
   busy: string | null;
-  error: string;
+  error?: UiErrorPresentation;
+  pollError?: UiErrorPresentation;
   result: string;
   digest: string;
   port: number;
   offline: boolean;
   existing: string;
-  tasks: Array<{ snapshot: JobSnapshot; reviewed?: ActionRequired; events: JobEvent[] }>;
+  tasks: Array<{ snapshot: JobSnapshot; reviewed?: ActionRequired; events: JobEvent[]; failure?: UiErrorPresentation }>;
 }
 interface ProxyViewProps {
   initial: ProxyModel;
@@ -31,11 +32,49 @@ const approvalStateLabels: Record<ActionRequired['state'], string> = {
   pending: tr('待确认', 'Pending'), approved: tr('已确认', 'Confirmed'), rejected: tr('已拒绝', 'Declined'),
   expired: tr('已过期', 'Expired'), consumed: tr('已使用', 'Used'),
 };
-const commandLabels: Record<string, string> = {
-  'proxy.start': tr('启动代理服务', 'Start proxy service'),
-  'proxy.stop': tr('停止代理服务', 'Stop proxy service'),
+export const operationLabels: Record<ProxyOperation, string> = {
+  start: tr('启动代理服务', 'Start proxy service'),
+  stop: tr('停止代理服务', 'Stop proxy service'),
+  credentials: tr('创建代理 CA 凭据', 'Create proxy CA credentials'),
+  installCertificate: tr('安装代理 CA 证书', 'Install proxy CA certificate'),
+  removeCertificate: tr('移除代理证书信任', 'Remove proxy certificate trust'),
+  applyHosts: tr('应用 hosts 规则', 'Apply hosts rules'),
+  cleanupHosts: tr('清理 hosts 规则', 'Clean up hosts rules'),
+  authorizePort: tr('授权监听端口', 'Authorize listen port'),
+  attach: tr('跟踪代理任务', 'Track proxy job'),
+  refresh: tr('刷新代理状态', 'Refresh proxy status'),
+};
+export const commandLabels: Record<string, string> = {
+  'proxy.start': operationLabels.start,
+  'proxy.stop': operationLabels.stop,
   'proxy.privilege': tr('代理系统操作', 'Proxy system operation'),
 };
+
+export function proxyIssue(cause: unknown, operation: string): UiErrorPresentation {
+  const issue = presentUiError(cause, 'host', { operation, sensitive: true });
+  if (issue.action === 'proxy' || issue.kind === 'approval-required') {
+    issue.action = undefined;
+    issue.actionLabel = undefined;
+  }
+  switch (issue.code) {
+    case 'SERVICE_START_FAILED':
+      issue.description = tr('代理服务未能正常启动。请检查监听端口是否被占用，并核对已安装的签名模块。', 'The proxy did not start normally. Check whether the port is in use and verify the installed signed module.');
+      break;
+    case 'SERVICE_STOP_FAILED': case 'SERVICE_UNHEALTHY': case 'TURN_INTERRUPTED':
+      issue.description = tr('暂时无法确认代理是否仍在运行。请刷新状态，核对后台服务后再操作。', 'The proxy may still be running. Refresh its status and check the background service before continuing.');
+      break;
+    case 'SERVICE_PROTOCOL_MISMATCH': case 'ARTIFACT_REVOKED': case 'MODULE_UNAVAILABLE':
+      issue.description = tr('当前代理组件不可用。请确认此版本已启用代理功能，并核对已安装的签名模块和摘要。', 'The proxy component is unavailable. Check that this version supports the proxy and verify the installed signed module and its digest.');
+      break;
+    case 'SYSTEM_AUTHORIZATION_REQUIRED': case 'APPROVAL_REQUIRED': case 'PERMISSION_DENIED':
+      issue.description = tr('代理系统操作未获授权或未完成。请刷新任务，核对待确认操作并检查系统权限；不要直接重复提交。', 'The proxy system operation was not authorized or did not finish. Refresh the tasks, review pending approvals and check OS permissions before submitting again.');
+      break;
+    case 'STALE_PLAN': case 'REVISION_CONFLICT':
+      issue.description = tr('待确认操作已变化或过期。刷新后核对新的任务详情，不要确认旧操作。', 'The pending operation changed or expired. Refresh and review the new job details instead of confirming the old operation.');
+      break;
+  }
+  return issue;
+}
 
 export function ProxyView(props: ProxyViewProps) {
   const { React, Antd, Icons } = getSharedRuntime();
@@ -71,7 +110,12 @@ export function ProxyView(props: ProxyViewProps) {
     '--accelerator-muted': `var(--mc-text-muted, var(--mc-muted, ${token.colorTextTertiary}))`,
     '--accelerator-button-text': `var(--mc-primary-fg, ${token.colorTextLightSolid})`,
   } as CSSProperties;
-  const logs = model.tasks.flatMap(task => task.events.map(event => `${task.snapshot.jobId} #${event.seq} · ${event.phase} · ${stateLabels[event.state]}${event.messageKey ? ` · ${event.messageKey}` : ''}${event.details ? `\n${JSON.stringify(event.details, null, 2)}` : ''}`)).slice(-200);
+  const logs = model.tasks.flatMap(task => task.events.map(event => [
+    safeDiagnosticText(task.snapshot.jobId), `#${event.seq}`, safeDiagnosticText(event.phase), stateLabels[event.state],
+    event.messageKey && safeDiagnosticText(event.messageKey),
+  ].filter(Boolean).join(' · '))).slice(-200);
+  const issue = model.error ?? model.pollError ?? model.tasks[model.tasks.length - 1]?.failure;
+  const refreshAction = quick('refresh', operationLabels.refresh, h(ReloadOutlined));
   const taskItems = model.tasks.map(task => {
     const { snapshot, reviewed } = task;
     const canApprove = snapshot.command === 'proxy.privilege' && reviewed?.state === 'pending' && reviewed.kind === 'proxy-system-operation' && reviewed.operationId === `proxy:${snapshot.jobId}`;
@@ -80,10 +124,13 @@ export function ProxyView(props: ProxyViewProps) {
       key: snapshot.jobId,
       label: h(Space, { wrap: true }, h(Tag, { color: snapshot.state === 'failed' ? 'error' : snapshot.state === 'awaiting-approval' ? 'warning' : snapshot.state === 'succeeded' ? 'success' : 'processing' }, stateLabels[snapshot.state]), h('span', null, commandLabels[snapshot.command] ?? tr('后台代理任务', 'Background proxy job')), h(Typography.Text, { type: 'secondary', className: 'accelerator-page__task-id' }, snapshot.jobId)),
       children: h(Flex, { vertical: true, gap: 12 },
+        task.failure && task.failure !== issue ? h(UiErrorNotice, { error: task.failure, actions: refreshAction }) : null,
         reviewed ? h(Card, { size: 'small', title: tr('待确认的系统操作', 'System operation awaiting confirmation') },
           canApprove ? h(Button, { type: 'primary', className: 'glass-primary-action', disabled, loading: model.busy === `approve:${snapshot.jobId}`, onClick: () => props.approve(reviewed, snapshot.jobId) }, tr('确认执行', 'Confirm')) : h(Typography.Text, { type: 'secondary' }, tr(`状态：${approvalState}`, `Status: ${approvalState}`)),
-          h('details', { style: { marginTop: 8 } }, h('summary', null, tr('查看技术详情（JSON）', 'View technical details (JSON)')), h('pre', { className: 'accelerator-page__log accelerator-page__review' }, JSON.stringify({ snapshot, reviewed }, null, 2))),
-        ) : h('details', null, h('summary', null, tr('查看任务快照（JSON）', 'View job snapshot (JSON)')), h('pre', { className: 'accelerator-page__log' }, JSON.stringify(snapshot, null, 2))),
+          h('details', { style: { marginTop: 8 } }, h('summary', null, tr('查看操作详情', 'View operation details')), h('pre', { className: 'accelerator-page__log accelerator-page__review' },
+            JSON.stringify({ moduleId: reviewed.target?.moduleId, digest: reviewed.target?.digest, operation: reviewed.target?.operation }, null, 2))),
+        ) : h('details', null, h('summary', null, tr('查看任务快照', 'View job snapshot')), h('pre', { className: 'accelerator-page__log' },
+          JSON.stringify({ jobId: safeDiagnosticText(snapshot.jobId), command: snapshot.command, state: snapshot.state, createdAt: snapshot.createdAt, updatedAt: snapshot.updatedAt, lastSeq: snapshot.lastSeq }, null, 2))),
       ),
     };
   });
@@ -91,13 +138,13 @@ export function ProxyView(props: ProxyViewProps) {
     h('div', { className: 'accelerator-page__header' },
       h(Typography.Title, { level: 5, className: 'accelerator-page__title' }, h(Space, null, h(ThunderboltOutlined), tr('加速器', 'Accelerator'))),
       h('div', { className: 'accelerator-page__header-actions' }, h(Space, { wrap: true, className: 'accelerator-page__quick-actions' },
-        quick('credentials', tr('创建代理 CA 凭据', 'Create proxy CA credentials'), h(KeyOutlined)),
-        quick('installCertificate', tr('安装代理 CA 证书', 'Install proxy CA certificate'), h(SafetyCertificateOutlined)),
+        quick('credentials', operationLabels.credentials, h(KeyOutlined)),
+        quick('installCertificate', operationLabels.installCertificate, h(SafetyCertificateOutlined)),
         quick('refresh', tr('刷新状态', 'Refresh status'), h(ReloadOutlined)),
       )),
     ),
     h(Alert, { type: 'warning', showIcon: true, message: tr('HTTPS 代理会解密本机流量', 'The HTTPS proxy decrypts local traffic'), description: tr('证书信任、hosts 修改及特权端口操作会弹窗确认并遵循系统权限提示；关闭页面不会停止后台服务。', 'Certificate trust, hosts changes, and privileged port actions ask for confirmation and respect OS permissions. Closing this page does not stop the background service.') }),
-    model.error ? h(Alert, { type: 'error', showIcon: true, className: 'accelerator-page__error', message: model.error }) : null,
+    issue ? h(UiErrorNotice, { className: 'accelerator-page__error', error: issue, actions: refreshAction }) : null,
     h('div', { className: 'accelerator-page__hero' },
       h('div', { className: 'accelerator-page__orb' },
         running ? h(React.Fragment, null,
@@ -105,7 +152,7 @@ export function ProxyView(props: ProxyViewProps) {
         ) : null,
         h('button', { type: 'button', className: `accelerator-page__button accelerator-page__button--${!status ? 'disabled' : running ? 'running' : 'idle'}`, disabled: disabled || !status, onClick: () => props.operate(running ? 'stop' : 'start'), 'aria-label': running ? tr('停止加速', 'Stop acceleration') : tr('启动加速', 'Start acceleration') },
           h('span', { className: 'accelerator-page__button-icon' }, toggling || model.loading ? h(Spin, { size: 'large' }) : h(ThunderboltOutlined)),
-          h('span', { className: 'accelerator-page__button-primary' }, running ? tr('停止加速', 'Stop acceleration') : status ? tr('启动加速', 'Start acceleration') : tr('正在获取状态…', 'Checking status…')),
+          h('span', { className: 'accelerator-page__button-primary' }, running ? tr('停止加速', 'Stop acceleration') : status ? tr('启动加速', 'Start acceleration') : model.loading ? tr('正在获取状态…', 'Checking status…') : tr('状态未知', 'Status unknown')),
           h('span', { className: 'accelerator-page__button-secondary' }, running ? tr('后台服务运行中', 'Background service is running') : status ? tr('使用已签名模块启动', 'Start with a signed module') : tr('等待后台服务连接', 'Waiting for the background service')),
         ),
       ),
@@ -133,7 +180,7 @@ export function ProxyView(props: ProxyViewProps) {
         ),
         h(Card, { size: 'small', title: tr('系统配置操作', 'System operations') },
           h(Typography.Paragraph, { type: 'secondary' }, tr('点击下方操作创建后台任务，并在弹窗确认后执行系统修改。', 'Start a background job and confirm in the dialog before applying system changes.')),
-          h(Space, { wrap: true }, quick('removeCertificate', tr('移除代理证书信任', 'Remove proxy certificate trust')), quick('applyHosts', tr('应用 hosts 规则', 'Apply hosts rules')), quick('cleanupHosts', tr('清理 hosts 规则', 'Clean up hosts rules')), quick('authorizePort', tr('授权监听端口', 'Authorize listen port'))),
+          h(Space, { wrap: true }, quick('removeCertificate', operationLabels.removeCertificate), quick('applyHosts', operationLabels.applyHosts), quick('cleanupHosts', operationLabels.cleanupHosts), quick('authorizePort', operationLabels.authorizePort)),
         ),
         h(Card, { size: 'small', title: tr('后台代理任务', 'Background proxy jobs') },
           h(Space.Compact, { block: true, className: 'accelerator-page__attach' },

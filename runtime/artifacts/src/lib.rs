@@ -1,5 +1,9 @@
 mod blob_directories;
+mod borrowed_file;
+mod storage;
+pub use storage::{BlobInventory, BlobLocation};
 mod worker_grants;
+pub use borrowed_file::BorrowedFile;
 pub use worker_grants::WorkerModuleGrant;
 
 use std::{
@@ -33,6 +37,8 @@ pub enum ArtifactError {
     UninitializedLayout,
     #[error("artifact I/O failed: {0}")]
     Io(#[from] io::Error),
+    #[error("artifact write failed: {source}")]
+    Write { path: PathBuf, source: io::Error },
     #[error("artifact metadata is invalid: {0}")]
     InvalidMetadata(#[from] serde_json::Error),
     #[error("module manifest is invalid: {0}")]
@@ -61,6 +67,8 @@ pub enum ArtifactError {
     InvalidDigest(String),
     #[error("cache directory must be an accessible absolute directory: {0}")]
     InvalidCacheDirectory(PathBuf),
+    #[error("no writable non-system cache directory; choose a folder in Storage")]
+    CacheLocationRequired,
     #[error("artifact {0} was not found")]
     NotFound(String),
     #[error("artifact {0} is not verified")]
@@ -196,7 +204,7 @@ pub struct ArtifactGrant {
     pub descriptor: ArtifactGrantDescriptor,
     issued_descriptor: ArtifactGrantDescriptor,
     path: PathBuf,
-    _lease: ArtifactLease,
+    _lease: Option<ArtifactLease>,
 }
 
 impl ArtifactGrant {
@@ -287,6 +295,36 @@ impl ArtifactStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Only the desktop daemon owns the persistent location. Worker-private stores
+    /// and independent test layouts must stay within their own workspaces.
+    pub fn configure_desktop_cache(&self) {
+        if cfg!(windows) && self.environment != RuntimeEnvironment::Test {
+            self.blob_directories.write().expect("blob directories poisoned")
+                .enable_desktop_policy(&self.root, &self.default_blobs);
+        }
+    }
+
+    pub fn blob_locations(&self) -> Vec<PathBuf> {
+        self.blob_directories.read().expect("blob directories poisoned")
+            .locations(&self.default_blobs).map(Path::to_path_buf).collect()
+    }
+
+    pub fn blob_locations_for_root(root: &Path) -> Result<Vec<PathBuf>, ArtifactError> {
+        let directories = BlobDirectories::load(root)?;
+        let default = root.join("blobs").join("sha256");
+        Ok(directories.locations(&default).map(Path::to_path_buf).collect())
+    }
+
+    /// Scratch for game workers follows the selected cache. Non-desktop callers
+    /// without a custom location keep the runtime-private workspace.
+    pub fn worker_root(&self, runtime_dir: &Path) -> Result<PathBuf, ArtifactError> {
+        let directories = self.blob_directories.read().expect("blob directories poisoned");
+        if !directories.requires_cache_workspace() {
+            return Ok(runtime_dir.to_path_buf());
+        }
+        Ok(directories.writable(&self.default_blobs)?.to_path_buf())
     }
 
     /// Read the selected cache directory without opening the store.
@@ -394,8 +432,8 @@ impl ArtifactStore {
     }
 
     pub fn acquire_module(&self, digest: &str) -> Result<ModuleLease, ArtifactError> {
-        let module = self.load_module(digest)?;
         let lease = self.acquire_lease(format!("module:{digest}"));
+        let module = self.load_module(digest)?;
         Ok(ModuleLease {
             module,
             _lease: lease,
@@ -411,16 +449,124 @@ impl ArtifactStore {
         self.publish_blob_reader(&mut source, media_type)
     }
 
+    /// Only registered, directly accessible cache roots may own transfer checkpoints.
+    pub fn is_blob_directory(&self, directory: &Path) -> Result<bool, ArtifactError> {
+        let directories = self.blob_directories.read().expect("blob directories poisoned");
+        let registered = directories.locations(&self.default_blobs).any(|path| path == directory);
+        Ok(registered && usable_directory(directory)?)
+    }
+
+    /// Publish a disposable, host-owned output by moving it into the cache.
+    /// A different volume requires one checked copy; callers still own cleanup of the source.
+    pub fn publish_staged_blob_file(
+        &self,
+        source: &Path,
+        media_type: Option<String>,
+    ) -> Result<ArtifactRef, ArtifactError> {
+        self.publish_staged_blob_checked::<ArtifactError>(source, media_type, |_| Ok(()))
+            .map(|(artifact, _)| artifact)
+    }
+
+    /// Journal the verified digest before the first rename. Hold the lease until
+    /// durable consumer references have replaced the journal entry.
+    pub fn publish_staged_blob_checked<E: From<ArtifactError>>(
+        &self,
+        source: &Path,
+        media_type: Option<String>,
+        before_publish: impl FnOnce(&ArtifactRef) -> Result<(), E>,
+    ) -> Result<(ArtifactRef, impl Drop), E> {
+        let artifact = Self::inspect_staged_blob(source, media_type)?;
+        let lease = self.acquire_lease(format!("blob:{}", artifact.digest));
+        before_publish(&artifact)?;
+        self.promote_staged_blob(source, &artifact)?;
+        Ok((artifact, lease))
+    }
+
+    fn inspect_staged_blob(
+        source: &Path,
+        media_type: Option<String>,
+    ) -> Result<ArtifactRef, ArtifactError> {
+        if !fs::symlink_metadata(source)?.is_file() {
+            return Err(ArtifactError::InvalidFile {
+                path: source.display().to_string(),
+                message: "staged output is not a regular file".into(),
+            });
+        }
+        // An interrupted promotion may already have synced and sealed its source.
+        let writable = !fs::metadata(source)?.permissions().readonly();
+        let mut file = OpenOptions::new().read(true).write(writable).open(source)?;
+        let (digest, size) = digest_reader(&mut file)?;
+        if writable {
+            file.sync_all().map_err(|error| ArtifactError::Write {
+                path: source.parent().unwrap_or(source).to_owned(), source: error,
+            })?;
+        }
+        Ok(ArtifactRef { digest, size, verified: true, media_type })
+    }
+
+    fn promote_staged_blob(&self, source: &Path, artifact: &ArtifactRef) -> Result<(), ArtifactError> {
+        let directories = self.blob_directories.read().expect("blob directories poisoned");
+        let hex = digest_hex(&artifact.digest)?;
+        let existing_matches = |destination: &Path| -> Result<bool, ArtifactError> {
+            match fs::symlink_metadata(destination) {
+                Ok(metadata) if metadata.is_file() && metadata.len() == artifact.size
+                    && format_digest(hash_file(destination)?) == artifact.digest => Ok(true),
+                Ok(_) => Err(ArtifactError::UnverifiedArtifact(artifact.digest.clone())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        };
+        match directories.find_blob(&self.default_blobs, hex) {
+            Ok(path) if existing_matches(&path)? => return Ok(()),
+            Ok(_) | Err(ArtifactError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let directory = directories.writable(&self.default_blobs)?;
+        let destination = directory.join(hex);
+        let permissions = fs::metadata(source)?.permissions();
+        set_payload_permissions(source, false)?;
+        match fs::rename(source, &destination) {
+            Ok(()) => sync_directory(directory)?,
+            Err(error) => {
+                fs::set_permissions(source, permissions)?;
+                if !existing_matches(&destination)? {
+                    if error.kind() != io::ErrorKind::CrossesDevices {
+                        return Err(ArtifactError::Write { path: directory.to_owned(), source: error });
+                    }
+                    Self::publish_reader_in(directory, &mut File::open(source)?, None, Some(artifact))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn publish_blob_reader(
         &self,
         source: &mut impl Read,
         media_type: Option<String>,
     ) -> Result<ArtifactRef, ArtifactError> {
-        let directory = self.active_blob_directory()?;
-        // Staging beside the destination keeps publication atomic across drive changes.
-        let temporary = directory.join(format!("blob-{}", Uuid::new_v4()));
-        let (digest_bytes, size) = copy_reader_hash_and_sync(source, &temporary)?;
+        let directory = self.writable_blob_directory()?;
+        Self::publish_reader_in(&directory, source, media_type, None)
+    }
+
+    fn publish_reader_in(
+        directory: &Path,
+        source: &mut impl Read,
+        media_type: Option<String>,
+        expected: Option<&ArtifactRef>,
+    ) -> Result<ArtifactRef, ArtifactError> {
+        // Drop the unsealed file on read failure, disk exhaustion or digest mismatch.
+        let write_error = |source| ArtifactError::Write { path: directory.to_owned(), source };
+        let mut temporary = tempfile::Builder::new().prefix("blob-").tempfile_in(directory)
+            .map_err(write_error)?;
+        let (digest_bytes, size) = copy_reader_hash_and_sync(source, temporary.as_file_mut(), directory)?;
         let digest = format_digest(digest_bytes);
+        if let Some(expected) = expected {
+            if digest != expected.digest || size != expected.size {
+                return Err(ArtifactError::UnverifiedArtifact(expected.digest.clone()));
+            }
+        }
+        let temporary = temporary.into_temp_path();
         let destination = directory.join(digest_hex(&digest)?);
         set_payload_permissions(&temporary, false)?;
         match fs::rename(&temporary, &destination) {
@@ -436,7 +582,7 @@ impl ArtifactStore {
                         metadata.is_file() && metadata.len() == size)
                     || hash_file(&destination)? != digest_bytes
                 {
-                    return Err(error.into());
+                    return Err(write_error(error));
                 }
                 cleanup?;
             }
@@ -453,8 +599,12 @@ impl ArtifactStore {
         if !artifact.verified {
             return Err(ArtifactError::UnverifiedArtifact(artifact.digest.clone()));
         }
+        // Pin the digest before lookup: GC or migration must either see the lease
+        // or finish unlinking before a new grant chooses its physical path.
+        let hex = digest_hex(&artifact.digest)?;
+        let lease = self.acquire_lease(format!("blob:{}", artifact.digest));
         let directories = self.blob_directories.read().expect("blob directories poisoned");
-        let path = directories.find_blob(&self.default_blobs, digest_hex(&artifact.digest)?)?;
+        let path = directories.find_blob(&self.default_blobs, hex)?;
         let metadata =
             fs::metadata(&path).map_err(|error| map_not_found(error, &artifact.digest))?;
         if metadata.len() != artifact.size {
@@ -463,7 +613,6 @@ impl ArtifactStore {
                 message: format!("expected {} bytes, found {}", artifact.size, metadata.len()),
             });
         }
-        let lease = self.acquire_lease(format!("blob:{}", artifact.digest));
         let descriptor = ArtifactGrantDescriptor {
             grant_id: Uuid::new_v4().to_string(),
             digest: artifact.digest.clone(),
@@ -475,7 +624,7 @@ impl ArtifactStore {
             descriptor: descriptor.clone(),
             issued_descriptor: descriptor,
             path,
-            _lease: lease,
+            _lease: Some(lease),
         })
     }
 
@@ -483,29 +632,12 @@ impl ArtifactStore {
         &self,
         retained_digests: &HashSet<String>,
     ) -> Result<GarbageCollectionReport, ArtifactError> {
-        let directories = self.blob_directories.read().expect("blob directories poisoned");
-        let leases = self
-            .leases
-            .lock()
-            .expect("artifact lease registry poisoned");
-        let mut report = GarbageCollectionReport::default();
-        collect_kind(
-            &self.modules,
-            true,
-            "module",
-            retained_digests,
-            &leases,
-            &mut report,
-        )?;
-        for directory in directories.locations(&self.default_blobs) {
-            if usable_directory(directory)? {
-                collect_kind(directory, false, "blob", retained_digests, &leases, &mut report)?;
-            }
-        }
-        report.removed.sort();
-        report.leased.sort();
-        report.retained.sort();
-        Ok(report)
+        let inventory = self.blob_inventory();
+        let selected = inventory.locations.iter()
+            .flat_map(|location| location.blobs.keys())
+            .filter(|digest| !retained_digests.contains(*digest))
+            .cloned().collect();
+        Ok(self.collect_selected_blobs(&inventory, &selected, retained_digests, None)?.1)
     }
 
     fn validate_manifest(&self, manifest: &ModuleManifest) -> Result<(), ArtifactError> {
@@ -580,13 +712,9 @@ impl ArtifactStore {
         Ok(self.modules.join(digest_hex(digest)?))
     }
 
-    fn active_blob_directory(&self) -> Result<PathBuf, ArtifactError> {
-        let directory = self.blob_directories.read().expect("blob directories poisoned")
-            .active(&self.default_blobs).to_path_buf();
-        if !usable_directory(&directory)? {
-            return Err(ArtifactError::InvalidCacheDirectory(directory));
-        }
-        Ok(directory)
+    pub fn writable_blob_directory(&self) -> Result<PathBuf, ArtifactError> {
+        self.blob_directories.read().expect("blob directories poisoned")
+            .writable(&self.default_blobs).map(Path::to_path_buf)
     }
 
     fn acquire_lease(&self, key: String) -> ArtifactLease {
@@ -798,27 +926,16 @@ fn digest_hex(digest: &str) -> Result<&str, ArtifactError> {
 }
 
 fn hash_file(path: &Path) -> Result<[u8; 32], ArtifactError> {
-    let mut input = File::open(path)?;
-    let mut buffer = [0_u8; COPY_BUFFER_BYTES];
-    let mut hasher = Sha256::new();
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    Ok(hasher.finalize().into())
+    Ok(hash_reader(&mut File::open(path)?)?.0)
 }
 
-fn copy_reader_hash_and_sync(
-    input: &mut impl Read,
-    destination: &Path,
-) -> Result<([u8; 32], u64), ArtifactError> {
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
+/// Digest an already opened input without creating a copy.
+pub fn digest_reader(input: &mut impl Read) -> Result<(String, u64), ArtifactError> {
+    let (digest, size) = hash_reader(input)?;
+    Ok((format_digest(digest), size))
+}
+
+fn hash_reader(input: &mut impl Read) -> Result<([u8; 32], u64), ArtifactError> {
     let mut buffer = [0_u8; COPY_BUFFER_BYTES];
     let mut hasher = Sha256::new();
     let mut size = 0_u64;
@@ -827,16 +944,36 @@ fn copy_reader_hash_and_sync(
         if count == 0 {
             break;
         }
-        output.write_all(&buffer[..count])?;
+        hasher.update(&buffer[..count]);
+        size += count as u64;
+    }
+    Ok((hasher.finalize().into(), size))
+}
+
+fn copy_reader_hash_and_sync(
+    input: &mut impl Read,
+    output: &mut File,
+    directory: &Path,
+) -> Result<([u8; 32], u64), ArtifactError> {
+    let write_error = |source| ArtifactError::Write { path: directory.to_owned(), source };
+    let mut buffer = [0_u8; COPY_BUFFER_BYTES];
+    let mut hasher = Sha256::new();
+    let mut size = 0_u64;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count]).map_err(write_error)?;
         hasher.update(&buffer[..count]);
         size = size
             .checked_add(count as u64)
             .ok_or_else(|| ArtifactError::InvalidFile {
-                path: destination.display().to_string(),
+                path: directory.display().to_string(),
                 message: "blob size overflow".to_owned(),
             })?;
     }
-    output.sync_all()?;
+    output.sync_all().map_err(write_error)?;
     Ok((hasher.finalize().into(), size))
 }
 
@@ -915,6 +1052,7 @@ fn make_tree_read_only(root: &Path) -> Result<(), ArtifactError> {
 }
 
 fn make_tree_writable(root: &Path) -> Result<(), ArtifactError> {
+    if !usable_directory(root)? { return Err(ArtifactError::InvalidCacheDirectory(root.to_path_buf())); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -936,9 +1074,12 @@ fn make_tree_writable(root: &Path) -> Result<(), ArtifactError> {
     }
     for entry in fs::read_dir(root)? {
         let path = entry?.path();
-        if path.is_dir() {
+        if fs::symlink_metadata(&path)?.is_dir() {
             make_tree_writable(&path)?;
         } else {
+            if storage::private_file(&path)?.is_none() {
+                return Err(ArtifactError::InvalidFile { path: path.display().to_string(), message: "not a private module file".into() });
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -982,14 +1123,15 @@ fn sync_directory(path: &Path) -> Result<(), ArtifactError> {
     Ok(())
 }
 
-fn collect_kind(
+fn collect_modules(
     directory: &Path,
-    directories: bool,
-    kind: &str,
     retained: &HashSet<String>,
     leases: &HashMap<String, usize>,
     report: &mut GarbageCollectionReport,
 ) -> Result<(), ArtifactError> {
+    if !usable_directory(directory)? {
+        return Err(ArtifactError::InvalidCacheDirectory(directory.to_path_buf()));
+    }
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1000,22 +1142,18 @@ fn collect_kind(
         {
             continue;
         }
-        if !directories && !entry.file_type()?.is_file() {
+        if !entry.file_type()?.is_dir() || !usable_directory(&entry.path())? {
             continue;
         }
         let digest = format!("sha256:{name}");
-        let key = format!("{kind}:{digest}");
+        let key = format!("module:{digest}");
         if retained.contains(&digest) {
             report.retained.push(key);
         } else if leases.contains_key(&key) {
             report.leased.push(key);
         } else {
-            if directories {
-                make_tree_writable(&entry.path())?;
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                remove_staged_blob(&entry.path())?;
-            }
+            make_tree_writable(&entry.path())?;
+            fs::remove_dir_all(entry.path())?;
             report.removed.push(key);
         }
     }

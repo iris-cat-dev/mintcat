@@ -64,9 +64,10 @@ pub fn restore<'a>(
         TrustStore::default(),
     )
     .context("could not open the local artifact store")?;
+    artifacts.configure_desktop_cache();
     let engine = UnrealPakEngine::open(
         artifacts.clone(),
-        layout.runtime_dir.join("legacy-cache-inspect"),
+        artifacts.writable_blob_directory()?.join("legacy-cache-inspect"),
         limits,
     )
     .context("could not prepare bounded legacy archive inspection")?;
@@ -122,7 +123,9 @@ pub(crate) fn restore_available(
     if !candidates.is_empty() {
         let limits = restore_limits();
         let engine = UnrealPakEngine::open(
-            state.artifacts.clone(), state.layout.runtime_dir.join("legacy-cache-inspect"), limits,
+            state.artifacts.clone(), state.artifacts.writable_blob_directory()
+                .map_err(|error| Box::new(super::internal_error(request_id, error.to_string())))?
+                .join("legacy-cache-inspect"), limits,
         ).map_err(|error| Box::new(super::internal_error(request_id, error.to_string())))?;
         for candidate in candidates {
             // An unavailable or invalid old file must not prevent reuse of a different file.

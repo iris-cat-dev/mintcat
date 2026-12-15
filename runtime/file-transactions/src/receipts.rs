@@ -101,56 +101,113 @@ impl FileTransactionManager {
     }
 }
 
-pub(super) fn stage_original(
-    root: &Path,
-    file: &TrackedFile<'_>,
-    staged: &Path,
-) -> Result<Option<(String, u64)>, FileTransactionError> {
-    let Some(digest) = &file.oldest.before_digest else {
-        return Ok(None);
-    };
-    let backup_relative = file.oldest.backup_relative_path.as_deref().ok_or_else(|| {
-        FileTransactionError::InvalidRequest("original digest has no owned backup".to_owned())
-    })?;
-    let relative = Path::new(TARGET_TRANSACTION_DIR)
-        .join(checked_relative_path(&file.source.transaction_id)?)
-        .join(checked_relative_path(backup_relative)?);
-    validate_existing_ancestors(root, &relative)?;
-    let backup = root.join(relative);
-    let invalid = || FileTransactionError::RecoveryRequired {
-        transaction_id: file.source.transaction_id.clone(),
-        reason: format!(
-            "owned backup for {} is missing or changed",
-            file.oldest.relative_path
-        ),
-    };
-    let Some(metadata) = target_metadata(&backup)?.filter(|metadata| metadata.is_file()) else {
-        return Err(invalid());
-    };
-    let required = metadata.len();
-    let available = fs2::available_space(root).map_err(|source| io_error(root, source))?;
-    if available < required {
-        return Err(FileTransactionError::InsufficientSpace {
-            required,
-            available,
-        });
-    }
-    let mut input = File::open(&backup).map_err(|source| io_error(&backup, source))?;
-    let (actual, size) = copy_and_hash(&mut input, staged)?;
-    if actual != *digest {
-        return Err(invalid());
-    }
-    set_mode(staged, file.oldest.original_mode)?;
-    sync_file(staged)?;
-    Ok(Some((actual, size)))
+enum Source<'a> {
+    Artifact(&'a ArtifactGrant),
+    Original { file: &'a TrackedFile<'a>, backup: PathBuf, size: u64 },
 }
 
-pub(super) fn stage_prune(
+#[derive(Default)]
+pub(super) struct Staging<'a> {
+    copies: Vec<(usize, Source<'a>)>,
+}
+
+impl<'a> Staging<'a> {
+    pub fn artifact(&mut self, index: usize, grant: &'a ArtifactGrant) {
+        self.copies.push((index, Source::Artifact(grant)));
+    }
+
+    pub fn original(
+        &mut self,
+        root: &Path,
+        index: usize,
+        file: &'a TrackedFile<'a>,
+    ) -> Result<Option<(String, u64)>, FileTransactionError> {
+        let Some(digest) = &file.oldest.before_digest else {
+            return Ok(None);
+        };
+        let relative = Path::new(TARGET_TRANSACTION_DIR)
+            .join(checked_relative_path(&file.source.transaction_id)?)
+            .join(checked_relative_path(file.oldest.backup_relative_path.as_deref()
+                .ok_or_else(|| invalid_original(file))?)?);
+        validate_existing_ancestors(root, &relative)?;
+        let backup = root.join(relative);
+        let metadata = target_metadata(&backup)?
+            .filter(|metadata| metadata.is_file() && mode(metadata) == file.oldest.original_mode)
+            .ok_or_else(|| invalid_original(file))?;
+        let size = metadata.len();
+        self.copies.push((index, Source::Original { file, backup, size }));
+        Ok(Some((digest.clone(), size)))
+    }
+
+    // All copies coexist before the first mutation. Backups and saved files
+    // are same-volume renames, not additional copies.
+    fn required_bytes(&self) -> Result<u64, FileTransactionError> {
+        self.copies.iter().try_fold(0_u64, |total, (_, source)| {
+            let size = match source {
+                Source::Artifact(grant) => grant.descriptor.size,
+                Source::Original { size, .. } => *size,
+            };
+            total.checked_add(size).ok_or_else(|| {
+                FileTransactionError::InvalidRequest("required byte count overflow".to_owned())
+            })
+        })
+    }
+
+    pub fn execute(self, root: &Path, area: &Path) -> Result<(), FileTransactionError> {
+        let required = self.required_bytes()?;
+        let available = fs2::available_space(root).map_err(|source| io_error(root, source))?;
+        if available < required {
+            return Err(FileTransactionError::InsufficientSpace {
+                path: root.to_owned(), required, available,
+            });
+        }
+        for (index, source) in self.copies {
+            let destination = area.join(format!("staged/{index:08}"));
+            match source {
+                Source::Artifact(grant) => {
+                    let (digest, size) = copy_and_hash(&mut grant.open_read()?, &destination)?;
+                    if digest != grant.descriptor.digest || size != grant.descriptor.size {
+                        return Err(FileTransactionError::TargetMismatch {
+                            path: grant.descriptor.path.clone(),
+                            reason: "artifact grant bytes changed".to_owned(),
+                        });
+                    }
+                }
+                Source::Original { file, backup, size } => {
+                    validate_existing_ancestors(root, backup.strip_prefix(root)
+                        .map_err(|_| invalid_original(file))?)?;
+                    if !matches!(target_metadata(&backup)?, Some(metadata) if metadata.is_file() && metadata.len() == size) {
+                        return Err(invalid_original(file));
+                    }
+                    let mut input = File::open(&backup).map_err(|source| io_error(&backup, source))?;
+                    let (actual, copied) = copy_and_hash(&mut input, &destination)?;
+                    if Some(&actual) != file.oldest.before_digest.as_ref() || copied != size {
+                        return Err(invalid_original(file));
+                    }
+                    set_mode(&destination, file.oldest.original_mode)?;
+                    sync_file(&destination)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn invalid_original(file: &TrackedFile<'_>) -> FileTransactionError {
+    FileTransactionError::RecoveryRequired {
+        transaction_id: file.source.transaction_id.clone(),
+        reason: format!("owned backup for {} is missing or changed", file.oldest.relative_path),
+        source: None,
+    }
+}
+
+pub(super) fn plan_prune<'a>(
     root: &Path,
-    area: &Path,
     receipts: &[InstallReceipt],
+    tracked: &'a [TrackedFile<'a>],
     desired: &HashMap<String, PathBuf>,
     entries: &mut Vec<JournalEntry>,
+    staging: &mut Staging<'a>,
 ) -> Result<(Vec<PrunedFile>, Vec<String>), FileTransactionError> {
     let mut preserved = Vec::new();
     let mut directories = BTreeSet::new();
@@ -159,7 +216,7 @@ pub(super) fn stage_prune(
         .flat_map(|receipt| &receipt.files)
         .flat_map(|file| file.created_parent_dirs.iter().map(String::as_str))
         .collect();
-    for file in tracked_files(receipts)? {
+    for file in tracked {
         if let Some(target) = desired.get(&path_identity_key(&file.relative)) {
             if *target != file.relative {
                 return Err(FileTransactionError::DuplicateTarget(
@@ -185,6 +242,7 @@ pub(super) fn stage_prune(
             Ok(metadata)
                 if metadata.is_file()
                     && !is_link_or_reparse(&metadata)
+                    && mode(&metadata) == file.newest.installed_mode
                     && hash_file(&target)? == file.newest.installed_digest =>
             {
                 Some(mode(&metadata))
@@ -216,7 +274,7 @@ pub(super) fn stage_prune(
         let index = entries.len();
         let staged = format!("staged/{index:08}");
         let (after_digest, after_size, staged_relative_path) =
-            match stage_original(root, &file, &area.join(&staged))? {
+            match staging.original(root, index, file)? {
                 Some((digest, size)) => (Some(digest), size, Some(staged)),
                 None => (None, 0, None),
             };
@@ -236,28 +294,4 @@ pub(super) fn stage_prune(
         });
     }
     Ok((preserved, directories.into_iter().collect()))
-}
-
-// Only after the commit decision: directories may be needed for rollback, and
-// the quarantined bytes are rollback material, not originals in the new receipt.
-pub(super) fn finish_prune(journal: &FileTransactionJournal, root: &Path) {
-    for entry in journal.entries.iter().filter(|entry| entry.retires_path) {
-        let Some(backup) = entry
-            .backup_relative_path
-            .as_deref()
-            .and_then(|path| checked_relative_path(path).ok())
-        else {
-            continue;
-        };
-        let relative = Path::new(TARGET_TRANSACTION_DIR)
-            .join(&journal.transaction_id)
-            .join(backup);
-        if validate_existing_ancestors(root, &relative).is_ok() {
-            let path = root.join(relative);
-            if fs::remove_file(&path).is_ok() {
-                let _ = sync_parent(&path);
-            }
-        }
-    }
-    remove_empty_dirs(root, &journal.pruned_parent_dirs);
 }

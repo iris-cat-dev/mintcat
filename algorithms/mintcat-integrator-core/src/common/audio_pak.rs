@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 use zip::read::ZipArchive;
 
@@ -34,30 +34,12 @@ pub fn is_mintcat_audio_pak(filename: &str) -> bool {
 
 
 pub fn verify_audio_only_from_bytes(pak_data: &[u8]) -> Result<bool> {
-    let mut cursor = Cursor::new(pak_data);
-    let pak = repak::PakBuilder::new()
-        .reader(&mut cursor)
-        .context("Failed to parse pak for audio verification")?;
-
-    for file_path in pak.files() {
-        let lower = file_path.to_lowercase();
-        if lower.ends_with("initspacerig.uasset")
-            || lower.ends_with("initcave.uasset")
-            || lower.ends_with("assetregistry.bin")
-            || lower.ends_with(".ushaderbytecode")
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    verify_audio_only_pak(&mut Cursor::new(pak_data))
 }
 
-pub fn verify_audio_only_pak_file(path: &Path) -> Result<bool> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("Failed to open pak for audio verification: {:?}", path))?;
-    let mut reader = std::io::BufReader::new(file);
+pub fn verify_audio_only_pak(reader: &mut (impl Read + Seek)) -> Result<bool> {
     let pak = repak::PakBuilder::new()
-        .reader(&mut reader)
+        .reader(reader)
         .context("Failed to parse pak for audio verification")?;
 
     for file_path in pak.files() {

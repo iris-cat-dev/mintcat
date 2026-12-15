@@ -56,6 +56,8 @@ pub enum SupervisorError {
     RequestTimeout,
     #[error("worker build was cancelled")]
     BuildCancelled,
+    #[error("cache directory changed; restart MintCat before building")]
+    CacheDirectoryChanged,
     #[error("worker drain exceeded its deadline")]
     DrainTimeout,
     #[error("provider binding is invalid: {0}")]
@@ -487,6 +489,14 @@ impl ModuleSupervisor {
             } else { None };
             (instance, engine)
         };
+        if clean_build {
+            let root = std::fs::canonicalize(self.inner.artifacts.worker_root(&self.inner.runtime_dir)?)?;
+            for worker in std::iter::once(&instance).chain(engine.iter()) {
+                if worker.workspace.parent().and_then(Path::parent) != Some(root.as_path()) {
+                    return Err(SupervisorError::CacheDirectoryChanged);
+                }
+            }
+        }
         instance
             .invoke(
                 WorkerRequest {
@@ -680,7 +690,11 @@ impl ModuleSupervisor {
             .inner
             .logs_dir
             .join(format!("{instance_id}.stderr.log"));
-        let workspace = WorkerWorkspace::create(&self.inner.runtime_dir, uuid)?;
+        // Settings and game discovery must remain available without a cache.
+        // In that case only metadata is allowed: invoke_response gates all builds.
+        let root = self.inner.artifacts.worker_root(&self.inner.runtime_dir)
+            .unwrap_or_else(|_| self.inner.runtime_dir.clone());
+        let workspace = WorkerWorkspace::create(&root, uuid)?;
         let workspace_path = workspace.path().to_owned();
         let stderr = OpenOptions::new()
             .write(true)

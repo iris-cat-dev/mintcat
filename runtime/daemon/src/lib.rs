@@ -4,6 +4,7 @@ mod backup;
 mod composition;
 mod application;
 mod sources;
+mod storage;
 pub mod legacy_cache;
 
 use std::{
@@ -100,12 +101,14 @@ struct DaemonState {
     credential_vault: CredentialVault,
     interactions: InteractionClient,
     interaction_host: InteractionHost,
+    local_source: mintcat_source_local::LocalSource,
     composition_lock: tokio::sync::Mutex<()>,
     sources: RwLock<Option<SourceGeneration>>,
     source_generations: RwLock<BTreeMap<String, SourceGeneration>>,
     updates: Option<UpdatesCoordinator>,
     configuration: Option<composition::RuntimeConfiguration>,
     install: InstallCoordinator,
+    transactions: FileTransactionManager,
     features: Arc<agent_proxy::FeatureRuntime>,
     backup_codec: Arc<BackupCodec>,
     backup_running: Mutex<std::collections::HashSet<String>>,
@@ -156,7 +159,6 @@ impl BoundDaemon {
     ) -> Result<Self, DaemonError> {
         let layout = paths.initialize(environment)?;
         let server = IpcServer::bind(paths)?;
-        let workspace_sweep_pending = worker_workspace_sweep_pending(&layout.runtime_dir);
         let generation_id = server.ready().generation_id;
         let database = KernelDatabase::open(&layout)?;
         let jobs = JobStore::open(database.clone(), &generation_id, 256)?;
@@ -174,6 +176,8 @@ impl BoundDaemon {
         let artifacts = ArtifactStore::from_layout(
             &layout, environment, target_lexicon::HOST.to_string(), "1", trust,
         )?;
+        artifacts.configure_desktop_cache();
+        let workspace_sweep_pending = worker_workspace_sweep_pending(&layout.runtime_dir, &artifacts);
         let library = if layout.state_dir.join("mintcat.feature-backup/maintenance.json").try_exists().map_err(LibraryError::Io)? {
             LibraryStore::open_for_recovery(&layout)?
         } else { LibraryStore::open(&layout)? };
@@ -210,6 +214,10 @@ impl BoundDaemon {
         );
         let supervisor = ModuleSupervisor::new(artifacts.clone(), &generation_id, &layout.runtime_dir)?;
         let (interactions, interaction_host) = mintcat_runtime_broker::open_interaction_broker(database.clone(), jobs.clone())?;
+        let local_source = mintcat_source_local::LocalSource::new(
+            artifacts.clone(), interactions.clone(),
+            mintcat_source_local::LocalImportLimits::default(),
+        ).map_err(|error| DaemonError::Composition(error.to_string()))?;
         let updates = match configuration.as_ref().filter(|configuration| configuration.has_game_runtime()).map(|configuration| configuration.updates(&layout, database.clone(), artifacts.clone())).transpose() {
             Ok(updates) => updates,
             Err(error) => {
@@ -223,7 +231,7 @@ impl BoundDaemon {
             .map_err(|error| DaemonError::Composition(error.to_string()))?;
         let service = InstallService::open(
             database.clone(), library.clone(), LOCAL_OWNER_SCOPE, &generation_id,
-            artifacts.clone(), transactions, adapters,
+            artifacts.clone(), transactions.clone(), adapters, local_source.clone(),
         ).map_err(|error| DaemonError::Composition(error.to_string()))?;
         let install = InstallCoordinator::new(service, jobs.clone(), catalog, layout.clone(), LOCAL_OWNER_SCOPE, updates.clone());
         let features = Arc::new(agent_proxy::FeatureRuntime::new(&layout, artifacts.clone(), jobs.clone(), network_broker.clone())
@@ -239,9 +247,10 @@ impl BoundDaemon {
             layout, generation_id, supervisor, jobs, library, library_authorization,
             downloads, transfers, artifacts, network_broker, credential_vault,
             interactions, interaction_host, sources: RwLock::new(None),
+            local_source,
             source_generations: RwLock::new(BTreeMap::new()),
             composition_lock: tokio::sync::Mutex::new(()),
-            updates, configuration, install, features,
+            updates, configuration, install, transactions, features,
             backup_codec: Arc::new(BackupCodec),
             backup_running: Mutex::new(std::collections::HashSet::new()),
             backup_cloud, backup_cloud_credential, bootstrap_error: parking_lot::Mutex::new(configuration_error),
@@ -295,11 +304,13 @@ impl BoundDaemon {
         // old workspaces off the request path; the sweeper skips live workers.
         let workspace_sweep = self.workspace_sweep_pending.then(|| {
             let runtime_dir = self.state.layout.runtime_dir.clone();
+            let artifacts = self.state.artifacts.clone();
             tokio::spawn(async move {
                 for seconds in [1, 4, 15, 60, 300, 900, 900] {
                     tokio::time::sleep(Duration::from_secs(seconds)).await;
                     let dir = runtime_dir.clone();
-                    if !tokio::task::spawn_blocking(move || worker_workspace_sweep_pending(&dir)).await.unwrap_or(false) {
+                    let store = artifacts.clone();
+                    if !tokio::task::spawn_blocking(move || worker_workspace_sweep_pending(&dir, &store)).await.unwrap_or(false) {
                         break;
                     }
                 }
@@ -357,7 +368,7 @@ impl BoundDaemon {
             Some(updates) => updates.shutdown().await.map_err(|error| DaemonError::Composition(error.to_string())),
             None => Ok(()),
         };
-        worker_workspace_sweep_pending(&self.state.layout.runtime_dir);
+        worker_workspace_sweep_pending(&self.state.layout.runtime_dir, &self.state.artifacts);
         startup_result.map_err(|error| DaemonError::Composition(format!("startup task failed: {error}")))?;
         server_result?;
         feature_result?;
@@ -368,7 +379,17 @@ impl BoundDaemon {
     }
 }
 
-fn worker_workspace_sweep_pending(runtime_dir: &Path) -> bool {
+fn worker_workspace_sweep_pending(runtime_dir: &Path, artifacts: &ArtifactStore) -> bool {
+    let mut pending = sweep_workspace_root(runtime_dir);
+    for root in artifacts.blob_locations() {
+        if root.is_dir() {
+            pending |= sweep_workspace_root(&root);
+        }
+    }
+    pending
+}
+
+fn sweep_workspace_root(runtime_dir: &Path) -> bool {
     match ModuleSupervisor::sweep_worker_workspaces(runtime_dir) {
         Ok(pending) => pending,
         Err(error) => {

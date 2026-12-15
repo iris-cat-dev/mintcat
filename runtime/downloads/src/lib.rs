@@ -5,12 +5,13 @@ use std::{
 };
 
 use mintcat_library_service::{
-    AppliedArtifact, ApplyOperationResult, DownloadExecutionItem, DownloadOperationState,
-    LibraryAuthorization, LibraryError, LibraryStore,
+    AppliedArtifact, ApplyOperationResult, DownloadExecutionItem, DownloadOperationSnapshot,
+    DownloadOperationState, FailedDownloadOperation, LibraryAuthorization, LibraryError, LibraryStore,
 };
 use mintcat_runtime_artifacts::{ArtifactError, ArtifactGrant, ArtifactStore};
-use mintcat_runtime_broker::{CancellationToken, InteractionContext};
+use mintcat_runtime_broker::{BrokerError, CancellationToken, InteractionContext};
 use mintcat_runtime_jobs::{ActionBinding, ActionSpec, EventUpdate, JobError, JobStore, ResumePolicy, WorkerCheckpoint};
+use mintcat_runtime_kernel::{filesystem_details, volume_for_path, KernelDatabaseError};
 use mintcat_runtime_transfers::{
     TransferError, TransferEvent, TransferFileKey, TransferManager, TransferRequest,
     TransferSharing, TransferSnapshot, TransferValidation,
@@ -59,14 +60,19 @@ pub enum DownloadCoordinatorError {
 impl DownloadCoordinatorError {
     fn code(&self) -> &'static str {
         match self {
+            Self::Library(LibraryError::StaleOperation | LibraryError::StaleTarget(_)) => "STALE_TARGET",
+            Self::Library(LibraryError::StaleFence { .. }) => "STALE_FENCE",
+            Self::Library(LibraryError::ArtifactNotVerified(_)) => "ARTIFACT_NOT_VERIFIED",
             Self::Library(_) => "LIBRARY_TRANSACTION_FAILED",
             Self::Source(SourceError::Unauthorized) => "SOURCE_UNAUTHORIZED",
             Self::Source(SourceError::RateLimited) => "SOURCE_RATE_LIMITED",
             Self::Source(SourceError::NotFound(_)) => "SOURCE_FILE_NOT_FOUND",
+            Self::Transfer(TransferError::Cancelled | TransferError::Broker(BrokerError::Cancelled { .. }))
+            | Self::Source(SourceError::Network(BrokerError::Cancelled { .. })) => "DOWNLOAD_CANCELLED",
             Self::Source(_) => "SOURCE_DOWNLOAD_FAILED",
-            Self::Transfer(TransferError::Cancelled) => "DOWNLOAD_CANCELLED",
             Self::Transfer(_) => "TRANSFER_FAILED",
             Self::Artifact(_) => "ARTIFACT_UNAVAILABLE",
+            Self::Job(JobError::StalePlan | JobError::ActionExpired) => "STALE_PLAN",
             Self::Job(_) => "JOB_STATE_FAILED",
             Self::CatalogPoisoned => "DOWNLOAD_CATALOG_UNAVAILABLE",
             Self::SourceNotRegistered(_) => "SOURCE_NOT_REGISTERED",
@@ -74,6 +80,79 @@ impl DownloadCoordinatorError {
             Self::InvalidPlan(_) => "INVALID_DOWNLOAD_PLAN",
             Self::OperationFailed(_) => "DOWNLOAD_OPERATION_FAILED",
             Self::FailurePersistence(_) => "DOWNLOAD_FAILURE_PERSISTENCE_FAILED",
+        }
+    }
+
+    fn app_error(&self, operation_id: &str, job_id: &str) -> AppError {
+        let mut details = match self {
+            Self::Source(SourceError::Network(error)) | Self::Transfer(TransferError::Broker(error)) => {
+                broker_details(error)
+            }
+            Self::Source(error) => json!({"reason": error.diagnostic_reason()}),
+            Self::SourceNotRegistered(_) | Self::GameBindingNotRegistered { .. } => {
+                json!({"reason": "source_configuration"})
+            }
+            Self::Transfer(TransferError::ChecksumMismatch { algorithm }) => {
+                json!({"reason": "checksum_mismatch", "algorithm": algorithm})
+            }
+            Self::Transfer(TransferError::SizeMismatch { expected, actual }) => {
+                json!({"reason": "size_mismatch", "expectedBytes": expected, "actualBytes": actual})
+            }
+            Self::Transfer(TransferError::HttpStatus(status)) => {
+                json!({"reason": "http_status", "httpStatus": status})
+            }
+            Self::Transfer(TransferError::FormatMismatch) => json!({"reason": "format_mismatch"}),
+            Self::Transfer(TransferError::InvalidResume) => json!({"reason": "invalid_resume"}),
+            Self::Transfer(TransferError::AuthorizationExpired) => json!({"reason": "authorization_expired"}),
+            Self::Transfer(TransferError::IdentityMismatch(_))
+            | Self::Job(JobError::InvalidResponse(_)) => json!({"reason": "invalid_input"}),
+            Self::Library(LibraryError::ResourceBusy { .. } | LibraryError::RevisionConflict { .. })
+            | Self::Transfer(TransferError::AlreadyRunning) => json!({"reason": "resource_busy"}),
+            Self::Transfer(TransferError::InsufficientSpace { path, required, available }) => {
+                let mut details = json!({"stage": "download", "reason": "insufficient_space"});
+                if let Some(volume) = volume_for_path(path) { details["volume"] = volume.into(); }
+                if let Some(bytes) = required { details["requiredBytes"] = (*bytes).into(); }
+                if let Some(bytes) = available { details["availableBytes"] = (*bytes).into(); }
+                details
+            }
+            Self::Transfer(TransferError::Write { path, source })
+            | Self::Transfer(TransferError::Artifact(ArtifactError::Write { path, source }))
+            | Self::Artifact(ArtifactError::Write { path, source }) => {
+                filesystem_details("download", Some(path), source)
+            }
+            Self::Transfer(TransferError::Io(source) | TransferError::Artifact(ArtifactError::Io(source)))
+            | Self::Artifact(ArtifactError::Io(source)) => filesystem_details("download", None, source),
+            Self::Transfer(TransferError::Artifact(
+                ArtifactError::CacheLocationRequired | ArtifactError::InvalidCacheDirectory(_)
+            ))
+            | Self::Artifact(ArtifactError::CacheLocationRequired | ArtifactError::InvalidCacheDirectory(_)) => {
+                json!({"stage": "download", "reason": "cache_location_required"})
+            }
+            Self::Library(LibraryError::Io(source)) => filesystem_details("database", None, source),
+            Self::Library(LibraryError::Sqlite(error))
+            | Self::Job(JobError::Sqlite(error) | JobError::Kernel(KernelDatabaseError::Sqlite(error)))
+            | Self::Transfer(TransferError::Sqlite(error) | TransferError::Kernel(KernelDatabaseError::Sqlite(error))) => {
+                database_details(error)
+            }
+            // Provider responses, URLs and filesystem paths are not safe to journal.
+            _ => json!({}),
+        };
+        details["operation"] = "download".into();
+        details["operationId"] = operation_id.into();
+        let (code, message_key) = match details["reason"].as_str() {
+            Some("cache_location_required") => ("CACHE_LOCATION_REQUIRED", "storage.cache_location_required"),
+            Some("insufficient_space" | "quota_exceeded") => ("INSUFFICIENT_SPACE", "storage.insufficient_space"),
+            Some("permission_denied") => ("PERMISSION_DENIED", "storage.permission_denied"),
+            _ => (self.code(), "download.failed"),
+        };
+        AppError {
+            code: code.to_owned(),
+            message_key: message_key.to_owned(),
+            details,
+            request_id: operation_id.to_owned(),
+            job_id: Some(job_id.to_owned()),
+            retryable: self.retryable(),
+            recovery_actions: Vec::new(),
         }
     }
 
@@ -86,6 +165,39 @@ impl DownloadCoordinatorError {
                 | Self::Transfer(TransferError::Broker(_))
         )
     }
+}
+
+fn database_details(error: &rusqlite::Error) -> Value {
+    let reason = match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DiskFull) => "insufficient_space",
+        Some(rusqlite::ErrorCode::ReadOnly) => "read_only",
+        Some(rusqlite::ErrorCode::PermissionDenied) => "permission_denied",
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => "file_busy",
+        _ => "database_error",
+    };
+    json!({"stage": "database", "reason": reason})
+}
+
+fn broker_details(error: &BrokerError) -> Value {
+    let reason = match error {
+        BrokerError::Timeout { .. } => "network_timeout",
+        BrokerError::Transport { .. } => "network",
+        BrokerError::Http { status, .. } => return json!({"reason": "http_status", "httpStatus": status}),
+        BrokerError::ResponseTooLarge { .. } | BrokerError::InputLimitExceeded(_) => "response_too_large",
+        BrokerError::DisallowedOrigin(_) | BrokerError::InvalidRedirect(_) => "network_policy",
+        BrokerError::InvalidRequest(_) | BrokerError::InputChanged => "invalid_input",
+        BrokerError::CredentialUnavailable(_) => "credential_missing_or_invalid",
+        BrokerError::CredentialStore => "credential_vault_unavailable",
+        BrokerError::InteractionMismatch(_) | BrokerError::GrantUnavailable(_) => "source_interaction_required",
+        BrokerError::Io(source) => return filesystem_details("download", None, source),
+        BrokerError::Sqlite(error) | BrokerError::Kernel(KernelDatabaseError::Sqlite(error))
+        | BrokerError::Jobs(JobError::Sqlite(error) | JobError::Kernel(KernelDatabaseError::Sqlite(error))) => {
+            return database_details(error);
+        }
+        BrokerError::Cancelled { .. } => "cancelled",
+        BrokerError::Jobs(_) | BrokerError::Kernel(_) | BrokerError::Json(_) => "source_unavailable",
+    };
+    json!({"reason": reason})
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -342,13 +454,32 @@ impl DownloadCoordinator {
         }))
     }
 
+    /// Reconcile the crash window between committing a Library operation and
+    /// detaching its transfer. Never discard another owner's or a resumable job's pin.
+    pub fn release_finished_consumers(&self) -> Result<(), DownloadCoordinatorError> {
+        for (transfer_id, consumer_id) in self.transfers.active_consumers()? {
+            let Some((operation_id, _)) = consumer_id.strip_prefix("library-operation:")
+                .and_then(|identity| identity.split_once(':')) else { continue };
+            let operation = match self.library.download_operation(&self.authorization, operation_id) {
+                Ok(operation) => operation,
+                Err(LibraryError::NotFound(_) | LibraryError::PermissionDenied(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if operation.state.is_terminal_for_coordinator() {
+                self.transfers.detach_consumer(&transfer_id, &consumer_id)?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn execute(
         &self,
         job_id: &str,
         operation_id: &str,
         continuation: Option<&ActionRequired>,
     ) -> Result<DownloadExecutionResult, DownloadCoordinatorError> {
-        let outcome = self.execute_inner(job_id, operation_id, continuation).await;
+        let mut active_item = None;
+        let outcome = self.execute_inner(job_id, operation_id, continuation, &mut active_item).await;
         self.release_consumers(operation_id);
         match outcome {
             Ok(result) => Ok(result),
@@ -359,9 +490,9 @@ impl DownloadCoordinator {
                 })
             }
             Err(error) => {
-                if let Err(persistence) = self.persist_failure(job_id, operation_id, &error) {
+                if let Err(persistence) = self.persist_failure(job_id, operation_id, &error, active_item.as_ref()) {
                     return Err(DownloadCoordinatorError::FailurePersistence(format!(
-                        "{error}; {persistence}"
+                        "{}; {}", error.code(), persistence.code()
                     )));
                 }
                 Err(error)
@@ -388,6 +519,7 @@ impl DownloadCoordinator {
         job_id: &str,
         operation_id: &str,
         continuation: Option<&ActionRequired>,
+        active_item: &mut Option<DownloadExecutionItem>,
     ) -> Result<DownloadExecutionResult, DownloadCoordinatorError> {
         let mut plan = self
             .library
@@ -428,12 +560,7 @@ impl DownloadCoordinator {
                 });
             }
             DownloadOperationState::Failed => {
-                return Err(DownloadCoordinatorError::OperationFailed(
-                    plan.operation
-                        .result
-                        .map(|result| result.to_string())
-                        .unwrap_or_else(|| operation_id.to_owned()),
-                ));
+                return Err(DownloadCoordinatorError::OperationFailed(operation_id.to_owned()));
             }
             DownloadOperationState::RecoveryRequired => {
                 self.library.resume_download_operation(
@@ -445,6 +572,15 @@ impl DownloadCoordinator {
                 plan = self
                     .library
                     .download_execution_plan(&self.authorization, operation_id)?;
+                // A previous coordinator may have recorded a grant but crashed before
+                // detaching it. These items now have Library pins and skip attach below.
+                let prefix = format!("library-operation:{operation_id}:");
+                for (transfer_id, consumer_id) in self.transfers.active_consumers()? {
+                    let Some(item_id) = consumer_id.strip_prefix(&prefix) else { continue };
+                    if plan.items.iter().any(|item| item.item_id == item_id && item.artifact.is_some()) {
+                        self.transfers.detach_consumer(&transfer_id, &consumer_id)?;
+                    }
+                }
             }
             DownloadOperationState::Queued | DownloadOperationState::Running => {}
         }
@@ -476,7 +612,9 @@ impl DownloadCoordinator {
         let mut continuation = continuation;
         let mut grants: Vec<(String, ArtifactGrant)> = Vec::with_capacity(plan.items.len());
         let total_units = plan.items.len() as u64;
-        for item in &plan.items {
+        for next in plan.items {
+            // Keep the exact item across every early return, including cache and source errors.
+            let item = active_item.insert(next);
             if self.checkpoint_cancel(job_id, operation_id)? {
                 return Ok(DownloadExecutionResult::Cancelled {
                     operation_id: operation_id.to_owned(),
@@ -488,7 +626,7 @@ impl DownloadCoordinator {
                 Some(Err(error)) => return Err(error.into()),
             };
             if let Some(grant) = cached_grant {
-                grants.push((item.item_id.clone(), grant));
+                grants.push((std::mem::take(&mut item.item_id), grant));
                 if continuation.is_none() {
                     self.append_progress(
                         job_id,
@@ -523,7 +661,7 @@ impl DownloadCoordinator {
             let descriptor = match descriptor {
                 Some(descriptor) => descriptor,
                 None => {
-                    let context = self.interaction_context(&plan, &provider)?;
+                    let context = self.interaction_context(&plan.operation, &provider)?;
                     let resolution = provider.provider.begin_download(
                         job_id, &context, &game, &mod_ref, &CancellationToken::default(),
                     ).await?;
@@ -597,7 +735,7 @@ impl DownloadCoordinator {
                 &item.item_id,
                 &grant,
             )?;
-            grants.push((item.item_id.clone(), grant));
+            grants.push((std::mem::take(&mut item.item_id), grant));
             self.append_progress(
                 job_id,
                 grants.len() as u64,
@@ -609,6 +747,10 @@ impl DownloadCoordinator {
                 plan.operation.fence.fence_epoch,
                 &plan.operation.fence.owner_generation,
             )?;
+        }
+        // A batch commit concerns the whole operation, not its last verified file.
+        if total_units != 1 {
+            *active_item = None;
         }
         if continuation.is_some() {
             return Err(DownloadCoordinatorError::InvalidPlan(
@@ -625,24 +767,17 @@ impl DownloadCoordinator {
             .iter()
             .map(|(item_id, grant)| AppliedArtifact { item_id, grant })
             .collect::<Vec<_>>();
-        let result = match self.library.apply_download_operation(
+        let result = self.library.apply_download_operation(
             &self.authorization,
             operation_id,
             plan.operation.fence.fence_epoch,
             &plan.operation.fence.owner_generation,
             &applied,
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                self.jobs.mark_commit_unknown(job_id)?;
-                return Err(error.into());
-            }
-        };
+        )?;
         self.jobs.finish_commit(
             job_id,
             serde_json::to_value(&result).map_err(LibraryError::from)?,
         )?;
-        plan.operation.state = DownloadOperationState::Succeeded;
         Ok(DownloadExecutionResult::Succeeded { result })
     }
 
@@ -685,13 +820,13 @@ impl DownloadCoordinator {
 
     fn interaction_context(
         &self,
-        plan: &mintcat_library_service::DownloadExecutionPlan,
+        operation: &DownloadOperationSnapshot,
         provider: &ProviderEntry,
     ) -> Result<InteractionContext, DownloadCoordinatorError> {
         Ok(InteractionContext {
-            operation_id: plan.operation.operation_id.clone(),
-            target_revision: plan.operation.fence.expected_content_revision,
-            plan_hash: plan.operation.inputs_hash.clone(),
+            operation_id: operation.operation_id.clone(),
+            target_revision: operation.fence.expected_content_revision,
+            plan_hash: operation.inputs_hash.clone(),
             module_lock_digest: provider.module_lock_digest.clone(),
             expires_at_ms: now_ms()?
                 .checked_add(self.interaction_ttl_ms)
@@ -820,40 +955,84 @@ impl DownloadCoordinator {
         job_id: &str,
         operation_id: &str,
         error: &DownloadCoordinatorError,
+        item: Option<&DownloadExecutionItem>,
     ) -> Result<(), DownloadCoordinatorError> {
-        let operation = self
-            .library
-            .download_operation(&self.authorization, operation_id)?;
-        if !operation.state.is_terminal_for_coordinator() {
-            self.library.fail_download_operation(
-                &self.authorization,
-                operation_id,
-                operation.fence.fence_epoch,
-                &operation.fence.owner_generation,
-                error.code(),
-                json!({"message": error.to_string()}),
-            )?;
+        let mut failure = error.app_error(operation_id, job_id);
+        if let Some(item) = item {
+            failure.details["failedMod"] = json!({
+                "displayName": item.display_name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&item.mod_id),
+                "profileModId": item.profile_mod_id,
+                "modId": item.mod_id,
+            });
         }
+        let recorded = self.record_library_failure(operation_id, &mut failure);
         let job = self
             .jobs
             .get_job(self.authorization.owner_scope(), job_id)?;
-        if !matches!(
-            job.state,
-            JobState::Succeeded | JobState::Cancelled | JobState::Failed
-        ) {
-            let mut update = EventUpdate::state("download-failed", JobState::Failed);
-            update.error = Some(AppError {
-                code: error.code().to_owned(),
-                message_key: "download.failed".to_owned(),
-                details: json!({"message": error.to_string(), "operationId": operation_id}),
-                request_id: operation_id.to_owned(),
-                job_id: Some(job_id.to_owned()),
-                retryable: error.retryable(),
-                recovery_actions: Vec::new(),
-            });
+        if matches!(job.state, JobState::Succeeded | JobState::Cancelled | JobState::Failed) {
+            return recorded.map(|_| ()).map_err(Into::into);
+        }
+        if matches!(recorded, Ok(DownloadOperationState::Cancelled)) {
+            self.jobs.cancel_at_safe_point(job_id)?;
+            return Ok(());
+        }
+        let failed = matches!(recorded, Ok(DownloadOperationState::Failed));
+        if !failed {
+            // A lost reply can follow a committed Library transaction. Leave it recoverable.
+            failure.retryable = false;
+            if recorded.is_err() {
+                failure.details["impact"] = "unknown".into();
+            }
+        }
+        if failed && job.state == JobState::Committing {
+            self.jobs.finish_uncommitted(job_id, Some(failure))?;
+        } else if !failed && matches!(job.state, JobState::Committing | JobState::RecoveryRequired) {
+            self.jobs.mark_commit_unknown_with_error(job_id, Some(failure))?;
+        } else {
+            let mut update = if failed {
+                EventUpdate::state("download-failed", JobState::Failed)
+            } else {
+                EventUpdate::state("download-recovery-required", JobState::RecoveryRequired)
+            };
+            update.error = Some(failure);
             self.jobs.append_event(job_id, update)?;
         }
+        recorded?;
         Ok(())
+    }
+
+    fn record_library_failure(
+        &self,
+        operation_id: &str,
+        failure: &mut AppError,
+    ) -> Result<DownloadOperationState, LibraryError> {
+        let operation = self.library.download_operation(&self.authorization, operation_id)?;
+        if operation.state.is_terminal_for_coordinator() {
+            // Crash between the Library failure transaction and the job update.
+            // Do not republish old free-form error messages.
+            if operation.state == DownloadOperationState::Failed {
+                if let Some(saved) = operation.result
+                    .and_then(|value| serde_json::from_value::<FailedDownloadOperation>(value).ok())
+                    .filter(|saved| saved.details["operation"] == "download")
+                {
+                    failure.code = saved.error_code;
+                    failure.details = saved.details;
+                }
+            }
+            return Ok(operation.state);
+        }
+        // The same transaction that applies versions sets the operation to succeeded.
+        // Only a committed failure record proves this operation did not apply them.
+        failure.details["impact"] = "profile_unchanged".into();
+        self.library.fail_download_operation(
+            &self.authorization,
+            operation_id,
+            operation.fence.fence_epoch,
+            &operation.fence.owner_generation,
+            &failure.code,
+            failure.details.clone(),
+        )?;
+        Ok(DownloadOperationState::Failed)
     }
 
     fn track_consumer(

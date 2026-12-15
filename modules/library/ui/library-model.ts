@@ -7,8 +7,8 @@ import type {
   DownloadOverlayItem,
   ProfilesContentStateResult,
 } from '@mintcat/sdk-ts';
-import { formatInstallJobProgress, tr } from '@mintcat/sdk-ui';
-import type { InstallFlowProgress } from '@mintcat/sdk-ui';
+import { formatInstallJobProgress, presentUiError, tr, UserFacingError } from '@mintcat/sdk-ui';
+import type { InstallFlowProgress, UiErrorPresentation } from '@mintcat/sdk-ui';
 import type { LibraryState, LibraryTask } from './library';
 
 export interface ModDownloadOverlay {
@@ -46,6 +46,25 @@ export function pendingDownloadRisk({ job, action }: LibraryTask) {
   return job.command === 'library.download.apply' && job.state === 'awaiting-approval'
     && action?.kind === 'download-risk-confirmation' && action.state === 'pending'
     ? action : undefined;
+}
+
+export function mustKeepLibraryTask(job: Pick<JobSnapshot, 'state' | 'error'>): boolean {
+  return job.state === 'recovery-required' || job.error?.code === 'RECOVERY_REQUIRED' || job.error?.details?.impact === 'unknown';
+}
+
+export function libraryTaskError(
+  job: Pick<JobSnapshot, 'state' | 'error'>, operation: string, modName?: string, downloadErrorCode?: string,
+): UiErrorPresentation | undefined {
+  if (downloadErrorCode) {
+    return presentUiError({ code: downloadErrorCode, messageKey: 'download.failed' }, 'host', {
+      operation: tr('启动模组下载', 'Start mod download'), modName,
+      impact: tr('模组已添加到配置，但未能启动缓存下载。', 'The mod was added to the profile, but the cache download could not be started.'),
+    });
+  }
+  if (!job.error && job.state !== 'failed' && job.state !== 'recovery-required') return undefined;
+  const cause = job.error ?? (job.state === 'recovery-required' ? { code: 'RECOVERY_REQUIRED' }
+    : new UserFacingError(tr('后台任务报告失败，但未返回具体原因。请先在诊断与恢复中核对任务状态。', 'The background task failed without reporting a reason. Check it in Diagnostics & recovery first.'), undefined, 'diagnostics'));
+  return presentUiError(cause, 'host', { operation, modName });
 }
 
 export function indexDownloadOverlays(
@@ -89,21 +108,6 @@ export type DeployOperationKind = 'install' | 'uninstall';
 export type DeployProgress = InstallFlowProgress & { kind?: DeployOperationKind };
 export type DeployTarget = Pick<LibraryState, 'gameId' | 'profileId' | 'installationId' | 'variantId'>;
 
-export interface DeployHudStep {
-  key: string;
-  label: string;
-  status: 'done' | 'active' | 'pending';
-}
-
-export interface DeployHudModel {
-  kind: DeployOperationKind;
-  label: string;
-  stepIndex: number;
-  totalSteps: number;
-  percent?: number;
-  steps: readonly DeployHudStep[];
-}
-
 export function sameDeployTarget(a: DeployTarget, b: DeployTarget): boolean {
   return a.gameId === b.gameId && a.profileId === b.profileId
     && a.installationId === b.installationId && a.variantId === b.variantId;
@@ -111,64 +115,6 @@ export function sameDeployTarget(a: DeployTarget, b: DeployTarget): boolean {
 
 export function deployJobProgress(job: JobSnapshot, event?: JobEvent): DeployProgress {
   return formatInstallJobProgress(job, event);
-}
-
-export function describeDeployProgress(progress: DeployProgress): DeployHudModel {
-  const label = progress.label;
-  const isUninstall = progress.kind === 'uninstall'
-    || progress.command === 'install.uninstall'
-    || label.includes('卸载') || label.includes('恢复游戏目录')
-    || /uninstall|restoring game folder/i.test(label);
-
-  if (isUninstall) {
-    const isRestoring = label.includes('恢复游戏目录') || /restoring game folder/i.test(label);
-    const isDone = label.includes('完成') || /complete/i.test(label);
-    const stepIndex = isDone ? 2 : isRestoring ? 2 : 1;
-    const defs = [
-      { key: 'remove', label: tr('移除模组文件', 'Remove mod files') },
-      { key: 'restore', label: tr('恢复游戏目录', 'Restore game folder') },
-    ];
-    return {
-      kind: 'uninstall',
-      label,
-      stepIndex,
-      totalSteps: 2,
-      percent: isDone ? 100 : progress.percent,
-      steps: defs.map((step, i) => ({
-        ...step,
-        status: isDone || i + 1 < stepIndex ? 'done' : i + 1 === stepIndex ? 'active' : 'pending',
-      })),
-    };
-  }
-
-  let stepIndex = 1;
-  if (label.includes('安装完成') || /installation complete/i.test(label)) {
-    stepIndex = 4;
-  } else if (progress.command === 'install.apply' || label.includes('写入游戏目录') || label.includes('安装中') || /writing to the game folder|^installing$/i.test(label)) {
-    stepIndex = 3;
-  } else if (progress.command === 'install.plan' || progress.command === 'mods.pack') {
-    stepIndex = 2;
-  } else if (!progress.command && (label.includes('读取') || /checking/i.test(label))) {
-    stepIndex = 3;
-  }
-
-  const defs = [
-    { key: 'prepare', label: tr('校验模组', 'Verify mods') },
-    { key: 'pack', label: tr('打包整合', 'Package') },
-    { key: 'write', label: tr('写入目录', 'Write files') },
-    { key: 'done', label: tr('安装完成', 'Ready') },
-  ];
-  return {
-    kind: 'install',
-    label,
-    stepIndex,
-    totalSteps: 4,
-    percent: stepIndex === 4 ? 100 : progress.percent,
-    steps: defs.map((step, i) => ({
-      ...step,
-      status: stepIndex === 4 || i + 1 < stepIndex ? 'done' : i + 1 === stepIndex ? 'active' : 'pending',
-    })),
-  };
 }
 
 export function shouldRefreshLibrary(
@@ -242,9 +188,7 @@ export function pendingVersionLabel(overlay: ModDownloadOverlay | undefined): st
 }
 
 export function extractGameVersionTags(tags: readonly string[]): string[] {
-  return tags
-    .map(tag => tag.trim())
-    .filter(tag => VERSION_TAG_PATTERN.test(tag))
+  return [...new Set(tags.map(tag => tag.trim()).filter(tag => VERSION_TAG_PATTERN.test(tag)))]
     .sort((a, b) => VERSION_TAG_COLLATOR.compare(b.replace(/^v/i, ''), a.replace(/^v/i, '')));
 }
 
@@ -262,7 +206,7 @@ export function modCategoryLabel(category: string): string {
 }
 
 export function modMultiplayerRequirement(tags: readonly string[]): MultiplayerRequirement | undefined {
-  return MULTIPLAYER_TAGS.find(tag => tags.includes(tag));
+  return MULTIPLAYER_TAGS.find(tag => tags.some(candidate => candidate.trim() === tag));
 }
 
 export function modMultiplayerLabel(requirement?: MultiplayerRequirement): string {
@@ -282,10 +226,34 @@ function isUngradedApproval(approval: string): boolean {
 export function modApprovalLabel(approval: string): string {
   switch (approval.trim()) {
     case 'Verified': return tr('已验证', 'Verified');
+    case 'Auto-Verified': return tr('自动验证', 'Auto-verified');
     case 'Approved': return tr('已批准', 'Approved');
     case 'Sandbox': return tr('沙盒', 'Sandbox');
     default: return isUngradedApproval(approval) ? '—' : approval.trim();
   }
+}
+
+export function modListTags(mod: Pick<ModSummary, 'tags' | 'approvalStatus'>): string[] {
+  const tags = new Set(mod.tags.map(tag => tag.trim()));
+  const approval = modApprovalLabel(mod.approvalStatus);
+  return [...new Set([
+    ...MULTIPLAYER_TAGS.filter(tag => tags.has(tag)).map(modMultiplayerLabel),
+    ...(approval === '—' ? [] : [approval]),
+    ...[...tags].filter(tag => APPROVAL_TAGS.has(tag)).map(modApprovalLabel),
+    ...modCategoryTags(mod.tags).map(modCategoryLabel),
+  ])];
+}
+
+export function toggleModSelection(
+  selected: string[], visible: readonly string[], id: string, rangeAnchor?: string,
+): string[] {
+  if (rangeAnchor) {
+    const start = visible.indexOf(rangeAnchor), end = visible.indexOf(id);
+    if (start >= 0 && end >= 0) {
+      return [...new Set([...selected, ...visible.slice(Math.min(start, end), Math.max(start, end) + 1)])];
+    }
+  }
+  return selected.includes(id) ? selected.filter(item => item !== id) : [...selected, id];
 }
 
 export function formatVersionText(versionId?: string, displayVersion?: string): string {
@@ -399,6 +367,7 @@ export function matchesModFacets(
   return true;
 }
 
+export type ModGrouping = 'source' | 'profile' | 'none';
 type SortMod = Pick<ModSummary, 'profileModId' | 'groupId' | 'sortOrder'> & {
   mod: Pick<ModSummary['mod'], 'sourceId'>;
 };
@@ -406,10 +375,11 @@ type SortGroup = Pick<GroupSummary, 'groupId' | 'parentGroupId' | 'sortOrder'>;
 
 export function modDropTarget(
   items: readonly SortMod[], dragged: SortMod, target: SortMod,
-  side: 'before' | 'after', groupBy: 'source' | 'profile',
+  side: 'before' | 'after', groupBy: ModGrouping,
 ): { groupId?: string; position: number } | undefined {
   if (dragged.profileModId === target.profileModId) return undefined;
-  if (groupBy === 'source' && (dragged.groupId !== target.groupId || dragged.mod.sourceId !== target.mod.sourceId)) return undefined;
+  if (groupBy !== 'profile' && dragged.groupId !== target.groupId) return undefined;
+  if (groupBy === 'source' && dragged.mod.sourceId !== target.mod.sourceId) return undefined;
   let position = side === 'after' ? 1 : 0;
   for (const item of items) {
     if (item.groupId === target.groupId && item.profileModId !== dragged.profileModId

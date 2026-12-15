@@ -1,7 +1,11 @@
+mod parts;
+
+pub use parts::{invalidate_transfer_artifacts, retained_artifact_digests_in, TransferPart};
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::File,
-    io::Read,
+    fs::{self, File},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -12,14 +16,16 @@ use mintcat_runtime_artifacts::{ArtifactError, ArtifactGrant, ArtifactStore};
 use mintcat_runtime_broker::{
     BrokerError, CancellationToken, NetworkBroker, NetworkRequest, NetworkStreamResponse,
 };
-use mintcat_runtime_kernel::{KernelDatabase, KernelDatabaseError};
+use mintcat_runtime_kernel::{
+    filesystem_details, is_system_volume, physical_volume, KernelDatabase, KernelDatabaseError,
+};
 use mintcat_sdk::ArtifactRef;
 use mintcat_source_api::DownloadDescriptor;
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
 const DOWNLOAD_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
@@ -181,9 +187,13 @@ pub enum TransferError {
     #[error(transparent)]
     Broker(#[from] BrokerError),
     #[error(transparent)]
-    Artifact(#[from] ArtifactError),
+    Artifact(ArtifactError),
     #[error("transfer I/O failed: {0}")]
     Io(#[from] std::io::Error),
+    #[error("insufficient space for the download")]
+    InsufficientSpace { path: PathBuf, required: Option<u64>, available: Option<u64> },
+    #[error("download write failed: {source}")]
+    Write { path: PathBuf, source: io::Error },
     #[error("transfer was not found: {0}")]
     NotFound(String),
     #[error("transfer already has an active attempt")]
@@ -210,6 +220,15 @@ pub enum TransferError {
     Poisoned,
 }
 
+impl From<ArtifactError> for TransferError {
+    fn from(error: ArtifactError) -> Self {
+        match error {
+            ArtifactError::Write { path, source } => write_error(&path, source, None),
+            error => Self::Artifact(error),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TransferIdentity {
@@ -224,14 +243,15 @@ struct ClaimedAttempt {
     attempt_id: String,
     part_path: PathBuf,
     checkpoint: Option<ResumeCheckpoint>,
+    opened: bool,
 }
 
 #[derive(Debug)]
 struct ResumeCheckpoint {
+    attempt_id: String,
     part_path: PathBuf,
     downloaded_bytes: u64,
-    validator_kind: String,
-    validator_value: String,
+    validator: Option<ResponseValidator>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,7 +276,7 @@ pub struct TransferManager {
     database: KernelDatabase,
     artifacts: ArtifactStore,
     broker: NetworkBroker,
-    staging: PathBuf,
+    legacy_staging: PathBuf,
     config: TransferConfig,
     active_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
 }
@@ -275,12 +295,12 @@ impl TransferManager {
             ));
         }
         database.apply_migration("runtime.transfers", 1, MIGRATION)?;
-        std::fs::create_dir_all(staging.as_ref())?;
+        database.apply_migration("runtime.transfers", 2, parts::MIGRATION)?;
         let manager = Self {
             database,
             artifacts,
             broker,
-            staging: staging.as_ref().canonicalize()?,
+            legacy_staging: staging.as_ref().to_owned(),
             config,
             active_cancellations: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -330,7 +350,11 @@ impl TransferManager {
             }
             let missing_blob = if let Some(artifact) = &existing.artifact_json {
                 let artifact = serde_json::from_str(artifact)?;
-                matches!(self.artifacts.grant_blob(&artifact), Err(ArtifactError::NotFound(_)))
+                match self.artifacts.grant_blob(&artifact) {
+                    Ok(_) => false,
+                    Err(ArtifactError::NotFound(_)) => true,
+                    Err(error) => return Err(error.into()),
+                }
             } else {
                 false
             };
@@ -434,16 +458,16 @@ impl TransferManager {
             )?;
         }
         transaction.commit()?;
+        drop(connection);
         if active == 0 {
-            if let Some(token) = self
-                .active_cancellations
-                .lock()
-                .map_err(|_| TransferError::Poisoned)?
-                .get(transfer_id)
-                .cloned()
-            {
-                token.cancel();
+            if let Some(attempt_id) = &raw.active_attempt_id {
+                if let Some(token) = self.active_cancellations.lock()
+                    .map_err(|_| TransferError::Poisoned)?.get(attempt_id)
+                {
+                    token.cancel();
+                }
             }
+            self.remove_reclaimable_parts(transfer_id);
         }
         Ok(())
     }
@@ -456,24 +480,27 @@ impl TransferManager {
         validate_request(request, self.config)?;
         self.validate_attached_identity(transfer_id, request)?;
         if let Some(artifact) = self.get(transfer_id)?.artifact {
+            self.artifacts.grant_blob(&artifact)?;
             return Ok(artifact);
         }
-        let claimed = self.claim_attempt(transfer_id)?;
         let cancellation = CancellationToken::default();
-        {
+        let mut claimed = {
             let mut active = self
                 .active_cancellations
                 .lock()
                 .map_err(|_| TransferError::Poisoned)?;
-            active.insert(transfer_id.to_owned(), cancellation.clone());
-        }
+            // Detach cannot miss a newly committed claim or cancel its replacement.
+            let claimed = self.claim_attempt(transfer_id)?;
+            active.insert(claimed.attempt_id.clone(), cancellation.clone());
+            claimed
+        };
         let outcome = self
-            .execute_attempt(transfer_id, &claimed, request, &cancellation)
+            .execute_attempt(transfer_id, &mut claimed, request, &cancellation)
             .await;
         self.active_cancellations
             .lock()
             .map_err(|_| TransferError::Poisoned)?
-            .remove(transfer_id);
+            .remove(&claimed.attempt_id);
         match outcome {
             Ok(artifact) => Ok(artifact),
             Err(error) => {
@@ -627,12 +654,17 @@ impl TransferManager {
 
     pub fn retained_artifact_digests(&self) -> Result<HashSet<String>, TransferError> {
         let connection = self.database.connection()?;
-        let mut statement =
-            connection.prepare("SELECT DISTINCT digest FROM transfer_artifact_references")?;
-        let digests = statement
-            .query_map([], |row| row.get::<_, String>(0))?
+        retained_artifact_digests_in(&connection)
+    }
+
+    pub fn active_consumers(&self) -> Result<Vec<(String, String)>, TransferError> {
+        let connection = self.database.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT transfer_id, consumer_id FROM transfer_consumers WHERE state = 'active'",
+        )?;
+        let consumers = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        Ok(digests)
+        Ok(consumers)
     }
 
     fn validate_attached_identity(
@@ -685,31 +717,52 @@ impl TransferManager {
         if active_consumer_count(&transaction, transfer_id)? == 0 {
             return Err(TransferError::NoConsumers);
         }
+        let checkpoint = self.latest_checkpoint(&transaction, transfer_id)?;
+        self.begin_attempt(transaction, transfer_id, checkpoint)
+    }
+
+    // A full response to a previously accepted Range is a new byte sequence.
+    // Keep the original checkpoint until a replacement has been synced and journaled.
+    fn restart_full_response(
+        &self,
+        transfer_id: &str,
+        attempt: &mut ClaimedAttempt,
+    ) -> Result<(), TransferError> {
+        let mut active = self.active_cancellations.lock().map_err(|_| TransferError::Poisoned)?;
+        let mut connection = self.database.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if active_consumer_count(&transaction, transfer_id)? == 0 {
+            return Err(TransferError::Cancelled);
+        }
+        if transaction.execute(
+            "UPDATE transfer_attempts SET state = 'interrupted', updated_at_ms = ?3
+             WHERE attempt_id = ?1 AND transfer_id = ?2 AND state = 'running'
+               AND attempt_id = (SELECT active_attempt_id FROM transfers WHERE transfer_id = ?2)",
+            params![attempt.attempt_id, transfer_id, now_ms()?],
+        )? != 1 {
+            return Err(TransferError::AlreadyRunning);
+        }
+        let replacement = self.begin_attempt(transaction, transfer_id, None)?;
+        if let Some(token) = active.remove(&attempt.attempt_id) {
+            active.insert(replacement.attempt_id.clone(), token);
+        }
+        *attempt = replacement;
+        Ok(())
+    }
+
+    fn begin_attempt(
+        &self,
+        transaction: Transaction<'_>,
+        transfer_id: &str,
+        checkpoint: Option<ResumeCheckpoint>,
+    ) -> Result<ClaimedAttempt, TransferError> {
         let ordinal: u64 = transaction.query_row(
             "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM transfer_attempts WHERE transfer_id = ?1",
             [transfer_id],
             |row| row.get(0),
         )?;
-        let checkpoint = transaction
-            .query_row(
-                "SELECT part_path, downloaded_bytes, validator_kind, validator_value
-                 FROM transfer_attempts
-                 WHERE transfer_id = ?1 AND state = 'interrupted' AND downloaded_bytes > 0
-                   AND validator_kind IS NOT NULL AND validator_value IS NOT NULL
-                 ORDER BY ordinal DESC LIMIT 1",
-                [transfer_id],
-                |row| {
-                    Ok(ResumeCheckpoint {
-                        part_path: PathBuf::from(row.get::<_, String>(0)?),
-                        downloaded_bytes: row.get(1)?,
-                        validator_kind: row.get(2)?,
-                        validator_value: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?;
         let attempt_id = format!("attempt:{}", Uuid::new_v4());
-        let part_path = self.staging.join(format!("{}.part", Uuid::new_v4()));
+        let part_path = self.artifacts.writable_blob_directory()?.join(format!("{}.part", Uuid::new_v4()));
         let now = now_ms()?;
         transaction.execute(
             "INSERT INTO transfer_attempts(
@@ -743,17 +796,17 @@ impl TransferManager {
             attempt_id,
             part_path,
             checkpoint,
+            opened: false,
         })
     }
 
     async fn execute_attempt(
         &self,
         transfer_id: &str,
-        attempt: &ClaimedAttempt,
+        attempt: &mut ClaimedAttempt,
         request: &TransferRequest,
         cancellation: &CancellationToken,
     ) -> Result<ArtifactRef, TransferError> {
-        ensure_download_authorized(request)?;
         let downloaded = self
             .download_part(transfer_id, attempt, request, cancellation)
             .await?;
@@ -764,79 +817,79 @@ impl TransferManager {
             transfer_id,
             &attempt.attempt_id,
             TransferState::Verifying,
-            "verifying",
+            None,
             downloaded,
             request.descriptor.expected_size,
         )?;
         let path = attempt.part_path.clone();
         let expected_md5 = normalize_md5(request.descriptor.expected_md5.as_deref())?;
         let prefix = request.validation.required_prefix.clone();
-        tokio::task::spawn_blocking(move || verify_file(&path, expected_md5.as_deref(), &prefix))
-            .await
-            .map_err(|_| TransferError::Poisoned)??;
-        if cancellation.is_cancelled() {
-            return Err(TransferError::Cancelled);
-        }
-        self.mark_phase(
-            transfer_id,
-            &attempt.attempt_id,
-            TransferState::Publishing,
-            "publishing",
-            downloaded,
-            request.descriptor.expected_size,
-        )?;
-        let path = attempt.part_path.clone();
-        let media_type = request.validation.media_type.clone();
-        let artifacts = self.artifacts.clone();
-        let artifact =
-            tokio::task::spawn_blocking(move || artifacts.publish_blob_file(&path, media_type))
-                .await
-                .map_err(|_| TransferError::Poisoned)??;
-        if request
-            .validation
-            .expected_sha256
-            .as_deref()
-            .is_some_and(|expected| expected != artifact.digest)
-        {
-            return Err(TransferError::ChecksumMismatch {
-                algorithm: "sha256",
-            });
-        }
-        self.mark_success(transfer_id, &attempt.attempt_id, &artifact, downloaded)?;
-        self.remove_attempt_parts(transfer_id);
-        Ok(artifact)
+        let manager = self.clone();
+        let transfer_id = transfer_id.to_owned();
+        let attempt_id = attempt.attempt_id.clone();
+        let validation = &request.validation;
+        let expected_sha256 = validation.expected_sha256.clone();
+        let media_type = validation.media_type.clone();
+        let expected = request.descriptor.expected_size;
+        let cancellation = cancellation.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_file(&path, expected_md5.as_deref(), &prefix)?;
+            let (artifact, _lease) = manager.artifacts.publish_staged_blob_checked(
+                &path,
+                media_type,
+                |artifact| {
+                    if cancellation.is_cancelled() {
+                        return Err(TransferError::Cancelled);
+                    }
+                    if artifact.size != downloaded {
+                        return Err(TransferError::SizeMismatch { expected: downloaded, actual: artifact.size });
+                    }
+                    if expected_sha256.as_ref().is_some_and(|digest| digest != &artifact.digest) {
+                        return Err(TransferError::ChecksumMismatch { algorithm: "sha256" });
+                    }
+                    manager.mark_phase(
+                        &transfer_id, &attempt_id, TransferState::Publishing,
+                        Some(&artifact.digest), downloaded, expected,
+                    )?;
+                    let destination = manager.artifacts.writable_blob_directory()?;
+                    let source = part_directory(&path);
+                    if source != destination
+                        && matches!((physical_volume(source), physical_volume(&destination)),
+                            (Some(from), Some(to)) if from != to)
+                        && matches!(manager.artifacts.grant_blob(artifact), Err(ArtifactError::NotFound(_)))
+                    {
+                        check_space(&destination, downloaded)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            manager.mark_success(&transfer_id, &attempt_id, &artifact, downloaded)?;
+            manager.remove_reclaimable_parts(&transfer_id);
+            Ok(artifact)
+        }).await.map_err(|_| TransferError::Poisoned)?
     }
 
     async fn download_part(
         &self,
         transfer_id: &str,
-        attempt: &ClaimedAttempt,
+        attempt: &mut ClaimedAttempt,
         request: &TransferRequest,
         cancellation: &CancellationToken,
     ) -> Result<u64, TransferError> {
         let mut downloaded = 0;
         let mut validator = None;
         if let Some(checkpoint) = &attempt.checkpoint {
-            if checkpoint.downloaded_bytes <= self.config.max_bytes
-                && checkpoint.part_path.is_file()
-                && checkpoint.part_path.metadata()?.len() >= checkpoint.downloaded_bytes
-            {
-                copy_prefix(
-                    &checkpoint.part_path,
-                    &attempt.part_path,
-                    checkpoint.downloaded_bytes,
-                )
-                .await?;
-                downloaded = checkpoint.downloaded_bytes;
-                validator = Some(ResponseValidator {
-                    kind: checkpoint.validator_kind.clone(),
-                    value: checkpoint.validator_value.clone(),
-                });
+            downloaded = checkpoint.downloaded_bytes;
+            validator = checkpoint.validator.clone();
+            if validator.is_none() {
+                // The entire file was durable before verification or publication stopped.
+                self.adopt_checkpoint(transfer_id, attempt)?;
+                return Ok(downloaded);
             }
         }
 
-        // Keep the original claim and part file across reconnects; other
-        // consumers still see an active transfer, not a failed attempt.
+        // Reconnects stay active for every consumer. A matching validator
+        // keeps the same part and attempt; a full replacement gets a new one.
         let mut delays = DOWNLOAD_RETRY_DELAYS.into_iter();
         loop {
             match self
@@ -869,7 +922,7 @@ impl TransferManager {
     async fn receive_part(
         &self,
         transfer_id: &str,
-        attempt: &ClaimedAttempt,
+        attempt: &mut ClaimedAttempt,
         request: &TransferRequest,
         cancellation: &CancellationToken,
         downloaded: &mut u64,
@@ -909,22 +962,61 @@ impl TransferManager {
             return Err(TransferError::HttpStatus(stream.status));
         }
 
-        *downloaded = offset;
-        *validator = response_validator(&stream.headers);
-        self.update_attempt_checkpoint(
-            transfer_id,
-            &attempt.attempt_id,
-            offset,
-            validator.as_ref(),
-        )?;
+        let size = resumed_size.unwrap_or_else(|| {
+            if expected != 0 { return expected; }
+            stream.headers.get("content-length").and_then(|value| value.parse().ok()).unwrap_or(0)
+        });
+        if size > self.config.max_bytes {
+            return Err(TransferError::SizeMismatch { expected: self.config.max_bytes, actual: size });
+        }
+        if offset == 0 && attempt.opened && *downloaded != 0 && validator.is_some() {
+            self.restart_full_response(transfer_id, attempt)?;
+        }
+        if offset > 0 {
+            if let Some(checkpoint) = &attempt.checkpoint {
+                let old_directory = part_directory(&checkpoint.part_path);
+                let directory = part_directory(&attempt.part_path);
+                if old_directory != directory && is_system_volume(old_directory) {
+                    // Never grow a legacy system-disk file. The old checkpoint remains
+                    // authoritative until the copied prefix and its replacement row are durable.
+                    check_space(directory, size.max(offset))?;
+                    copy_prefix(&checkpoint.part_path, &attempt.part_path, offset).await?;
+                    attempt.opened = true;
+                } else {
+                    self.adopt_checkpoint(transfer_id, attempt)?;
+                }
+            }
+        }
+        attempt.checkpoint = None;
+        let directory = part_directory(&attempt.part_path);
+        let existing = if attempt.opened {
+            let bytes = self.part_bytes(&attempt.part_path)?.ok_or(TransferError::InvalidResume)?;
+            if bytes < offset {
+                return Err(TransferError::InvalidResume);
+            }
+            bytes
+        } else {
+            0
+        };
+        check_space(directory, size.saturating_sub(existing))?;
         let mut output = tokio::fs::OpenOptions::new()
             .write(true)
-            .append(offset > 0)
-            .truncate(offset == 0)
-            .create(offset == 0)
+            .create_new(!attempt.opened)
             .open(&attempt.part_path)
-            .await?;
-        let size = resumed_size.unwrap_or(expected);
+            .await
+            .map_err(|error| write_error(directory, error, remaining(size, offset)))?;
+        if existing != offset {
+            // A crash can leave a suffix beyond the last synced progress record.
+            output.set_len(offset).await.map_err(|error| write_error(directory, error, remaining(size, offset)))?;
+        }
+        if offset > 0 {
+            output.seek(io::SeekFrom::Start(offset)).await
+                .map_err(|error| write_error(directory, error, remaining(size, offset)))?;
+        }
+        attempt.opened = true;
+        *downloaded = offset;
+        *validator = response_validator(&stream.headers);
+        self.update_attempt_checkpoint(transfer_id, &attempt.attempt_id, offset, validator.as_ref())?;
         let byte_limit = if size == 0 {
             self.config.max_bytes
         } else {
@@ -942,7 +1034,7 @@ impl TransferManager {
                         && validator.is_some()
                         && *downloaded > checkpoint_bytes
                     {
-                        output.sync_data().await?;
+                        sync_part(&mut output, directory, size, *downloaded).await?;
                         self.update_attempt_checkpoint(
                             transfer_id,
                             &attempt.attempt_id,
@@ -969,10 +1061,10 @@ impl TransferManager {
                     actual: next,
                 });
             }
-            output.write_all(&chunk).await?;
+            output.write_all(&chunk).await.map_err(|error| write_error(directory, error, remaining(size, *downloaded)))?;
             *downloaded = next;
             if next - checkpoint_bytes >= self.config.progress_step_bytes {
-                output.sync_data().await?;
+                sync_part(&mut output, directory, size, next).await?;
                 self.update_attempt_checkpoint(
                     transfer_id,
                     &attempt.attempt_id,
@@ -982,7 +1074,7 @@ impl TransferManager {
                 checkpoint_bytes = next;
             }
         }
-        output.sync_all().await?;
+        sync_part(&mut output, directory, size, *downloaded).await?;
         if size != 0 && *downloaded != size {
             return Err(TransferError::SizeMismatch {
                 expected: size,
@@ -1072,6 +1164,12 @@ impl TransferManager {
         if updated != 1 {
             return Err(TransferError::AlreadyRunning);
         }
+        let retired = downloaded_bytes > 0 && validator.is_some() && transaction.execute(
+            "UPDATE transfer_attempts SET state = 'superseded'
+             WHERE transfer_id = ?1 AND state = 'interrupted' AND ordinal <
+               (SELECT ordinal FROM transfer_attempts WHERE attempt_id = ?2)",
+            params![transfer_id, attempt_id],
+        )? > 0;
         let identity = load_identity(&transaction, transfer_id)?;
         append_event(
             &transaction,
@@ -1083,6 +1181,10 @@ impl TransferManager {
             Some(identity.expected_size),
         )?;
         transaction.commit()?;
+        drop(connection);
+        if retired {
+            self.remove_reclaimable_parts(transfer_id);
+        }
         Ok(())
     }
 
@@ -1091,7 +1193,7 @@ impl TransferManager {
         transfer_id: &str,
         attempt_id: &str,
         state: TransferState,
-        phase: &str,
+        pending_digest: Option<&str>,
         downloaded: u64,
         total: u64,
     ) -> Result<(), TransferError> {
@@ -1101,6 +1203,15 @@ impl TransferManager {
         if raw.active_attempt_id.as_deref() != Some(attempt_id) {
             return Err(TransferError::AlreadyRunning);
         }
+        if active_consumer_count(&transaction, transfer_id)? == 0 {
+            return Err(TransferError::Cancelled);
+        }
+        if let Some(digest) = pending_digest {
+            transaction.execute(
+                "UPDATE transfer_attempts SET pending_digest = ?2 WHERE attempt_id = ?1",
+                params![attempt_id, digest],
+            )?;
+        }
         transaction.execute(
             "UPDATE transfers SET state = ?2, updated_at_ms = ?3 WHERE transfer_id = ?1",
             params![transfer_id, state_name(state), now_ms()?],
@@ -1109,7 +1220,7 @@ impl TransferManager {
             &transaction,
             transfer_id,
             Some(attempt_id),
-            phase,
+            state_name(state),
             state,
             downloaded,
             (total > 0).then_some(total),
@@ -1133,10 +1244,18 @@ impl TransferManager {
         }
         let artifact_json = serde_json::to_string(artifact)?;
         let now = now_ms()?;
+        let source: String = transaction.query_row(
+            "SELECT part_path FROM transfer_attempts
+             WHERE attempt_id = ?1 AND transfer_id = ?2 AND state = 'running'
+               AND pending_digest = ?3 AND downloaded_bytes = ?4",
+            params![attempt_id, transfer_id, artifact.digest, downloaded],
+            |row| row.get(0),
+        )?;
+        let moved = fs::symlink_metadata(&source).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         transaction.execute(
-            "UPDATE transfer_attempts SET state = 'succeeded', downloaded_bytes = ?3,
-               updated_at_ms = ?4 WHERE attempt_id = ?1 AND transfer_id = ?2",
-            params![attempt_id, transfer_id, downloaded, now],
+            "UPDATE transfer_attempts SET state = 'succeeded', pending_digest = NULL, updated_at_ms = ?2,
+               part_path = CASE WHEN ?3 THEN NULL ELSE part_path END WHERE attempt_id = ?1",
+            params![attempt_id, now, moved],
         )?;
         transaction.execute(
             "UPDATE transfers SET state = 'succeeded', active_attempt_id = NULL,
@@ -1186,9 +1305,16 @@ impl TransferManager {
             transaction.commit()?;
             return Ok(());
         }
-        let cancelled = matches!(error, TransferError::Cancelled)
-            || active_consumer_count(&transaction, transfer_id)? == 0;
-        let attempt_state = if is_resumable_error(error) {
+        // If committing after rename failed, the journal is the only link to the
+        // published blob. Leave it intact for restart instead of recording a failure.
+        if raw.state == "publishing" && matches!(error, TransferError::Kernel(_) | TransferError::Sqlite(_)) {
+            return Ok(());
+        }
+        let cancelled = active_consumer_count(&transaction, transfer_id)? == 0;
+        let complete = raw.state == "publishing" || (raw.state == "verifying" && is_resumable_error(error));
+        let attempt_state = if complete && !cancelled {
+            "ready"
+        } else if is_resumable_error(error) && !cancelled {
             "interrupted"
         } else {
             "failed"
@@ -1206,7 +1332,7 @@ impl TransferManager {
         )?;
         let now = now_ms()?;
         transaction.execute(
-            "UPDATE transfer_attempts SET state = ?2, updated_at_ms = ?3 WHERE attempt_id = ?1",
+            "UPDATE transfer_attempts SET state = ?2, pending_digest = NULL, updated_at_ms = ?3 WHERE attempt_id = ?1",
             params![attempt_id, attempt_state, now],
         )?;
         transaction.execute(
@@ -1224,64 +1350,60 @@ impl TransferManager {
             None,
         )?;
         transaction.commit()?;
+        drop(connection);
+        self.remove_reclaimable_parts(transfer_id);
         Ok(())
     }
 
-    fn remove_attempt_parts(&self, transfer_id: &str) {
-        let Ok(connection) = self.database.connection() else {
-            return;
-        };
-        let Ok(mut statement) =
-            connection.prepare("SELECT part_path FROM transfer_attempts WHERE transfer_id = ?1")
-        else {
-            return;
-        };
-        let Ok(paths) = statement.query_map([transfer_id], |row| row.get::<_, String>(0)) else {
-            return;
-        };
-        for path in paths.flatten() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
     fn recover_incomplete(&self) -> Result<(), TransferError> {
+        self.recover_publications()?;
         let mut connection = self.database.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut statement = transaction.prepare(
-            "SELECT transfer_id, active_attempt_id FROM transfers
+            "SELECT transfer_id, active_attempt_id, state FROM transfers
              WHERE state IN ('downloading', 'verifying', 'publishing')",
         )?;
         let incomplete = statement
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
-        for (transfer_id, attempt_id) in incomplete {
+        let mut abandoned = Vec::new();
+        for (transfer_id, attempt_id, state) in incomplete {
+            let cancelled = active_consumer_count(&transaction, &transfer_id)? == 0;
+            let recovered = if cancelled { TransferState::Cancelled } else { TransferState::Queued };
             if let Some(attempt_id) = &attempt_id {
                 transaction.execute(
-                    "UPDATE transfer_attempts SET state = 'interrupted', updated_at_ms = ?2
+                    "UPDATE transfer_attempts SET state = ?3, pending_digest = NULL, updated_at_ms = ?2
                      WHERE attempt_id = ?1 AND state = 'running'",
-                    params![attempt_id, now_ms()?],
+                    params![attempt_id, now_ms()?, if state == "downloading" { "interrupted" } else { "ready" }],
                 )?;
             }
             transaction.execute(
-                "UPDATE transfers SET state = 'queued', active_attempt_id = NULL,
+                "UPDATE transfers SET state = ?3, active_attempt_id = NULL,
                    failure_code = 'RECOVERED_INCOMPLETE', updated_at_ms = ?2
                  WHERE transfer_id = ?1",
-                params![transfer_id, now_ms()?],
+                params![transfer_id, now_ms()?, state_name(recovered)],
             )?;
             append_event(
                 &transaction,
                 &transfer_id,
                 attempt_id.as_deref(),
                 "recovered",
-                TransferState::Queued,
+                recovered,
                 0,
                 None,
             )?;
+            if cancelled {
+                abandoned.push(transfer_id);
+            }
         }
         transaction.commit()?;
+        drop(connection);
+        for transfer_id in abandoned {
+            self.remove_reclaimable_parts(&transfer_id);
+        }
         Ok(())
     }
 }
@@ -1390,18 +1512,63 @@ fn validate_sha256(value: &str) -> Result<(), TransferError> {
     Ok(())
 }
 
+fn part_directory(path: &Path) -> &Path {
+    path.parent().expect("managed part has a staging directory")
+}
+
+fn remaining(size: u64, downloaded: u64) -> Option<u64> {
+    size.checked_sub(downloaded).filter(|&bytes| bytes != 0)
+}
+
+fn check_space(directory: &Path, required: u64) -> Result<(), TransferError> {
+    if required != 0 {
+        if let Ok(available) = fs2::available_space(directory) {
+            if available < required {
+                return Err(TransferError::InsufficientSpace {
+                    path: directory.to_owned(), required: Some(required), available: Some(available),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_error(directory: &Path, source: io::Error, required: Option<u64>) -> TransferError {
+    if filesystem_details("download", None, &source)["reason"] == "insufficient_space" {
+        TransferError::InsufficientSpace {
+            path: directory.to_owned(), required, available: fs2::available_space(directory).ok(),
+        }
+    } else {
+        TransferError::Write { path: directory.to_owned(), source }
+    }
+}
+
+async fn sync_part(
+    output: &mut tokio::fs::File,
+    directory: &Path,
+    total: u64,
+    downloaded: u64,
+) -> Result<(), TransferError> {
+    let map_error = |error| write_error(directory, error, remaining(total, downloaded));
+    output.flush().await.map_err(map_error)?;
+    output.sync_data().await.map_err(map_error)?;
+    Ok(())
+}
+
 async fn copy_prefix(source: &Path, destination: &Path, bytes: u64) -> Result<(), TransferError> {
     let input = tokio::fs::File::open(source).await?;
+    let directory = part_directory(destination);
     let mut output = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(destination)
-        .await?;
-    let copied = tokio::io::copy(&mut input.take(bytes), &mut output).await?;
+        .await.map_err(|error| write_error(directory, error, Some(bytes)))?;
+    let copied = tokio::io::copy(&mut input.take(bytes), &mut output)
+        .await.map_err(|error| write_error(directory, error, None))?;
     if copied != bytes {
         return Err(TransferError::InvalidResume);
     }
-    output.sync_all().await?;
+    sync_part(&mut output, directory, bytes, copied).await?;
     Ok(())
 }
 
@@ -1475,7 +1642,12 @@ fn verify_file(
     let mut input = File::open(path)?;
     let mut prefix = vec![0_u8; required_prefix.len()];
     if !prefix.is_empty() {
-        input.read_exact(&mut prefix)?;
+        if let Err(error) = input.read_exact(&mut prefix) {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                return Err(TransferError::FormatMismatch);
+            }
+            return Err(error.into());
+        }
         if prefix != required_prefix {
             return Err(TransferError::FormatMismatch);
         }
@@ -1645,6 +1817,10 @@ fn is_resumable_error(error: &TransferError) -> bool {
             | TransferError::Broker(BrokerError::Transport { .. })
             | TransferError::Cancelled
             | TransferError::Io(_)
+            | TransferError::Write { .. }
+            | TransferError::InsufficientSpace { .. }
+            | TransferError::AuthorizationExpired
+            | TransferError::HttpStatus(_)
     )
 }
 
@@ -1660,6 +1836,8 @@ fn error_code(error: &TransferError) -> &'static str {
             "CANCELLED"
         }
         TransferError::Broker(_) => "NETWORK_FAILED",
+        TransferError::InsufficientSpace { .. } => "INSUFFICIENT_SPACE",
+        TransferError::Write { .. } => "IO_FAILED",
         TransferError::Io(_) => "IO_FAILED",
         _ => "TRANSFER_FAILED",
     }

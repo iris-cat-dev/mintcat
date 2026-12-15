@@ -91,12 +91,8 @@
   min-width: 0;
   min-height: 460px;
   padding: 22px 26px 18px;
-  border: 1px solid var(--mc-frame-edge);
-  border-radius: calc(var(--mc-radius-xl) + 6px);
   outline: none;
-  background: radial-gradient(ellipse at 50% 0%, color-mix(in srgb, var(--mc-accent) 9%, transparent), transparent 68%),
-    color-mix(in srgb, var(--mc-panel-bg) 92%, transparent);
-  box-shadow: var(--mc-workspace-shadow);
+  background: var(--mc-window-bg);
 }
 
 .mc-onboarding-body {
@@ -147,7 +143,7 @@
 .mc-onboarding-emblem {
   width: 54px;
   height: 54px;
-  border-radius: calc(var(--mc-radius-xl) + 4px);
+  background: transparent;
 }
 
 .mc-onboarding-heading { min-width: 0; }

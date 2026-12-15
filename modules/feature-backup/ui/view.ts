@@ -1,36 +1,43 @@
-import type { ActionRequired, JobEvent, JobSnapshot } from '@mintcat/sdk-ts';
-import type { Json } from '@mintcat/sdk-ui';
-import { getSharedRuntime, getUiLanguage, pickLocalPath, pickSavePath, tr } from '@mintcat/sdk-ui';
+import type { ActionRequired, JobSnapshot } from '@mintcat/sdk-ts';
+import type { Json, UiErrorPresentation } from '@mintcat/sdk-ui';
+import { getSharedRuntime, getUiLanguage, pickLocalPath, pickSavePath, tr, UiErrorNotice } from '@mintcat/sdk-ui';
 import type { TableColumnsType } from 'antd';
 import type { ReactElement } from 'react';
 
 type BackupMethod = 'backup.export' | 'backup.restore' | 'backup.recover' | 'backup.cloud.upload' | 'backup.cloud.download' | 'library.import-legacy' | 'library.config-import';
-export type TrackedTask = { jobId: string; actionId: string; targetPath: string; replaceExisting?: true };
+export type TrackedTask = { jobId: string; actionId: string; targetPath: string; method?: BackupMethod; replaceExisting?: true; gone?: true };
 export type PendingRequest = { key: string; method: BackupMethod; params: Record<string, Json>; targetPath: string };
 export type CloudBackupRecord = { id: string; createdAt: string; size: number; checksum?: string; appVersion?: string; note?: string };
-export type TaskView = { afterSeq: number; events: JobEvent[]; error: string; snapshot?: JobSnapshot; action?: ActionRequired };
+export type TaskView = {
+  afterSeq: number;
+  progress?: number;
+  error: string;
+  failure?: UiErrorPresentation;
+  snapshot?: JobSnapshot;
+  action?: ActionRequired;
+  unavailable?: boolean;
+  current?: boolean;
+};
 type Fields = { output: string; source: string; note: string; legacySource: string; configSource: string; configFormat: 'backup' | 'legacy-sqlite' };
 export interface BackupModel {
   fields: Fields;
   tasks: { jobs: TrackedTask[]; pending: PendingRequest[]; credentials: Record<string, boolean> };
   records: CloudBackupRecord[];
   views: Map<string, TaskView>;
-  expandedJobs: Set<string>;
   busy: string;
-  status: string;
-  statusError: boolean;
+  submitting?: PendingRequest;
   statusLibraryNotEmpty: boolean;
+  statusFailure?: UiErrorPresentation;
   historyLoading: boolean;
-  historyError: string;
-  cloudUnconfigured: boolean;
+  historyFailure?: UiErrorPresentation;
   existingJob: string;
   subscribe(listener: () => void): () => void;
   getRevision(): number;
   updateField(key: keyof Fields, value: string): void;
   updateExistingJob(value: string): void;
-  expandJobs(keys: string[]): void;
   confirmPending(task: TrackedTask, reviewed: ActionRequired): Promise<void>;
-  perform(name: string, action: () => Promise<void>): void;
+  perform(name: string, action: () => Promise<void>, operation: string): void;
+  pendingFailure(request: PendingRequest): UiErrorPresentation;
   clearStatus(): void;
   exportArchive(): Promise<void>;
   restoreArchive(): Promise<void>;
@@ -134,6 +141,12 @@ const commandLabels: Record<BackupMethod, string> = {
 };
 const replacementLabel = tr('替换当前模组库', 'Replace current mod library');
 
+export function backupOperation(method?: string, replacement = false): string {
+  if (replacement) return replacementLabel;
+  return method && Object.prototype.hasOwnProperty.call(commandLabels, method) ? commandLabels[method as BackupMethod]
+    : tr('备份或导入任务', 'Backup or import job');
+}
+
 function localizeImportWarning(warning: string): string {
   if (warning === 'legacy OAuth credentials were not imported') {
     return tr('未导入旧版账号凭据。', 'Legacy account credentials were not imported.');
@@ -141,23 +154,23 @@ function localizeImportWarning(warning: string): string {
   if (warning === 'legacy OAuth rows contained no credential secret') {
     return tr('旧版账号记录不含可导入的凭据。', 'Legacy account records contain no importable credentials.');
   }
-  let match = /^legacy installation for (.+) was not mapped because multiple registered installations exist$/.exec(warning);
-  if (match) {
-    return tr(`未自动映射「${match[1]}」的旧版安装目录，因为当前存在多个已关联的安装目录。`, `The legacy installation for ${match[1]} was not mapped automatically because multiple linked installation folders exist.`);
+  if (/[\\/{\[\r\n]|authorization|bearer|secret|token|password|api[-_ ]?key|cookie|credential|密钥|密码|令牌/i.test(warning)) {
+    return tr('部分旧版数据未能完整导入，请核对配置和模组列表。', 'Some legacy data may be incomplete. Check the imported profiles and mod list.');
   }
-  match = /^game (.+) has no configured installation path$/.exec(warning);
-  if (match) {
-    return tr(`游戏「${match[1]}」未配置安装目录路径。`, `Game "${match[1]}" has no configured installation folder path.`);
+  if (/^legacy installation for .+ was not mapped because multiple registered installations exist$/.test(warning)) {
+    return tr('同一游戏关联了多个目录，未能自动匹配旧版安装目录。请在游戏设置中核对目标目录。', 'Multiple folders are linked to the same game. Check the target in Game settings because the legacy folder could not be matched automatically.');
   }
-  match = /^legacy cache path for mod (.+) is unverified and is not an artifact or receipt$/.exec(warning);
-  if (match) {
-    return tr(`模组「${match[1]}」的旧版缓存路径尚未校验，将在安装时重新验证。`, `The legacy cache path for mod ${match[1]} is unverified and will be verified during installation.`);
+  if (/^game .+ has no configured installation path$/.test(warning)) {
+    return tr('部分游戏尚未配置安装目录，请在游戏设置中关联目录。', 'Some games have no installation folder. Link them in Game settings.');
   }
-  match = /^legacy installedHash for game (.+) was retained only as an unverified hint$/.exec(warning);
-  if (match) {
-    return tr(`游戏「${match[1]}」的旧版安装摘要仅作为未校验参考保留。`, `The legacy install hash for game ${match[1]} was retained only as an unverified hint.`);
+  if (/^legacy cache path for mod .+ is unverified and is not an artifact or receipt$/.test(warning)) {
+    return tr('部分模组的旧版缓存尚未校验，将在安装时重新验证。', 'Some legacy mod files are unverified. They will be checked during installation.');
   }
-  return warning;
+  if (/^legacy installedHash for game .+ was retained only as an unverified hint$/.test(warning)) {
+    return tr('旧版安装记录尚未校验，请在安装与打包中核对实际安装状态。', 'The legacy installation record is unverified. Check the actual status in Install & package.');
+  }
+  return /^[\p{Script=Han}，。；、：！？\s]+$/u.test(warning) && warning.length <= 180
+    ? warning : tr('部分旧版记录未能完整导入，请核对配置和模组列表。', 'Some legacy records may be incomplete. Check the imported profiles and mod list.');
 }
 export function formatBytes(value: string | number): string {
   const bytes = typeof value === 'string' && value.trim() ? Number(value) : value;
@@ -172,14 +185,6 @@ export function formatBytes(value: string | number): string {
 export function formatDate(value: string | number): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? String(value) || '-' : date.toLocaleString(getUiLanguage());
-}
-
-function JsonDisclosure({ label, value }: { label: string; value: unknown }): ReactElement {
-  const { React } = getSharedRuntime();
-  const [open, setOpen] = React.useState(false);
-  return React.createElement('details', { className: 'mintcat-import-disclosure', onToggle: event => setOpen(event.currentTarget.hasAttribute('open')) },
-    React.createElement('summary', null, label),
-    open ? React.createElement('pre', { className: 'mintcat-backup-json' }, JSON.stringify(value, null, 2)) : null);
 }
 
 export function ImportProfileList({ source }: { source: unknown }): ReactElement | null {
@@ -225,14 +230,13 @@ export function ImportPendingBar({ model, task, action }: ImportPendingProps): R
       h('div', null,
         h('h4', null, replacement ? tr('旧版模组库替换待确认', 'Legacy library replacement ready to confirm')
           : legacy ? tr('旧版数据待确认导入', 'Legacy import ready to confirm') : tr('便携备份待确认恢复', 'Portable backup ready to confirm')),
-        h('p', null, replacement ? legacyReplacementScope : task.targetPath || (legacy ? legacyImportScope : portableRestoreScope)),
-        replacement && task.targetPath ? h('p', null, task.targetPath) : null)),
+        h('p', null, replacement ? legacyReplacementScope : legacy ? legacyImportScope : portableRestoreScope))),
     h(ImportProfileList, { source: action.target }),
     h('div', { className: 'mintcat-import-actions' },
       h(Antd.Button, {
         disabled: !!model.busy,
         loading: model.busy === `reject:${action.actionId}`,
-        onClick: () => model.perform(`reject:${action.actionId}`, () => model.reject(task, action)),
+        onClick: () => model.perform(`reject:${action.actionId}`, () => model.reject(task, action), tr('取消导入', 'Cancel import')),
       }, tr('取消', 'Cancel')),
       h(Antd.Button, {
         type: 'primary',
@@ -240,7 +244,7 @@ export function ImportPendingBar({ model, task, action }: ImportPendingProps): R
         className: replacement ? undefined : 'glass-primary-action',
         disabled: !!model.busy,
         loading: model.busy === `confirm:${action.actionId}`,
-        onClick: () => model.perform(`confirm:${action.actionId}`, () => model.confirmPending(task, action)),
+        onClick: () => model.perform(`confirm:${action.actionId}`, () => model.confirmPending(task, action), tr('处理导入确认', 'Review import request')),
       }, replacement ? tr('审阅替换', 'Review replacement') : legacy ? tr('确认导入', 'Import') : tr('确认恢复', 'Restore'))));
 }
 
@@ -278,245 +282,246 @@ export function ImportResultCard({ snapshot, footer, replacement }: { snapshot: 
 export function BackupView({ model }: { model: BackupModel }) {
   const { React, Antd, Icons } = getSharedRuntime();
   const h = React.createElement;
-  const { Alert, Button, Collapse, Flex, Input, Select, Space, Table, Tag, Typography } = Antd;
+  const { Button, Input, Select, Table } = Antd;
   React.useSyncExternalStore(model.subscribe, model.getRevision, model.getRevision);
-  const [showCloudDetails, setShowCloudDetails] = React.useState(false);
+  const [historyOpen, setHistoryOpen] = React.useState(false);
+  const [cloudOpen, setCloudOpen] = React.useState(false);
+  const [diagnosing, setDiagnosing] = React.useState(false);
+  const cloudSection = React.useRef<HTMLDetailsElement>(null);
 
-  const icon = (name: keyof typeof Icons) => h(Icons[name] as typeof Icons.CloudOutlined);
-  const actionButton = (name: string, label: string, action: () => Promise<void>, options: { primary?: boolean; icon?: ReactElement; text?: boolean; small?: boolean; danger?: boolean } = {}) => h(Button, {
-    type: options.primary ? 'primary' : options.text ? 'text' : 'default',
-    size: options.text || options.small ? 'small' : 'middle',
-    className: options.primary ? 'glass-primary-action' : undefined,
-    icon: options.icon,
-    danger: options.danger,
+  const button = (name: string, label: string, action: () => Promise<void>, style?: 'primary' | 'text' | 'danger', operation = label) => h(Button, {
+    type: style === 'danger' ? 'default' : style,
+    danger: style === 'danger',
     disabled: !!model.busy,
     loading: model.busy === name,
-    onClick: () => model.perform(name, action),
+    onClick: () => model.perform(name, action, operation),
   }, label);
-  const pathInput = (key: Exclude<keyof Fields, 'configFormat'>, label: string, placeholder: string) => h(Input, {
-    value: model.fields[key], 'aria-label': label, placeholder,
+  const row = (title: string, description: string, ...controls: ReactElement[]) => h('div', { className: 'mintcat-backup-row' },
+    h('div', { className: 'mintcat-backup-info' }, h('strong', null, title), h('p', null, description)),
+    h('div', { className: 'mintcat-backup-controls' }, ...controls));
+  const pathInput = (key: Exclude<keyof Fields, 'configFormat'>, label: string) => h(Input, {
+    value: model.fields[key], 'aria-label': label, placeholder: label,
+    disabled: !!model.busy,
     onChange: (event: { target: { value: string } }) => model.updateField(key, event.target.value),
   });
-  const browseSave = async (key: 'output'): Promise<void> => {
-    const picked = await pickSavePath({ title: tr('选择便携备份导出位置', 'Choose where to save the portable backup'), defaultName: 'mintcat-backup.json', extensions: ['json'] });
-    if (picked) model.updateField(key, picked);
+  const save = async (action: () => Promise<void>) => {
+    const path = await pickSavePath({ title: tr('选择备份保存位置', 'Save backup as'), defaultName: 'mintcat-backup.json', extensions: ['json'] });
+    if (!path) return;
+    model.updateField('output', path);
+    await action();
   };
-  const browseOpen = async (key: 'source' | 'legacySource' | 'configSource', title: string, extensions: string[]): Promise<void> => {
-    const picked = await pickLocalPath({ kind: 'file', title, extensions });
-    if (picked) model.updateField(key, picked);
+  const legacyExtensions = ['sqlite', 'sqlite3', 'db', 'zip', 'json'];
+  const choose = async (key: 'source' | 'legacySource' | 'configSource', title: string, extensions?: string[], then?: () => Promise<void>) => {
+    const path = await pickLocalPath(extensions ? { kind: 'file', title, extensions } : { kind: 'directory', title });
+    if (!path) return;
+    model.updateField(key, path);
+    await then?.();
   };
-  const browseOpenDir = async (key: 'legacySource' | 'configSource', title: string): Promise<void> => {
-    const picked = await pickLocalPath({ kind: 'directory', title });
-    if (picked) model.updateField(key, picked);
+  const exportBackup = button('export', tr('导出备份', 'Export backup'), () => save(model.exportArchive), 'primary');
+  const recover = button('recover', tr('检查并恢复维护状态', 'Check & recover'), model.recover);
+  const solution = (failure: UiErrorPresentation) => {
+    if (failure.action !== 'cloud') return null;
+    if (failure.kind === 'recovery-required') return recover;
+    if (failure.kind === 'cloud-prerequisite') return exportBackup;
+    return null;
   };
-  const hasTerminalJobs = model.tasks.jobs.some(task => isTerminalJob(model.views.get(task.jobId)?.snapshot));
-  const error = (message: string) => message ? h(Alert, { type: 'error', showIcon: true, message, role: 'alert', className: 'mintcat-backup-feedback' }) : null;
 
-  const columns: TableColumnsType<CloudBackupRecord> = [
-    { title: tr('创建时间', 'Created'), dataIndex: 'createdAt', key: 'createdAt', width: 172, render: (value: string) => formatDate(value) },
-    { title: tr('体积', 'Size'), dataIndex: 'size', key: 'size', width: 92, render: (value: number) => formatBytes(value) },
-    { title: tr('版本', 'Version'), dataIndex: 'appVersion', key: 'appVersion', width: 84, render: (value?: string) => value ? h(Tag, { color: 'purple' }, value) : '-' },
-    { title: tr('备注', 'Note'), dataIndex: 'note', key: 'note', ellipsis: true, render: (value?: string) => value || '-' },
-    { title: tr('操作', 'Actions'), key: 'actions', width: 108, render: (_, record) => actionButton(`download:${record.id}`, tr('下载', 'Download'), () => model.download(record.id), { text: true, icon: icon('DownloadOutlined') }) },
-  ];
-
-  const jobItems = model.tasks.jobs.map(task => {
+  const current: TrackedTask[] = [];
+  const history: TrackedTask[] = [];
+  let gone = 0;
+  let checking = 0;
+  let unavailable = 0;
+  let connectionFailure: UiErrorPresentation | undefined;
+  let latest: TrackedTask | undefined;
+  for (const task of model.tasks.jobs) {
+    const view = model.views.get(task.jobId);
+    if (task.gone) ++gone;
+    if (task.gone || (isTerminalJob(view?.snapshot) && !view?.current)) history.push(task);
+    else if (isTerminalJob(view?.snapshot)) {
+      if (latest) history.push(latest);
+      latest = task;
+    } else if (view?.unavailable && view.failure && ['job-not-found', 'generic', 'daemon-unavailable', 'source-network'].includes(view.failure.kind)) {
+      ++unavailable;
+      connectionFailure ??= view.failure;
+    } else if (!view?.snapshot && !view?.error) ++checking;
+    else current.push(task);
+  }
+  if (latest) current.push(latest);
+  const taskRow = (task: TrackedTask) => {
     const view = model.views.get(task.jobId);
     const snapshot = view?.snapshot;
-    const action = view?.action;
     const state = snapshot?.state;
-    const pendingImport = action?.state === 'pending' && action.kind === 'backup-owner-import';
-    const replacement = task.replaceExisting === true || (action !== undefined && isLegacyReplacementAction(action));
-    const legacyCompleted = isCompletedLegacyImport(snapshot);
-    return {
-      key: task.jobId,
-      label: h(Space, { size: 8, wrap: true },
-        h(Typography.Text, { strong: true }, replacement ? replacementLabel : snapshot ? commandLabels[snapshot.command as BackupMethod] ?? tr('备份或导入任务', 'Backup or import job') : tr('后台任务', 'Background job')),
-        h(Tag, { color: state === 'succeeded' ? 'success' : state === 'failed' ? 'error' : state === 'awaiting-approval' ? 'warning' : 'processing' }, legacyCompleted && !replacement ? tr('旧版数据已导入', 'Legacy data imported') : state ? stateLabels[state] ?? state : tr('读取中', 'Loading')),
-        h(Typography.Text, { type: 'secondary', code: true }, task.jobId)),
-      children: h(Flex, { vertical: true, gap: 12 },
-        error(view?.error ?? ''),
-        snapshot ? h(ImportResultCard, { snapshot, replacement }) : null,
-        pendingImport ? h(ImportPendingBar, { key: action.actionId, model, task, action })
-          : state === 'awaiting-approval' && !action ? h(Alert, { type: 'warning', showIcon: true, message: tr('正在准备确认信息，请稍候。', 'Preparing confirmation details…') }) : null,
-        h(JsonDisclosure, { label: tr('任务技术详情（JSON）', 'Technical job details (JSON)'), value: {
-          targetPath: task.targetPath || undefined, snapshot, events: view?.events ?? [], ...(action && !pendingImport ? { action } : {}),
-        } }),
-        state === 'succeeded' && snapshot?.command === 'backup.cloud.download' && task.targetPath
-          ? h(Flex, { vertical: true, gap: 8 },
-            h(Typography.Text, { type: 'secondary' }, tr(`已下载至 ${task.targetPath}。点击下方按钮并在确认弹窗中同意后开始恢复。`, `Downloaded to ${task.targetPath}. Click below and confirm in the dialog to restore.`)),
-            actionButton(`restore:${task.jobId}`, tr('恢复已下载的备份', 'Restore downloaded backup'), () => model.restoreDownload(task), { icon: icon('RollbackOutlined') })) : null),
-    };
-  });
-
-  const hasActiveOrPendingTasks = model.tasks.pending.length > 0 || jobItems.length > 0;
-  const cloudUnconfigured = model.cloudUnconfigured && model.records.length === 0;
-
-  const restoreRow = h('div', { className: 'mintcat-backup-row' },
-    h('div', { className: 'mintcat-backup-row-info' },
-      h('div', { className: 'mintcat-backup-row-title' }, tr('恢复便携备份（.json）', 'Restore portable backup (.json)')),
-      h('div', { className: 'mintcat-backup-row-desc' }, tr('将便携备份（.json）恢复至当前空模组库，弹窗确认后开始恢复。', 'Restore a portable backup (.json) into the current empty mod library after confirming in the dialog.'))),
-    h('div', { className: 'mintcat-backup-row-control' },
-      pathInput('source', tr('待恢复备份路径', 'Backup path to restore'), tr('输入待恢复的便携备份（.json）完整路径', 'Enter the full path to the portable backup (.json)')),
-      h('div', { className: 'mintcat-backup-control-actions' },
-        h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseOpen('source', tr('选择便携备份（.json）', 'Select a portable backup (.json)'), ['json']) }, tr('浏览', 'Browse')),
-        actionButton('restore', tr('恢复备份', 'Restore backup'), model.restoreArchive, { icon: icon('RollbackOutlined') }))));
-  const legacyRow = h('div', { className: 'mintcat-backup-row' },
-    h('div', { className: 'mintcat-backup-row-info' },
-      h('div', { className: 'mintcat-backup-row-title' }, tr('导入旧版数据（SQLite / ZIP / 配置目录）', 'Import legacy data (SQLite / ZIP / folder)')),
-      h('div', { className: 'mintcat-backup-row-desc' }, tr('以只读方式导入 0.2–0.6 旧版 MintCat 数据库（.sqlite）、配置压缩包（.zip）或配置目录，可在确认弹窗中按需勾选账号凭据。「替换当前模组库」仅支持 SQLite 数据库，须先卸载所有已部署的模组。', 'Import mods and profiles in read-only mode from MintCat 0.2–0.6 databases (.sqlite), archive zips (.zip), or configuration folders. Opt into credentials in the dialog if needed. Replacement requires a SQLite database and all active mod deployments must be uninstalled first.'))),
-    h('div', { className: 'mintcat-backup-row-control' },
-      pathInput('legacySource', tr('旧版数据路径', 'Legacy data path'), tr('输入旧版 .sqlite、.zip 或配置目录完整路径', 'Enter the full path to a legacy .sqlite, .zip, or configuration folder')),
-      h('div', { className: 'mintcat-backup-control-actions' },
-        h(Button, { icon: icon('FileOutlined'), disabled: !!model.busy, onClick: () => void browseOpen('legacySource', tr('选择旧版 MintCat 存档（.sqlite / .zip / .json）', 'Select a legacy MintCat archive (.sqlite / .zip / .json)'), ['sqlite', 'db', 'sqlite3', 'zip', 'json']) }, tr('选文件', 'File')),
-        h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseOpenDir('legacySource', tr('选择旧版 MintCat 配置目录', 'Select a legacy MintCat configuration folder')) }, tr('选目录', 'Folder')),
-        actionButton('legacy-import', tr('导入旧版数据', 'Import legacy data'), model.importLegacy),
-        actionButton('legacy-replace', replacementLabel, model.replaceLegacy, { danger: true }))));
+    const method = task.method ?? (snapshot?.command as BackupMethod | undefined);
+    const title = backupOperation(method, task.replaceExisting);
+    const remove = h(Button, { type: 'text', onClick: () => model.removeJob(task.jobId) }, tr('移除记录', 'Remove record'));
+    if (task.gone) return h('div', { key: task.jobId },
+      row(tr(`${title}记录已失效`, `${title} record expired`),
+        tr('后台已找不到此任务，无法据此判断结果。移除记录不会删除文件。', 'The job is no longer available. Its outcome is unknown. Removing the record keeps your files.'), remove));
+    const action = view?.action;
+    if (!view?.unavailable && action?.kind === 'backup-owner-import' && action.state === 'pending') {
+      return h(ImportPendingBar, { key: task.jobId, model, task, action });
+    }
+    const done = isTerminalJob(snapshot);
+    const downloaded = state === 'succeeded' && method === 'backup.cloud.download' && task.targetPath;
+    const progress = !view?.unavailable && view?.progress !== undefined && state === 'running' ? ` · ${view.progress}%` : '';
+    const recovery = !view?.unavailable && state === 'recovery-required';
+    const uncertainUpload = recovery && method === 'backup.cloud.upload';
+    if (view?.failure) {
+      const failure = uncertainUpload ? {
+        ...view.failure, title: tr('云端上传结果未知', 'Cloud upload outcome unknown'),
+        description: tr('请核对云端快照的时间和备注，不要重复上传。', 'Check cloud snapshot times and notes before uploading again.'),
+      } : view.failure;
+      return h('div', { key: task.jobId, className: 'mintcat-backup-task' },
+        h(UiErrorNotice, {
+          error: failure, hideAction: uncertainUpload || failure.action === 'cloud',
+          actions: h(React.Fragment, null,
+            uncertainUpload ? h(Button, { onClick: () => {
+              cloudSection.current?.focus();
+              cloudSection.current?.scrollIntoView({ block: 'start' });
+            } }, tr('核对云端快照', 'Check cloud snapshots'))
+              : recovery ? recover : solution(failure),
+            done ? remove : null),
+        }),
+        done && snapshot ? h('small', null, formatDate(snapshot.updatedAt)) : null);
+    }
+    return h('div', { key: task.jobId, className: 'mintcat-backup-task' },
+      h('div', { className: 'mintcat-backup-row' },
+        h('div', { className: 'mintcat-backup-info' },
+          h('strong', null, title),
+          h('p', { role: 'status' }, state ? stateLabels[state] : '', progress),
+          done && snapshot ? h('small', null, formatDate(snapshot.updatedAt)) : null),
+        h('div', { className: 'mintcat-backup-controls' },
+          downloaded ? button(`restore:${task.jobId}`, tr('恢复已下载的备份', 'Restore downloaded backup'), () => model.restoreDownload(task)) : null,
+          done ? remove : null)),
+      snapshot && done ? h(ImportResultCard, { snapshot, replacement: task.replaceExisting }) : null);
+  };
+  const columns: TableColumnsType<CloudBackupRecord> = [
+    { title: tr('创建时间', 'Created'), dataIndex: 'createdAt', render: (value: string) => formatDate(value) },
+    { title: tr('大小', 'Size'), dataIndex: 'size', render: (value: number) => formatBytes(value) },
+    { title: tr('版本', 'Version'), dataIndex: 'appVersion' },
+    { title: tr('备注', 'Note'), dataIndex: 'note', ellipsis: true },
+    { title: tr('操作', 'Actions'), key: 'actions', width: 110, render: (_, record) =>
+      button(`download:${record.id}`, tr('下载', 'Download'), () => save(() => model.download(record.id)), 'text', commandLabels['backup.cloud.download']) },
+  ];
+  const cloudFailure = model.historyFailure;
+  const legacyConfig = model.fields.configFormat === 'legacy-sqlite';
+  const legacyFile = tr('选择旧版数据库或配置文件', 'Choose a legacy database or configuration file');
+  const legacyFolder = tr('选择旧版配置目录', 'Choose a legacy configuration folder');
+  const localTitle = tr('本机备份', 'Local backup');
+  const cloudTitle = tr('云端快照同步', 'Cloud snapshot sync');
   return h('section', { className: 'mintcat-backup-page', 'aria-label': tr('备份与恢复', 'Backup & restore') },
-    h('div', { className: 'mintcat-backup-header' },
-      h('div', { className: 'mintcat-backup-heading' },
-        h('h2', { className: 'mintcat-backup-title' }, tr('备份与恢复', 'Backup & restore')),
-        h('p', { className: 'mintcat-backup-subtitle' }, tr('导出或恢复本机便携备份（.json），按需同步云端快照或导入旧版数据。', 'Export or restore local portable backups (.json), sync cloud snapshots on demand, or import legacy data.')))),
-    model.status ? h(Alert, {
-      type: model.statusError ? 'error' : 'info',
-      showIcon: true,
-      closable: true,
-      onClose: model.clearStatus,
-      message: model.status,
-      role: model.statusError ? 'alert' : 'status',
-      className: 'mintcat-backup-feedback',
+    h('h2', { className: 'mintcat-backup-title' }, tr('备份与恢复', 'Backup & restore')),
+    h('h3', null, localTitle),
+    row(tr('导出备份', 'Export backup'),
+      tr('将模组列表、分组、顺序和设置保存为便携备份（.json），不包含模组文件或登录凭据。',
+        'Save your mod list, groups, load order and settings as a portable backup (.json). Mod files and login credentials are not included.'),
+      exportBackup),
+    row(tr('从备份恢复', 'Restore from backup'),
+      tr('选择之前导出的 .json 文件，核对配置后恢复到空模组库。', 'Choose an exported .json file and review the profiles before restoring into an empty library.'),
+      button('restore', tr('选择文件', 'Choose file'), () => choose('source', tr('选择便携备份', 'Choose a portable backup'), ['json'], model.restoreArchive), undefined, commandLabels['backup.restore'])),
+
+    h('h3', null, tr('旧版数据', 'Legacy data')),
+    row(tr('导入旧版 MintCat 数据', 'Import legacy MintCat data'),
+      tr('支持 0.2–0.6 版数据库、ZIP、配置文件或目录。只读原文件，不覆盖已有配置。', 'Choose a 0.2–0.6 database, ZIP, configuration file or folder. Source files and existing profiles are not overwritten.'),
+      button('legacy-folder', tr('选择目录', 'Choose folder'), () => choose('legacySource', legacyFolder, undefined, model.importLegacy), 'text', commandLabels['library.import-legacy']),
+      button('legacy-import', tr('导入旧版数据', 'Import legacy data'), () => choose('legacySource', legacyFile, legacyExtensions, model.importLegacy))),
+
+    model.statusFailure ? h(UiErrorNotice, {
+      error: model.statusFailure, onClose: model.clearStatus,
+      hideAction: model.statusFailure.action === 'cloud', actions: solution(model.statusFailure),
     }) : null,
+    checking || unavailable || current.length || model.tasks.pending.length
+      ? h('section', { className: 'mintcat-backup-tasks', 'aria-label': tr('当前任务', 'Current jobs') },
+        h('div', { className: 'mintcat-backup-task-heading' },
+          h('h3', null, tr('当前任务', 'Current jobs')),
+          unavailable || current.some(task => !isTerminalJob(model.views.get(task.jobId)?.snapshot))
+            ? button('jobs-refresh', tr('刷新状态', 'Refresh status'), model.poll, 'text') : null),
+        checking && !unavailable ? h('p', { role: 'status' }, tr('正在检查任务状态…', 'Checking job status…')) : null,
+        connectionFailure ? h(UiErrorNotice, { error: {
+          ...connectionFailure,
+          title: tr(`暂时无法读取状态（${unavailable} 项备份或导入任务）`, `Status unavailable for ${unavailable} backup or import ${unavailable === 1 ? 'task' : 'tasks'}`),
+        } }) : null,
+        ...model.tasks.pending.map(request => {
+          const operation = backupOperation(request.method, request.params.replaceExisting === true);
+          if (model.submitting === request) return h('p', { key: request.key, role: 'status' },
+            tr(`正在提交：${operation}…`, `Submitting: ${operation}…`));
+          return h(UiErrorNotice, {
+            key: request.key, error: model.pendingFailure(request),
+            actions: button(`pending:${request.key}`, tr('重新获取任务', 'Reconnect to task'), () => model.resolvePending(request)),
+          });
+        }),
+        ...current.map(taskRow)) : null,
+    history.length ? h('details', { className: 'mintcat-backup-history', onToggle: event => setHistoryOpen(event.currentTarget.hasAttribute('open')) },
+      h('summary', null, tr(`历史记录（${history.length}）`, `History (${history.length})`),
+        gone ? h('span', null, tr(`${gone} 条记录已失效`, `${gone} expired`)) : null),
+      historyOpen ? h('div', null,
+        row(tr('仅清除本机记录', 'Clear local records only'),
+          tr('移除所有已结束和失效的记录，不删除备份文件。', 'Remove all finished and expired records without deleting backup files.'),
+          h(Button, { onClick: model.clearCompletedTasks }, tr('清除已结束记录', 'Clear finished records'))),
+        ...history.map(taskRow)) : null) : null,
 
-    hasActiveOrPendingTasks ? h('div', { className: 'mintcat-backup-group mintcat-backup-group--highlight' },
-      h('div', { className: 'mintcat-backup-group-header' },
-        h('div', { className: 'mintcat-backup-group-title-row' },
-          h('h3', { className: 'mintcat-backup-group-title' }, tr('当前备份与恢复任务', 'Current backup & restore jobs')),
-          h(Tag, { color: 'processing' }, tr(`${model.tasks.pending.length + jobItems.length} 项`, `${model.tasks.pending.length + jobItems.length} total`))),
-        h(Space, { size: 6 },
-          hasTerminalJobs ? h(Button, { size: 'small', onClick: () => model.clearCompletedTasks() }, tr('清除已结束记录', 'Clear finished tasks')) : null,
-          actionButton('jobs-refresh', tr('刷新状态', 'Refresh status'), model.poll, { small: true, icon: icon('ReloadOutlined') }))),
-      h('div', { className: 'mintcat-backup-group-body' },
-        ...model.tasks.pending.map(request => h('div', { key: request.key, className: 'mintcat-backup-pending' },
-          h('div', { className: 'mintcat-backup-pending-head' },
-            h('strong', null, `${request.method === 'library.import-legacy' && request.params.replaceExisting === true ? replacementLabel : commandLabels[request.method]} · ${tr('尚未取得提交结果', 'Submission result not yet received')}`),
-            h(Typography.Text, { code: true }, request.key)),
-          h(JsonDisclosure, { label: tr('请求技术详情（JSON）', 'Technical request details (JSON)'), value: request.params }),
-          actionButton(`pending:${request.key}`, tr('重新获取任务', 'Reconnect to task'), () => model.resolvePending(request), { primary: true }))),
-        jobItems.length ? h(Collapse, {
-          size: 'small',
-          items: jobItems,
-          activeKey: [...model.expandedJobs],
-          onChange: (keys: string | string[]) => model.expandJobs(typeof keys === 'string' ? [keys] : keys),
-        }) : null)) : null,
+    h('details', {
+      id: 'cloud-snapshot-sync', ref: cloudSection, tabIndex: -1, 'aria-label': cloudTitle,
+      onFocus: event => { if (event.target === event.currentTarget) event.currentTarget.setAttribute('open', ''); },
+      onToggle: event => setCloudOpen(event.currentTarget.hasAttribute('open')),
+    },
+    h('summary', null, h(Icons.CloudOutlined), cloudTitle,
+      !cloudOpen && cloudFailure?.kind === 'cloud-prerequisite' ? h('span', null, cloudFailure.title) : null),
+    cloudOpen ? h('div', { className: 'mintcat-backup-stack' },
+      h('div', { className: 'mintcat-backup-controls' },
+        pathInput('note', tr('云备份备注（可选）', 'Cloud backup note (optional)')),
+        button('upload', tr('立即备份至云端', 'Back up to cloud'), model.upload),
+        button('cloud-refresh', tr('刷新', 'Refresh'), model.refresh, 'text')),
+      cloudFailure
+        ? model.statusFailure?.kind === 'cloud-prerequisite' && cloudFailure.kind === 'cloud-prerequisite' ? null
+          : h(UiErrorNotice, { error: cloudFailure, hideAction: cloudFailure.action === 'cloud', actions: solution(cloudFailure) })
+        : h(Table<CloudBackupRecord>, {
+          columns, dataSource: model.records, rowKey: 'id', size: 'small', loading: model.historyLoading, pagination: false,
+          scroll: { x: 560 }, locale: { emptyText: tr('暂无云端备份记录', 'No cloud backups yet') },
+        })) : null),
 
-    /* Group 1: Clean Flat Rows for Local Portable Backup */
-    h('div', { className: 'mintcat-backup-group' },
-      h('div', { className: 'mintcat-backup-group-header' },
-        h('div', { className: 'mintcat-backup-group-title-row' },
-          h('h3', { className: 'mintcat-backup-group-title' }, tr('便携备份（.json）', 'Portable backup (.json)')),
-          h(Tag, { color: 'success' }, tr('推荐 · 离线可用', 'Recommended · Works offline')))),
-      h('div', { className: 'mintcat-backup-rows' },
-        h('div', { className: 'mintcat-backup-row' },
-          h('div', { className: 'mintcat-backup-row-info' },
-            h('div', { className: 'mintcat-backup-row-title' }, tr('导出便携备份（.json）', 'Export portable backup (.json)')),
-            h('div', { className: 'mintcat-backup-row-desc' }, tr('将模组配置、排序与对话记录保存为单个便携备份（.json）文件（亦作为云端下载保存路径）。', 'Save mod profiles, load order, and conversations in one portable backup (.json) file. This path is also used for cloud downloads.'))),
-          h('div', { className: 'mintcat-backup-row-control' },
-            pathInput('output', tr('备份导出路径', 'Backup export path'), '/Users/name/Backups/mintcat-backup.json'),
-            h('div', { className: 'mintcat-backup-control-actions' },
-              h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseSave('output') }, tr('浏览', 'Browse')),
-              actionButton('export', tr('导出备份', 'Export backup'), model.exportArchive, { primary: true, icon: icon('DownloadOutlined') })))),
-
-        restoreRow)),
-
-    /* Group 2: Cloud Backup */
-    h('div', { className: 'mintcat-backup-group', id: 'cloud-snapshot-sync', role: 'region', 'aria-label': tr('云端快照同步', 'Cloud snapshot sync'), tabIndex: -1 },
-      h('div', { className: 'mintcat-backup-group-header' },
-        h('div', { className: 'mintcat-backup-group-title-row' },
-          h('h3', { className: 'mintcat-backup-group-title' }, tr('云端快照同步', 'Cloud snapshot sync')),
-          cloudUnconfigured ? h(Tag, null, tr('未配置', 'Not configured')) : null),
-        (!cloudUnconfigured || showCloudDetails) ? actionButton('cloud-refresh', tr('刷新', 'Refresh'), model.refresh, { small: true, icon: icon('ReloadOutlined') }) : null),
-      cloudUnconfigured && !showCloudDetails
-        ? h('div', { className: 'mintcat-backup-rows' },
-          h('div', { className: 'mintcat-backup-row' },
-            h('div', { className: 'mintcat-backup-row-info' },
-              h('div', { className: 'mintcat-backup-row-title' }, tr('当前环境未配置远程云备份服务', 'Cloud backup is not configured')),
-              h('div', { className: 'mintcat-backup-row-desc' }, tr('日常备份与换机迁移直接使用上方「便携备份（.json）」即可完整保存所有配置。', 'Use Portable backup (.json) above to save all profiles and settings for regular backups or moving to a new computer.'))),
-            h(Button, { size: 'small', onClick: () => setShowCloudDetails(true) }, tr('展开云端选项', 'Show cloud options'))))
-        : h('div', { className: 'mintcat-backup-group-body' },
-          h('div', { className: 'mintcat-backup-cloud-controls' },
-            pathInput('note', tr('云备份备注', 'Cloud backup note'), tr('可选快照备注（例如：第五赛季更新前）', 'Optional note (e.g., before the Season 5 update)')),
-            actionButton('upload', tr('立即备份至云端', 'Back up to cloud now'), model.upload, { primary: true, icon: icon('CloudUploadOutlined') })),
-          cloudUnconfigured
-            ? h(Alert, { type: 'info', showIcon: true, message: model.historyError })
-            : error(model.historyError),
-          h(Table<CloudBackupRecord>, {
-            columns,
-            dataSource: model.records,
-            rowKey: 'id',
-            size: 'small',
-            loading: model.historyLoading,
-            pagination: false,
-            scroll: { x: 600 },
-            locale: { emptyText: tr('暂无云端备份记录', 'No cloud backups yet') },
-            expandable: { expandedRowRender: record => h('pre', { className: 'mintcat-backup-json' }, JSON.stringify(record, null, 2)) },
-          }))),
-
-    /* Group 3: Folded Advanced Migration & Recovery Tools */
-    h(Collapse, {
-      className: 'mintcat-backup-advanced',
-      items: [{
-        key: 'advanced',
-        label: h('div', { className: 'mintcat-backup-advanced-label' },
-          h('span', { className: 'mintcat-backup-advanced-title' }, tr('高级数据导入与维护工具', 'Advanced import & maintenance tools')),
-          h('span', { className: 'mintcat-backup-advanced-sub' }, tr('导入旧版数据（0.2–0.6） · 配置快照导入 · 维护状态自检 · 跟踪后台任务', 'Import legacy data (0.2–0.6) · Import configuration snapshot · Maintenance check · Track background job'))),
-        children: h('div', { className: 'mintcat-backup-rows mintcat-backup-rows--flush' },
-          legacyRow,
-
-          h('div', { className: 'mintcat-backup-row' },
-            h('div', { className: 'mintcat-backup-row-info' },
-              h('div', { className: 'mintcat-backup-row-title' }, tr('导入配置快照', 'Import configuration snapshot')),
-              h('div', { className: 'mintcat-backup-row-desc' }, tr('从便携备份（.json）或旧版数据库（SQLite）单独导入配置结构。', 'Import only the profile and configuration structure from a portable backup (.json) or legacy database (SQLite).'))),
-            h('div', { className: 'mintcat-backup-row-control mintcat-backup-row-control--multi' },
-              h(Select<string>, {
-                className: 'mintcat-backup-format-select',
-                value: model.fields.configFormat,
-                'aria-label': tr('配置导入格式', 'Configuration import format'),
-                options: [
-                  { value: 'backup', label: tr('便携备份（.json）', 'Portable backup (.json)') },
-                  { value: 'legacy-sqlite', label: tr('旧版存档（SQLite / ZIP / 目录）', 'Legacy archive (SQLite / ZIP / folder)') },
-                ],
-                onChange: (value: string) => model.updateField('configFormat', value),
-              }),
-              h('div', { className: 'mintcat-backup-control-input-group' },
-                pathInput('configSource', tr('配置快照路径', 'Configuration snapshot path'), tr('输入配置快照完整路径', 'Enter the full path to the configuration snapshot')),
-                h('div', { className: 'mintcat-backup-control-actions' },
-                  h(Button, { icon: icon('FolderOpenOutlined'), disabled: !!model.busy, onClick: () => void browseOpen('configSource', tr('选择配置快照文件', 'Select a configuration snapshot'), model.fields.configFormat === 'legacy-sqlite' ? ['sqlite', 'db', 'sqlite3', 'zip', 'json'] : ['json']) }, tr('浏览', 'Browse')),
-                  actionButton('config-import', tr('导入快照', 'Import snapshot'), model.importConfig))))),
-
-          h('div', { className: 'mintcat-backup-row' },
-            h('div', { className: 'mintcat-backup-row-info' },
-              h('div', { className: 'mintcat-backup-row-title' }, tr('维护状态自检与恢复', 'Maintenance check & recovery')),
-              h('div', { className: 'mintcat-backup-row-desc' }, tr('检查并清理异常中断遗留的维护锁定状态，绝不覆盖较新的写入数据。', 'Check for and clear maintenance locks left by interrupted operations without overwriting newer data.'))),
-            actionButton('recover', tr('检查并恢复维护状态', 'Check & recover'), model.recover)),
-
-          h('div', { className: 'mintcat-backup-row' },
-            h('div', { className: 'mintcat-backup-row-info' },
-              h('div', { className: 'mintcat-backup-row-title' }, tr('跟踪后台任务', 'Track background job')),
-              h('div', { className: 'mintcat-backup-row-desc' }, tr('输入已知的后台备份或导入任务 ID 以查看进度与确认操作。', 'Enter an existing background backup or import job ID to follow its progress and confirmations.'))),
-            h('div', { className: 'mintcat-backup-row-control' },
-              h(Input, {
-                value: model.existingJob,
-                placeholder: tr('后台任务 ID', 'Background job ID'),
-                'aria-label': tr('后台任务 ID', 'Background job ID'),
-                onChange: (event: { target: { value: string } }) => model.updateExistingJob(event.target.value),
-              }),
-              h('div', { className: 'mintcat-backup-control-actions' },
-                actionButton('attach', tr('跟踪任务', 'Track job'), model.attach)))),
-
-          h('div', { className: 'mintcat-backup-row' },
-            h('div', { className: 'mintcat-backup-row-info' },
-              h('div', { className: 'mintcat-backup-row-desc' },
-                tr('安全说明：便携备份（.json）不包含登录凭据或系统级授权记录；恢复要求当前模组库为空并经弹窗确认。', 'Security note: Portable backups (.json) exclude login credentials and system authorization records. Restoring requires an empty mod library and confirmation in the dialog.'))))),
-      }],
-    }));
+    h('details', { className: 'mintcat-backup-advanced' },
+      h('summary', { className: 'mintcat-backup-advanced-label' }, tr('更多恢复选项', 'More recovery options')),
+      h('h3', null, tr('手动输入路径', 'Enter paths manually')),
+      h('div', { className: 'mintcat-backup-stack' },
+        h('div', { className: 'mintcat-backup-controls' },
+          pathInput('output', tr('备份导出路径', 'Backup export path')),
+          button('export-path', tr('导出到指定路径', 'Export to path'), model.exportArchive)),
+        h('div', { className: 'mintcat-backup-controls' },
+          pathInput('source', tr('待恢复备份路径', 'Backup path to restore')),
+          button('restore-path', tr('恢复备份', 'Restore backup'), model.restoreArchive)),
+        h('div', { className: 'mintcat-backup-controls' },
+          pathInput('legacySource', tr('旧版数据路径', 'Legacy data path')),
+          button('legacy-select', tr('浏览', 'Browse'), () => choose('legacySource', legacyFile, legacyExtensions), undefined, legacyFile),
+          button('legacy-path', tr('从指定路径导入', 'Import from path'), model.importLegacy))),
+      h('div', { className: 'mintcat-backup-replace' },
+        row(replacementLabel,
+          tr('将用上方指定的旧版 SQLite 数据库覆盖当前配置、分组和模组记录。请先导出备份、卸载已部署的模组，再核对来源并确认替换。',
+            'Use the legacy SQLite path above to overwrite current profiles, groups and mod records. Export a backup and uninstall deployed mods before reviewing and confirming the replacement.'),
+          button('legacy-replace', replacementLabel, model.replaceLegacy, 'danger'))),
+      h('h3', null, tr('导入配置快照', 'Import configuration snapshot')),
+      h('div', { className: 'mintcat-backup-controls' },
+        h(Select<string>, {
+          value: model.fields.configFormat, 'aria-label': tr('配置导入格式', 'Configuration import format'),
+          options: [
+            { value: 'backup', label: tr('便携备份（.json）', 'Portable backup (.json)') },
+            { value: 'legacy-sqlite', label: tr('旧版存档', 'Legacy archive') },
+          ],
+          onChange: (value: string) => model.updateField('configFormat', value),
+        }),
+        pathInput('configSource', tr('配置快照路径', 'Configuration snapshot path')),
+        button('config-file', tr('选文件', 'File'), () => choose('configSource', tr('选择配置快照文件', 'Select a configuration snapshot'), legacyConfig ? legacyExtensions : ['json']), undefined, tr('选择配置快照文件', 'Select a configuration snapshot')),
+        legacyConfig ? button('config-folder', tr('选目录', 'Folder'), () => choose('configSource', legacyFolder), undefined, legacyFolder) : null,
+        button('config-import', tr('导入快照', 'Import snapshot'), model.importConfig)),
+      row(tr('维护状态自检与恢复', 'Maintenance check & recovery'),
+        tr('检查中断的写入，仅在确认数据安全后清除维护锁。', 'Inspect interrupted writes. Maintenance locks are cleared only when safe.'),
+        recover),
+      h('details', { onToggle: event => setDiagnosing(event.currentTarget.hasAttribute('open')) },
+        h('summary', null, tr('排障：找回未跟踪的任务', 'Troubleshoot: reconnect to an untracked job')),
+        diagnosing ? h('div', { className: 'mintcat-backup-controls' },
+          h(Input, {
+            value: model.existingJob, placeholder: tr('后台任务 ID', 'Background job ID'), 'aria-label': tr('后台任务 ID', 'Background job ID'),
+            onChange: (event: { target: { value: string } }) => model.updateExistingJob(event.target.value),
+          }),
+          button('attach', tr('跟踪任务', 'Track job'), model.attach)) : null)));
 }

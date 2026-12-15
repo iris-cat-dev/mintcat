@@ -191,6 +191,9 @@ impl ProxyServiceManager {
             .env("MINTCAT_PROXY_VERSION", &identity.module_version).env("MINTCAT_PROXY_INSTANCE", &identity.instance_id)
             .arg("--data-dir").arg(&self.data_dir).arg("--bind").arg(options.bind.to_string()).arg("--port").arg(options.port.to_string())
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(log)).kill_on_drop(true);
+        // Winsock needs SystemRoot to load its providers (WSAEPROVIDERFAILEDINIT).
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var_os("SystemRoot").context("Windows SystemRoot missing")?);
         if options.offline { command.arg("--offline"); }
         let mut child = command.spawn().context("proxy service spawn failed")?;
         let input = child.stdin.take().context("proxy control pipe unavailable")?;

@@ -1,6 +1,5 @@
 import type { ConfiguredSource } from '@mintcat/sdk-ts';
 import { invoke } from '@tauri-apps/api/core';
-import type { ReactNode } from 'react';
 import {
   copyTextToClipboard,
   getSearchShortcutLabel,
@@ -11,24 +10,25 @@ import {
   getUiTheme,
   isRemoteSourceId,
   mountReactView,
+  navigateUi,
   openDataDir,
   openExternalUrl,
-  pickLocalPath,
   presentUiError,
   setUiTheme,
   tr,
+  UiErrorNotice,
   validateSourceCredentialInput,
 } from '@mintcat/sdk-ui';
-import type { Disposable, GameModuleList, RemoteSourceId, UiContext, UiThemeName } from '@mintcat/sdk-ui';
+import type { Disposable, GameModuleList, RemoteSourceId, UiContext, UiErrorPresentation, UiThemeName } from '@mintcat/sdk-ui';
 import { ClipboardMonitorPreference, LanguagePreference, WindowGlassPreference } from './appearance-preferences';
+import './storage-view.css';
+
+export { mountStorageSettings } from './storage-view';
 
 interface ThemeOption {
   id: UiThemeName;
   name: string;
-  desc: string;
   windowBg: string;
-  sidebarBg: string;
-  cardBg: string;
   accent: string;
   swatchFg: string;
   text: string;
@@ -37,33 +37,24 @@ interface ThemeOption {
 export const THEME_OPTIONS: readonly ThemeOption[] = [
   {
     id: 'Pink',
-    name: tr('草莓奶霜', 'Strawberry Frosting'),
-    desc: tr('奶霜粉底、莓果按钮与动漫背景图', 'Cream-pink surfaces, berry buttons, and an anime background'),
-    windowBg: '#fff5f8',
-    sidebarBg: '#fbe2eb',
-    cardBg: '#fffbfd',
-    accent: '#ba376d',
+    name: tr('白粉', 'White & pink'),
+    windowBg: '#fff',
+    accent: '#b82d63',
     swatchFg: '#ffffff',
     text: '#42263a',
   },
   {
     id: 'Dark',
-    name: tr('石墨曜黑', 'Graphite Black'),
-    desc: tr('深石墨底色，浅玉绿强调色', 'Dark graphite with pale jade accents'),
-    windowBg: '#17211e',
-    sidebarBg: '#121b18',
-    cardBg: '#202d28',
-    accent: '#7ac8a9',
+    name: tr('墨蓝杏橙', 'Ink & amber'),
+    windowBg: '#1c1e24',
+    accent: '#ffb76e',
     swatchFg: '#0b0e14',
-    text: '#e3ebe5',
+    text: '#f2f2f5',
   },
   {
     id: 'Blue',
     name: tr('青金雾蓝', 'Lapis Blue'),
-    desc: tr('浅雾蓝底色，青金蓝强调色', 'Misty blue with lapis blue accents'),
     windowBg: '#f2f5f6',
-    sidebarBg: '#e6ecef',
-    cardBg: '#fbfcfd',
     accent: '#346883',
     swatchFg: '#ffffff',
     text: '#24333e',
@@ -71,10 +62,7 @@ export const THEME_OPTIONS: readonly ThemeOption[] = [
   {
     id: 'NightCity',
     name: tr('夜城霓虹', 'Neon Night City'),
-    desc: tr('电黄街头海报、珊瑚导航与冰青控件', 'Electric-yellow street posters, coral navigation, and icy cyan controls'),
     windowBg: '#160e23',
-    sidebarBg: '#221332',
-    cardBg: '#261c32',
     accent: '#f2f52e',
     swatchFg: '#0b0e14',
     text: '#f5effb',
@@ -102,54 +90,28 @@ export function mountAppearanceSettings(root: HTMLElement): Disposable {
       return () => window.removeEventListener('mintcat-ui-theme', handler);
     }, []);
 
-    return h('div', { className: 'settings-page-shell' },
-      h('div', { className: 'settings-section-header' },
-        h('div', null,
-          h('h2', { className: 'settings-section-title' }, tr('外观偏好', 'Appearance')),
-          h('p', { className: 'settings-section-desc' }, tr('选择适合你的工作台色彩风格与视觉体验，切换后立即全局生效。', 'Customize how MintCat looks. Changes take effect immediately throughout the app.')))),
-
-      h('section', { className: 'settings-group-card' },
-        h('div', { className: 'settings-group-head' },
-          h('div', null,
-            h('h3', { className: 'settings-group-title' }, tr('主题配色', 'Color theme')),
-            h('p', { className: 'settings-group-subtitle' }, tr('切换后立即生效，并记住本机的选择。', 'Changes take effect immediately and are saved on this device.')))),
-        h('div', { className: 'settings-theme-grid', role: 'radiogroup', 'aria-label': tr('界面主题选择', 'Color theme') },
-          ...THEME_OPTIONS.map(option => {
-            const selected = theme === option.id;
-            return h('button', {
-              key: option.id,
-              type: 'button',
-              role: 'radio',
-              'aria-checked': selected,
-              className: `settings-theme-card${selected ? ' settings-theme-card--active' : ''}`,
-              onClick: () => setUiTheme(option.id),
-            },
-            h('div', { className: 'settings-theme-preview', style: { background: option.windowBg } },
-              h('div', { className: 'settings-theme-preview-sidebar', style: { background: option.sidebarBg } },
-                h('span', { className: 'settings-theme-preview-dot', style: { background: option.accent } }),
-                h('span', { className: 'settings-theme-preview-bar', style: { background: option.accent, opacity: 0.24 } }),
-                h('span', { className: 'settings-theme-preview-bar', style: { background: option.text, opacity: 0.14 } })),
-              h('div', { className: 'settings-theme-preview-main' },
-                h('div', { className: 'settings-theme-preview-top', style: { background: option.cardBg } },
-                  h('span', { className: 'settings-theme-preview-cta', style: { background: option.accent } })),
-                h('div', { className: 'settings-theme-preview-body', style: { background: option.cardBg } },
-                  h('span', { className: 'settings-theme-preview-line', style: { background: option.text, opacity: 0.18 } }),
-                  h('span', { className: 'settings-theme-preview-line settings-theme-preview-line--short', style: { background: option.text, opacity: 0.11 } })))),
-            h('div', { className: 'settings-theme-meta' },
-              h('div', { className: 'settings-theme-title-row' },
-                h('span', { className: 'settings-theme-name' }, option.name),
-                selected ? h('span', { className: 'settings-theme-check' }, h(Icons.CheckCircleFilled)) : null),
-              h('span', { className: 'settings-theme-desc' }, option.desc)));
-          }))),
-
-      h('section', { className: 'settings-group-card settings-row-list' },
+    return h('div', { className: 'settings-page-shell mc-settings-sheet' },
+      h('h2', { className: 'settings-section-title' }, tr('外观与偏好', 'Appearance & preferences')),
+      h('section', { className: 'settings-row-list' },
+        h('h3', { className: 'settings-group-title' }, tr('外观', 'Appearance')),
+        h('div', { className: 'settings-flat-row' },
+          h('span', { className: 'settings-flat-row-title' }, tr('主题', 'Theme')),
+          h('div', { className: 'settings-theme-grid', role: 'radiogroup', 'aria-label': tr('主题', 'Theme') },
+            ...THEME_OPTIONS.map(option => h('label', { key: option.id, className: 'settings-theme-card' },
+              h('input', { type: 'radio', name: 'ui-theme', value: option.id, checked: theme === option.id, onChange: () => setUiTheme(option.id) }),
+              h('span', { className: 'settings-theme-preview', style: { background: `linear-gradient(135deg, ${option.windowBg} 50%, ${option.accent} 50%)` } }),
+              option.name,
+              theme === option.id ? h(Icons.CheckOutlined, { 'aria-hidden': true }) : null)))),
         h(LanguagePreference),
         h(WindowGlassPreference),
+      ),
+      h('section', { className: 'settings-row-list' },
+        h('h3', { className: 'settings-group-title' }, tr('偏好', 'Preferences')),
         h(ClipboardMonitorPreference),
         h('div', { className: 'settings-flat-row' },
           h('div', { className: 'settings-flat-row-info' },
-            h('div', { className: 'settings-flat-row-title' }, tr('模组列表搜索快捷键', 'Mod list search shortcut')),
-            h('div', { className: 'settings-flat-row-desc' }, tr('在模组管理或在线模组页面按下快捷键即可立即聚焦搜索输入框。', 'Press this shortcut on the Mod Library or Browse mods page to focus the search box.'))),
+            h('div', { className: 'settings-flat-row-title' }, tr('搜索模组', 'Search mods')),
+            h('div', { className: 'settings-flat-row-desc' }, tr('在模组管理或在线模组中聚焦搜索框。', 'Focus search in Mod Library or Browse mods.'))),
           h('kbd', { className: 'settings-kbd-badge' }, getSearchShortcutLabel()))));
   }
 
@@ -169,26 +131,26 @@ export function mountRuntimeSettings(
   const h = React.createElement;
   let alive = true;
   let loading = true;
+  let loadError: UiErrorPresentation | undefined;
+  let clearError: UiErrorPresentation | undefined;
+  let directoryError: UiErrorPresentation | undefined;
+  let loadGeneration = 0;
   let inventory: GameModuleList | undefined;
   let sources: ConfiguredSource[] = [];
   let editingSourceId: RemoteSourceId | undefined;
   let secretInput = '';
-  let modalError = '';
+  let modalError: '' | UiErrorPresentation = '';
   let saving = false;
   let clearingSourceId = '';
   let copiedUrl = '';
   let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
   let proxyMode: NetworkProxyMode = 'direct';
   let proxyUrl = '';
-  let proxyRevision = 0;
+  let proxyRevision: number | undefined;
   let proxySaving = false;
   let proxyMessage = '';
-  let proxyError = '';
-  let gcRunning = false;
-  let gcMessage = '';
-  let cacheDirectoryAction: 'change' | 'reset' | undefined;
-  let cacheDirectoryError = '';
-  let directories: { dataDir: string; cacheDir?: string; cacheIsDefault?: boolean; configDir?: string } | undefined;
+  let proxyError: '' | UiErrorPresentation = '';
+  let directories: { dataDir: string; configDir?: string } | undefined;
   let redraw = (): void => {};
 
   const active = (): boolean => alive && !context.signal.aborted;
@@ -208,13 +170,19 @@ export function mountRuntimeSettings(
   };
   const openModal = (sourceId: RemoteSourceId): void => {
     editingSourceId = sourceId;
+    clearError = undefined;
     secretInput = '';
     modalError = '';
     if (active()) redraw();
   };
   const openPortal = (url: string): void => {
-    void openExternalUrl(url).catch(() => {
-      if (active()) context.notify(tr('无法自动打开浏览器，请点击「复制链接」后手动访问。', 'Could not open the browser. Select “Copy link” and open it manually.'));
+    void openExternalUrl(url).catch(cause => {
+      if (!active() || !editingSourceId || getSourceAuthGuide(editingSourceId)?.portalUrl !== url) return;
+      modalError = {
+        ...presentUiError(cause, 'host', { operation: tr('打开凭据获取页面', 'Open credential portal'), sensitive: true }),
+        description: tr('无法自动打开浏览器，请复制链接后手动访问。', 'Could not open the browser. Copy the link and open it manually.'),
+      };
+      redraw();
     });
   };
   const copyPortal = (url: string): void => {
@@ -229,38 +197,59 @@ export function mountRuntimeSettings(
     });
   };
   const load = async (): Promise<void> => {
+    const generation = ++loadGeneration;
     loading = true;
+    loadError = clearError = directoryError = undefined;
+    proxyError = '';
     if (active()) redraw();
     try {
-      const [mods, src, netSettings, paths] = await Promise.all([
+      const [mods, src, settings, paths] = await Promise.allSettled([
         context.request<GameModuleList>('modules.list', {}),
         context.call('sources.list', {}),
-        context.request<{ values: Record<string, unknown>; revision: number }>('settings.get', { scope: { kind: 'global' }, section: 'network' }).catch(() => ({ values: {} as Record<string, unknown>, revision: 0 })),
+        context.request<{ values: Record<string, unknown>; revision: number }>('settings.get', { scope: { kind: 'global' }, section: 'network' }),
         context.call('system.status', {}).then(async ({ dataDir }) => {
-          const subdirectories = await invoke<{ cacheDir: string; cacheIsDefault: boolean; configDir: string }>('data_directories', { dataDir }).catch(() => undefined);
+          const subdirectories = await invoke<{ configDir: string }>('data_directories', { dataDir }).catch(cause => {
+            if (active() && generation === loadGeneration) {
+              directoryError = presentUiError(cause, 'host', { operation: tr('读取配置目录', 'Read configuration directory') });
+              if (directoryError.kind === 'generic') directoryError.description = tr(
+                '请检查数据盘是否已连接、目录是否可读，再点「刷新状态」。',
+                'Check that the data drive is connected and the folder is readable, then refresh the status.');
+            }
+            return undefined;
+          });
           return { dataDir, ...subdirectories };
-        }).catch(() => undefined),
+        }),
       ]);
-      if (!active()) return;
-      inventory = mods;
-      sources = src.sources;
-      const netValues = netSettings.values as Record<string, unknown>;
-      proxyRevision = netSettings.revision;
+      if (!active() || generation !== loadGeneration) return;
+      if (mods.status === 'fulfilled') inventory = mods.value;
+      else loadError = presentUiError(mods.reason, 'host', { operation: tr('读取游戏插件', 'Read game plugins') });
+      if (src.status === 'fulfilled') sources = src.value.sources;
+      else loadError ??= presentUiError(src.reason, 'host', { operation: tr('读取模组来源', 'Read mod sources'), sensitive: true });
+      const netSettings = settings.status === 'fulfilled' ? settings.value : undefined;
+      if (settings.status === 'rejected') proxyError = presentUiError(settings.reason, 'host', { operation: tr('读取网络设置', 'Read network settings'), sensitive: true });
+      const netValues: Record<string, unknown> = netSettings?.values ?? {};
+      proxyRevision = netSettings?.revision;
+      proxyMessage = '';
       proxyMode = netValues.mode === 'steamcommunity302' || netValues.mode === 'manual' ? netValues.mode : 'direct';
       proxyUrl = proxyMode === 'manual' && typeof netValues.proxyUrl === 'string' ? netValues.proxyUrl : '';
-      directories = paths;
+      directories = paths.status === 'fulfilled' ? paths.value : undefined;
+      if (paths.status === 'rejected') directoryError = presentUiError(paths.reason, 'host', { operation: tr('读取本机目录', 'Read local directories') });
     } finally {
-      if (active()) {
+      if (active() && generation === loadGeneration) {
         loading = false;
         redraw();
       }
     }
   };
   const saveProxy = async (): Promise<void> => {
-    if (proxySaving) return;
+    if (proxyRevision === undefined || proxySaving || loading) return;
     const address = proxyMode === 'steamcommunity302' ? STEAMCOMMUNITY_302_PROXY : proxyMode === 'manual' ? proxyUrl.trim() : '';
     if (proxyMode === 'manual' && !/^https?:\/\/.+/i.test(address)) {
-      proxyError = tr('手动代理模式下请输入有效的 http:// 或 https:// 代理地址（例如 http://127.0.0.1:7890）。', 'Enter a valid http:// or https:// proxy address, such as http://127.0.0.1:7890.');
+      proxyError = {
+        kind: 'invalid-input', title: tr('保存代理设置：地址无效', 'Save proxy settings: Invalid address'),
+        description: tr('手动代理模式下请输入有效的 http:// 或 https:// 代理地址（例如 http://127.0.0.1:7890）。', 'Enter a valid http:// or https:// proxy address, such as http://127.0.0.1:7890.'),
+        retryable: false, diagnostics: [],
+      };
       proxyMessage = '';
       if (active()) redraw();
       return;
@@ -281,13 +270,16 @@ export function mountRuntimeSettings(
       proxyMessage = proxyMode === 'steamcommunity302'
         ? tr('已启用 302 加速代理。', 'Steamcommunity 302 proxy enabled.')
         : address
-          ? tr(`已启用 HTTP 代理 ${address}。`, `HTTP proxy enabled at ${address}.`)
+          ? tr('已启用 HTTP 代理。', 'HTTP proxy enabled.')
           : tr('已切换为直连模式，立即生效。', 'Requests now connect directly.');
-      context.notify(proxyMessage, tr('网络代理设置已更新', 'Proxy settings updated'));
     } catch (cause) {
       if (!active()) return;
-      const presented = presentUiError(cause);
-      proxyError = `${presented.title}${tr('：', ': ')}${presented.description}`;
+      proxyError = presentUiError(cause, 'host', { operation: tr('保存代理设置', 'Save proxy settings'), sensitive: true });
+      if (proxyError.code === 'REVISION_CONFLICT') {
+        proxyError.description = tr('网络设置已在别处更改。刷新状态以读取生效设置，再重新输入地址并保存。', 'Network settings changed elsewhere. Refresh status to read the current settings before reentering the address and saving.');
+      } else if (proxyError.code === 'INVALID_ARGUMENT') {
+        proxyError.description = tr('请检查代理地址和端口。刷新状态核对已保存的设置后，再进行修改。', 'Check the proxy address and port. Refresh status to verify the saved settings before making further changes.');
+      }
     } finally {
       if (active()) {
         proxySaving = false;
@@ -295,66 +287,16 @@ export function mountRuntimeSettings(
       }
     }
   };
-  const runCacheGc = async (): Promise<void> => {
-    if (gcRunning) return;
-    gcRunning = true;
-    gcMessage = '';
-    if (active()) redraw();
-    try {
-      const result = await context.call('updates.gc', {}, crypto.randomUUID());
-      if (!active()) return;
-      const removedCount = result && typeof result === 'object' && 'removed' in result && Array.isArray(result.removed)
-        ? result.removed.length
-        : 0;
-      const count = countFormat.format(removedCount);
-      const cacheItems = removedCount === 1 ? 'cache item or plugin package' : 'cache items or plugin packages';
-      gcMessage = removedCount > 0
-        ? tr(`已安全清理 ${count} 个未使用的过期缓存或插件包。`, `Safely removed ${count} unused, expired ${cacheItems}.`)
-        : tr('当前所有缓存文件均仍在使用中，无需清理。', 'Nothing to clean up. All cached files are still in use by active profiles or installations.');
-      context.notify(gcMessage, removedCount
-        ? tr(`已清理 ${count} 个过期缓存或插件包`, `Removed ${count} expired ${cacheItems}`)
-        : tr('缓存检查完成，无需清理', 'Cache checked. Nothing to clean up.'));
-    } catch (cause) {
-      if (!active()) return;
-      const presented = presentUiError(cause);
-      gcMessage = `${presented.title}${tr('：', ': ')}${presented.description}`;
-    } finally {
-      if (active()) {
-        gcRunning = false;
-        redraw();
-      }
-    }
-  };
-  const setCacheDirectory = async (action: 'change' | 'reset'): Promise<void> => {
-    if (!directories || cacheDirectoryAction) return;
-    cacheDirectoryAction = action;
-    cacheDirectoryError = '';
-    redraw();
-    try {
-      const directory = action === 'change'
-        ? await pickLocalPath({ kind: 'directory', title: tr('选择缓存所在的文件夹', 'Choose a parent folder for the cache') })
-        : undefined;
-      if (directory === null || !active()) return;
-      const updated = await context.call('system.setCacheDirectory', { directory });
-      if (!active()) return;
-      directories = { ...directories, ...updated };
-      context.notify(tr('新的缓存将写入当前显示的目录。', 'New cache files will be written to the folder shown.'), tr('缓存目录已更新', 'Cache directory updated'));
-    } catch (cause) {
-      if (!active()) return;
-      const presented = presentUiError(cause);
-      cacheDirectoryError = tr('无法更改缓存目录。请确认文件夹可以写入，或稍后重试。', 'Could not change the cache directory. Check that the folder is writable, or try again later.');
-      context.notify(presented.description, presented.title);
-    } finally {
-      cacheDirectoryAction = undefined;
-      if (active()) redraw();
-    }
-  };
   const saveCredential = async (): Promise<void> => {
     if (!editingSourceId || saving) return;
     const targetSourceId = editingSourceId;
     const validated = validateSourceCredentialInput(secretInput);
     if (!validated.ok) {
-      modalError = validated.message;
+      const name = getSourceDisplayName(targetSourceId);
+      modalError = {
+        kind: 'source-credential-invalid', title: tr(`保存 ${name} 凭据：格式无效`, `Save ${name} credentials: Invalid format`),
+        description: validated.message, retryable: false, diagnostics: [],
+      };
       if (active()) redraw();
       return;
     }
@@ -375,8 +317,11 @@ export function mountRuntimeSettings(
       context.notify(tr(`已保存 ${sourceName} 凭据到本机系统凭据库。`, `Saved ${sourceName} credentials to this device’s system credential store.`));
     } catch (cause) {
       if (!active()) return;
-      const presented = presentUiError(cause, 'search');
-      modalError = `${presented.title}${tr('：', ': ')}${presented.description}`;
+      const name = getSourceDisplayName(targetSourceId);
+      modalError = presentUiError(cause, 'host', { operation: tr(`保存 ${name} 凭据`, `Save ${name} credentials`), sensitive: true });
+      if (modalError.kind === 'generic') modalError.description = tr(
+        '请解锁系统凭据库并允许 MintCat 访问，刷新状态后核对是否已保存。请勿将凭据发给他人。',
+        'Unlock the system credential store and allow access. Refresh the status to check whether the credential was saved. Do not share it.');
     } finally {
       if (active()) {
         saving = false;
@@ -387,6 +332,7 @@ export function mountRuntimeSettings(
   const clearCredential = async (sourceId: RemoteSourceId): Promise<void> => {
     if (clearingSourceId) return;
     clearingSourceId = sourceId;
+    clearError = undefined;
     if (active()) redraw();
     try {
       const result = await context.call('sources.credentials.clear', { sourceId }, crypto.randomUUID());
@@ -397,6 +343,14 @@ export function mountRuntimeSettings(
       context.invalidate('');
       const sourceName = getSourceDisplayName(sourceId);
       context.notify(tr(`已清除 ${sourceName} 已保存的凭据。`, `Cleared saved ${sourceName} credentials.`));
+    } catch (cause) {
+      const name = getSourceDisplayName(sourceId);
+      if (active()) {
+        clearError = presentUiError(cause, 'host', { operation: tr(`清除 ${name} 凭据`, `Clear ${name} credentials`), sensitive: true });
+        if (clearError.kind === 'generic') clearError.description = tr(
+          '请检查系统凭据库权限，再点「刷新状态」核对是否已清除。',
+          'Check access to the system credential store, then refresh the status to see whether the credential was removed.');
+      }
     } finally {
       if (active()) {
         clearingSourceId = '';
@@ -405,73 +359,53 @@ export function mountRuntimeSettings(
     }
   };
 
-  const directoryRow = (title: string, action: string, path?: string, controls?: ReactNode, detail?: ReactNode) =>
+  function problem(error: UiErrorPresentation) {
+    return h(UiErrorNotice, { error, hideAction: error.action === 'proxy' });
+  }
+
+  const directoryRow = (title: string, action: string, path?: string) =>
     h('div', { className: 'settings-flat-row' },
       h('div', { className: 'settings-flat-row-info' },
         h('div', { className: 'settings-flat-row-title' }, title),
         h('div', { className: 'settings-flat-row-desc settings-directory-path' },
-          path || tr('无法获取目录路径。', 'Directory path unavailable.')),
-        detail),
-      h(Antd.Space, { wrap: true },
-        h(Antd.Button, {
-          size: 'small',
-          icon: h(Icons.FolderOpenOutlined),
-          disabled: !path,
-          onClick: () => {
-            if (!path) return;
-            void openDataDir(path).catch(() => {
-              if (active()) context.notify(tr('无法自动打开目录，请手动前往显示的路径。', 'Could not open the directory. Open the displayed path manually.'));
-            });
-          },
-        }, action),
-        controls));
+          path || (loading || loadError || directoryError ? '—' : tr('未读到路径，请检查后台连接后刷新。', 'Check the background connection and refresh to read this path.')))),
+      h(Antd.Button, {
+        size: 'small',
+        icon: h(Icons.FolderOpenOutlined),
+        disabled: !path,
+        onClick: () => {
+          if (!path) return;
+          void openDataDir(path).catch(cause => {
+            if (!active()) return;
+            directoryError = {
+              ...presentUiError(cause, 'host', { operation: action }),
+              description: tr('无法自动打开目录，请手动前往显示的路径。', 'Could not open the directory. Open the displayed path manually.'),
+            };
+            redraw();
+          });
+        },
+      }, action));
 
   function RuntimeView() {
     const [, setTick] = React.useState(0);
+    const credentialIssue = React.useRef<HTMLDivElement>(null);
+    React.useLayoutEffect(() => {
+      if (modalError) credentialIssue.current?.scrollIntoView?.({ block: 'nearest' });
+    }, [modalError]);
     redraw = () => setTick(v => v + 1);
     const gameModules = (inventory?.modules ?? []).filter(item => item.game);
     const modalGuide = editingSourceId ? getSourceAuthGuide(editingSourceId) : undefined;
     const editingSource = editingSourceId ? sources.find(item => item.sourceId === editingSourceId) : undefined;
 
-    return h('div', { className: 'settings-page-shell' },
+    return h('div', { className: 'settings-page-shell mc-settings-sheet' },
       h('div', { className: 'settings-section-header' },
-        h('div', null,
-          h('h2', { className: 'settings-section-title' }, tr('扩展与服务', 'Extensions & services')),
-          h('p', { className: 'settings-section-desc' }, tr('查看已签名的游戏支持插件、远程模组源连接器凭据及后台服务运行状态。', 'View signed game support plugins, remote mod source credentials, and background service status.'))),
-        h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined, { spin: loading }), disabled: loading || Boolean(cacheDirectoryAction), onClick: () => context.guard(load)() }, tr('刷新状态', 'Refresh status'))),
+        h('h2', { className: 'settings-section-title' }, tr('网络与来源', 'Network & sources')),
+        h(Antd.Button, { size: 'small', icon: h(Icons.ReloadOutlined, { spin: loading }), disabled: loading || proxySaving, onClick: () => context.guard(load)() }, tr('刷新状态', 'Refresh status'))),
+      loadError ? problem(loadError) : null,
 
-      h('section', { className: 'settings-group-card' },
-        h('div', { className: 'settings-group-head' },
-          h('div', null,
-            h('h3', { className: 'settings-group-title' }, tr('游戏支持插件', 'Game support plugins')),
-            h('p', { className: 'settings-group-subtitle' }, tr('提供游戏安装目录识别、专属运行参数与模组打包能力。', 'Detect game installations, configure game-specific launch options, and package mods.')))),
-        gameModules.length
-          ? h('div', { className: 'settings-row-list' }, ...gameModules.map(mod => {
-            const game = mod.game!;
-            const variants = game.descriptor?.variants.length ?? 0;
-            return h('div', { key: mod.moduleId, className: 'settings-flat-row' },
-              h('div', { className: 'settings-flat-row-info' },
-                h('div', { className: 'settings-item-title-row' },
-                  h('span', { className: 'settings-flat-row-title' }, game.displayName),
-                  h(Antd.Tag, { color: mod.enabled ? 'success' : 'default' }, mod.enabled ? tr('已启用', 'Enabled') : tr('未启用', 'Disabled'))),
-                h('div', { className: 'settings-flat-row-desc' }, variants
-                  ? tr(`支持 ${countFormat.format(variants)} 个游戏版本`, `Supports ${countFormat.format(variants)} ${variants === 1 ? 'game variant' : 'game variants'}`)
-                  : tr('已签名的游戏支持插件', 'Signed game support plugin'))),
-              mod.enabled && game.descriptor
-                ? h(Antd.Button, { size: 'small', onClick: () => onNavigateRoute(`/${mod.moduleId}/settings`) }, tr('游戏设置', 'Game settings'))
-                : null);
-          }))
-          : h('div', { className: 'settings-flat-row' },
-            h('div', { className: 'settings-flat-row-info' },
-              h('div', { className: 'settings-flat-row-title' }, tr('尚未安装游戏支持插件', 'No game support plugins installed')),
-              h('div', { className: 'settings-flat-row-desc' }, tr('安装已签名的游戏支持插件后，此处将自动列出游戏插件并提供专属设置入口。', 'Install a signed game support plugin to see it here and access its settings.'))),
-            h('span', { className: 'settings-status-chip' }, tr('无游戏支持插件', 'No game support plugins')))),
-
-      h('section', { className: 'settings-group-card' },
-        h('div', { className: 'settings-group-head' },
-          h('div', null,
-            h('h3', { className: 'settings-group-title' }, tr('在线模组源连接器', 'Online mod source connectors')),
-            h('p', { className: 'settings-group-subtitle' }, tr('管理远程模组源的访问凭据；凭据仅加密保存在本机系统凭据库中，不写入配置文件。', 'Manage remote mod source credentials. They’re encrypted in this device’s system credential store, not stored in configuration files.')))),
+      sources.length || inventory && !loadError ? h('section', null,
+        h('h3', { className: 'settings-group-title' }, tr('模组来源', 'Mod sources')),
+        clearError ? problem(clearError) : null,
         sources.length
           ? h('div', { className: 'settings-row-list' }, ...sources.map(source => {
             const guide = getSourceAuthGuide(source.sourceId);
@@ -484,9 +418,7 @@ export function mountRuntimeSettings(
                   h('span', { className: `settings-source-dot ${dotClass}` }),
                   h('span', { className: 'settings-flat-row-title' }, guide?.sourceName ?? getSourceDisplayName(source.sourceId)),
                   h(Antd.Tag, { color: configured ? 'success' : 'warning' }, configured ? tr('已配置凭据', 'Credentials configured') : tr('未配置凭据', 'No credentials configured'))),
-                h('div', { className: 'settings-flat-row-desc' }, guide
-                  ? `${guide.description} · ${guide.credentialLabel}`
-                  : tr('在线模组源服务', 'Online mod source'))),
+                guide ? h('div', { className: 'settings-flat-row-desc' }, guide.credentialLabel) : null),
               remoteId ? h('div', { className: 'settings-source-actions' },
                 h(Antd.Button, {
                   size: 'small',
@@ -504,24 +436,24 @@ export function mountRuntimeSettings(
           : h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
               h('div', { className: 'settings-flat-row-title' }, tr('暂无已启用的在线来源', 'No enabled online sources')),
-              h('div', { className: 'settings-flat-row-desc' }, tr('仍可通过本地导入管理离线模组文件。', 'You can still import local mod files.'))))),
+              h('div', { className: 'settings-flat-row-desc' }, tr('仍可通过本地导入管理离线模组文件。', 'You can still import local mod files.'))))) : null,
 
-      h('section', { className: 'settings-group-card' },
-        h('div', { className: 'settings-group-head' },
-          h('div', null,
-            h('h3', { className: 'settings-group-title' }, tr('网络代理设置', 'Network proxy')),
-            h('p', { className: 'settings-group-subtitle' }, tr('配置全局 HTTP/HTTPS 代理（如 Clash / V2Ray 本地端口），保存后立即对在线搜索、下载与 Agent 助手请求生效。', 'Configure a global HTTP/HTTPS proxy, such as a local Clash or V2Ray port. Changes apply to search, downloads, and Agent assistant requests as soon as you save.')))),
-        h('div', { className: 'settings-row-list' },
+      h('section', null,
+        h('h3', { className: 'settings-group-title' }, tr('网络', 'Network')),
+        proxyRevision === undefined
+          ? loading ? h('p', { className: 'settings-flat-row-desc', role: 'status' }, tr('正在读取设置…', 'Reading settings…'))
+            : proxyError ? problem(proxyError) : null
+          : h('div', { className: 'settings-row-list' },
           h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
               h('div', { className: 'settings-flat-row-title' }, tr('代理模式', 'Proxy mode')),
-              h('div', { className: 'settings-flat-row-desc' }, tr('直连模式不读取环境变量；手动模式通过指定 HTTP/HTTPS 代理转发外部请求。', 'Direct mode ignores environment variables. Manual mode sends external requests through the specified HTTP/HTTPS proxy.'))),
+              h('div', { className: 'settings-flat-row-desc' }, tr('用于搜索、下载和助手。直连不读取环境变量。', 'Applies to search, downloads and the assistant. Direct mode ignores environment variables.'))),
             h(Antd.Select<NetworkProxyMode>, {
               size: 'small',
               style: { width: 170 },
               value: proxyMode,
               'aria-label': tr('代理模式', 'Proxy mode'),
-              disabled: proxySaving,
+              disabled: loading || proxySaving,
               options: [
                 { value: 'direct', label: tr('直连（默认）', 'Direct (default)') },
                 { value: 'steamcommunity302', label: tr('302 加速', 'Steamcommunity 302') },
@@ -535,73 +467,69 @@ export function mountRuntimeSettings(
               h('div', { className: 'settings-flat-row-desc' }, proxyMode === 'steamcommunity302'
                 ? tr('请先启动 Steamcommunity 302。若修改过 302 的 HTTP 监听端口，请使用手动代理。', 'Start Steamcommunity 302 first. Use Manual HTTP proxy if you changed its HTTP port.')
                 : tr('支持 http:// 或 https:// 协议，例如 http://127.0.0.1:7890。', 'Use http:// or https://, for example http://127.0.0.1:7890.'))),
-            h(Antd.Input, {
+            h(proxyMode === 'manual' ? Antd.Input.Password : Antd.Input, {
+              autoComplete: 'off',
+              spellCheck: false,
               size: 'small',
               style: { width: 260 },
               value: proxyMode === 'steamcommunity302' ? STEAMCOMMUNITY_302_PROXY : proxyUrl,
               placeholder: 'http://127.0.0.1:7890',
               'aria-label': tr('代理服务器地址', 'Proxy server address'),
-              disabled: proxySaving,
+              disabled: loading || proxySaving,
               readOnly: proxyMode === 'steamcommunity302',
-              onChange: (event: { target: { value: string } }) => { proxyUrl = event.target.value; proxyError = ''; redraw(); },
+              onChange: (event: { target: { value: string } }) => { proxyUrl = event.target.value; proxyError = ''; proxyMessage = ''; redraw(); },
             })) : null,
           h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
               proxyError
-                ? h(Antd.Typography.Text, { type: 'danger' }, proxyError)
+                ? problem(proxyError)
                 : proxyMessage
                   ? h(Antd.Typography.Text, { type: 'success' }, proxyMessage)
-                  : h('div', { className: 'settings-flat-row-desc' }, tr('凭据仍受来源域名白名单隔离，不会泄露给未授权地址。', 'MintCat only sends credentials to domains on the source’s allowlist.'))),
+                  : h('div', { className: 'settings-flat-row-desc' }, tr('保存后立即生效。', 'Changes take effect when saved.'))),
             h(Antd.Button, {
               size: 'small',
               type: 'primary',
               className: 'glass-primary-action',
               loading: proxySaving,
+              disabled: loading,
               onClick: () => context.guard(saveProxy)(),
             }, tr('保存代理设置', 'Save proxy settings'))))),
 
-      h('section', { className: 'settings-group-card' },
-        h('div', { className: 'settings-group-head' },
-          h('div', null,
-            h('h3', { className: 'settings-group-title' }, tr('缓存清理与数据目录', 'Cache cleanup and data directory')),
-            h('p', { className: 'settings-group-subtitle' }, tr('安全清理不再使用的下载缓存与旧版插件包，不会影响当前配置与已安装模组。', 'Safely remove unused cached files and old plugin packages without affecting active profiles or installed mods.')))),
+      inventory ? h('section', null,
+        h('h3', { className: 'settings-group-title' }, tr('游戏支持插件', 'Game support plugins')),
+        gameModules.length
+          ? h('div', { className: 'settings-row-list' }, ...gameModules.map(mod => {
+            const game = mod.game!;
+            const variants = game.descriptor?.variants.length ?? 0;
+            return h('div', { key: mod.moduleId, className: 'settings-flat-row' },
+              h('div', { className: 'settings-flat-row-info' },
+                h('div', { className: 'settings-item-title-row' },
+                  h('span', { className: 'settings-flat-row-title' }, game.displayName),
+                  h(Antd.Tag, { color: mod.enabled ? 'success' : 'default' }, mod.enabled ? tr('已启用', 'Enabled') : tr('未启用', 'Disabled'))),
+                h('div', { className: 'settings-flat-row-desc' }, variants
+                  ? tr(`支持 ${countFormat.format(variants)} 个游戏版本`, `Supports ${countFormat.format(variants)} ${variants === 1 ? 'game variant' : 'game variants'}`)
+                  : tr('已签名的游戏支持插件', 'Signed game support plugin'))),
+              mod.enabled && game.descriptor
+                ? h(Antd.Button, { size: 'small', onClick: () => onNavigateRoute(`/${mod.moduleId}/settings`) }, tr('游戏设置', 'Game settings'))
+                : null);
+          }))
+          : h('p', { className: 'settings-flat-row-desc' },
+            tr('安装已签名的游戏支持插件后，可在这里打开游戏设置。', 'Install a signed game support plugin to open its settings here.'))) : null,
+
+      h('section', null,
+        h('h3', { className: 'settings-group-title' }, tr('本机与后台', 'Local files & background service')),
+        directoryError ? problem(directoryError) : null,
         h('div', { className: 'settings-row-list' },
           h('div', { className: 'settings-flat-row' },
-            h('div', { className: 'settings-flat-row-info' },
-              h('div', { className: 'settings-flat-row-title' }, tr('清理无用缓存', 'Clean up unused cache files')),
-              h('div', { className: 'settings-flat-row-desc' }, gcMessage || tr('扫描并清理不再被任何配置或安装记录引用的下载缓存、旧版插件包与临时文件。', 'Find and remove unused downloads, old plugin packages, and expired temporary files.'))),
-            h(Antd.Button, {
-              size: 'small',
-              icon: h(Icons.ClearOutlined),
-              loading: gcRunning,
-              onClick: () => context.guard(runCacheGc)(),
-            }, tr('立即清理', 'Clean up now'))),
-          directoryRow(tr('缓存目录', 'Cache directory'), tr('打开缓存目录', 'Open cache directory'), directories?.cacheDir, [
-            h(Antd.Button, {
-              key: 'change',
-              size: 'small',
-              disabled: loading || !directories?.cacheDir || cacheDirectoryAction === 'reset',
-              loading: cacheDirectoryAction === 'change',
-              onClick: () => context.guard(() => setCacheDirectory('change'))(),
-            }, tr('更改目录', 'Change directory')),
-            directories?.cacheIsDefault === false ? h(Antd.Button, {
-              key: 'reset',
-              size: 'small',
-              disabled: loading || cacheDirectoryAction === 'change',
-              loading: cacheDirectoryAction === 'reset',
-              onClick: () => context.guard(() => setCacheDirectory('reset'))(),
-            }, tr('恢复默认', 'Restore default')) : null,
-          ], cacheDirectoryError
-            ? h(Antd.Typography.Text, { type: 'danger', role: 'alert' }, cacheDirectoryError)
-            : h('div', { className: 'settings-flat-row-desc' },
-              tr('新缓存写入所选位置的 MintCat 专用子目录。已有缓存留在原处，仍可使用。', 'New files go to a dedicated MintCat subfolder. Existing cache files stay where they are and remain usable.'))),
+            h('div', { className: 'settings-flat-row-title' }, tr('下载缓存', 'Download cache')),
+            h(Antd.Button, { size: 'small', onClick: () => navigateUi('storage') }, tr('管理存储空间', 'Manage storage'))),
           directoryRow(tr('配置目录', 'Configuration directory'), tr('打开配置目录', 'Open configuration directory'), directories?.configDir),
           directoryRow(tr('独立数据目录', 'Dedicated data directory'), tr('打开目录', 'Open directory'), directories?.dataDir),
           h('div', { className: 'settings-flat-row' },
             h('div', { className: 'settings-flat-row-info' },
-              h('div', { className: 'settings-flat-row-title' }, tr('后台服务诊断与恢复', 'Background service diagnostics and recovery')),
-              h('div', { className: 'settings-flat-row-desc' }, tr('查看后台服务运行状态、运行日志、安全模式与本机已确认恢复点。', 'View background service status, logs, safe mode, and confirmed local recovery points.'))),
-            h(Antd.Button, { size: 'small', icon: h(Icons.ToolOutlined), onClick: onOpenRescue }, tr('打开诊断与恢复', 'Open diagnostics & recovery'))))),
+              h('div', { className: 'settings-flat-row-title' }, tr('后台服务', 'Background service')),
+              h('div', { className: 'settings-flat-row-desc' }, tr('查看连接、日志、安全模式和恢复点。', 'Check the connection, logs, safe mode and recovery points.'))),
+            h(Antd.Button, { size: 'small', icon: h(Icons.ToolOutlined), onClick: onOpenRescue }, tr('诊断与恢复', 'Diagnostics & recovery'))))),
 
       h(Antd.Modal, {
         open: Boolean(editingSourceId && modalGuide),
@@ -614,6 +542,8 @@ export function mountRuntimeSettings(
         cancelText: tr('取消', 'Cancel'),
         confirmLoading: saving,
         destroyOnHidden: true,
+        centered: true,
+        styles: { body: { maxHeight: 'calc(100vh - 164px)', overflowY: 'auto' } },
         okButtonProps: { disabled: saving || !secretInput.trim(), className: 'glass-primary-action' },
         onCancel: closeModal,
         onOk: () => context.guard(saveCredential)(),
@@ -640,6 +570,7 @@ export function mountRuntimeSettings(
             placeholder: modalGuide.placeholder,
             'aria-label': tr('来源凭据输入框', 'Source credentials'),
             autoComplete: 'off',
+            visibilityToggle: false,
             spellCheck: false,
             allowClear: true,
             disabled: saving,
@@ -652,7 +583,7 @@ export function mountRuntimeSettings(
               if (!saving && secretInput.trim()) context.guard(saveCredential)();
             },
           }),
-          modalError ? h('div', { className: 'settings-cred-error', role: 'alert' }, modalError) : null),
+          modalError ? h('div', { ref: credentialIssue }, h(UiErrorNotice, { error: modalError, hideAction: true })) : null),
         h('div', { className: 'settings-cred-note' },
           h(Icons.LockOutlined),
           h('span', null, tr('凭据将直接加密保存在本机系统凭据库中，不会以明文写入配置文件、数据库或日志。', 'Credentials are encrypted in this device’s system credential store and never written in plain text to configuration files, databases, or logs.')))) : null));

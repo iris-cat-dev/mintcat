@@ -1,3 +1,4 @@
+.mc-account-icon { display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; color: var(--mc-accent-strong); background: var(--mc-selected); }
 .chrome-avatar-button svg,
 .chrome-avatar-identity svg { display: block; flex: none; }
 .chrome-avatar-identity {

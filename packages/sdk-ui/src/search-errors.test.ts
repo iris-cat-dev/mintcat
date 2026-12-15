@@ -149,9 +149,6 @@ describe('search failure transitions', () => {
       return { items: [] };
     });
     const root = await open(context);
-    expect(root.textContent).toContain('来源授权失败');
-    expect(root.textContent).toContain('缺少有效凭据');
-    expect(root.textContent).toContain('https://mod.io/me/access#tokens');
     expect(root.querySelector<HTMLAnchorElement>('a[href="https://mod.io/me/access#tokens"]')).not.toBeNull();
     expect(root.querySelector<HTMLInputElement>('input[aria-label="来源凭据输入框"]')).not.toBeNull();
     expect(root.textContent).not.toContain('runtime.json');
@@ -162,8 +159,7 @@ describe('search failure transitions', () => {
     expect([...root.querySelectorAll('button')].some(item => item.textContent === '切换到 disabled')).toBe(false);
     await React.act(async () => click(root, '切换到 ModCat'));
     expect(calls).toEqual(['modio', 'modcat']);
-    expect(root.textContent).not.toContain('来源授权失败');
-    expect(root.textContent).toContain('没有找到模组');
+    expect(root.querySelector('input[aria-label="来源凭据输入框"]')).toBeNull();
     expect(hostFailure).not.toHaveBeenCalled();
   });
   it('saves pasted credentials directly to the daemon vault, clears input, reloads search, and supports clearing expired credentials', async () => {
@@ -307,6 +303,91 @@ describe('search failure transitions', () => {
     await React.act(async () => rejectOld!({ code: 'SOURCE_UNAUTHORIZED', messageKey: 'source.operation', details: {} }));
     expect(root.textContent).not.toContain('来源授权失败');
     expect(root.textContent).toContain('没有找到模组');
+    expect(hostFailure).not.toHaveBeenCalled();
+  });
+  it.each(['succeeded', 'awaiting-approval'] as const)('adds only visible selections and respects child downloads (%s)', async childState => {
+    const items = ['Alpha', 'Beta', 'Alpha Tools', 'Alpha Maps'].map((displayName, index) => ({
+      displayName, reference: { sourceId: 'modio', remoteGameKey: '2475', remoteModId: String(index) },
+    }));
+    const { context, hostFailure } = contextFor(async () => ({ items }),
+      async () => ({ items: [{ gameId: 'example', gameKey: 'example', displayName: 'Example', active: true, installations: [] }] }));
+    const original = context.call;
+    const writes: CommandParams['mods.add'][] = [];
+    const watched: string[] = [];
+    context.call = async <M extends CommandName>(method: M, params: CommandParams[M], key?: string): Promise<CommandResult[M]> => {
+      if (method === 'profiles.list') return { items: [{ profileId: 'profile', displayName: 'Profile', active: true }] } as CommandResult[M];
+      if (method === 'mods.list') return { items: [{ mod: items[0].reference }] } as CommandResult[M];
+      if (method === 'profiles.contentState') return { writable: true, contentRevision: writes.length + 1 } as CommandResult[M];
+      if (method === 'mods.add') {
+        writes.push(params as CommandParams['mods.add']);
+        return { jobId: `add-${writes.length}` } as CommandResult[M];
+      }
+      if (method === 'jobs.watch') {
+        const { jobId } = params as CommandParams['jobs.watch'];
+        watched.push(jobId);
+        const observation: CommandResult['jobs.watch'] = {
+          snapshot: {
+            jobId, generationId: 'builtins', createdAt: 'unix-ms:1', updatedAt: 'unix-ms:2', lastSeq: 0,
+            ...(jobId === 'add-1'
+              ? { command: 'mods.add', state: 'succeeded' as const, result: { downloadJobId: 'download-1' } }
+              : { command: 'library.download.apply', state: childState }),
+          },
+          events: [], nextAfterSeq: 0, retentionStartSeq: 0, resetRequired: false,
+        };
+        return observation as CommandResult[M];
+      }
+      return original(method, params, key);
+    };
+    const host = document.createElement('div'); host.id = 'mc-game-switcher'; document.body.append(host);
+    const root = await open(context);
+    expect(host.querySelector('.library-game-picker')).not.toBeNull();
+    expect(root.querySelector('.library-game-picker')).toBeNull();
+    const rows = [...root.querySelectorAll<HTMLElement>('.mintcat-search-row')];
+    expect(rows[0].querySelector('input')).toBeNull();
+    await React.act(async () => { rows[1].dispatchEvent(new MouseEvent('click', { ctrlKey: true, bubbles: true })); });
+    expect(root.querySelector<HTMLInputElement>('.mintcat-search-table-head input')!.indeterminate).toBe(true);
+    await React.act(async () => { rows[3].dispatchEvent(new MouseEvent('click', { shiftKey: true, bubbles: true })); });
+    expect(root.querySelectorAll('.mintcat-search-row input:checked')).toHaveLength(3);
+    await React.act(async () => { rows[3].dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(root.querySelectorAll('.mintcat-search-row input:checked')).toHaveLength(0);
+    const filter = root.querySelector<HTMLInputElement>('input[aria-label="筛选已加载结果"]')!;
+    await React.act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filter, 'Alpha');
+      filter.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await React.act(async () => { rows[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true })); });
+    expect(root.querySelectorAll('.mintcat-search-row input:checked')).toHaveLength(2);
+    await React.act(async () => click(root, '添加所选'));
+    expect(watched).toEqual(['add-1', 'download-1']);
+    expect(writes.map(input => [input.reference.remoteModId, input.expectedContentRevision])).toEqual(
+      childState === 'succeeded' ? [['2', 1], ['3', 2]] : [['2', 1]],
+    );
+    expect(context.onlineModJobs.list().some(job => job.jobId === 'download-1')).toBe(true);
+    expect(root.querySelectorAll('.mintcat-search-row input:checked')).toHaveLength(childState === 'succeeded' ? 0 : 1);
+    expect(hostFailure).not.toHaveBeenCalled();
+  });
+  it('does not render or persist source secrets on failed credential saves', async () => {
+    const secret = 'example-sensitive-value';
+    const save = vi.fn(async () => { throw new Error(`Credential rejected: ${secret}`); });
+    const { context, hostFailure } = contextFor(async () => {
+      throw { code: 'SOURCE_UNAUTHORIZED', messageKey: 'source.operation', details: { message: secret } };
+    }, undefined, modules, ['modio'], { set: save });
+    const persist = vi.spyOn(context, 'saveState');
+    const root = await open(context);
+    typePassword(root, 'https://mod.io/me/access#tokens');
+    await React.act(async () => click(root, '保存并重新加载'));
+    expect(save).not.toHaveBeenCalled();
+    typePassword(root, secret);
+    await React.act(async () => click(root, '保存并重新加载'));
+    expect(save).toHaveBeenCalledOnce();
+    expect(root.textContent).not.toContain(secret);
+    const details = root.querySelector<HTMLDetailsElement>('.mc-error-details')!;
+    expect(details.open).toBe(false);
+    details.open = true;
+    details.dispatchEvent(new Event('toggle'));
+    expect(details.querySelector('pre')?.textContent).toContain('SOURCE_UNAUTHORIZED');
+    expect(details.textContent).not.toContain(secret);
+    expect(JSON.stringify(persist.mock.calls)).not.toContain(secret);
     expect(hostFailure).not.toHaveBeenCalled();
   });
   it('guides an empty game inventory without issuing game or search requests', async () => {

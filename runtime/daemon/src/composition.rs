@@ -203,6 +203,9 @@ pub(super) async fn bootstrap(state: &Arc<DaemonState>) -> Result<()> {
     let cloned = state.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         cloned.library.recover_download_operations(&cloned.generation_id).map_err(message)?;
+        if let Err(error) = cloned.downloads.release_finished_consumers() {
+            eprintln!("mintcatd finished transfer cleanup: {error}");
+        }
         super::replay_library_outbox(&cloned.library, &cloned.jobs).map_err(message)?;
         Ok(())
     }).await.map_err(message)??;

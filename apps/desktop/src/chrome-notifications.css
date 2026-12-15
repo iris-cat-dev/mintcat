@@ -9,4 +9,6 @@
 .chrome-inbox-kind--error { color: var(--mc-danger); }
 .chrome-inbox-message { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .chrome-inbox-item--error .chrome-inbox-message { color: var(--mc-danger); }
+.chrome-inbox-item--error p { margin: 4px 0; line-height: 1.5; overflow-wrap: anywhere; }
+.chrome-inbox-item--error .ant-btn-link { padding-inline: 0; }
 .chrome-inbox time { display: block; margin-top: 3px; font-size: 11px; font-variant-numeric: tabular-nums; }

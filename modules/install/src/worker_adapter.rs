@@ -9,7 +9,7 @@ use mintcat_game_api::{
 use mintcat_loader_ue4ss::{
     DeploymentContentKind, DRG_PAKSYNC_RESOURCE_ID, supports_drg_paksync_receiver,
 };
-use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, ModuleLease};
+use mintcat_runtime_artifacts::{digest_reader, ArtifactGrant, ArtifactStore, BorrowedFile, ModuleLease};
 use mintcat_runtime_supervisor::{Invocation, ModuleSupervisor, SupervisorError, WorkerOutputs};
 use mintcat_sdk::{ArtifactGrantDescriptor, ArtifactRef, ScopedProviderBinding};
 use serde::de::DeserializeOwned;
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use sysinfo::{ProcessesToUpdate, System};
 use tokio::runtime::Handle;
 
-use crate::{AdapterBuildProduct, AdapterBuildRequest, BuildConflict, BuildPurpose, GameInstallAdapter, InstallError, ModuleClosure};
+use crate::{AdapterBuildError, AdapterBuildProduct, AdapterBuildRequest, BuildConflict, BuildPurpose, GameInstallAdapter, InstallError, ModuleClosure};
 
 /// One exact signed package closure. The supervisor binding is private to this
 /// closure, so changing the active game scope cannot redirect an in-flight job.
@@ -296,11 +296,11 @@ impl GameInstallAdapter for WorkerGameAdapter {
         self.invoke("legacy.detect", json!({"rootPath":root,"variantId":variant_id}), &[])
     }
 
-    fn build(&self, request: AdapterBuildRequest<'_>) -> Result<AdapterBuildProduct, String> {
+    fn build(&self, request: AdapterBuildRequest<'_>) -> Result<AdapterBuildProduct, AdapterBuildError> {
         if request.module_closure != &self.closure {
-            return Err("requested module closure differs from the pinned worker closure".to_owned());
+            return Err(AdapterBuildError::Message("requested module closure differs from the pinned worker closure".to_owned()));
         }
-        if request.cancellation.is_requested() { return Err("build was cancelled".to_owned()); }
+        if request.cancellation.is_requested() { return Err(AdapterBuildError::Message("build was cancelled".to_owned())); }
         let report = |stage| (request.report)(stage, &request.profile.ordered_inputs);
         let worker_progress = |value| {
             if let Ok(stage) = serde_json::from_value::<GameBuildProgress>(value) {
@@ -309,11 +309,13 @@ impl GameInstallAdapter for WorkerGameAdapter {
         };
         report(GameBuildProgress::Game);
         let root = Path::new(&request.installation.root_path);
-        let base = self.artifacts.publish_blob_file(&root.join(&request.installation.main_pak_relative_path),
-            None).map_err(|error| error.to_string())?;
-        if base.digest != request.installation.fingerprint {
-            return Err("base game changed during artifact import".to_owned());
-        }
+        let base = ArtifactRef {
+            digest: request.installation.fingerprint.clone(),
+            size: request.installation.main_pak_size,
+            verified: true,
+            media_type: None,
+        };
+        let (base_file, base_grant) = BorrowedFile::open(root, &request.installation.main_pak_relative_path, &base)?;
         let room_sync_receiver_only = self.has_room_sync_receiver
             && request.purpose == BuildPurpose::Install
             && request.installation.variant_id == "steam"
@@ -322,7 +324,7 @@ impl GameInstallAdapter for WorkerGameAdapter {
         let patch = if room_sync_receiver_only { None } else { self.patch_package()? };
         if request.purpose == BuildPurpose::Install && !room_sync_receiver_only && patch.is_none()
             && self.descriptor.resources.iter().any(|resource| !resource.optional) {
-            return Err("install requires the signed patch package in the module closure".to_owned());
+            return Err(AdapterBuildError::Message("install requires the signed patch package in the module closure".to_owned()));
         }
         report(GameBuildProgress::Prepare);
         let mut plan_params = json!({
@@ -336,12 +338,11 @@ impl GameInstallAdapter for WorkerGameAdapter {
         }
         let build_plan: GameBuildPlan = self.invoke("build.plan", plan_params, &[])?;
         let mut grants = Vec::with_capacity(request.input_grants.len() + 1);
-        grants.push(self.artifacts.grant_blob(&base).map_err(|error| error.to_string())?);
+        grants.push(base_grant);
         for input in &request.profile.ordered_inputs {
-            grants.push(self.artifacts.grant_blob(&input.input.artifact).map_err(|error| error.to_string())?);
+            grants.push(self.artifacts.grant_blob(&input.input.artifact)?);
         }
-        let patch_package = patch.map(|package| self.artifacts.module_worker_grant(package)).transpose()
-            .map_err(|error| error.to_string())?;
+        let patch_package = patch.map(|package| self.artifacts.module_worker_grant(package)).transpose()?;
         let patch_archive_path = patch.map(|package| {
             let resources = mintcat_game_api::bundled_resources(&package.module().manifest).map_err(|error| error.to_string())?;
             if let Some(resource) = resources.into_iter().find(|resource| self.descriptor.resources.iter().any(|requirement| !requirement.optional && requirement.resource_id == resource.resource_id)) {
@@ -355,7 +356,7 @@ impl GameInstallAdapter for WorkerGameAdapter {
             let bundled = mintcat_game_api::bundled_resources(&package.module().manifest).map_err(|error| error.to_string())?;
             if self.descriptor.resources.iter().any(|resource| resource.optional && (resource.resource_id == package.module().manifest.id
                 || bundled.iter().any(|bundled| bundled.resource_id == resource.resource_id))) {
-                resources.push(self.artifacts.module_worker_grant(package).map_err(|error| error.to_string())?);
+                resources.push(self.artifacts.module_worker_grant(package)?);
             }
         }
         let params = serde_json::to_value(WorkerGameBuildRequest {
@@ -402,14 +403,15 @@ impl GameInstallAdapter for WorkerGameAdapter {
                 }).collect();
                 Ok((preparation.companion_manifests, conflicts))
             },
-        )).map_err(|error| error.to_string())?;
+        ))?;
         report(GameBuildProgress::Prepare);
-        if request.cancellation.is_requested() { return Err("build was cancelled".to_owned()); }
+        if request.cancellation.is_requested() { return Err(AdapterBuildError::Message("build was cancelled".to_owned())); }
         let outputs: Vec<_> = self.handle.block_on(self.supervisor.invoke_game_build(
             invocation("build.execute", params), Some(&worker_progress), |value, outputs| {
                 if request.cancellation.is_requested() {
                     return Err(SupervisorError::BuildCancelled);
                 }
+                base_file.verify_unchanged()?;
                 let exported: WorkerGameBuildResponse = serde_json::from_value(value)
                     .map_err(|error| SupervisorError::InvalidOutput(error.to_string()))?;
                 exported.outputs.into_iter().map(|exported| {
@@ -417,7 +419,7 @@ impl GameInstallAdapter for WorkerGameAdapter {
                     Ok(exported.output)
                 }).collect()
             },
-        )).map_err(|error| error.to_string())?;
+        ))?;
         report(GameBuildProgress::Publish);
         let deploy_plan = if request.purpose == BuildPurpose::Install {
             report(GameBuildProgress::Plan);
@@ -426,12 +428,9 @@ impl GameInstallAdapter for WorkerGameAdapter {
                 .chain(companion_manifests.iter().flat_map(|manifest| manifest.files.iter().map(|file| &file.target_relative_path))) {
                 let path = root.join(target);
                 let expected = match File::open(&path) {
-                    Ok(mut file) => {
-                        let artifact = self.artifacts.publish_blob_reader(&mut file, None).map_err(|error| error.to_string())?;
-                        DeployPrecondition::Digest(artifact.digest)
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => DeployPrecondition::Absent,
-                    Err(error) => return Err(format!("reading target {target}: {error}")),
+                    Ok(mut file) => DeployPrecondition::Digest(digest_reader(&mut file)?.0),
+                    Err(error) if error.kind() == ErrorKind::NotFound => DeployPrecondition::Absent,
+                    Err(source) => return Err(AdapterBuildError::Target { path, source }),
                 };
                 preconditions.insert(target.to_ascii_lowercase(), expected);
             }

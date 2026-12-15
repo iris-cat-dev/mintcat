@@ -1,7 +1,7 @@
-import { getSharedRuntime, mountReactView, openConfirmDialog, presentUiError, tr } from '@mintcat/sdk-ui';
-import type { Disposable, UiContext } from '@mintcat/sdk-ui';
+import { getSharedRuntime, mountReactView, openConfirmDialog, safeDiagnosticText, tr } from '@mintcat/sdk-ui';
+import type { Disposable, UiContext, UiErrorPresentation } from '@mintcat/sdk-ui';
 import type { ActionRequired, JobEvent, JobRef } from '@mintcat/sdk-ts';
-import { ProxyView } from './view';
+import { commandLabels, operationLabels, proxyIssue, ProxyView } from './view';
 import type { ProxyModel, ProxyOperation } from './view';
 
 type PrivilegeOperation = { operation: 'create-credentials' | 'install-certificate' | 'remove-certificate' | 'apply-hosts' | 'cleanup-hosts' } | { operation: 'authorize-listen-port'; port: number };
@@ -14,7 +14,7 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
   const active = (): boolean => !disposed && !context.signal.aborted;
   const jobs = context.state('jobs', 1, [] as string[]);
   let model: ProxyModel = {
-    status: null, loading: true, busy: null, error: '', result: '', tasks: [],
+    status: null, loading: true, busy: null, result: '', tasks: [],
     digest: context.state('digest', 1, ''), port: context.state('port', 1, 443),
     offline: context.state('offline', 1, false), existing: '',
   };
@@ -23,11 +23,6 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
     if (!active()) return;
     model = { ...model, ...value };
     for (const listener of listeners) listener(model);
-  };
-  const errorText = (error: unknown): string => {
-    if (error instanceof ValidationError) return error.message;
-    const failure = presentUiError(error);
-    return tr(`${failure.title}：${failure.description}`, `${failure.title}: ${failure.description}`);
   };
   const save = (): void => {
     context.saveState('digest', 1, model.digest.trim());
@@ -51,7 +46,8 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
     try {
       const status = await context.request<NonNullable<ProxyModel['status']>>('proxy.status', {});
       if (!active()) return;
-      update({ status });
+      const tasks: ProxyModel['tasks'] = [];
+      let pollError: UiErrorPresentation | undefined;
       for (const jobId of jobs.slice()) {
         if (!active()) return;
         try {
@@ -70,31 +66,43 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
           }
           const reviewed = actionId ? await context.call('actions.get', { actionId }) : undefined;
           if (!active()) return;
-          const task = { snapshot: page.snapshot, reviewed, events };
-          const tasks = model.tasks.filter(item => item.snapshot.jobId !== jobId);
-          tasks.push(task);
-          update({ tasks });
+          const { snapshot } = page;
+          const label = reviewed ? proxyActionLabel(reviewed) : commandLabels[snapshot.command] ?? tr('执行代理任务', 'Run proxy job');
+          const failure = snapshot.state === 'recovery-required'
+            ? proxyIssue({ code: 'RECOVERY_REQUIRED' }, label)
+            : snapshot.state === 'failed' ? proxyIssue(snapshot.error, label) : undefined;
+          tasks.push({ snapshot, reviewed, events, failure });
         } catch (error) {
-          if (active()) { const message = `${tr(`代理任务 ${jobId}：`, `Proxy job ${jobId}: `)}${errorText(error)}`; update({ error: message }); context.notify(message); }
+          pollError ??= proxyIssue(error, tr('读取代理任务', 'Load proxy job'));
         }
       }
+      update({ status, tasks, pollError });
     } catch (error) {
-      if (active()) update({ error: errorText(error) });
+      if (active()) update({ status: null, pollError: proxyIssue(error, operationLabels.refresh) });
     } finally {
       polling = false;
       update({ loading: false });
     }
   };
-  const run = async (key: string, operation: () => Promise<unknown>): Promise<void> => {
+  const run = async (key: string, label: string, operation: () => Promise<unknown>): Promise<void> => {
     if (busy || !active()) return;
     busy = true;
-    update({ busy: key, error: '' });
+    update({ busy: key, error: undefined, result: '' });
     try {
       save();
       const value = await operation();
-      if (active()) { update({ result: JSON.stringify(value, null, 2) ?? '' }); await refresh(); }
+      if (active() && key !== 'refresh') {
+        if (value && typeof value === 'object' && 'jobId' in value && typeof value.jobId === 'string') {
+          update({ result: JSON.stringify({ jobId: safeDiagnosticText(value.jobId) }, null, 2) });
+        }
+        await refresh();
+      }
     } catch (error) {
-      if (active()) update({ error: errorText(error) });
+      if (active()) {
+        const issue = proxyIssue(error, label);
+        if (error instanceof ValidationError) issue.description = error.message;
+        update({ error: issue });
+      }
     } finally {
       busy = false;
       update({ busy: null });
@@ -105,22 +113,30 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
     const op = typeof rawOp === 'object' && rawOp !== null && 'operation' in rawOp && typeof rawOp.operation === 'string'
       ? rawOp.operation : '';
     return ({
-      'create-credentials': tr('创建代理 CA 凭据', 'Create proxy CA credentials'),
-      'install-certificate': tr('安装代理 CA 证书', 'Install proxy CA certificate'),
-      'remove-certificate': tr('移除代理证书信任', 'Remove proxy certificate trust'),
-      'apply-hosts': tr('应用 hosts 规则', 'Apply hosts rules'),
-      'cleanup-hosts': tr('清理 hosts 规则', 'Clean up hosts rules'),
-      'authorize-listen-port': tr('授权监听端口', 'Authorize listen port'),
+      'create-credentials': operationLabels.credentials,
+      'install-certificate': operationLabels.installCertificate,
+      'remove-certificate': operationLabels.removeCertificate,
+      'apply-hosts': operationLabels.applyHosts,
+      'cleanup-hosts': operationLabels.cleanupHosts,
+      'authorize-listen-port': operationLabels.authorizePort,
     }[op] ?? tr('执行代理系统操作', 'Run proxy system operation'));
   };
   const approve = async (reviewed: ActionRequired, jobId: string): Promise<unknown> => {
     const current = await context.call('actions.get', { actionId: reviewed.actionId });
     if (!active()) return;
     if (current.state !== 'pending' || current.kind !== 'proxy-system-operation' || current.operationId !== `proxy:${jobId}` || JSON.stringify(current) !== JSON.stringify(reviewed)) throw new ValidationError(tr('代理操作内容已变化，请刷新后重试。', 'The proxy operation details changed. Refresh and try again.'));
+    const operation = current.target?.operation;
+    const port = typeof operation === 'object' && operation !== null && 'port' in operation && typeof operation.port === 'number'
+      ? operation.port : undefined;
     const label = proxyActionLabel(current);
     const { confirmed } = await openConfirmDialog({
       title: tr('确认代理系统操作', 'Confirm proxy system operation?'),
       description: tr(`确认执行「${label}」？系统可能会弹出原生权限提示。`, `Proceed with “${label}”? Your operating system may prompt for permission.`),
+      details: [
+        { label: tr('模块', 'Module'), value: typeof current.target?.moduleId === 'string' ? current.target.moduleId : '' },
+        { label: tr('签名制品摘要', 'Signed artifact digest'), value: typeof current.target?.digest === 'string' ? current.target.digest : '' },
+        ...(port === undefined ? [] : [{ label: tr('监听端口', 'Listen port'), value: String(port) }]),
+      ],
       confirmText: tr('确认执行', 'Confirm'),
       cancelText: tr('取消', 'Cancel'),
       signal: context.signal,
@@ -164,9 +180,10 @@ export async function mountProxyPage(root: HTMLElement, context: UiContext): Pro
       if (active()) listener(model);
       return () => { listeners.delete(listener); };
     },
-    change(value: Partial<Pick<ProxyModel, 'digest' | 'port' | 'offline' | 'existing'>>) { update(value); if (active()) save(); },
-    operate: context.guard((operation: ProxyOperation) => run(operation, operations[operation])),
-    approve: context.guard((reviewed: ActionRequired, jobId: string) => run(`approve:${jobId}`, () => approve(reviewed, jobId))),
+    change(value: Partial<Pick<ProxyModel, 'digest' | 'port' | 'offline' | 'existing'>>) { update({ ...value, error: undefined }); if (active()) save(); },
+    operate: context.guard((operation: ProxyOperation) => run(operation, operationLabels[operation], operations[operation])),
+    approve: context.guard((reviewed: ActionRequired, jobId: string) => run(`approve:${jobId}`,
+      tr(`提交决定：${proxyActionLabel(reviewed)}`, `Submit decision: ${proxyActionLabel(reviewed)}`), () => approve(reviewed, jobId))),
   }));
   const timer = context.interval(refresh, 2000);
   const disposable = { dispose() {

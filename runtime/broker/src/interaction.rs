@@ -58,9 +58,26 @@ pub struct AuthorizedFile {
     file: File,
     file_name: String,
     size: u64,
+    path: PathBuf,
 }
 
 impl AuthorizedFile {
+    /// Reopen the exact canonical path from a previously consumed local selection.
+    /// The caller must only use a path recorded by the host, never request metadata.
+    pub fn reopen(path: PathBuf) -> Result<Self, BrokerError> {
+        if path.canonicalize()? != path {
+            return Err(BrokerError::InputChanged);
+        }
+        let file = open_regular_file(&path)?;
+        let size = file.metadata()?.len();
+        let file_name = selected_name(&path)?;
+        Ok(Self { file, file_name, size, path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn file_name(&self) -> &str {
         &self.file_name
     }
@@ -112,6 +129,19 @@ struct InputFingerprint {
 }
 
 impl AuthorizedDirectory {
+    /// Reopen the exact canonical directory from a previously consumed local selection.
+    pub fn reopen(root: PathBuf) -> Result<Self, BrokerError> {
+        if root.canonicalize()? != root || !fs::symlink_metadata(&root)?.is_dir() {
+            return Err(BrokerError::InputChanged);
+        }
+        let directory_name = selected_name(&root)?;
+        Ok(Self { root, directory_name })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
     pub fn snapshot_to(
         &self,
         destination: &Path,
@@ -348,21 +378,9 @@ impl InteractionClient {
         let response: GrantResponse = serde_json::from_value(consumed.response)?;
         let resource =
             self.load_available_grant(&response.grant_id, action_id, "file", &consumed.action)?;
-        let path = grant_path(&resource, &response.grant_id)?;
-        let file = open_regular_file(&path)?;
-        let metadata = file.metadata()?;
-        let file_name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| BrokerError::GrantUnavailable(response.grant_id.clone()))?
-            .to_owned();
+        let file = AuthorizedFile::reopen(grant_path(&resource, &response.grant_id)?)?;
         self.consume_grant(&response.grant_id)?;
-        Ok(AuthorizedFile {
-            file,
-            file_name,
-            size: metadata.len(),
-        })
+        Ok(file)
     }
 
     pub fn consume_selected_directory(
@@ -378,22 +396,9 @@ impl InteractionClient {
             "directory",
             &consumed.action,
         )?;
-        let path = grant_path(&resource, &response.grant_id)?;
-        let canonical = path.canonicalize()?;
-        if canonical != path || !fs::symlink_metadata(&canonical)?.is_dir() {
-            return Err(BrokerError::InputChanged);
-        }
-        let directory_name = canonical
-            .file_name()
-            .and_then(|value| value.to_str())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| BrokerError::GrantUnavailable(response.grant_id.clone()))?
-            .to_owned();
+        let directory = AuthorizedDirectory::reopen(grant_path(&resource, &response.grant_id)?)?;
         self.consume_grant(&response.grant_id)?;
-        Ok(AuthorizedDirectory {
-            root: canonical,
-            directory_name,
-        })
+        Ok(directory)
     }
 
     pub fn consume_browser_callback(
@@ -762,6 +767,14 @@ fn grant_path(resource: &Value, grant_id: &str) -> Result<PathBuf, BrokerError> 
         .ok_or_else(|| BrokerError::GrantUnavailable(grant_id.to_owned()))
 }
 
+fn selected_name(path: &Path) -> Result<String, BrokerError> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| BrokerError::InteractionMismatch("selected input needs a UTF-8 name".into()))
+}
+
 fn open_regular_file(path: &Path) -> Result<File, BrokerError> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -774,10 +787,25 @@ fn open_regular_file(path: &Path) -> Result<File, BrokerError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(BrokerError::InputChanged);
+        }
+    }
+    if !metadata.is_file() {
         return Err(BrokerError::InteractionMismatch(
             "selected input changed file type".to_owned(),
         ));

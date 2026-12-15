@@ -1,5 +1,5 @@
 //! Unreal input and UE4SS planning called explicitly by Unreal game workers.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, error::Error, io, path::PathBuf};
 
 use mintcat_game_api::{
     GameBuildProgress, GameContractError, GameDescriptor, GameInputFormat, WorkerGameBuildRequest,
@@ -10,10 +10,48 @@ use mintcat_loader_ue4ss::{
     ResourceFileBinding, Ue4ssLoader, Ue4ssSettings, DRG_PAKSYNC_RESOURCE_ID,
 };
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, ModuleLease, WorkerModuleGrant};
-use mintcat_sdk::WorkerRequest;
+use mintcat_runtime_kernel::{filesystem_details, volume_for_path};
+use mintcat_sdk::{worker_app_error, AppError, WorkerRequest, WORKER_WORKSPACE_ENV};
 use serde::Deserialize;
 
-use crate::{input::MaterializedInputs, resolve_claims, UnrealEngineError, UnrealInput, UnrealInputFormat, UnrealPakEngine};
+use crate::{
+    input::{MaterializedInputs, RoomPakRequest},
+    resolve_claims, UnrealEngineError, UnrealInput, UnrealInputFormat, UnrealPakEngine,
+};
+
+pub(crate) fn io_source<'a>(mut error: &'a (dyn Error + 'static)) -> Option<&'a io::Error> {
+    loop {
+        if let Some(source) = error.downcast_ref::<io::Error>() {
+            return Some(source);
+        }
+        error = error.source()?;
+    }
+}
+
+/// Only the worker workspace is writable during a build. Read failures may
+/// instead concern a borrowed game or mod file, so don't infer their volume.
+pub fn build_io_error(request_id: &str, error: &(dyn Error + 'static)) -> Option<Box<AppError>> {
+    let source = io_source(error)?;
+    let mut details = filesystem_details("pack", None, source);
+    let (code, key) = match details["reason"].as_str()? {
+        "insufficient_space" | "quota_exceeded" => {
+            if let Some(volume) = std::env::var_os(WORKER_WORKSPACE_ENV)
+                .and_then(|root| volume_for_path(&PathBuf::from(root)))
+            {
+                details["volume"] = volume.into();
+            }
+            ("INSUFFICIENT_SPACE", "storage.insufficient_space")
+        }
+        "permission_denied" => ("PERMISSION_DENIED", "storage.permission_denied"),
+        _ if source.raw_os_error().is_none() => return None,
+        _ => ("IO_ERROR", "storage.io_error"),
+    };
+    Some(worker_app_error(request_id, code, key, details))
+}
+
+fn input_error(error: impl Error + Send + Sync + 'static) -> GameContractError {
+    GameContractError::Input(Box::new(error))
+}
 
 pub fn prepare(
     request: &WorkerRequest,
@@ -24,7 +62,6 @@ pub fn prepare(
     artifacts: &ArtifactStore,
     report: &dyn Fn(GameBuildProgress),
 ) -> Result<WorkerGamePreparationResponse, GameContractError> {
-    let invalid = |error: &dyn std::fmt::Display| GameContractError::Invalid(error.to_string());
     if params.plan.game_id != descriptor.game_id
         || params.plan.plan_hash != mintcat_game_api::build_plan_hash(&params.plan)?
     {
@@ -63,17 +100,17 @@ pub fn prepare(
         return Err(GameContractError::Invalid(format!("Room Pak Sync requires signed {DRG_PAKSYNC_RESOURCE_ID}")));
     }
     let loader = Ue4ssLoader::new(artifacts.clone(), LoaderLimits::default())
-        .map_err(|error| invalid(&error))?;
+        .map_err(input_error)?;
     let inputs = params
         .inputs
         .iter()
         .map(|input| {
             let grant = ArtifactGrant::from_worker_request(request, &input.grant_id)
-                .map_err(|error| invalid(&error))?;
+                .map_err(input_error)?;
             Ok((input.input_id.as_str(), (input, grant)))
         })
         .collect::<Result<BTreeMap<_, _>, GameContractError>>()?;
-    let workspace = engine.workspace().map_err(|error| invalid(&error))?;
+    let workspace = engine.workspace().map_err(input_error)?;
     let mut materialized = MaterializedInputs::new(engine.limits, params.plan.ordered_inputs.len());
     let mut room_paks = Vec::new();
     let mut reused_pak_digests = BTreeSet::new();
@@ -110,36 +147,42 @@ pub fn prepare(
             artifact: grant,
             format,
         };
-        let inspected = materialized.open_game_input(index, unreal, workspace.path(), drg);
+        let room = input.sync_to_room.then_some(RoomPakRequest {
+            artifacts,
+            input: &input.artifact,
+            display_name: &input.display_name,
+        });
+        let mut inspected = match materialized.open_game_input(unreal, workspace.path(), drg, room) {
+            Err(error) if io_source(&error).is_some() => return Err(input_error(error)),
+            result => result,
+        };
         if input.sync_to_room {
             let room_error = |detail: &dyn std::fmt::Display| {
                 GameContractError::Invalid(format!("Room Pak Sync input {}: {detail}", input.input_id))
             };
-            match &inspected {
-                Ok(()) => {}
+            match &mut inspected {
+                Ok(paks) => room_paks.append(paks),
                 Err(UnrealEngineError::ZipPakCount { found: 0, .. }) => {
                     return Err(room_error(&"ZIP has no integrated PAK payload"));
                 }
                 Err(error) => return Err(room_error(error)),
             }
-            room_paks.extend(materialized.room_paks(artifacts, &input.artifact, &input.display_name)
-                .map_err(|error| room_error(&error))?);
             if format == UnrealInputFormat::Pak {
                 reused_pak_digests.insert(input.artifact.digest.as_str());
             }
         }
         match inspected {
-            Ok(()) => match input.format {
+            Ok(_) => match input.format {
                 GameInputFormat::Zip if loader_enabled => {
                     companion_manifests.extend(loader.plan_zip_mods(loader_request(JsInputFormat::Zip))
-                        .map_err(|error| invalid(&error))?);
+                        .map_err(input_error)?);
                 }
                 GameInputFormat::DirectorySnapshot => {
                     let inspected = materialized.inspections.last().expect("input was just inspected");
                     let has_game_content = !inspected.files.is_empty() || !inspected.pak_containers.is_empty();
                     if loader_enabled || !has_game_content {
                         let js = loader.plan_optional_js_mod(loader_request(JsInputFormat::DirectorySnapshot))
-                            .map_err(|error| invalid(&error))?;
+                            .map_err(input_error)?;
                         if !has_game_content && js.is_none() {
                             return Err(GameContractError::Invalid(format!(
                                 "directory input {} has no integrated assets, PAKs, or js/main.js mod tree", input.input_id
@@ -163,9 +206,12 @@ pub fn prepare(
                     (GameInputFormat::DirectorySnapshot, _) => loader
                         .plan_js_mod(loader_request(JsInputFormat::DirectorySnapshot))
                         .map(|manifest| vec![manifest]),
-                    _ => return Err(invalid(&pak_error)),
+                    _ => return Err(input_error(pak_error)),
                 }
                 .map_err(|loader_error| {
+                    if io_source(&loader_error).is_some() {
+                        return input_error(loader_error);
+                    }
                     GameContractError::Invalid(format!(
                         "invalid game input: {pak_error}; {loader_error}"
                     ))
@@ -227,11 +273,11 @@ pub fn prepare(
                         .collect(),
                     settings,
                 })
-                .map_err(|error| invalid(&error))?,
+                .map_err(input_error)?,
         );
         if let Some(index) = resources.paksync {
             companion_manifests.push(loader.plan_drg_room_pak_sync(&resources.packages[index], room_paks)
-                .map_err(|error| invalid(&error))?);
+                .map_err(input_error)?);
         }
     }
     let variant = descriptor
@@ -257,7 +303,7 @@ pub fn prepare(
             if !grants.contains_key(&file.artifact.digest) {
                 let grant = artifacts
                     .grant_blob(&file.artifact)
-                    .map_err(|error| invalid(&error))?;
+                    .map_err(input_error)?;
                 grants.insert(file.artifact.digest.clone(), grant.descriptor);
             }
         }

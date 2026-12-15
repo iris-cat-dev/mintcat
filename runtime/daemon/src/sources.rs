@@ -6,7 +6,6 @@ use mintcat_runtime_jobs::EventUpdate;
 use mintcat_runtime_kernel::KernelDatabase;
 use mintcat_runtime_updates::EnvironmentSnapshot;
 use mintcat_source_api::SourceConfig;
-use mintcat_source_local::{LocalSource, LocalImportLimits};
 use mintcat_source_service::{register_builtin_sources, SourceApplication};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -285,8 +284,7 @@ fn load(state: &DaemonState, digest: &str) -> Result<StoredSources> {
 fn build(state: &Arc<DaemonState>, digest: &str, configuration: &BTreeMap<String, SourceConfig>, games: &[GameDescriptor], remote_downloads_available: bool) -> Result<SourceGeneration> {
     let catalog = DownloadCatalog::default();
     let local_games = register_builtin_sources(&catalog, configuration, games, &state.network_broker, &state.interactions, digest).map_err(message)?;
-    let local = LocalSource::new(state.artifacts.clone(), state.interactions.clone(), state.layout.runtime_dir.join("local-inputs"), LocalImportLimits::default()).map_err(message)?;
-    let application = SourceApplication::new(state.library.clone(), state.library_authorization.clone(), state.jobs.clone(), catalog.clone(), local, local_games, digest.into(), state.layout.clone());
+    let application = SourceApplication::new(state.library.clone(), state.library_authorization.clone(), state.jobs.clone(), catalog.clone(), state.local_source.clone(), local_games, digest.into(), state.layout.clone());
     let downloads = DownloadCoordinator::new(state.library.clone(), state.library_authorization.clone(), state.jobs.clone(), state.transfers.clone(), state.artifacts.clone(), catalog);
     let configured_sources = configuration.iter().map(|(source_id, config)| ConfiguredSourceSummary {
         source_id: source_id.clone(),

@@ -224,18 +224,112 @@ impl InstallPlanStore {
         plans.iter().map(|plan| serde_json::from_str(plan).map_err(InstallError::from)).collect()
     }
 
-    pub fn retained_plans(&self, now_ms: i64) -> Result<Vec<ImmutableInstallPlan>, InstallError> {
-        let connection = self.database.connection()?;
+    pub fn connection(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, InstallError> {
+        Ok(self.database.connection()?)
+    }
+
+    pub fn visit_retained_plans(
+        connection: &rusqlite::Connection,
+        now_ms: i64,
+        mut visit: impl FnMut(ImmutableInstallPlan, bool) -> Result<(), InstallError>,
+    ) -> Result<(), InstallError> {
+        let mut statement = connection.prepare(RETAINED_PLANS)?;
+        let mut rows = statement.query([now_ms])?;
+        while let Some(row) = rows.next()? {
+            let raw = row.get_ref(0)?.as_str().map_err(|_| {
+                InstallError::InvalidRequest("stored install plan is not UTF-8 text".into())
+            })?;
+            let plan = serde_json::from_str(raw)?;
+            visit(plan, row.get(1)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn retain_pack_outputs(
+        connection: &rusqlite::Connection,
+        retained: &mut std::collections::BTreeSet<String>,
+    ) -> Result<(), InstallError> {
+        // Standalone install service users need not have opened the job store.
+        if !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'jobs')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
         let mut statement = connection.prepare(
-            "SELECT p.plan_json FROM install_plans p
-             WHERE p.state = 'applying'
-                OR (p.state = 'prepared' AND json_extract(p.plan_json, '$.expiresAtMs') >= ?1)
-                OR EXISTS (SELECT 1 FROM install_receipts r
-                           WHERE r.receipt_id = p.receipt_id AND r.state = 'active')
-             ORDER BY p.created_at_ms, p.plan_id",
+            "SELECT result_json FROM jobs WHERE command = 'mods.pack' AND state = 'succeeded'",
         )?;
-        let plans = statement.query_map([now_ms], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        plans.iter().map(|plan| serde_json::from_str(plan).map_err(InstallError::from)).collect()
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let raw = row.get_ref(0)?.as_str().map_err(|_| {
+                InstallError::InvalidRequest("stored pack result is not UTF-8 text".into())
+            })?;
+            let pack: crate::PackResult = serde_json::from_str(raw)?;
+            retained.extend(pack.outputs.into_iter().map(|output| output.artifact.digest));
+            retained.extend(pack.companion_manifests.into_iter()
+                .flat_map(|manifest| manifest.files).map(|file| file.artifact.digest));
+        }
+        Ok(())
+    }
+}
+
+// Only committed receipts without an unresolved transaction can rely exclusively on
+// their journal for uninstall. The signed adapter closure is still needed at startup.
+const RETAINED_PLANS: &str = "
+    WITH unresolved AS (
+        SELECT DISTINCT installation_id FROM file_transactions
+        WHERE state IN ('prepared', 'applying', 'recovery-required')
+    )
+    SELECT p.plan_json, p.state = 'applied' AND u.installation_id IS NULL AS history_only
+    FROM install_plans p
+    LEFT JOIN unresolved u USING (installation_id)
+    WHERE p.state = 'applying'
+       OR (p.state = 'prepared' AND json_extract(p.plan_json, '$.expiresAtMs') >= ?1)
+       OR u.installation_id IS NOT NULL
+       OR EXISTS (SELECT 1 FROM install_receipts r
+                  WHERE r.receipt_id = p.receipt_id AND r.state = 'active')";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mintcat_runtime_file_transactions::FileTransactionManager;
+    use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
+
+    #[test]
+    fn only_completed_receipts_without_recovery_can_release_their_builds() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let layout = RuntimePaths::new(sandbox.path().join("runtime")).unwrap()
+            .initialize(RuntimeEnvironment::Test).unwrap();
+        let database = KernelDatabase::open(&layout).unwrap();
+        FileTransactionManager::open(database.clone(), sandbox.path().join("transactions")).unwrap();
+        let plans = InstallPlanStore::open(database).unwrap();
+        let db = plans.connection().unwrap();
+        db.execute_batch(
+            "INSERT INTO install_plans
+             VALUES ('p', 'hash', 'game', 'profile', 'id', 'prepared', '{\"expiresAtMs\":42}', NULL, 1, 1);"
+        ).unwrap();
+        let history_only = |now: i64| db.query_row(RETAINED_PLANS, [now], |row| row.get::<_, bool>(1))
+            .optional().unwrap();
+        assert_eq!(history_only(42), Some(false));
+        assert_eq!(history_only(43), None);
+        db.execute("UPDATE install_plans SET state = 'applying'", []).unwrap();
+        assert_eq!(history_only(43), Some(false));
+        db.execute_batch(
+            "UPDATE install_plans SET state = 'applied', receipt_id = 'receipt';
+             INSERT INTO install_receipts VALUES ('receipt', 'game', 'owner', 'root', 'active', '{}', 1, 1);"
+        ).unwrap();
+        assert_eq!(history_only(43), Some(true));
+        db.execute_batch(
+            "INSERT INTO file_transactions VALUES (
+                'tx', 'game', 'owner', 'root', 'path', 'uninstall', 'recovery-required', '{}', NULL, 1, 1, 1
+             );"
+        ).unwrap();
+        assert_eq!(history_only(43), Some(false));
+        db.execute_batch(
+            "UPDATE file_transactions SET state = 'committed';
+             UPDATE install_receipts SET state = 'uninstalled';"
+        ).unwrap();
+        assert_eq!(history_only(43), None);
     }
 }

@@ -13,7 +13,6 @@ use mintcat_game_api::{
     build_plan_hash, BuiltGameOutput, GameBuildPlan, GameBuildProgress, GameBuildStep,
     GameInputFormat, GameOutputRole,
 };
-use mintcat_integrator_core::ModInfo;
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, ModuleLease};
 use mintcat_sdk::{read_directory_snapshot_index, DirectorySnapshotError, DirectorySnapshotLimits};
 use mintcat_unreal_pak::{PakBuildCodec, PakBuildTarget, PakMetadata};
@@ -24,7 +23,7 @@ use zip::ZipArchive;
 use crate::{
     descriptor::{descriptor, ROGUE_CORE_PATCH_RESOURCE_ID},
     installation::read_supported_main_pak,
-    integrator::pak_integrator::RcPakIntegrator,
+    integrator::pak_integrator::{ModInput, ModSource, RcPakIntegrator},
     plan::{RogueCoreCompression, RogueCoreSettings},
     RogueCoreError, RogueCoreVariant, ROGUE_CORE_GAME_ID,
 };
@@ -163,9 +162,9 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
         )?;
 
         let mut granted_inputs = BTreeMap::new();
-        for input in request.inputs {
+        for input in &request.inputs {
             if granted_inputs
-                .insert(input.input_id.clone(), input.artifact)
+                .insert(input.input_id.as_str(), input.artifact)
                 .is_some()
             {
                 return Err(RogueCoreError::InvalidRequest(format!(
@@ -207,16 +206,11 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
         )?;
         let base_path = game_root.join(&variant_descriptor.main_pak_relative_path);
 
-        let inputs_root = workspace.path().join("inputs");
-        fs::create_dir(&inputs_root).map_err(|source| RogueCoreError::Io {
-            scope: "creating Rogue Core input staging".to_owned(),
-            source,
-        })?;
-        let mut legacy_inputs = Vec::with_capacity(request.plan.ordered_inputs.len());
+        let mut mod_inputs = Vec::with_capacity(request.plan.ordered_inputs.len());
         let mut ordered_input_digests = Vec::with_capacity(request.plan.ordered_inputs.len());
         for (index, planned) in request.plan.ordered_inputs.iter().enumerate() {
             report(GameBuildProgress::Materialize(index));
-            let grant = granted_inputs.remove(&planned.input_id).ok_or_else(|| {
+            let grant = granted_inputs.remove(planned.input_id.as_str()).ok_or_else(|| {
                 RogueCoreError::InvalidRequest(format!(
                     "grant is missing for planned input {}",
                     planned.input_id
@@ -229,29 +223,21 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
                 &planned.input_id,
                 self.limits.max_input_bytes,
             )?;
-            let (path, unpacked) = match planned.format {
-                GameInputFormat::Pak | GameInputFormat::Zip => {
-                    let extension = if planned.format == GameInputFormat::Pak {
-                        "pak"
-                    } else {
-                        "zip"
-                    };
-                    let path = inputs_root.join(format!("{index}.{extension}"));
-                    copy_grant_to(grant, &path, planned.artifact.size, &planned.input_id)?;
-                    (path, false)
-                }
+            let source = match planned.format {
+                GameInputFormat::Pak | GameInputFormat::Zip => ModSource::Archive {
+                    grant,
+                    declared_zip: planned.format == GameInputFormat::Zip,
+                },
                 GameInputFormat::DirectorySnapshot => {
-                    let path = inputs_root.join(format!("directory-{index}"));
+                    let path = workspace.path().join(format!("inputs/directory-{index}"));
                     materialize_snapshot(grant, &path, &planned.input_id, self.limits)?;
-                    (path, true)
+                    ModSource::Directory(path)
                 }
             };
-            legacy_inputs.push(ModInfo {
-                modio_id: planned.remote_mod_id.parse().ok(),
-                name: planned.display_name.clone(),
-                pak_path: path.to_string_lossy().into_owned(),
-                is_unpacked: unpacked,
-                is_audio_only: planned.audio_only_hint,
+            mod_inputs.push(ModInput {
+                name: &planned.display_name,
+                source,
+                audio_only: planned.audio_only_hint,
             });
             ordered_input_digests.push(planned.artifact.digest.clone());
         }
@@ -287,17 +273,17 @@ impl<E: UnrealEngineBackend> RogueCoreBuilder<E> {
             let mut base_reader = io::BufReader::new(request.base_game_artifact.open_read()?);
             let base = read_supported_main_pak(&mut base_reader)?;
             RcPakIntegrator::new(&base_path, &base.metadata().files, &target)
-                .map_err(|error| RogueCoreError::CompatibilityBuild(error.to_string()))?
+                .map_err(RogueCoreError::CompatibilityBuild)?
         };
         let mod_files = integrator
             .install(
                 report,
-                &mut legacy_inputs,
+                &mod_inputs,
                 true,
                 None,
                 patch_path.as_deref(),
             )
-            .map_err(|error| RogueCoreError::CompatibilityBuild(error.to_string()))?;
+            .map_err(RogueCoreError::CompatibilityBuild)?;
 
         report(GameBuildProgress::Verify);
         verify_staged_file_set(&game_root, &request.plan.outputs)?;
@@ -495,44 +481,13 @@ fn validate_grant(
     Ok(())
 }
 
-fn copy_grant_to(
-    grant: &ArtifactGrant,
-    destination: &Path,
-    expected_size: u64,
-    input_id: &str,
-) -> Result<(), RogueCoreError> {
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|source| RogueCoreError::Io {
-            scope: format!("creating staging parent for {input_id}"),
-            source,
-        })?;
-    }
-    let mut source = grant.open_read()?;
-    let mut output = create_new(destination, &format!("staging {input_id}"))?;
-    let copied = io::copy(&mut source, &mut output).map_err(|source| RogueCoreError::Io {
-        scope: format!("copying granted input {input_id}"),
-        source,
-    })?;
-    if copied != expected_size {
-        return Err(RogueCoreError::InvalidInput {
-            input_id: input_id.to_owned(),
-            reason: format!("copied {copied} bytes, expected {expected_size}"),
-        });
-    }
-    output.sync_all().map_err(|source| RogueCoreError::Io {
-        scope: format!("syncing staged input {input_id}"),
-        source,
-    })?;
-    Ok(())
-}
-
 fn materialize_snapshot(
     grant: &ArtifactGrant,
     destination: &Path,
     input_id: &str,
     limits: RogueCoreBuildLimits,
 ) -> Result<(), RogueCoreError> {
-    fs::create_dir(destination).map_err(|source| RogueCoreError::Io {
+    fs::create_dir_all(destination).map_err(|source| RogueCoreError::Io {
         scope: format!("creating directory input {input_id}"),
         source,
     })?;

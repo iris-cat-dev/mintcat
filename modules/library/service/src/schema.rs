@@ -376,3 +376,10 @@ pub(crate) const MIGRATION_8: &str = r#"
 ALTER TABLE library_profile_mods
   ADD COLUMN sync_to_room INTEGER NOT NULL DEFAULT 0 CHECK (sync_to_room IN (0, 1));
 "#;
+
+pub(crate) const MIGRATION_9: &str = r#"
+CREATE TABLE library_local_sources (
+  profile_mod_id TEXT PRIMARY KEY REFERENCES library_profile_mods(profile_mod_id) ON DELETE CASCADE,
+  path TEXT NOT NULL
+);
+"#;

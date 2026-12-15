@@ -16,8 +16,9 @@ export type {
   PreparedInstallInputs,
 } from './install-flow';
 export { UserFacingError, formatUserError, isUserFacingError, presentUiError, renderUiError } from './error-presentation';
-export type { UiErrorContext, UiErrorKind, UiErrorPresentation } from './error-presentation';
-export { bindDiagnosticExporter, createDiagnosticExportControl } from './diagnostic-export';
+export type { UiErrorContext, UiErrorKind, UiErrorPresentation, UiErrorOptions } from './error-presentation';
+export { UiErrorAction, UiErrorDetails, UiErrorNotice } from './error-notice';
+export { bindDiagnosticExporter, createDiagnosticExportControl, safeDiagnosticText } from './diagnostic-export';
 export type { DiagnosticIncident } from './diagnostic-export';
 export { getUiLanguage, saveUiLanguage, tr } from './language';
 export type { UiLanguage } from './language';

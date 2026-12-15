@@ -1,13 +1,13 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 
-use mintcat_runtime_artifacts::{ArtifactError, ArtifactStore};
+use mintcat_runtime_artifacts::{digest_reader, ArtifactError, ArtifactStore};
 use mintcat_runtime_broker::{
-    interaction_binding, BrokerError, DirectorySelectionRequest, DirectorySnapshot,
+    interaction_binding, AuthorizedDirectory, AuthorizedFile, BrokerError, DirectorySelectionRequest, DirectorySnapshot,
     FileSelectionRequest, InputSnapshotLimits, InteractionClient, InteractionContext,
 };
 use mintcat_sdk::{
@@ -83,6 +83,8 @@ pub struct LocalImport {
     pub entry_count: u64,
     pub expanded_bytes: u64,
     pub artifact: ArtifactRef,
+    #[serde(skip)]
+    pub source_path: PathBuf,
 }
 
 #[derive(Debug, Error)]
@@ -109,7 +111,6 @@ pub enum LocalSourceError {
 pub struct LocalSource {
     artifacts: ArtifactStore,
     interactions: InteractionClient,
-    staging: PathBuf,
     limits: LocalImportLimits,
 }
 
@@ -117,21 +118,12 @@ impl LocalSource {
     pub fn new(
         artifacts: ArtifactStore,
         interactions: InteractionClient,
-        staging: impl AsRef<Path>,
         limits: LocalImportLimits,
     ) -> Result<Self, LocalSourceError> {
         validate_limits(limits)?;
-        fs::create_dir_all(staging.as_ref())?;
-        let staging = staging.as_ref().canonicalize()?;
-        if !fs::symlink_metadata(&staging)?.is_dir() {
-            return Err(LocalSourceError::UnsafePath(
-                "local import staging is not a directory".to_owned(),
-            ));
-        }
         Ok(Self {
             artifacts,
             interactions,
-            staging,
             limits,
         })
     }
@@ -176,35 +168,99 @@ impl LocalSource {
         remote_game_key: &str,
     ) -> Result<LocalImport, LocalSourceError> {
         validate_game_key(remote_game_key)?;
-        let mut selected = self
+        let selected = self
             .interactions
             .consume_selected_file(&action.action_id, &interaction_binding(action))?;
+        let name = display_name(selected.file_name());
+        let path = selected.path().to_owned();
+        let (kind, artifact) = self.snapshot_file(selected, false)?;
+        let inspection = self.inspect_file(kind, &artifact)?;
+        Ok(build_import(remote_game_key, name, kind, inspection, artifact, path))
+    }
+
+    /// Snapshot a previously authorized source without changing its original import.
+    /// Return no replacement when the source is missing or still has the imported bytes.
+    pub fn resnapshot(
+        &self,
+        path: PathBuf,
+        directory: bool,
+        imported_digest: &str,
+    ) -> Result<Option<ArtifactRef>, LocalSourceError> {
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let artifact = if directory {
+            self.snapshot_directory(AuthorizedDirectory::reopen(path)?)?.1
+        } else {
+            let (kind, artifact) = self.snapshot_file(AuthorizedFile::reopen(path)?, true)?;
+            if artifact.digest == imported_digest {
+                return Ok(None);
+            }
+            self.inspect_file(kind, &artifact)?;
+            artifact
+        };
+        Ok((artifact.digest != imported_digest).then_some(artifact))
+    }
+
+    fn snapshot_file(
+        &self,
+        selected: AuthorizedFile,
+        reuse_cached: bool,
+    ) -> Result<(LocalInputKind, ArtifactRef), LocalSourceError> {
         if selected.size() > self.limits.max_input_bytes {
             return Err(LocalSourceError::ResourceLimit(
                 "input file bytes".to_owned(),
             ));
         }
-        let file_name = selected.file_name().to_owned();
-        let input_kind = classify_root_file(&file_name)?;
+        let input_kind = classify_root_file(selected.file_name())?;
         let media_type = media_type(input_kind).to_owned();
         let selected_size = selected.size();
-        let mut limited =
-            Read::by_ref(selected.file_mut()).take(self.limits.max_input_bytes.saturating_add(1));
-        let artifact = self
-            .artifacts
-            .publish_blob_reader(&mut limited, Some(media_type))?;
-        if artifact.size > self.limits.max_input_bytes {
-            return Err(LocalSourceError::ResourceLimit(
-                "input file bytes".to_owned(),
-            ));
+        let mut file = selected.into_file();
+        let modified = file.metadata()?.modified()?;
+        let limit = self.limits.max_input_bytes.saturating_add(1);
+        let check = |file: &File, size| {
+            if size > self.limits.max_input_bytes {
+                return Err(LocalSourceError::ResourceLimit("input file bytes".to_owned()));
+            }
+            let current = file.metadata()?;
+            if size != selected_size || current.len() != selected_size || current.modified()? != modified {
+                return Err(LocalSourceError::InputChanged);
+            }
+            Ok(())
+        };
+        let observed = if reuse_cached {
+            let (digest, size) = digest_reader(&mut Read::by_ref(&mut file).take(limit))?;
+            check(&file, size)?;
+            let existing = ArtifactRef { digest, size, verified: true, media_type: Some(media_type.clone()) };
+            match self.artifacts.grant_blob(&existing) {
+                Ok(_) => return Ok((input_kind, existing)),
+                Err(ArtifactError::NotFound(_)) => {
+                    file.rewind()?;
+                    Some(existing)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        let artifact = self.artifacts.publish_blob_reader(&mut Read::by_ref(&mut file).take(limit), Some(media_type))?;
+        check(&file, artifact.size)?;
+        if let Some(observed) = observed {
+            if observed.digest != artifact.digest || observed.size != artifact.size {
+                return Err(LocalSourceError::InputChanged);
+            }
         }
-        if artifact.size != selected_size {
-            return Err(LocalSourceError::InputChanged);
-        }
-        let grant = self.artifacts.grant_blob(&artifact)?;
-        let artifact_path = Path::new(&grant.descriptor.path);
-        let inspection = match input_kind {
-            LocalInputKind::ZipArchive => inspect_zip(artifact_path, self.limits)?,
+        Ok((input_kind, artifact))
+    }
+
+    fn inspect_file(&self, input_kind: LocalInputKind, artifact: &ArtifactRef) -> Result<Inspection, LocalSourceError> {
+        Ok(match input_kind {
+            LocalInputKind::ZipArchive => {
+                let grant = self.artifacts.grant_blob(artifact)?;
+                inspect_zip(Path::new(&grant.descriptor.path), self.limits)?
+            }
             LocalInputKind::Pak => Inspection::single(LocalContentKind::Pak, artifact.size),
             LocalInputKind::JavaScript => {
                 Inspection::single(LocalContentKind::JavaScript, artifact.size)
@@ -215,14 +271,7 @@ impl LocalSource {
             LocalInputKind::UnpackedDirectory => {
                 unreachable!("directory input uses import_directory")
             }
-        };
-        Ok(build_import(
-            remote_game_key,
-            display_name(&file_name),
-            input_kind,
-            inspection,
-            artifact,
-        ))
+        })
     }
 
     pub fn import_directory(
@@ -235,8 +284,24 @@ impl LocalSource {
             .interactions
             .consume_selected_directory(&action.action_id, &interaction_binding(action))?;
         let display_name = selected.directory_name().to_owned();
+        let path = selected.path().to_owned();
+        let (inspection, artifact) = self.snapshot_directory(selected)?;
+        Ok(build_import(
+            remote_game_key,
+            display_name,
+            LocalInputKind::UnpackedDirectory,
+            inspection,
+            artifact,
+            path,
+        ))
+    }
+
+    fn snapshot_directory(
+        &self,
+        selected: AuthorizedDirectory,
+    ) -> Result<(Inspection, ArtifactRef), LocalSourceError> {
         let workspace = self
-            .staging
+            .artifacts.writable_blob_directory()?
             .join(format!("directory-import-{}", Uuid::new_v4()));
         fs::create_dir(&workspace)?;
         let result = (|| {
@@ -260,14 +325,8 @@ impl LocalSource {
             write_directory_bundle(&snapshot_root, &snapshot, &bundle)?;
             let artifact = self
                 .artifacts
-                .publish_blob_file(&bundle, Some(DIRECTORY_SNAPSHOT_MEDIA_TYPE.to_owned()))?;
-            Ok(build_import(
-                remote_game_key,
-                display_name,
-                LocalInputKind::UnpackedDirectory,
-                inspection,
-                artifact,
-            ))
+                .publish_staged_blob_file(&bundle, Some(DIRECTORY_SNAPSHOT_MEDIA_TYPE.to_owned()))?;
+            Ok((inspection, artifact))
         })();
         let cleanup = fs::remove_dir_all(&workspace);
         match (result, cleanup) {
@@ -661,6 +720,7 @@ fn build_import(
     input_kind: LocalInputKind,
     inspection: Inspection,
     artifact: ArtifactRef,
+    source_path: PathBuf,
 ) -> LocalImport {
     let digest = artifact.digest.clone();
     LocalImport {
@@ -678,6 +738,7 @@ fn build_import(
         entry_count: inspection.entry_count,
         expanded_bytes: inspection.expanded_bytes,
         artifact,
+        source_path,
     }
 }
 

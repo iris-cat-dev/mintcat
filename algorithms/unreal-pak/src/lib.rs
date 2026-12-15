@@ -19,7 +19,7 @@ pub enum PakAlgorithmError {
     #[error("duplicate Unreal PAK output path: {0}")]
     DuplicatePath(String),
     #[error("Unreal PAK operation failed: {0}")]
-    Pak(String),
+    Pak(#[from] repak::Error),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,9 +62,7 @@ pub struct PakArchive {
 
 impl PakArchive {
     pub fn open(reader: &mut (impl Read + Seek)) -> Result<Self, PakAlgorithmError> {
-        let pak = repak::PakBuilder::new()
-            .reader(reader)
-            .map_err(|error| PakAlgorithmError::Pak(error.to_string()))?;
+        let pak = repak::PakBuilder::new().reader(reader)?;
         let mut files = pak.files();
         files.sort();
         let mut codecs = pak
@@ -103,7 +101,7 @@ impl PakArchive {
     ) -> Result<(), PakAlgorithmError> {
         self.reader
             .read_file(stored_path, reader, output)
-            .map_err(|error| PakAlgorithmError::Pak(error.to_string()))
+            .map_err(Into::into)
     }
 }
 
@@ -285,15 +283,12 @@ impl<W: Write + Seek> PakBundleWriter<W> {
             &path.as_str()[prefix_len + 1..]
         };
         self.writer
-            .write_file(stored_path, self.compress, data)
-            .map_err(|error| PakAlgorithmError::Pak(error.to_string()))?;
+            .write_file(stored_path, self.compress, data)?;
         Ok(path.into_string())
     }
 
     pub fn finish(self) -> Result<W, PakAlgorithmError> {
-        self.writer
-            .write_index()
-            .map_err(|error| PakAlgorithmError::Pak(error.to_string()))
+        self.writer.write_index().map_err(Into::into)
     }
 }
 

@@ -2,7 +2,7 @@ use crate::common::zip::{extract_zip_to_directory, is_valid_zip_file};
 use crate::ReadSeek;
 use anyhow::{Context, Result};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use zip::read::ZipArchive;
 
@@ -238,12 +238,8 @@ fn parse_ini_value(line: &str) -> Option<&str> {
 }
 
 /// Returns true if the zip contains a JS script mod (e.g. path ending with `js/main.js`).
-pub fn zip_contains_js_mod(path: &Path) -> bool {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut archive = match ZipArchive::new(file) {
+pub fn zip_contains_js_mod(reader: impl Read + Seek) -> bool {
+    let mut archive = match ZipArchive::new(reader) {
         Ok(a) => a,
         Err(_) => return false,
     };
@@ -265,15 +261,13 @@ pub fn zip_contains_js_mod(path: &Path) -> bool {
 pub fn install_ue4ss_js_mod_from_zip_targeted(
     install_path: &Path,
     mod_name: &str,
-    zip_path: &Path,
+    reader: impl Read + Seek,
 ) -> Result<()> {
     let mods_dir = install_path.join("ue4ss").join("mods");
     let sanitized = sanitize_dir_name(mod_name);
     let mod_dir = mods_dir.join(&sanitized);
 
-    let file =
-        File::open(zip_path).with_context(|| format!("Failed to open zip: {:?}", zip_path))?;
-    let mut archive = ZipArchive::new(file).context("Failed to parse zip")?;
+    let mut archive = ZipArchive::new(reader).context("Failed to parse zip")?;
 
     let mut js_base = String::new();
     for i in 0..archive.len() {
@@ -314,7 +308,7 @@ pub fn install_ue4ss_js_mod_from_zip_targeted(
         }
     }
 
-    log::info!("Installed JS mod from zip: {:?} -> {:?}", zip_path, mod_dir);
+    log::info!("Installed JS mod from zip at {:?}", mod_dir);
     Ok(())
 }
 

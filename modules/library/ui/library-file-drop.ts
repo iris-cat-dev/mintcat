@@ -30,17 +30,15 @@ export function useLibraryFileDrop(enabled: boolean, modalOpen: boolean, onDrop:
 interface FileListProps extends HTMLAttributes<HTMLDivElement> {
   targetRef: RefObject<HTMLDivElement | null>;
   scanning: boolean;
-  banner: ReactNode;
   tools: ReactNode;
   scrollKey: string;
   restoreReady: boolean;
   initialScrollTop?: number;
   onScrollTop?: (scrollKey: string, top: number) => void;
-  'data-deploy-activity'?: string;
 }
 
 export function FileListArea({
-  targetRef, scanning, banner, tools, scrollKey, restoreReady, initialScrollTop = 0, onScrollTop, children, ...areaProps
+  targetRef, scanning, tools, scrollKey, restoreReady, initialScrollTop = 0, onScrollTop, children, ...areaProps
 }: FileListProps) {
   const { React } = getSharedRuntime();
   const scrollRef = React.useRef<HTMLDivElement>(null);
@@ -68,7 +66,6 @@ export function FileListArea({
         if (restoreReady && previousScrollKey.current === scrollKey) onScrollTop(scrollKey, event.currentTarget.scrollTop);
       } : undefined,
     },
-      React.createElement('div', { className: 'library-scroll-banner' }, banner),
       React.createElement('div', { className: 'library-scroll-tools', ref: toolsRef }, tools),
       React.createElement('div', { ...areaProps, ref: targetRef }, children)),
     scanning ? React.createElement('span', { className: 'library-file-caption', role: 'status' }, tr('松开以导入本地模组', 'Drop to import local mods')) : null);

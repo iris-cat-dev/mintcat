@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "channel": "beta",
-  "sub-version": "13",
+  "sub-version": "14",
   "type": "module",
   "scripts": {
     "dev": "pnpm desktop:native",

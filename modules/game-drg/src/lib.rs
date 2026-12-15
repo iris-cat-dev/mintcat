@@ -61,8 +61,8 @@ pub enum DrgError {
     InvalidInput { input_id: String, reason: String },
     #[error("DRG archive {input_id} is invalid: {reason}")]
     Archive { input_id: String, reason: String },
-    #[error("DRG compatibility builder failed: {0}")]
-    CompatibilityBuild(String),
+    #[error("DRG compatibility builder failed: {0:#}")]
+    CompatibilityBuild(#[source] anyhow::Error),
     #[error("DRG output verification failed: {0}")]
     Verification(String),
 }

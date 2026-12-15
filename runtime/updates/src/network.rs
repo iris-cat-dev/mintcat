@@ -18,20 +18,22 @@ impl UpdatesCoordinator {
     /// is a durable Transfer with its exact signed SHA-256 and length; no archive fallback.
     pub async fn stage_network(&self, bundle: RepositoryBundle, base: &Url, origins: Vec<Origin>, transfers: &TransferManager, scope: &str, channel: &str, expected_scope_revision: u64, now: u64) -> Result<UpdateOperation> {
         let verified = self.select(&bundle, scope, channel, now)?;
+        let directory = self.inner.artifacts.writable_blob_directory()?;
+        let stage_error = |source| ArtifactError::Write { path: directory.clone(), source };
+        let stage = tempfile::Builder::new().prefix("update-staging-")
+            .tempdir_in(&directory).map_err(stage_error)?;
         let operation = self.begin(bundle, verified, expected_scope_revision, now)?;
-        let stage = self.inner.layout.artifacts_dir.join("update-staging").join(operation.operation_id.replace(':', "-"));
         let result: Result<UpdateOperation> = async {
             self.phase(&operation.operation_id, UpdatePhase::Resolved)?;
             self.phase(&operation.operation_id, UpdatePhase::Downloading)?;
-            fs::create_dir_all(&stage)?;
             let root = mintcat_runtime_release::trust_pinned_root(operation.generation.verified_root.clone(), now)?;
             let artifacts = self.generation_store(&operation.generation)?;
             for record in operation.generation.targets.signed.packages.values() {
-                let package_dir = stage.join(&record.digest[7..]);
-                fs::create_dir_all(package_dir.join("payload"))?;
+                let package_dir = stage.path().join(&record.digest[7..]);
+                fs::create_dir_all(package_dir.join("payload")).map_err(stage_error)?;
                 // Canonical metadata is already authenticated by the signed targets record.
-                fs::write(package_dir.join("module.json"), serde_json::to_vec(&serde_json::to_value(&record.manifest)?)?)?;
-                fs::write(package_dir.join("signature.json"), serde_json::to_vec(&serde_json::to_value(&record.signature)?)?)?;
+                fs::write(package_dir.join("module.json"), serde_json::to_vec(&serde_json::to_value(&record.manifest)?)?).map_err(stage_error)?;
+                fs::write(package_dir.join("signature.json"), serde_json::to_vec(&serde_json::to_value(&record.signature)?)?).map_err(stage_error)?;
                 for file in &record.manifest.files {
                     let mut url = base.clone();
                     { let mut segments = url.path_segments_mut().map_err(|_| UpdateError::Blocked("repository URL cannot be a base".into()))?;
@@ -46,17 +48,21 @@ impl UpdatesCoordinator {
                         validation: TransferValidation { expected_sha256: Some(file.sha256.clone()), required_prefix: Vec::new(), media_type: None },
                     };
                     let transfer = transfers.attach(&consumer, &request)?;
-                    transfers.run(&transfer.transfer_id, &request).await?;
-                    let grant = transfers.artifact_for_consumer(&transfer.transfer_id, &consumer)?;
-                    let destination = package_dir.join("payload").join(&file.path);
-                    fs::create_dir_all(destination.parent().expect("signed file has parent"))?;
-                    let mut input = grant.open_read()?;
-                    let mut output = File::create(&destination)?;
-                    std::io::copy(&mut input, &mut output)?;
-                    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&destination, fs::Permissions::from_mode(if file.executable { 0o700 } else { 0o600 }))?; }
-                    File::open(&destination)?.sync_all()?;
-                    drop(grant);
-                    transfers.detach_consumer(&transfer.transfer_id, &consumer)?;
+                    let copied: Result<()> = async {
+                        transfers.run(&transfer.transfer_id, &request).await?;
+                        let grant = transfers.artifact_for_consumer(&transfer.transfer_id, &consumer)?;
+                        let destination = package_dir.join("payload").join(&file.path);
+                        fs::create_dir_all(destination.parent().expect("signed file has parent")).map_err(stage_error)?;
+                        let mut input = grant.open_read()?;
+                        let mut output = File::create(&destination).map_err(stage_error)?;
+                        std::io::copy(&mut input, &mut output).map_err(stage_error)?;
+                        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; output.set_permissions(fs::Permissions::from_mode(if file.executable { 0o700 } else { 0o600 }))?; }
+                        output.sync_all().map_err(stage_error)?;
+                        Ok(())
+                    }.await;
+                    let released = transfers.detach_consumer(&transfer.transfer_id, &consumer);
+                    copied?;
+                    released?;
                 }
                 require(mintcat_runtime_release::verify_package(&package_dir, &root, &self.inner.policy)? == *record, "downloaded package differs from signed exact closure")?;
                 let installed = artifacts.publish_module(&package_dir.join("payload"), &record.manifest, &record.signature)?;
@@ -65,8 +71,6 @@ impl UpdatesCoordinator {
             self.phase(&operation.operation_id, UpdatePhase::Staged)
         }.await;
         if let Err(error) = &result { self.reject(&operation.operation_id, error)?; }
-        // Only this operation's transient tree; ArtifactStore remains execution/deletion authority.
-        if stage.exists() { fs::remove_dir_all(stage)?; }
         result
     }
 }

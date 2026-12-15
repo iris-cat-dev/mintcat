@@ -322,6 +322,50 @@ export interface SystemSetCacheDirectoryResult {
   "cacheIsDefault": boolean;
 }
 
+export interface StorageCategory {
+  "kind": "artifacts" | "online" | "game" | "temporary";
+  "usedBytes": number;
+  "cleanableBytes": number;
+}
+
+export interface StorageVolume {
+  "volumeId": string;
+  "label": string;
+  "paths": Array<string>;
+  "fingerprint": string;
+  "availableBytes"?: number;
+  "totalBytes"?: number;
+  "categories": Array<StorageCategory>;
+}
+
+export interface SystemStoragePreviewParams {
+}
+
+export interface SystemStoragePreviewResult {
+  "volumes": Array<StorageVolume>;
+  "unavailable": Array<string>;
+  "migrationBytes": number;
+  "cacheDir": string;
+}
+
+export interface SystemStorageCleanupParams {
+  "volumeId": string;
+  "fingerprint": string;
+  "includeOnline": boolean;
+}
+
+export interface SystemStorageCleanupResult {
+  "removedBytes": number;
+}
+
+export interface SystemMigrateCacheParams {
+  "cacheDir": string;
+}
+
+export interface SystemMigrateCacheResult {
+  "movedBytes": number;
+}
+
 export type DoctorCheckStatus = "ok" | "warning" | "error";
 
 export interface DoctorCheck {
@@ -1319,12 +1363,15 @@ export interface InstallRestoreLegacyCacheResult {
   "restoredCount": number;
 }
 
-export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
+export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
 
 export interface CommandParams {
   "system.status": SystemStatusParams;
   "system.doctor": SystemDoctorParams;
   "system.setCacheDirectory": SystemSetCacheDirectoryParams;
+  "system.storagePreview": SystemStoragePreviewParams;
+  "system.storageCleanup": SystemStorageCleanupParams;
+  "system.migrateCache": SystemMigrateCacheParams;
   "games.list": GamesListParams;
   "profiles.list": ProfilesListParams;
   "profiles.contentState": ProfilesContentStateParams;
@@ -1416,6 +1463,9 @@ export interface CommandResult {
   "system.status": SystemStatusResult;
   "system.doctor": SystemDoctorResult;
   "system.setCacheDirectory": SystemSetCacheDirectoryResult;
+  "system.storagePreview": SystemStoragePreviewResult;
+  "system.storageCleanup": SystemStorageCleanupResult;
+  "system.migrateCache": SystemMigrateCacheResult;
   "games.list": GamesListResult;
   "profiles.list": ProfilesListResult;
   "profiles.contentState": ProfilesContentStateResult;
@@ -2748,6 +2798,177 @@ export const CORE_SCHEMA: Record<string, unknown> = {
         },
         "cacheIsDefault": {
           "type": "boolean"
+        }
+      }
+    },
+    "StorageCategory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "usedBytes",
+        "cleanableBytes"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "artifacts",
+            "online",
+            "game",
+            "temporary"
+          ]
+        },
+        "usedBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cleanableBytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "StorageVolume": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "volumeId",
+        "label",
+        "paths",
+        "fingerprint",
+        "categories"
+      ],
+      "properties": {
+        "volumeId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fingerprint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "availableBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "totalBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StorageCategory"
+          }
+        }
+      }
+    },
+    "SystemStoragePreviewParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "SystemStoragePreviewResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "volumes",
+        "unavailable",
+        "migrationBytes",
+        "cacheDir"
+      ],
+      "properties": {
+        "volumes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StorageVolume"
+          }
+        },
+        "unavailable": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "migrationBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cacheDir": {
+          "type": "string"
+        }
+      }
+    },
+    "SystemStorageCleanupParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "volumeId",
+        "fingerprint",
+        "includeOnline"
+      ],
+      "properties": {
+        "volumeId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fingerprint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "includeOnline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SystemStorageCleanupResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "removedBytes"
+      ],
+      "properties": {
+        "removedBytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "SystemMigrateCacheParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cacheDir"
+      ],
+      "properties": {
+        "cacheDir": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Expected active destination from system.storagePreview, not a new path."
+        }
+      }
+    },
+    "SystemMigrateCacheResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "movedBytes"
+      ],
+      "properties": {
+        "movedBytes": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
@@ -6593,6 +6814,9 @@ export const COMMAND_SPECS = [
     "confirmation": "none",
     "errorCodes": [
       "INVALID_ARGUMENT",
+      "PERMISSION_DENIED",
+      "CACHE_LOCATION_REQUIRED",
+      "INSUFFICIENT_SPACE",
       "RESOURCE_BUSY",
       "RECOVERY_REQUIRED",
       "INCOMPATIBLE_CONTRACT"
@@ -6601,6 +6825,80 @@ export const COMMAND_SPECS = [
     "cli": [
       "cache",
       "set-directory"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "system.storagePreview",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/SystemStoragePreviewParams",
+    "resultSchema": "#/$defs/SystemStoragePreviewResult",
+    "classification": "read",
+    "execution": "sync",
+    "permission": "system.read",
+    "idempotency": "none",
+    "confirmation": "none",
+    "errorCodes": [
+      "RESOURCE_BUSY",
+      "RECOVERY_REQUIRED",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Measure managed files and reclaimable bytes by physical volume without deleting files.",
+    "cli": [
+      "cache",
+      "preview"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "system.storageCleanup",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/SystemStorageCleanupParams",
+    "resultSchema": "#/$defs/SystemStorageCleanupResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "system.cache.write",
+    "idempotency": "required",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "RESOURCE_BUSY",
+      "PERMISSION_DENIED",
+      "CACHE_LOCATION_REQUIRED",
+      "INSUFFICIENT_SPACE",
+      "RECOVERY_REQUIRED",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Recheck a volume preview and remove eligible files, optionally including unused online versions.",
+    "cli": [
+      "cache",
+      "cleanup"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "system.migrateCache",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/SystemMigrateCacheParams",
+    "resultSchema": "#/$defs/SystemMigrateCacheResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "system.cache.write",
+    "idempotency": "required",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "RESOURCE_BUSY",
+      "PERMISSION_DENIED",
+      "CACHE_LOCATION_REQUIRED",
+      "INSUFFICIENT_SPACE",
+      "RECOVERY_REQUIRED",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Move verified cached blobs to the selected cache directory, leaving active leases and partial downloads in place.",
+    "cli": [
+      "cache",
+      "migrate"
     ],
     "agentExposed": false
   },
@@ -7785,6 +8083,8 @@ export const COMMAND_SPECS = [
       "NOT_FOUND",
       "REVISION_CONFLICT",
       "PERMISSION_DENIED",
+      "CACHE_LOCATION_REQUIRED",
+      "INSUFFICIENT_SPACE",
       "MODULE_UNAVAILABLE",
       "RESOURCE_BUSY",
       "RECOVERY_REQUIRED",
@@ -7947,6 +8247,8 @@ export const COMMAND_SPECS = [
       "NOT_FOUND",
       "REVISION_CONFLICT",
       "PERMISSION_DENIED",
+      "CACHE_LOCATION_REQUIRED",
+      "INSUFFICIENT_SPACE",
       "MODULE_UNAVAILABLE",
       "RESOURCE_BUSY",
       "RECOVERY_REQUIRED",

@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-enum Snapshot {
+pub(super) enum Snapshot {
     Missing,
     File { digest: String, mode: Option<u32> },
     Foreign(String),
@@ -10,41 +10,43 @@ enum Snapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-enum Phase {
+pub(super) enum Phase {
     Prepared,
     Quarantined,
     Restored,
     Verified,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UninstallEntry {
-    relative_path: String,
-    before: Snapshot,
-    desired: Snapshot,
-    mutate: bool,
-    staged_relative_path: String,
-    saved_relative_path: String,
-    phase: Phase,
+pub(super) struct UninstallEntry {
+    pub relative_path: String,
+    pub before: Snapshot,
+    pub desired: Snapshot,
+    pub mutate: bool,
+    pub staged_relative_path: String,
+    pub saved_relative_path: String,
+    pub phase: Phase,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UninstallJournal {
-    schema_version: u32,
-    transaction_id: String,
-    installation_id: String,
-    owner_scope: String,
-    root_path: String,
-    root_identity: String,
-    receipt_ids: Vec<String>,
-    state: FileTransactionState,
+pub(super) struct UninstallJournal {
+    pub schema_version: u32,
+    pub transaction_id: String,
+    pub installation_id: String,
+    pub owner_scope: String,
+    pub root_path: String,
+    pub root_identity: String,
+    pub receipt_ids: Vec<String>,
+    pub state: FileTransactionState,
     sequence: u64,
-    commit_decided: bool,
+    pub commit_decided: bool,
+    #[serde(default)]
+    cleanup_pending: bool,
     #[serde(default)]
     cancel_requested_during_commit: bool,
-    entries: Vec<UninstallEntry>,
+    pub entries: Vec<UninstallEntry>,
     created_at_ms: i64,
     updated_at_ms: i64,
 }
@@ -58,6 +60,7 @@ impl UninstallJournal {
         FileTransactionError::RecoveryRequired {
             transaction_id: self.transaction_id.clone(),
             reason: format!("{path}: {reason}"),
+            source: None,
         }
     }
 
@@ -174,6 +177,7 @@ impl FileTransactionManager {
             return Err(FileTransactionError::RecoveryRequired {
                 transaction_id: first.transaction_id.clone(),
                 reason: "installation root identity changed".to_owned(),
+                source: None,
             });
         }
         let receipts = self.active_receipts_for_installation(&first.installation_id)?;
@@ -198,14 +202,16 @@ impl FileTransactionManager {
         create_dir_all(&area.join("saved"))?;
         ensure_same_filesystem(&root, &area)?;
         let mut entries = Vec::with_capacity(targets.len());
+        let mut staging = Staging::default();
         for (index, file) in targets.iter().enumerate() {
             let newest = file.newest;
             validate_existing_ancestors(&root, &file.relative)?;
             let before = snapshot(&root.join(&file.relative))?;
-            let mutate = matches!(&before, Snapshot::File { digest, .. } if digest == &newest.installed_digest);
+            let mutate = matches!(&before, Snapshot::File { digest, mode }
+                if digest == &newest.installed_digest && *mode == newest.installed_mode);
             let staged_relative_path = format!("staged/{index:08}");
             let desired = if mutate {
-                match stage_original(&root, file, &area.join(&staged_relative_path))? {
+                match staging.original(&root, index, file)? {
                     Some((digest, _)) => Snapshot::File { digest, mode: file.oldest.original_mode },
                     None => Snapshot::Missing,
                 }
@@ -213,6 +219,7 @@ impl FileTransactionManager {
             entries.push(UninstallEntry { relative_path: newest.relative_path.clone(), before, desired, mutate,
                 staged_relative_path, saved_relative_path: format!("saved/{index:08}"), phase: Phase::Prepared });
         }
+        staging.execute(&root, &area)?;
         sync_directory(&area.join("staged"))?;
         sync_directory(&area.join("saved"))?;
         sync_directory(&area)?;
@@ -222,6 +229,7 @@ impl FileTransactionManager {
         let mut journal = UninstallJournal { schema_version: 1, transaction_id, installation_id: first.installation_id,
             owner_scope: first.owner_scope, root_path: root.to_string_lossy().into_owned(), root_identity: identity,
             receipt_ids: receipt_ids.to_vec(), state: FileTransactionState::Prepared, sequence: 0, commit_decided: false,
+            cleanup_pending: entries.iter().any(|entry| entry.mutate),
             cancel_requested_during_commit: false, entries, created_at_ms: now, updated_at_ms: now };
         self.insert_uninstall_journal(&journal)?;
         pending.disarm();
@@ -236,11 +244,20 @@ impl FileTransactionManager {
             #[cfg(test)]
             if matches!(error, FileTransactionError::SimulatedCrash) { return Err(error); }
             if journal.commit_decided {
-                return Err(self.uninstall_recovery_error(&mut journal, error.to_string()));
+                return Err(self.uninstall_recovery_error(&mut journal, error));
             }
             return match self.rollback_uninstall(&mut journal) {
-                Ok(()) => Err(FileTransactionError::CommitRolledBack { transaction_id: journal.transaction_id.clone(), reason: error.to_string() }),
-                Err(rollback) => Err(self.uninstall_recovery_error(&mut journal, format!("{error}; rollback failed: {rollback}"))),
+                Ok(()) => Err(FileTransactionError::CommitRolledBack {
+                    transaction_id: journal.transaction_id.clone(), source: Box::new(error),
+                }),
+                Err(rollback) => {
+                    let failure = FileTransactionError::RecoveryRequired {
+                        transaction_id: journal.transaction_id.clone(),
+                        reason: format!("{error}; rollback failed: {rollback}"),
+                        source: Some(Box::new(rollback)),
+                    };
+                    Err(self.uninstall_recovery_error(&mut journal, failure))
+                }
             };
         }
         let report = journal.report();
@@ -267,6 +284,9 @@ impl FileTransactionManager {
             if snapshot(&target)? != entry.before { return Err(journal.mismatch(&entry.relative_path, "target changed after preparation")); }
             if entry.mutate {
                 let saved = area.join(&entry.saved_relative_path);
+                if target_metadata(&saved)?.is_some() {
+                    return Err(journal.mismatch(&entry.relative_path, "unexpected file in quarantine"));
+                }
                 fs::rename(&target, &saved).map_err(|source| io_error(&target, source))?;
                 sync_parent(&saved)?;
                 sync_parent(&target)?;
@@ -378,18 +398,28 @@ impl FileTransactionManager {
             if changed != 1 { return Err(FileTransactionError::ReceiptInactive(receipt_id.clone())); }
         }
         journal.state = FileTransactionState::Committed;
+        journal.cleanup_pending = journal.entries.iter().any(|entry| entry.mutate);
         journal.updated_at_ms = now;
         transaction.execute("UPDATE file_transactions SET state='committed',journal_json=?2,updated_at_ms=?3 WHERE transaction_id=?1", params![journal.transaction_id,serde_json::to_string(journal)?,now])?;
         transaction.commit()?;
+        drop(connection);
+        if journal.cleanup_pending {
+            self.finish_cleanup(Path::new(&journal.root_path), &journal.root_identity, &journal.transaction_id);
+        }
         Ok(())
     }
 
-    fn uninstall_recovery_error(&self, journal: &mut UninstallJournal, reason: String) -> FileTransactionError {
+    fn uninstall_recovery_error(&self, journal: &mut UninstallJournal, error: FileTransactionError) -> FileTransactionError {
         journal.state = FileTransactionState::RecoveryRequired;
         let persist = self.persist_uninstall_journal(journal).err();
-        FileTransactionError::RecoveryRequired { transaction_id: journal.transaction_id.clone(), reason: match persist {
-            Some(error) => format!("{reason}; journal update failed: {error}"), None => reason,
-        } }
+        FileTransactionError::RecoveryRequired {
+            transaction_id: journal.transaction_id.clone(),
+            reason: match persist {
+                Some(persist) => format!("{error}; journal update failed: {persist}"),
+                None => error.to_string(),
+            },
+            source: Some(Box::new(error)),
+        }
     }
 
     pub(super) fn recover_uninstall(&self, raw: &str, process_guard: &dyn TargetProcessGuard) -> Result<RecoveryReport, FileTransactionError> {
@@ -399,9 +429,12 @@ impl FileTransactionManager {
             if physical_root_identity(&root)? != journal.root_identity { return Err(journal.mismatch("root", "physical identity changed")); }
             let _lock = self.acquire_root_lock(&journal.root_identity)?;
             process_guard.ensure_stopped(&root).map_err(FileTransactionError::TargetRunning)?;
-            let disk_path = journal.area().join("uninstall.json");
-            validate_existing_ancestors(&root, Path::new(&format!("{TARGET_TRANSACTION_DIR}/{}/uninstall.json", journal.transaction_id)))?;
-            let disk: UninstallJournal = serde_json::from_slice(&fs::read(&disk_path).map_err(|source| io_error(&disk_path, source))?)?;
+            if !self.is_pending(&journal.transaction_id)? {
+                return Err(journal.mismatch("journal", "transaction already resolved"));
+            }
+            let disk: UninstallJournal = serde_json::from_slice(&cleanup::decision_bytes(
+                &root, &journal.transaction_id, "uninstall.json",
+            )?)?;
             if disk.schema_version != 1 || disk.transaction_id != journal.transaction_id
                 || disk.root_identity != journal.root_identity || disk.root_path != journal.root_path
                 || disk.installation_id != journal.installation_id || disk.owner_scope != journal.owner_scope
@@ -427,7 +460,14 @@ impl FileTransactionManager {
             Ok(disposition) => Ok(RecoveryReport { transaction_id: journal.transaction_id, disposition, detail: "uninstall chain recovered to its durable decision".to_owned(), receipt: None }),
             Err(FileTransactionError::RootBusy(owner)) => Ok(RecoveryReport { transaction_id: journal.transaction_id, disposition: RecoveryDisposition::RecoveryRequired, detail: format!("root remains busy: {owner}"), receipt: None }),
             Err(error) => {
-                let detail = self.uninstall_recovery_error(&mut journal, error.to_string()).to_string();
+                // Never rewrite a missing, redirected, or conflicting disk journal
+                // from the stale DB copy. Keep the original decision for recovery.
+                self.database.connection()?.execute(
+                    "UPDATE file_transactions SET state='recovery-required'
+                     WHERE transaction_id=?1 AND state IN ('prepared','applying','recovery-required')",
+                    [&journal.transaction_id],
+                )?;
+                let detail = error.to_string();
                 Ok(RecoveryReport { transaction_id: journal.transaction_id, disposition: RecoveryDisposition::RecoveryRequired, detail, receipt: None })
             }
         }
@@ -447,7 +487,8 @@ fn validate_rollback_entry(journal: &UninstallJournal, entry: &UninstallEntry) -
     let saved = snapshot(&journal.area().join(&entry.saved_relative_path))?;
     if saved == Snapshot::Missing {
         if current != entry.before { return Err(journal.mismatch(&entry.relative_path, "installed bytes missing without quarantine")); }
-    } else if saved != entry.before || (current != Snapshot::Missing && current != entry.desired) {
+    } else if saved != entry.before || (current != Snapshot::Missing
+        && (current != entry.desired || target_metadata(&journal.area().join(&entry.staged_relative_path))?.is_some())) {
         return Err(journal.mismatch(&entry.relative_path, "unknown external bytes fence rollback"));
     }
     Ok(())

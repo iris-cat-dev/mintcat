@@ -61,6 +61,7 @@ async fn handle(
         ));
     }
     let request_id = request.id.clone();
+    let building = matches!(request.method.as_deref(), Some("build.prepare" | "build.execute"));
     let outcome = match request.method.as_deref().unwrap_or_default() {
         "describe" => serde_json::to_value(descriptor()).map_err(DrgError::from),
         "settings.snapshot" => settings_snapshot(request.params),
@@ -106,7 +107,14 @@ async fn handle(
             ));
         }
     };
-    outcome.map_err(|error| map_error(&request_id, error))
+    outcome.map_err(|error| {
+        if building {
+            if let Some(failure) = mintcat_engine_unreal_pak::game_inputs::build_io_error(&request_id, &error) {
+                return failure;
+            }
+        }
+        map_error(&request_id, error)
+    })
 }
 
 #[derive(Deserialize)]

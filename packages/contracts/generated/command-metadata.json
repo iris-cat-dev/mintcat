@@ -2076,6 +2076,89 @@
       "confirmation": "none"
     },
     {
+      "command": "system.storagePreview",
+      "path": [
+        "cache",
+        "preview"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "resultSchema": "#/$defs/SystemStoragePreviewResult",
+      "classification": "read",
+      "execution": "sync",
+      "permission": "system.read",
+      "idempotency": "none",
+      "confirmation": "none"
+    },
+    {
+      "command": "system.storageCleanup",
+      "path": [
+        "cache",
+        "cleanup"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "volumeId",
+          "fingerprint",
+          "includeOnline"
+        ],
+        "properties": {
+          "volumeId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "fingerprint": {
+            "type": "string",
+            "minLength": 1
+          },
+          "includeOnline": {
+            "type": "boolean"
+          }
+        }
+      },
+      "resultSchema": "#/$defs/SystemStorageCleanupResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "system.cache.write",
+      "idempotency": "required",
+      "confirmation": "none"
+    },
+    {
+      "command": "system.migrateCache",
+      "path": [
+        "cache",
+        "migrate"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cacheDir"
+        ],
+        "properties": {
+          "cacheDir": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Expected active destination from system.storagePreview, not a new path."
+          }
+        }
+      },
+      "resultSchema": "#/$defs/SystemMigrateCacheResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "system.cache.write",
+      "idempotency": "required",
+      "confirmation": "none"
+    },
+    {
       "command": "games.list",
       "path": [
         "games",

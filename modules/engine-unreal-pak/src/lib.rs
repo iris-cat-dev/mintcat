@@ -3,6 +3,7 @@ mod backend;
 pub mod game_inputs;
 
 pub use backend::UnrealEngineBackend;
+pub use input::UnrealZipInput;
 
 
 use std::{
@@ -42,7 +43,7 @@ pub enum UnrealEngineError {
     },
     #[error("invalid Unreal input {input_id}: {reason}")]
     InvalidInput { input_id: String, reason: String },
-    #[error("invalid Unreal input {input_id}: ZIP must contain exactly one PAK payload, found {found}")]
+    #[error("invalid Unreal input {input_id}: ZIP must contain at least one PAK payload, found {found}")]
     ZipPakCount { input_id: String, found: usize },
     #[error("duplicate Unreal input id: {0}")]
     DuplicateInput(String),
@@ -393,11 +394,10 @@ impl UnrealPakEngine {
             }),
             self.limits,
         )?;
-        file.rewind()
-            .map_err(|source| io_error("rewinding generated PAK", source))?;
+        drop(file);
         let artifact = self
             .artifacts
-            .publish_blob_reader(&mut file, Some(OUTPUT_MEDIA_TYPE.to_owned()))?;
+            .publish_staged_blob_file(path, Some(OUTPUT_MEDIA_TYPE.to_owned()))?;
         Ok((artifact, metadata))
     }
 

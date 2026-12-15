@@ -1,0 +1,943 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MintCat · 交互设计稿（示例数据）</title>
+<link rel="icon" href="../../apps/desktop/src/assets/icon.ico">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--bg:#1c1e24;--rail:#15171d;--panel:#272a32;--hover:#2e323d;--rule:#353842;--text:#f2f2f4;--body:#d1d2dc;--muted:#a5a9b9;--accent:#ffb76e;--tint:#24272f;--selected:#3c322c;--pad:clamp(24px,2.5vw,42px);--row:clamp(48px,7vh,60px);--bar:56px;--rail-width:clamp(208px,16.5vw,244px);--thumb:34px;--gap:12px}
+body{margin:0;height:100dvh;display:grid;grid-template-columns:var(--rail-width) minmax(0,1fr);grid-template-rows:minmax(0,1fr) 36px;background:var(--bg);color:var(--text);font:14px/1.5 'Segoe UI Variable Text','Segoe UI','Microsoft YaHei UI',sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+body[data-layout=A]{--rail-width:190px;--pad:20px;--bar:58px;--thumb:20px;--gap:9px;--row:39px}
+body[data-layout=B]{--rail-width:200px;--bar:58px;--row:clamp(42px,10vh - 26px,62px);--thumb:36px}
+body[data-layout=C]{--bar:58px;--row:clamp(45px,12vh - 36px,66px)}
+aside{grid-row:1/-1}
+button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer}
+button{background:none;border:0;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:6px;white-space:nowrap}
+button:hover{background:var(--hover);color:var(--text)}
+button:disabled{cursor:default;color:var(--muted);background:var(--panel)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+svg{flex-shrink:0;display:block;pointer-events:none}
+small{font-size:13px;color:var(--muted);font-weight:400}
+h1,h2,h3,p{margin:0}
+h1{font-size:21px;font-weight:650;letter-spacing:-.35px;white-space:nowrap}
+h2{font-size:16px;font-weight:600}
+h3{font-size:14px;font-weight:600}
+p{color:var(--body);line-height:1.75}
+b{font-weight:600}
+.space{flex:1}
+.line{display:flex;gap:10px;align-items:center}
+.dim{color:var(--muted)}
+.icon{width:34px;height:34px;color:var(--body)}
+.btn{height:36px;padding:0 15px;font-weight:550;border:1px solid var(--rule);border-radius:8px;background:var(--panel)}
+.primary{background:var(--accent);color:#33200f;font-weight:650;border-color:transparent}
+.primary:hover:not(:disabled){background:#ffc78f;color:#33200f}
+.text{color:var(--accent);padding:6px 8px}
+.text:hover{color:#ffd6ad}
+.bad{color:#ffad99}
+aside{background:var(--rail);border-right:1px solid var(--rule);padding:0 14px;display:flex;flex-direction:column;overflow:auto;scrollbar-width:thin}
+.brand{height:70px;flex:none;gap:9px;padding-left:7px;letter-spacing:-.75px;font-size:22px;color:var(--text)}
+.brand b{font-weight:700}
+#collapse{color:var(--muted);margin-left:auto}
+.game{position:relative;flex:none;justify-content:start;gap:11px;height:66px;font-weight:650;font-size:14px;line-height:18px;color:var(--text);padding:7px 8px;text-align:left;white-space:normal}
+.game:before{content:'';flex:none;width:42px;aspect-ratio:1;display:block;border-radius:9px;background:#2c3038 url('../../modules/library/ui/art/hoxxes-expedition.webp') 77% 50%/cover;box-shadow:inset 0 0 0 1px #0001}
+.game svg{margin-left:auto;color:var(--muted)}
+.game .wordmark{display:none}
+.game:hover:before{filter:brightness(1.1)}
+aside .game{margin:2px 0 20px}
+nav{display:grid;gap:4px}
+.nav{justify-content:flex-start;width:100%;height:41px;padding:0 13px;color:var(--body);gap:13px;font-weight:450;border-radius:8px}
+.nav[aria-current]{background:var(--selected);color:var(--accent);font-weight:650}
+.nav[aria-current] svg{color:var(--accent);stroke-width:2}
+.section{font-size:12px;font-weight:550;color:var(--muted);margin:17px 10px 3px;border-top:1px solid var(--rule);padding:17px 3px 3px}
+.foot{display:flex;align-items:center;justify-content:space-between;margin-top:auto;flex:none;gap:5px;padding:14px 0}
+.nap{display:none}
+[data-layout=C]:not(.slim) .nap{flex:1;min-height:0;display:block;position:relative;overflow:hidden;margin-top:6px}
+.nap:before{content:'';display:block;position:absolute;inset:6px 12% 4px;background:url(mintcat-nap.webp) center bottom/contain no-repeat;opacity:.83}
+.foot .demo{color:var(--muted);font-size:12px;gap:5px;min-height:30px;padding:0 5px}
+.foot .demo:hover{color:var(--text)}
+main{min-width:0;overflow:auto;scrollbar-width:thin}
+header{position:sticky;top:0;z-index:2;background:var(--bg);height:var(--bar);padding:0 var(--pad);border-bottom:1px solid var(--rule);display:flex;align-items:center;gap:8px}
+.profile{padding:5px 7px;gap:8px;color:var(--text);font-weight:600;max-width:200px}
+.profile svg:last-child,.mode svg:last-child,.profile svg:first-child{color:var(--muted)}
+header h1+.profile{margin-left:10px}
+#edit{color:var(--muted);width:28px}
+#edit svg{width:16px}
+.launch{display:flex;gap:10px;align-items:center;flex:none}
+.launch .primary{min-width:104px}
+.listTitle{display:flex;align-items:center;justify-content:space-between;padding:23px var(--pad) 2px}
+.listTitle h1{font-size:26px;font-weight:700;letter-spacing:-.75px}
+.tools{display:flex;align-items:center;gap:22px;min-height:64px}
+#filters{gap:24px;min-height:auto}
+.tab{font-size:14px;gap:6px;padding:8px 0;color:var(--muted);border-radius:0;position:relative}
+.tab:hover{background:none}
+.tab[aria-pressed=true]{color:var(--accent);font-weight:600}
+.tab[aria-pressed=true]:after{content:'';position:absolute;height:2px;bottom:1px;background:var(--accent);left:0;right:0;border-radius:2px}
+.tab span{font-size:12px;font-weight:500}
+.search{width:clamp(174px,16vw,268px);height:34px;gap:8px;padding:0 10px;border:1px solid var(--rule);background:var(--tint);color:var(--muted);border-radius:8px;font-size:13px}
+.search:focus-within{border-color:var(--accent)}
+.search input{width:100%;min-width:0;outline:none;background:none;padding:0;color:var(--text);border:0}
+.search input::placeholder{color:var(--muted)}
+kbd{white-space:nowrap;font:11px 'Segoe UI',sans-serif;color:var(--muted);border:1px solid var(--rule);border-radius:4px;padding:1px 4px}
+.mode{color:var(--body);padding:6px 8px;font-size:13px;gap:5px}
+.list{padding:0 var(--pad) 10px}
+.grid{display:grid;grid-template-columns:44px minmax(0,1fr) 13% 14% minmax(185px,22%) 8% 38px;align-items:center;min-height:var(--row);color:var(--body)}
+.center{text-align:center;justify-self:center}
+.columns{position:sticky;top:var(--bar);z-index:1;min-height:36px;font-size:12px;font-weight:500;color:var(--muted);border-block:1px solid var(--rule);background:var(--bg)}
+.group{width:100%;color:var(--body);font-size:13px;min-height:38px;margin-top:8px}
+.columns+.group{margin-top:2px}
+.group svg{color:var(--muted)}
+.group b{font-size:14px;color:var(--text)}
+.group small{font-size:12px}
+.group .groupName{justify-content:start;gap:8px;flex:1;min-height:36px;min-width:0}
+.groupName svg:first-child{width:44px;padding:0 13px}
+.groupName svg:nth-child(2){margin-left:-7px}
+.group .groupName:hover{background:none;color:var(--accent)}
+.row{font-size:13px;border-bottom:1px solid var(--rule)}
+.row:hover{background:var(--hover)}
+.name{min-width:0;display:flex;align-items:center;justify-content:start;gap:var(--gap);font-size:15px;color:var(--text);font-weight:600;text-align:left;padding-right:10px}
+.name .caption{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.name .ext{color:var(--muted);font-weight:400}
+.row.off .name{font-weight:400;color:var(--muted)}
+.name:hover{color:var(--accent);background:transparent}
+.thumb{display:grid;place-items:center;width:var(--thumb);height:var(--thumb);flex:none;border-radius:7px;background:var(--panel);color:var(--muted)}
+.thumb svg{width:63%;height:63%}
+.thumb[data-art]{background-image:url(mintcat-mod-art.webp);background-size:200%;box-shadow:inset 0 0 0 1px #08081012}
+.thumb[data-art="5"]{background-position:100% 0}.thumb[data-art="6"]{background-position:0 100%}.thumb[data-art="7"]{background-position:100% 100%}
+.tags{display:flex;flex-wrap:wrap;gap:5px;padding:7px 0}
+.row .tags{flex-wrap:nowrap;justify-content:flex-start;gap:7px;justify-self:start;border-radius:4px}
+.row .tag{white-space:nowrap;padding:0 6px}
+.version svg{color:var(--muted)}
+.row .tags:hover,.version:hover,.versions:hover{background:none;color:var(--accent)}
+.version:hover svg{color:var(--accent)}
+.versions,.version{justify-self:start;min-height:30px;gap:5px;color:var(--body)}
+.versions.hasMore{text-decoration:underline dotted var(--muted);text-underline-offset:4px}
+.remainder{font-size:12px;color:var(--muted);visibility:hidden}
+.row:is(:hover,:focus-within) .remainder{visibility:visible}
+@media(pointer:coarse){.remainder{visibility:visible}}
+.tag[data-status="所有玩家必装"]{color:#ffd4a6}
+.tag{line-height:21px;font-size:12px;color:#c6ccd5;background:#2c323c;padding:0 7px;border-radius:4px;overflow-wrap:anywhere}
+.tag[data-status="已验证"]{background:#203731;color:#96d6bb}
+.tag[data-status="沙盒"]{background:#3b3027;color:#f6c392}
+.number{font-size:13px;color:var(--muted)}
+.toggle{height:32px;width:44px}
+.toggle:hover{background:transparent}
+.toggle i{width:32px;height:18px;background:#666a76;border-radius:10px;display:flex;align-items:center;padding:3px}
+.toggle i:before{content:'';width:12px;height:12px;border-radius:100%;background:white}
+.toggle[aria-checked=true] i{background:var(--accent);justify-content:flex-end}
+.toggle[aria-checked=true] i:before{background:var(--bg)}
+.empty{padding:40px;text-align:center;color:var(--muted)}
+.notice{margin-top:18px;min-height:52px;padding:9px 12px 9px 17px;background:#37262c;color:#ffc3bc;border-left:3px solid #ff877f;border-radius:3px;gap:12px;flex-wrap:wrap}
+.notice .text{color:inherit;font-weight:600}
+.notice.success{background:#1c322a;color:var(--accent);border-color:var(--accent)}
+.sheet{max-width:940px;padding:0 var(--pad) 32px;margin:0 auto}
+.sheet h2{margin:32px 0 8px}
+.sheet .tools{min-height:72px;border-bottom:1px solid var(--rule)}
+.lead{min-height:94px;display:flex;align-items:center;gap:16px;padding:18px 0;border-bottom:1px solid var(--rule)}
+.lead b{font-size:21px}
+.entry{display:flex;align-items:center;gap:16px;padding:17px 0;border-bottom:1px solid var(--rule)}
+.entry div:first-child{min-width:0}
+.entry small,.lead small{display:block;margin-top:4px;overflow-wrap:anywhere}
+.entry b:last-child{white-space:nowrap}
+.entry .btn{flex:none}
+.success b{color:#87dab9}
+.path{font-family:'Segoe UI',sans-serif}
+.sheet details{margin-top:24px;color:var(--body)}
+summary{cursor:pointer}
+.sheet details p{margin:12px 0}
+.sheet select,dialog select{background:var(--panel);border:1px solid #444d4c;padding:7px 9px;border-radius:5px}
+#menu{inset:auto;position:fixed;min-width:160px;margin:0;padding:5px;background:#2c323c;border:1px solid #454d59;border-radius:7px;box-shadow:0 10px 30px #0005;color:var(--text);max-height:calc(100dvh - 16px);overflow:auto}
+#menu button{display:flex;width:100%;padding:8px 12px;text-align:left;justify-content:flex-start}
+#menu button:hover,#menu button:focus-visible{background:#3c444f}
+dialog{padding:24px;border:1px solid #454d59;border-radius:10px;width:min(430px,93vw);color:inherit;background:var(--panel);box-shadow:0 15px 48px #0004}
+dialog::backdrop{background:#080b0c99}
+dialog h2{font-size:18px;margin-bottom:10px}
+dialog p{margin-bottom:12px}
+dialog footer{margin-top:22px;display:flex;gap:12px;justify-content:end}
+dialog .btn:not(.primary):hover{background:#363e49}
+#status{display:flex;align-items:center;gap:14px;padding:0 var(--pad);border-top:1px solid var(--rule);background:var(--bg);font-size:12px;color:var(--muted);white-space:nowrap}
+#status button{height:29px;padding:0 6px;gap:6px}
+#status .pending,.icon[aria-pressed=true],.icon[aria-expanded=true]{color:var(--accent)}
+.dot{width:7px;height:7px;border-radius:50%;background:#74c9a5}
+.dot.offline{background:#ff877f}
+.utilities,.rowTools{display:flex;gap:4px;align-items:center}
+.utilities{margin-left:5px}
+.divider{height:17px;width:1px;background:var(--rule);margin:0 7px}
+.utilities .icon{position:relative;color:var(--body)}
+.utilities .icon:hover,.rowTools .icon:hover,#edit:hover{color:var(--accent)}
+.utilities #user{margin-left:6px;border-radius:50%;background:var(--selected);color:var(--accent);width:30px;height:30px}
+.utilities #agent{width:auto;gap:6px;padding:0 7px;font-size:13px}
+.unread:after{content:'';position:absolute;background:var(--accent);width:6px;height:6px;border-radius:50%;right:5px;top:5px}
+.profile span{overflow:hidden;text-overflow:ellipsis}
+.rowTools .search{margin-right:5px}
+.rowTools .icon,.utilities .icon{flex:none}
+#tip{position:fixed;pointer-events:none;z-index:4;padding:5px 9px;border-radius:4px;background:var(--text);color:var(--bg);font-size:12px;max-width:min(330px,88vw)}
+#menu.panel{width:min(400px,95vw);background:var(--panel);padding:16px 18px;max-height:calc(100dvh - 98px)}
+#menu.panel h2{line-height:32px;margin-bottom:8px}
+.panel .short{color:var(--muted);font-size:13px}
+#menu.panel .close{width:30px;height:30px;justify-content:center;float:right;padding:0}
+#menu.panel button.link{padding:10px 5px;white-space:normal;border-top:1px solid var(--rule);border-radius:0;display:flex;justify-content:space-between;gap:12px}
+.panel button.link span{flex:1}
+.panel button.link small{display:block;line-height:1.6;font-size:13px;margin-top:3px}
+.panel p{margin:6px 0 12px;font-size:13px}
+.panel a{display:inline-block;color:var(--accent);margin:13px 4px 2px;text-decoration:none}
+.panel a:hover{text-decoration:underline}
+.panel ol{padding-left:20px;margin:10px 0 16px;color:var(--body)}
+.panel li{margin-bottom:8px}
+#menu.panel .chosen{color:var(--accent)}
+.sheet .guide{max-width:660px;color:var(--muted);line-height:1.7;margin:16px 0}
+.sheet a{color:var(--accent)}
+.columns.selecting{background:var(--tint);border-block:1px solid var(--rule)}
+.bulk{grid-column:2/-1;display:flex;align-items:center;gap:6px;color:var(--body);padding-right:8px}
+.bulk strong{color:var(--accent);font-weight:600;margin-right:8px}
+.bulk button{padding:4px 10px}
+.bulk .clear{margin-left:auto;color:var(--muted)}
+.bulk .clear:hover{color:var(--text)}
+.row.selected,.row.selected:hover{background:var(--selected)}
+.row{scroll-margin:calc(var(--bar) + 42px) 0 20px;user-select:none}
+.row:focus-visible{outline-offset:-2px}
+.pick{display:grid;place-items:center;align-self:stretch;cursor:pointer}
+.pick>*{grid-area:1/1}
+.pick input,.columns input{accent-color:var(--accent);width:15px;height:15px;cursor:pointer;margin:0}
+.pick input{opacity:0}
+.row:is(:hover,:focus-within) .pick input,.selecting~.row .pick input{opacity:1}
+.row:is(:hover,:focus-within) .number,.selecting~.row .number{visibility:hidden}
+@media(pointer:coarse){.pick input{opacity:1}.pick .number{visibility:hidden}}
+.group .dots{margin-left:auto}
+dialog{max-height:90vh;overflow:auto}
+dialog input[type=text]{background:var(--bg);color:var(--text);padding:9px;border:1px solid var(--rule);border-radius:4px;width:100%}
+dialog button.text{padding:6px}
+body.slim{grid-template-columns:64px minmax(0,1fr)}
+.slim aside{padding:0 8px}
+.slim .brand{justify-content:center;padding:0}
+.slim .nav{justify-content:center;padding:0}
+.slim .nav span,.slim aside .game span,.slim aside .game svg,.slim .section,.slim .demo span,.slim .brand img,.slim .brand b{display:none}
+.slim aside .game{height:46px;align-items:center;justify-content:center;padding:0}
+.slim aside .game:before{width:35px}
+.slim .foot{flex-direction:column}
+body[data-palette="石墨曜黑"]{--bg:#17211e;--rail:#121b18;--tint:#1c2824;--panel:#202d28;--hover:#30423c;--selected:#263f35;--rule:#33453f;--accent:#7ac8a9}
+body[data-palette="夜城霓虹"]{--bg:#160e23;--rail:#221332;--tint:#261738;--panel:#30203e;--hover:#3d2e54;--selected:#41384a;--rule:#443452;--accent:#f2f52e}
+body.bright{color-scheme:light;--bg:#fff;--rail:#fff5f7;--panel:#fff;--hover:#fbf1f5;--rule:#ece7eb;--text:#2c2630;--body:#4d4651;--muted:#706470;--accent:#b82d63;--tint:#fbf6f8;--selected:#ffe5ee}
+body[data-palette="青金雾蓝"]{--bg:#f2f5f6;--rail:#e6ecef;--hover:#d9e4eb;--rule:#cbd5dd;--text:#24333e;--body:#384b58;--muted:#546574;--accent:#296484;--tint:#fff;--selected:#cfe3ee}
+.bright aside,.bright .btn:not(.primary),.bright dialog{border-color:var(--rule)}
+.bright .primary{color:#fff}
+.bright .primary:hover:not(:disabled){background:color-mix(in srgb,var(--accent) 88%,black);color:#fff}
+.bright .search,.bright #menu,.bright .sheet select,.bright dialog select{background:var(--panel);border-color:var(--rule)}
+.bright .nav[aria-current]{color:var(--accent);background:var(--selected)}
+.bright .thumb:not([data-art]){color:#837981;background:#f5f2f5}
+.bright .row.off .name,.bright kbd{color:var(--muted)}
+.bright .toggle i{background:#948690}
+.bright .toggle[aria-checked=true] i{background:var(--accent)}
+.bright .toggle i:before{background:white}
+.bright .tag{background:#f5f1f4;color:var(--body)}
+.bright .row:hover,.bright #menu button:hover,.bright #menu button:focus-visible,.bright dialog .btn:not(.primary):hover{background:var(--hover)}
+.bright .row.selected{background:var(--selected)}
+.bright .success b{color:#196349}
+.bright .notice{background:#fff2ed;color:#8c3022;border-color:#cd4a31}
+/* A: one compact command row, native density. */
+body[data-layout=A].bright{--rail:#f7f6f8;--tint:#f6f5f7;--rule:#e9e6ea;--hover:#f6f3f5}
+[data-layout=A] aside{padding:0 10px}
+[data-layout=A] .brand{font-size:20px;height:var(--bar)}
+[data-layout=A] .brand img{width:30px;height:30px}
+[data-layout=A] .nav{position:relative;height:36px;border-radius:5px}
+[data-layout=A] .nav[aria-current]:before{content:'';position:absolute;left:0;width:3px;height:18px;border-radius:3px;background:var(--accent)}
+[data-layout=A] .game{margin:6px 0 13px;height:48px;font-size:13px;line-height:16px}
+[data-layout=A] .game:before{width:32px;border-radius:5px}
+[data-layout=A] .utilities #agent span{display:none}
+[data-layout=A] .list .tools{min-height:54px}
+[data-layout=A] .columns{background:var(--tint);min-height:34px}
+[data-layout=A] .group{margin-top:1px;min-height:32px}
+[data-layout=A] .groupName{min-height:32px}
+[data-layout=A] .name{font-size:14px;font-weight:500}
+[data-layout=A] .thumb{color:var(--muted);background:none;box-shadow:none;border-radius:0}
+[data-layout=A] .thumb svg{height:17px;width:17px}
+[data-layout=A] .btn,[data-layout=A] .search{height:32px;font-size:13px;border-radius:5px}
+[data-layout=A] .btn{padding:0 11px}
+[data-layout=A] .launch .primary{min-width:0}
+[data-layout=A] header{gap:5px}
+[data-layout=A] .launch{gap:6px}
+[data-layout=A] .profile{max-width:142px}
+/* B: use the artwork as the game switcher and install surface. */
+body[data-layout=B]:not(.bright):not([data-palette="石墨曜黑"]):not([data-palette="夜城霓虹"]){--bg:#181c21;--rail:#111519;--accent:#ffbd66;--selected:#332d25;--hover:#272d33;--tint:#20262b;--rule:#30353a}
+[data-layout=B] .brand{height:var(--bar);margin-bottom:20px}
+[data-layout=B] .nav{border-radius:5px}
+[data-layout=B] .columns{min-height:34px;border-top:0}
+[data-layout=B] .group{margin-top:3px;background:var(--tint);border-radius:4px}
+[data-layout=B] .thumb{border-radius:5px}
+.expedition{background-image:linear-gradient(90deg,#0d2226b0,transparent 70%),url('../../modules/library/ui/art/hoxxes-expedition.webp');background-size:cover;background-position:77% 58%;min-height:clamp(100px,14vh,136px);display:flex;gap:27px;padding:0 var(--pad);align-items:center}
+.expedition .game{color:white;padding:8px 0;gap:12px}
+.expedition .game:before,.expedition .game span{display:none}
+.expedition .wordmark{display:block;width:clamp(119px,11vw,174px);filter:invert(1)}
+.expedition .game svg{color:white}
+.expedition .game:hover{background:none;opacity:.85}
+.expedition #add{color:white;border-color:#ffffff78;background:#111d21bd}
+.expedition #add:hover{background:#334244}
+.expedition .launch{padding-left:26px;border-left:1px solid #ffffff4f}
+/* C: separate profile utilities from the working title and actions. */
+[data-layout=C] .profile{padding-left:0;max-width:min(320px,35vw)}
+[data-layout=C] header{gap:3px}
+[data-layout=C] aside .game{border-radius:12px;border:1px solid var(--rule);box-shadow:0 1px 3px #331c2a05;background:var(--panel)}
+[data-layout=C] aside .game:hover{border-color:var(--accent)}
+[data-layout=C].slim aside .game{background:none;border-color:transparent}
+[data-layout=C] .tab span{font-weight:550;font-size:12px}
+[data-layout=C] .tab[aria-pressed=true]:after{height:3px;bottom:-1px}
+[data-layout=C] .columns:not(.selecting){border:0;background:var(--tint);border-radius:8px}
+[data-layout=C] .row{border:0;position:relative;border-radius:8px}
+[data-layout=C] .row+.row:not(:hover):not(.selected):before{content:'';position:absolute;inset:0 10px auto 44px;height:1px;background:var(--rule);opacity:.7}
+[data-layout=C] .row.selected{background:color-mix(in srgb,var(--selected) 70%,var(--bg));box-shadow:inset 3px 0 var(--accent)}
+[data-layout=C] .group{min-height:40px;margin-top:4px}
+[data-layout=C] .groupName b{font-weight:600}
+[data-layout=C] .name{font-weight:600}
+[data-layout=C] .row.off .name{font-weight:450}
+[data-layout=C] .row .tag:not([data-status="已验证"],[data-status="沙盒"]){background:none;color:var(--body);font-size:13px;padding:0}
+[data-layout=C] .row .tag[data-status="本地"]{color:var(--muted)}
+[data-layout=C] .row .tag:is([data-status="已验证"],[data-status="沙盒"]){border-radius:6px;line-height:20px}
+[data-layout=C] .brand img{width:38px;height:38px}
+[data-layout=C] .search{background:var(--tint);border-color:transparent}
+[data-layout=C] .search:focus-within{border-color:var(--accent)}
+[data-layout=C] .row{font-size:14px}
+[data-layout=C] .profile small{font-weight:400}
+[data-layout=C] .nav[aria-current]{color:var(--text)}
+[data-layout=C] .bulk .clear:hover{color:var(--accent)}
+.slim #collapse{margin:0 auto;transform:scaleX(-1)}
+.slim .nav[data-page=games]{margin-top:14px}
+.slim .demo{width:38px;height:30px}
+@media(max-width:1170px){
+ body{--rail-width:182px;--pad:20px;--gap:9px}
+ body[data-layout=A]{--rail-width:176px;--pad:16px}
+ body[data-layout=B]{--rail-width:182px;--thumb:32px}
+ aside{padding:0 10px}.game{font-size:13px;gap:7px}.game:before{width:36px}
+ .tools{gap:12px}#filters{gap:16px}.grid{grid-template-columns:36px minmax(0,1fr) 12% 13% 178px 8% 34px}
+ .groupName svg:first-child{width:36px;padding:0 9px}
+ .profile{padding:4px;max-width:134px}.search{width:158px}kbd{display:none}
+ .utilities{gap:1px;margin-left:2px}.utilities .icon,.rowTools .icon{width:31px}
+ .divider{margin:0 4px}header{gap:5px}header h1{font-size:19px}
+ #status{gap:7px}.row .tag{padding:0 4px}.rowTools{gap:1px}
+ .name{font-size:14px}.row .tags{gap:5px}
+}
+@media(max-height:700px){
+ body[data-layout]{--bar:48px}body[data-layout=C]{--row:45px;--thumb:28px}body[data-layout=B]{--row:42px;--thumb:30px}
+ .brand{height:57px}.nav{height:34px}.section{padding-top:11px;margin-top:11px}.foot{padding:8px 0}
+ .tools{min-height:50px}aside .game{height:54px;margin-bottom:12px}.sheet h2{margin-top:22px}.entry{padding:13px 0}.lead{min-height:80px}
+ .listTitle{padding-top:14px}.listTitle h1{font-size:23px}.columns{min-height:32px}
+ [data-layout=C] .group,.group{min-height:34px;margin-top:0}.group .groupName{min-height:32px}
+ .expedition{min-height:74px}.expedition .btn{height:32px}
+}
+@media(max-width:1060px){
+ #filters{gap:12px}.tab{gap:4px;font-size:13px}.rowTools .search{width:136px}
+ [data-layout=A] .profile{max-width:110px;margin:0;padding:3px;gap:5px}
+ [data-layout=A] .btn{padding:0 8px}.utilities #agent{padding:0 5px}
+ [data-layout=A] .utilities{margin-left:0}.utilities #user{margin-left:3px}
+}
+@media(max-width:950px){
+ body[data-layout]{--rail-width:154px;--pad:14px}.brand{font-size:17px;gap:3px;padding-left:0}
+ .grid{grid-template-columns:31px minmax(0,1fr) 12% 13% 165px 8% 35px;font-size:13px}.name{font-size:14px}
+ header{flex-wrap:wrap;height:auto;min-height:var(--bar);padding-block:6px}header h1{font-size:18px}
+ .profile{max-width:100px}.tools{gap:8px;flex-wrap:wrap}.search{width:128px}
+ #status{font-size:12px;gap:4px;overflow:auto}
+}
+.entry[hidden]{display:none}
+dialog .link{display:flex;text-align:left;justify-content:space-between;width:100%;padding:10px 0;border-top:1px solid var(--rule);border-radius:0}
+dialog .tags{max-width:235px;justify-content:flex-end}
+#menu.panel h3{font-weight:500;color:var(--accent)}
+#menu.panel .link{color:var(--text)}
+#menu.panel .link:first-of-type,#menu.panel .link:hover,.bright .text:hover{color:var(--accent)}
+#menu.panel:has(>.tags){width:294px;padding:10px 14px}
+#menu.panel:has(>.tags) h2{font-size:14px;line-height:28px;margin:0}
+#menu.panel:has(>.tags) p{margin:0;font-size:13px;color:var(--muted)}
+#menu.panel:has(>.tags) .link{font-size:13px;padding:7px 0 2px}
+#menu.panel .tags{padding:7px 0;gap:6px}
+#menu.panel .tag{font-size:13px;line-height:23px;padding:0 8px}
+#menu.panel p{overflow-wrap:anywhere}
+.row .tags{max-width:100%}
+.row .tag{overflow:hidden;text-overflow:ellipsis}
+#menu button[disabled]{color:var(--muted)}
+#menu button:focus-visible{outline-offset:-2px}
+.bright .notice.success{background:#d3eee2;color:#185a40}
+.bright .tag[data-status="已验证"]{background:#e3f4ef;color:#24634e}
+.bright .tag[data-status="沙盒"],.bright .tag[data-status="所有玩家必装"]{background:#fff2df;color:#8a501a}
+#menu:not(.panel) button{padding:6px 12px;white-space:normal;overflow-wrap:anywhere}
+#menu:not(.panel){max-width:min(360px,80vw)}
+.groupName b{overflow:hidden;text-overflow:ellipsis}
+.groupName{min-width:0}
+dialog h2{overflow-wrap:anywhere}
+</style>
+<aside>
+  <div class="brand line"><img src="../../apps/desktop/src/assets/icon.ico" alt="" width="36" height="36"><b>MintCat</b><button class="icon" id="collapse" aria-label="收起侧栏"></button></div>
+  <button class="game" id="game" aria-label="切换游戏：Deep Rock Galactic"><span>Deep Rock<br>Galactic</span><img class="wordmark" src="../../modules/library/ui/art/drg-wordmark.svg" alt="Deep Rock Galactic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 9 5-5 5 5m-10 6 5 5 5-5"/></svg></button>
+  <nav id="nav" aria-label="导航"></nav>
+  <div class="nap" aria-hidden="true"></div>
+  <div class="foot" role="group" aria-label="设计稿预览"><button class="demo" id="variant" aria-label="切换设计方案"></button><button class="demo" id="scenario" aria-label="切换设计稿场景"></button></div>
+</aside>
+<main id="main"></main>
+<div id="status" role="region" aria-label="状态栏"></div>
+<div id="tip" role="tooltip" hidden></div>
+<div id="menu" popover></div>
+<dialog id="dialog"></dialog>
+<script>
+const paths={
+ rail:'M3 4h18v16H3ZM9 4v16m7-11-3 3 3 3',
+ edit:'m16 4 4 4-12 12-5 1 1-5ZM14 6l4 4',
+ agent:'M12 3v3m-1-3h2M5 8q0-2 2-2h10q2 0 2 2v10q0 2-2 2H7q-2 0-2-2ZM2 11v4m20-4v4M9 11v2m6-2v2m-5 3h4',
+ bell:'M4 17h16l-2-4v-3a6 6 0 0 0-12 0v3ZM10 20q2 3 4 0M12 3v1',
+ skin:'M8 3 2 6l2 5 3-1v11h10V10l3 1 2-5-6-3a4 4 0 0 1-8 0Z',
+ cloud:'M7 17H6a4 4 0 0 1-1-8 7 7 0 0 1 14-1 4.5 4.5 0 0 1-1 9h-1M9 14l3-3 3 3m-3-3v10',
+ user:'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 20q0-6 8-6t8 6Z',
+ sort:'M4 4v16m-3-3 3 3 3-3M10 5h11m-11 6h8m-8 6h5',
+ filter:'M3 4h18l-7 9v6l-4 2v-8Z',
+ wrench:'M14 6a5 5 0 0 1 6-3l-4 4 1 2 4-3a5 5 0 0 1-6 7L6 22l-4-4 9-9a5 5 0 0 1 3-6',
+ play:'M6 4v16l14-8Z',
+ install:'M12 3v11m-4-4 4 4 4-4M5 10H4l-2 6v4h20v-4l-2-6h-1M2 16h6l1 2h6l1-2h6',
+ file:'M5 3h9l5 5v13H5zM14 3v6h5M8 13h8m-8 4h5',
+ box:'m3 7 9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5',
+ layout:'M3 4h18v16H3zM3 9h18M10 9v11',
+ mods:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+ online:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Zm-5.5-3.5-2.1 4.9-4.9 2.1 2.1-4.9Z',
+ downloads:'M4 3h16v18H4zM8 8h.1M11 8h5M8 12h.1M11 12h5M8 16h.1M11 16h5',
+ games:'M7 6h10q3 0 4 6l1 6q-1 4-6-2H8q-5 6-6 2l1-6q1-6 4-6ZM6 11h4m-2-2v4m7-1h.1m2.9-2h.1',
+ space:'M2 13h20v6q0 1-1 1H3q-1 0-1-1ZM2 13l3-9h14l3 9M6 16.5h.1m3.9 0h.1',
+ backup:'M3 11a9 9 0 1 1 2.5 7M3 5v6h6m3-4v5l3 2',
+ network:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM3 12h18M12 3q-8 9 0 18 8-9 0-18Z',
+ look:'M3 7h5m4 0h9M3 17h9m5 0h4M12 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Zm5 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z',
+ help:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM9 9a3 3 0 1 1 5 2q-2 1-2 3m0 3h.1',
+ down:'m6 9 6 6 6-6',right:'m9 6 6 6-6 6',plus:'M5 12h14M12 5v14',search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
+ layers:'m2 8 10-5 10 5-10 5ZM2 12l10 5 10-5M2 16l10 5 10-5',more:'M5 12h.1M12 12h.1M19 12h.1',close:'M6 6l12 12M18 6 6 18',
+ folder:'M3 5h7l2 3h9v11H3Z',check:'m4 12 5 5L20 6',warning:'M12 3 1.5 21h21ZM12 10v4m0 3h.1'
+};
+const icon=(name,size=18)=>`<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${name==='more'?3.5:1.7}" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
+const $=id=>document.getElementById(id), main=$('main'),menu=$('menu'),dialog=$('dialog');
+const labels={mods:'模组管理',online:'在线模组',downloads:'任务中心',games:'游戏设置',space:'存储空间',backup:'备份与恢复',network:'网络与来源',look:'外观与偏好',help:'帮助与诊断'};
+const nav=id=>`<button class="nav" data-page="${id}" aria-label="${labels[id]}">${icon(id)}<span>${labels[id]}</span></button>`;
+$('nav').innerHTML=Object.keys(labels).slice(0,-1).map(id=>(id==='games'?'<div class="section">设置</div>':'')+nav(id)).join('');
+const gameButton=$('game'),layouts={A:'紧凑',B:'游戏',C:'品牌'};
+let layout;
+$('scenario').innerHTML=`${icon('layers',15)}<span>场景</span>`;
+$('variant').onclick=()=>popup($('variant'),Object.entries(layouts).map(([key,name])=>[`${key} · ${name}${key===layout?'    ✓':''}`,()=>location.hash=key]));
+function showLayout(){
+ const key=location.hash.slice(1).toUpperCase();
+ layout=Object.hasOwn(layouts,key)?key:'C';
+ document.body.dataset.layout=layout;
+ $('variant').innerHTML=`${icon('layout',15)}<span>${layout} · ${layouts[layout]}</span>${icon('down',13)}`;
+ $('variant').ariaLabel=`切换设计方案：${layout} · ${layouts[layout]}`;
+ applyTheme(layout==='B'?'墨蓝杏橙':'草莓奶霜');
+ main.scrollTop=0;
+ if(page!=='look')go(page);
+}
+$('collapse').setAttribute('aria-controls','nav');
+function setRail(collapsed){
+ document.body.classList.toggle('slim',collapsed);
+ $('collapse').ariaLabel=collapsed?'展开侧栏':'收起侧栏';
+ $('collapse').setAttribute('aria-expanded',String(!collapsed));
+ $('collapse').innerHTML=icon('rail');
+}
+setRail(false);
+$('collapse').onclick=()=>setRail(!document.body.classList.contains('slim'));
+function place(anchor){
+ $('tip').hidden=true;
+ const a=anchor.getBoundingClientRect();
+ const top=main.querySelector('header').getBoundingClientRect().bottom+4;
+ const bottom=$('status').getBoundingClientRect().top-4;
+ menu.style.maxHeight=`${bottom-top}px`;
+ menu.showPopover();
+ const w=menu.offsetWidth,h=menu.offsetHeight;
+ let x=a.right-w,y=a.bottom+5;
+ if(anchor.closest('aside')){
+  x=anchor.closest('aside').getBoundingClientRect().right+4;
+  y=a.top;
+ }else if(y+h>bottom){
+  y=a.top-h-5;
+  if(y<top&&a.left>w+14){x=a.left-w-6;y=a.top}
+ }
+ menu.style.left=`${Math.max(8,Math.min(innerWidth-w-8,x))}px`;
+ menu.style.top=`${Math.max(top,Math.min(bottom-h,y))}px`;
+ anchor.setAttribute('aria-expanded','true');
+ menu.onbeforetoggle=e=>{if(e.newState==='closed')anchor.removeAttribute('aria-expanded')};
+ menu.onkeydown=e=>{
+  if(e.key==='Escape'){e.preventDefault();menu.hidePopover();anchor.focus({preventScroll:true})}
+  if(['ArrowDown','ArrowUp'].includes(e.key)){
+   e.preventDefault();const options=[...menu.querySelectorAll('button:not(:disabled),a')];
+   options[(options.indexOf(document.activeElement)+(e.key==='ArrowDown'?1:-1)+options.length)%options.length]?.focus();
+  }
+ };
+ menu.querySelector('button:not(.close):not(:disabled),a')?.focus({preventScroll:true});
+}
+function popup(anchor,items){
+ menu.hidePopover();menu.className='';menu.replaceChildren();
+ for(const [label,action] of items){const b=document.createElement('button');b.textContent=label;b.disabled=!action;b.onclick=()=>{menu.hidePopover();action()};menu.append(b)}
+ place(anchor);
+}
+function panel(anchor,title,body){
+ menu.hidePopover();menu.className='panel';
+ menu.innerHTML=`<button aria-label="关闭" class="close">${icon('close',17)}</button><h2>${title}</h2>${body}`;
+ menu.firstChild.onclick=()=>{menu.hidePopover();anchor.focus({preventScroll:true})};
+ place(anchor);
+}
+function modal(title,content,action,apply){
+ if(dialog.open)dialog.close();
+ menu.hidePopover();dialog.innerHTML=`<h2>${title}</h2>${content}<footer><button class="btn" id="cancel">${apply?'取消':'关闭'}</button>${apply?`<button class="btn primary" id="confirm">${action}</button>`:''}</footer>`;
+ $('cancel').onclick=()=>dialog.close();if(apply)$('confirm').onclick=()=>{dialog.close();apply()};dialog.showModal();
+}
+let mods=[
+ ['QueenMarika.pak','本地','—',false,['本地']],
+ ['BetterWeapons.pak','本地','—',false,['本地']],
+ ['Nikke_P','本地','—',true,['本地']],
+ ['Sandbox Utilities','mod.io','1.0.6',true,['所有玩家必装','沙盒','Tools'],['1.39','1.38','1.37']],
+ ['Mod Hub','mod.io','1.2.5',true,['Framework','已验证','仅客户端，可选'],['1.39','1.38']],
+ ['DRGlib','mod.io','1.4.8',true,['Framework','已验证','仅客户端，可选'],['1.39']],
+ ['Hold to Jump / Bhop','mod.io','1.2.1',true,['易用性改进','已验证','仅客户端，可选'],['1.39','1.38','1.37','1.36']]
+].map(([name,source,version,on,tags,games=[]],i)=>({name,source,version,on,tags,games,id:i+1,group:i<3?'外观':'常用'}));
+const original=structuredClone(mods);
+const tagsFor=tags=>tags.map(tag=>`<span class="tag" data-status="${tag}">${tag}</span>`).join('');
+function cover(m){
+ const local=m.source==='本地',file=local&&m.name.toLowerCase().endsWith('.pak');
+ const art=layout!=='A'&&!local&&m.id>=4&&m.id<=7;
+ const thumbnail=art?`<span class="thumb" data-art="${m.id}" aria-hidden="true"></span>`:`<span class="thumb">${icon(local?'file':'box')}</span>`;
+ const name=file?m.name.slice(0,-4)+`<span class="ext">${m.name.slice(-4)}</span>`:m.name;
+ return thumbnail+`<span class="caption">${name}${m.sync?' · 同步':''}</span>`;
+}
+const moreCount=n=>n>0?`<span class="remainder">+${n}</span>`:'';
+function metadata(m){
+ const versions=m.games.length?`<button class="versions${m.games.length>1?' hasMore':''}" data-games="${m.id}" aria-label="适配游戏 ${m.games.join('、')}">${m.games[0]}${moreCount(m.games.length-1)}</button>`:'<span class="dim" title="作者未标注适配版本">—</span>';
+ const tags=`<button class="tags" data-tags="${m.id}" aria-label="全部标签：${m.tags.join('、')}">${tagsFor(m.tags.slice(0,2))}${moreCount(m.tags.length-2)}</button>`;
+ return versions+tags;
+}
+const profiles={'日常联机':mods,'单人游戏':mods.map(m=>({...m,on:m.source==='本地'}))};
+const volumes={C:{title:'模组与临时文件',free:1.8,clear:2.4,items:[['已取消的下载','不含仍可续传的任务','1.6'],['打包临时文件','任务已结束，不再使用','0.8']],keep:[['配置中的模组','包括未启用的模组和固定版本','3.6'],['本地导入的副本','原文件移动后仍可重装','1.3']],path:'C:\\Users\\Player\\AppData\\Local\\MintCat'},D:{title:'游戏目录',free:47.2,clear:4.8,items:[['历史安装副本','已被新版本替换，不用于卸载还原','4.0'],['卸载临时文件','已确认卸载完成','0.8']],keep:[['当前安装','游戏正在使用的模组','2.0'],['安装前的原件','卸载时用于还原游戏文件','0.3']],path:'D:\\SteamLibrary\\steamapps\\common\\Deep Rock Galactic'}};
+let page='mods',filter=0,query='',grouping='按来源',drive='C',blocked=false,installed=false,profile='日常联机',backupCount=0;
+let issue='',job='',facet='',anchorId=null,selection=new Set(),theme,cloudReady=true;
+let messages=['配置「日常联机」已载入'],unread=false;
+let deployTimer,customGroups=['常用','外观','未分组'],latestId=7;
+const link=(action,label,info='')=>`<button class="link text" data-do="${action}"><span>${label}${info?`<small>${info}</small>`:''}</span>${icon('right',15)}</button>`;
+const history=['Mod Hub · 下载完成'];
+const toolButton=(id,glyph,label)=>`<button class="icon" id="${id}" aria-label="${label}">${icon(glyph)}</button>`;
+function heading(context='',launch=''){
+ const title=`<h1>${labels[page]}</h1>`;
+ const compact=layout==='A',branded=layout==='C'&&page==='mods';
+ const utilities=`<div class="utilities" role="group" aria-label="快捷工具">
+  <button class="icon" id="agent" aria-label="模组助手">${icon('agent')}<span>助手</span></button>
+  ${toolButton('guide','help','当前页帮助 · F1')}<i class="divider"></i>
+  ${toolButton('skin','skin','切换主题')}${toolButton('cloud','cloud','云端快照同步')}${toolButton('bell','bell','通知')}${toolButton('user','user','账户与常用操作')}
+ </div>`;
+ const header=`<header>${branded?'':title}${context}<span class="space"></span>${compact&&launch?launch+'<i class="divider"></i>':''}${utilities}</header>`;
+ if(!launch||compact)return header;
+ return header+(branded?`<div class="listTitle">${title}${launch}</div>`:`<div class="expedition">${launch}</div>`);
+}
+function updateStatus(){
+ const offline=issue==='offline',state=offline?'后台未连接':'后台已连接';
+ const pending=issue==='setup'?'未关联游戏':blocked?(cleaned.has('C')?'继续安装':'C 盘空间不足'):job||(!mods.length?'暂无模组':installed?'已安装':'有未安装的更改');
+ $('status').innerHTML=`<button id="connection"><i class="dot ${offline?'offline':''}"></i>${state}</button>
+  <button id="applyStatus" class="${installed&&!job?'':'pending'}">${pending}</button>
+  <button id="tasks">${icon('downloads',15)}任务 ${history.length+Number(!!job||blocked)}</button>
+  <span class="space"></span>
+  ${page==='mods'?`<span>已启用 ${mods.filter(m=>m.on).length} / ${mods.length}</span>`:''}
+  <button id="diagnose">${icon('wrench',15)}诊断与恢复</button>`;
+ $('bell')?.classList.toggle('unread',unread);
+ $('connection').onclick=$('diagnose').onclick=diagnostics;
+ $('tasks').onclick=tasks;
+ $('applyStatus').onclick=()=>blocked?install():job?tasks():issue==='setup'?go('games'):go('mods');
+}
+function notify(text){
+ messages.unshift(text);unread=true;$('bell')?.classList.add('unread');
+}
+function tasks(){
+ panel($('tasks'),'模组任务',`${blocked?link('install',cleaned.has('C')?'继续安装':'C 盘空间不足 · 查看可清理文件'):job?`<p>${job}</p>${link('jobAction',job==='正在安装'?'取消安装':'查看处理方法')}`:''}
+ ${history.map(t=>`<p>${t}</p>`).join('')}${!job&&!blocked&&!history.length?'<p>暂无任务。下载或安装开始后，可在这里看进度。</p>':''}
+ ${link('downloads','打开任务中心')}${history.length?link('clearHistory','清除已结束记录','不删除模组文件'):''}`);
+}
+function diagnostics(){
+ const offline=issue==='offline';
+ modal('诊断与恢复',`<p>${offline?'后台未连接，暂时不能安装。请先重新连接，已有配置不会丢失。':'后台已连接。安装中断时，先检查任务记录，再决定是否需要恢复。'}</p>
+  ${link('reconnect',offline?'重新连接并检查':'检查后台状态')}
+  <details><summary>后台日志与诊断包</summary><p>先核对失败步骤和错误码。导出时隐藏账户路径和凭据。</p>${link('log','查看日志和导出范围')}</details>
+  <details><summary>恢复点与安全模式</summary><p>安全模式只关闭工作台，后台任务继续。恢复插件前先确认版本，不会恢复模组配置。</p>${link('rescue','查看可用恢复方式')}</details>`);
+}
+const folded=new Set(), cleaned=new Set();
+const more=(id,label)=>`<button id="${id}" class="icon center" aria-label="${label}">${icon('more')}</button>`;
+const entry=(name,note,end='')=>`<div class="entry"><div><b>${name}</b>${note?`<small>${note}</small>`:''}</div><span class="space"></span>${end}</div>`;
+const btn=(id,label,style='')=>`<button id="${id}" class="btn ${style}">${label}</button>`;
+const groupOf=m=>grouping==='按来源'?m.source:grouping==='自定义分组'?m.group:'全部';
+const selected=()=>mods.filter(m=>selection.has(m.id));
+const modAt=el=>mods.find(m=>m.id===Number(el.dataset.id));
+const visible=()=>[...document.querySelectorAll('.row[data-id]')].map(modAt);
+const rowEl=m=>document.querySelector(`[data-id="${m.id}"]`);
+const busy=()=>job==='正在安装'||issue==='offline';
+const bulkActions=['启用','禁用','更新','移动到','复制链接','移除'];
+function rows(){
+ const active=mods.filter(m=>m.on).length;
+ const pending=m=>m.id===4&&(blocked||job==='下载等待确认');
+ const counts=[mods.length,active,mods.length-active,mods.filter(pending).length];
+ $('filters').innerHTML=['全部','已启用','已禁用','待处理'].map((name,i)=>`<button class="tab" aria-pressed="${filter===i}" data-filter="${i}">${name}<span>${counts[i]}</span></button>`).join('');
+ const results=mods.filter(m=>[true,m.on,!m.on,pending(m)][filter]&&(!facet||m.source===facet||m.tags.includes(facet))&&m.name.toLowerCase().includes(query.trim().toLowerCase()));
+ const groups=grouping==='按来源'?['本地','mod.io']:grouping==='自定义分组'?customGroups:['全部'];
+ const shown=results.filter(m=>!folded.has(groupOf(m)));
+ for(const id of selection)if(!shown.some(m=>m.id===id))selection.delete(id);
+ if(!selection.size||!shown.some(m=>m.id===anchorId))anchorId=null;
+ $('facet').setAttribute('aria-pressed',!!facet);$('facet').ariaLabel=facet?'筛选：'+facet:'条件筛选';
+ const count=selection.size;
+ const all=`<input class="center" type="checkbox" id="all" aria-label="${count&&count===shown.length?'取消全选':'全选当前可见模组'}" ${!shown.length?'disabled':count===shown.length?'checked':''}>`;
+ const head=count?`<div class="bulk"><strong role="status">已选 ${count} 项</strong>${bulkActions.map(label=>`<button data-batch="${label}" ${busy()?'disabled':''}>${label}</button>`).join('')}<button class="clear" data-batch="退出">取消选择 ${icon('close',14)}</button></div>`:
+  '<span>模组名称</span><span>模组版本</span><span>适配游戏</span><span>标签</span><span class="center">启用</span>';
+ const empty=mods.length?filter===3&&!counts[3]?'没有待处理的任务。':'没有匹配的模组。':'这个配置还没有模组。';
+ $('rows').innerHTML=results.length?`<div class="grid columns ${count?'selecting':''}">${all}${head}</div>`+groups.map(g=>{
+  const items=results.filter(m=>groupOf(m)===g);if(!items.length&&grouping!=='自定义分组')return '';
+  const header=grouping==='不分组'?'':`<div class="group line"><button class="groupName" data-group="${g}" aria-expanded="${!folded.has(g)}">${icon(folded.has(g)?'right':'down',16)}${icon(g==='mod.io'?'box':'folder',16)}<b>${g}</b><small>${items.length}</small></button><button class="icon dots" data-group-menu="${g}" aria-label="${g} 分组操作">${icon('more',16)}</button></div>`;
+  return header+(folded.has(g)?'':items.map(m=>`<div class="grid row ${m.on?'':'off'} ${selection.has(m.id)?'selected':''}" tabindex="0" data-id="${m.id}" draggable="${!query&&!count&&!busy()}">
+   <label class="pick"><span class="number" aria-hidden="true">${mods.indexOf(m)+1}</span><input type="checkbox" aria-label="选择 ${m.name}" ${selection.has(m.id)?'checked':''}></label>
+   <button class="name" data-details="${m.id}">${cover(m)}</button>
+   ${m.version==='—'?'<span class="dim">—</span>':`<button class="version" data-version="${m.id}" aria-label="${m.name} 模组版本">${m.version}${icon('down',13)}</button>`}${metadata(m)}
+   <button class="toggle center" role="switch" aria-label="启用 ${m.name}" aria-checked="${m.on}" data-switch="${m.id}"><i></i></button>
+   ${more('more'+m.id,m.name+' 操作')}</div>`).join(''));
+ }).join(''):`<div class="empty">${empty} ${mods.length?link('resetFilters','显示全部'):link('add','添加模组')+link('legacy','从旧版导入')}</div>`;
+ if($('all'))$('all').indeterminate=count>0&&count<shown.length;
+ updateStatus();
+ if(busy())for(const el of main.querySelectorAll('#add,#edit,#profile,#actions,#sort,#rows button:not(.groupName,.versions,.tags,.clear)'))el.disabled=true;
+}
+function install(){
+ if(issue==='offline')return diagnostics();
+ if(issue==='setup')return go('games');
+ if(issue==='running')return modal('请先退出 Deep Rock Galactic','<p>游戏正在运行，关闭游戏后再继续。其他游戏不受影响。</p>','已退出，继续',()=>{issue='';install()});
+ if(issue==='missing')return locate();
+ if(installed)return modal('启动游戏','<p>将通过 Steam 启动 Deep Rock Galactic，使用当前安装的配置。设计稿不会启动外部程序。</p>');
+ if(job==='正在安装')return cancelInstall();
+ if(job)return jobAction();
+ if(blocked&&!cleaned.has('C'))return reviewSpace();
+ if(!mods.length)return addMod();
+ blocked=false;job='正在安装';go('mods');
+ deployTimer=setTimeout(()=>{
+  job='';installed=true;history.unshift('模组安装完成');notify('安装完成，可以启动游戏了');
+  if(page==='mods'||page==='downloads')go(page);else updateStatus();
+ },4000);
+}
+function cancelInstall(){
+ clearTimeout(deployTimer);
+ modal('取消本次安装？','<p>保留你的配置和已下载文件。如果已开始替换文件，会先安全完成当前写入。</p>','取消安装',()=>{
+  job='';notify('已取消本次安装');go(page);
+ });
+ $('cancel').textContent='继续安装';dialog.addEventListener('close',()=>{if(job==='正在安装'){job='';install()}},{once:true});
+}
+function reviewSpace(){drive='C';go('space')}
+function library(){
+ const installing=job==='正在安装';
+ const primary=installing?'取消安装':installed?icon('play',15)+'启动游戏':blocked?(cleaned.has('C')?'继续安装':'查看空间'):job?'查看并确认':issue==='setup'?'关联游戏':issue==='offline'?'检查连接':'一键安装';
+ const context=`<button id="profile" class="profile" aria-label="切换配置：${profile}">${icon('layers',17)}${layout==='C'?'<small>配置</small>':''}<span>${profile}</span>${icon('down',14)}</button>${toolButton('edit','edit','管理配置')}`;
+ const launch=`<div class="launch">${btn('add',icon('plus',16)+'添加模组')}${btn('install',(primary==='一键安装'?icon('install',16):'')+primary,'primary')}</div>`;
+ let notice='';
+ if(blocked&&!cleaned.has('C'))notice=`<b>C 盘空间不足，下载还差 1.2 GB。</b>需要 3.0 GB，当前可用 1.8 GB。${link('review','查看可清理文件')}`;
+ if(issue==='offline')notice=`后台未连接，无法应用更改。${link('diagnostics','重新连接')}`;
+ if(issue==='setup')notice=`还没有关联游戏目录。选择包含游戏程序的文件夹，不要选择 .pak 文件。${link('games','关联游戏')}`;
+ if(issue==='missing')notice=`找不到本地文件 Nikke_P。重新选择文件或暂时禁用此模组。${link('locate','重新选择')}`;
+ if(installing)notice='正在合并模组。可以切换页面，安装会继续。';
+ main.innerHTML=heading(context,launch)+`<section class="list">
+ ${notice?`<div class="notice line ${installing?'success':''}" role="status">${icon(installing?'layers':'warning')}<div>${notice}</div></div>`:''}
+ <div class="tools"><div class="tools" id="filters"></div><span class="space"></span><div class="rowTools">
+ <label class="search line">${icon('search',16)}<input id="search" type="search" aria-label="搜索模组" placeholder="搜索模组"><kbd>Ctrl K</kbd></label>
+ ${toolButton('facet','filter','条件筛选')}<button class="mode" id="mode">${grouping}${icon('down',14)}</button>
+ ${toolButton('sort','sort','排序')}<i class="divider"></i>${toolButton('actions','wrench','模组维护')}</div></div>
+ <div id="rows"></div></section>`;
+ if(layout==='B')main.querySelector('.expedition').prepend(gameButton);
+ $('search').value=query;$('search').oninput=e=>{query=e.target.value;rows()};
+ $('install').onclick=install;$('add').onclick=addMod;
+ $('mode').onclick=e=>popup(e.currentTarget,['按来源','自定义分组','不分组'].map(g=>[g,()=>{grouping=g;folded.clear();library()}]));
+ $('facet').onclick=e=>popup(e.currentTarget,['清除条件',...new Set(mods.flatMap(m=>[m.source,...m.tags]))].map((f,i)=>[f+(f===facet?' ✓':''),()=>{facet=i?f:'';rows()}]));
+ $('sort').onclick=e=>sortMenu(e.currentTarget);
+ $('profile').onclick=e=>popup(e.currentTarget,Object.keys(profiles).map(name=>[name+(name===profile?'  ✓':''),()=>selectProfile(name)]));
+ $('edit').onclick=manageProfiles;$('actions').onclick=maintenance;rows();
+}
+function toggle(m){
+ if(busy())return;
+ m.on=!m.on;if(m.id===3&&!m.on&&issue==='missing')issue='';
+ installed=false;library();(rowEl(m)||document.querySelector('[data-filter][aria-pressed=true]')).focus({preventScroll:true});
+}
+function details(m){
+ modal(m.name,entry('来源',null,m.source)+entry('模组版本',null,m.version)+entry('适配游戏版本',null,m.games.join('、')||'未标注')+entry('标签',null,`<div class="tags">${tagsFor(m.tags)}</div>`)+entry('房间同步','只有已启用的模组才会同步。',m.sync?'已开启':'未开启'),m.sync?'关闭房间同步':'开启房间同步',busy()?null:()=>{m.sync=!m.sync;installed=false;library()});
+}
+function sheet(html){main.innerHTML=heading()+`<section class="sheet">${html}</section>`;updateStatus()}
+function storage(){
+ const v=volumes[drive],done=cleaned.has(drive),size=v.clear.toFixed(1)+' GB';
+ const lines=items=>items.map(([name,note,gb])=>entry(name,note,`<b>${gb} GB</b>`)).join('');
+ sheet(`<div class="tools">${Object.entries(volumes).map(([id,vol])=>`<button class="tab" data-drive="${id}" aria-pressed="${drive===id}">${id} 盘 · ${vol.title}</button>`).join('')}</div>
+ <div class="lead ${done?'success':''}"><div><b>${done?'已释放':'可清理'} ${size}</b><small>${drive} 盘可用 ${(v.free+(done?v.clear:0)).toFixed(1)} GB</small></div><span class="space"></span>${done?(blocked&&drive==='C'?btn('resume','继续安装','primary'):''):btn('clean',`清理 ${size}`,'primary')}</div>
+ ${done?'':lines(v.items)}<h2>不会清理</h2>${lines(v.keep)}<h2>文件位置</h2>${entry(v.title,`<span class="path">${v.path}</span>`,drive==='C'?btn('move','更改位置'):btn('gameSettings','游戏设置'))}`);
+ if(!done)$('clean').onclick=()=>modal(`清理 ${drive} 盘的 ${size} 文件？`,`<p>只清理${v.items.map(i=>i[0]).join('和')}。不会删除模组、配置或卸载所需的原件。</p>`,'确认清理',()=>{cleaned.add(drive);storage()});
+ if($('resume'))$('resume').onclick=install;
+ if($('move'))$('move').onclick=()=>modal('更改存储位置','<p>新下载和临时文件将保存到所选位置。现有文件留在原处，仍然可用。</p><p>在设计稿中仅演示切换到 D:\\MintCat。</p>','使用新位置',()=>{v.path='D:\\MintCat（新文件）';storage()});
+ if($('gameSettings'))$('gameSettings').onclick=()=>go('games');
+}
+function backups(){
+ sheet(`<h2>本机备份</h2>${entry('导出备份','保存模组列表、分组、顺序和设置，不包含模组文件。',btn('export','导出备份','primary'))}${entry('从备份恢复','选择之前导出的 .json 文件。',btn('restore','选择文件'))}<h2>旧版数据</h2>${entry('导入旧版 MintCat 数据','从旧版数据库或配置文件导入，不覆盖当前模组库。',btn('legacy','导入旧版数据'))}<details><summary>更多恢复选项</summary><p>替换当前模组库会覆盖现有配置。操作前请先导出备份。</p>${btn('replace','替换当前模组库')}</details><h2>最近记录</h2>${backupCount?entry('本机备份已导出','刚刚 · backup.json'):''}${entry('旧版导入记录已失效','后台已找不到此任务，不代表导入失败。','<button id="forget" class="text">移除记录</button>')}`);
+ if(forgotten)$('forget').closest('.entry').remove();else $('forget').onclick=()=>{forgotten=true;backups()};
+ if(forgotten&&!backupCount)main.querySelector('h2:last-of-type').remove();
+ $('export').onclick=()=>modal('导出备份','<p>示例：将当前配置导出为 backup.json。设计稿不会写入磁盘。</p>','预览导出结果',()=>{backupCount++;backups()});
+ for(const id of ['restore','legacy','replace'])$(id).onclick=()=>modal(id==='replace'?'替换当前模组库？':id==='legacy'?'导入旧版数据':'从备份恢复',`<p>${id==='replace'?'将覆盖当前模组库，请先核对来源并导出当前备份。':'选择文件后，先查看游戏和配置中的模组数量，再决定是否导入。'}</p><p>设计稿不读取本地文件。</p>`);
+}
+let forgotten=false;
+const scenarios={normal:'日常管理',setup:'首次使用 · 未关联游戏',empty:'空配置',disk:'下载时空间不足',running:'游戏正在运行',missing:'本地文件缺失',offline:'后台连接中断',confirm:'下载等待确认',installed:'安装完成',cloud:'云端未配置'};
+$('scenario').onclick=()=>popup($('scenario'),Object.entries(scenarios).map(([key,label])=>[label,()=>scene(key)]));
+function resetView(){filter=0;query=facet='';anchorId=null;selection.clear();folded.clear()}
+function scene(key){
+ clearTimeout(deployTimer);resetView();cleaned.clear();drive='C';grouping='按来源';
+ issue=key;installed=key==='installed';cloudReady=key!=='cloud';blocked=key==='disk';job=key==='confirm'?'下载等待确认':'';
+ profile='日常联机';mods=profiles[profile]=['empty','setup'].includes(key)?[]:structuredClone(original);
+ messages=[scenarios[key]];unread=false;history.splice(0,history.length,...(key==='setup'?[]:['Mod Hub · 下载完成']));
+ go(key==='cloud'?'backup':'mods');if(key==='setup')intro();if(key==='cloud')cloud();
+}
+function intro(){
+ modal('第一次使用 MintCat？',`<p>新用户先选游戏目录；从旧版升级，可以先导入原来的配置。两种方式都不会立刻改动游戏。</p>${link('games','选择游戏目录')}${link('legacy','导入旧版数据')}<p>稍后可在右上角的账户菜单重新打开引导。</p>`);
+ $('cancel').textContent='稍后设置';
+}
+function locate(){modal('重新选择 Nikke_P','<p>请选择原来的 .pak 文件。找不到时可以先禁用这个模组，继续安装其余模组。</p>','预览重新关联',()=>{issue='';go('mods')})}
+function jobAction(){
+ if(job==='正在安装')return cancelInstall();
+ if(!job)return go('downloads');
+ modal('下载前需要你确认','<p>Sandbox Utilities 由来源标记为可能有风险。请先核对作者和版本；不确定时取消下载。确认仅对当前文件有效。</p>','了解风险，继续下载',()=>{job='';history.unshift('Sandbox Utilities · 下载完成');go(page)});
+ $('cancel').textContent='取消下载';$('cancel').onclick=()=>{dialog.close();job='';history.unshift('Sandbox Utilities · 下载已取消');go(page)};
+}
+function selectProfile(name){
+ if(busy())return diagnostics();
+ if(profile!==name){profile=name;mods=profiles[name];installed=false;resetView()}
+ go('mods');
+}
+function askName(title,value,apply){
+ modal(title,'<input id="newName" type="text" maxlength="36" aria-label="名称"><p id="invalid"></p>','保存',()=>{});
+ const input=$('newName');input.value=value;input.select();
+ $('confirm').onclick=()=>{
+  const name=input.value.trim();
+  if(!name||/[<>"&]/.test(name)||Object.hasOwn(profiles,name)||customGroups.includes(name)){$('invalid').textContent='请填写不同的名称，不含尖括号、双引号和 &。';return}
+  dialog.close();apply(name);
+ };
+}
+function manageProfiles(){
+ const create=(label,items,rename=false)=>askName(label,'',name=>{profiles[name]=items;if(rename)delete profiles[profile];selectProfile(name)});
+ popup($('edit'),[['新建配置',()=>create('新建配置',[])],['复制当前配置',()=>create('复制当前配置',structuredClone(mods))],['重命名',()=>create('重命名配置',mods,true)],['删除当前配置',Object.keys(profiles).length>1?()=>modal('删除当前配置？','<p>保留其他配置，不会删除本地原文件。</p>','删除',()=>{delete profiles[profile];selectProfile(Object.keys(profiles)[0])}):null]]);
+}
+function appendExample(local){
+ const item=local?{name:'Example.pak',version:'—',tags:['本地'],games:[],source:'本地'}:{name:'Quick Start',version:'1.0',tags:['易用性改进','仅客户端，可选'],games:['1.39'],source:'mod.io'};
+ if(!mods.some(m=>m.name===item.name)){mods.push({...item,id:++latestId,group:'未分组',on:true});history.unshift(item.name+(local?' · 导入完成':' · 下载完成'));notify(item.name+' 已添加')}
+ resetView();installed=false;go('mods');
+}
+function addMod(){
+ if(busy())return diagnostics();
+ if(issue==='setup')return intro();
+ modal('添加模组',`<p>添加到「${profile}」。添加后检查启用状态，再点「一键安装」写入游戏。</p>${link('online','浏览在线模组')}${link('url','粘贴模组链接')}${link('local','选择本地文件或文件夹')}<p>支持拖入 .zip、.pak。设计稿只使用示例，不读取文件。</p>`);
+}
+function newGroup(){askName('新建分组','',name=>{customGroups.unshift(name);grouping='自定义分组';library()})}
+function reorder(m,position){
+ if(query||facet||filter||busy())return modal('先显示全部模组','<p>清除筛选后再排序，避免移动到当前看不见的位置。</p>','显示全部',()=>{resetView();library()});
+ const group=mods.filter(item=>groupOf(item)===groupOf(m));
+ const other=typeof position==='number'?group[group.indexOf(m)+position]:position;
+ if(!other||groupOf(other)!==groupOf(m))return;
+ const from=mods.indexOf(m),to=mods.indexOf(other);mods.splice(from,1);mods.splice(to,0,m);installed=false;library();rowEl(m)?.focus();
+}
+function sortMenu(anchor){
+ if(query||filter||facet)return modal('排序需要显示完整列表','<p>先清除搜索和筛选，避免误改隐藏模组的位置。</p>','清除筛选',()=>{resetView();library()});
+ const byName=(a,b)=>a.name.localeCompare(b.name),rank=m=>m.tags.includes('已验证')?0:m.tags.includes('沙盒')?2:1;
+ popup(anchor,[['名称 A → Z',byName],['名称 Z → A',(a,b)=>byName(b,a)],['最近添加',(a,b)=>b.id-a.id],['最早添加',(a,b)=>a.id-b.id],['已验证优先',(a,b)=>rank(a)-rank(b)],['沙盒优先',(a,b)=>rank(b)-rank(a)]].map(([title,compare])=>[title,()=>{
+  for(const group of new Set(mods.map(groupOf))){const sorted=mods.filter(m=>groupOf(m)===group).sort(compare);let i=0;mods.forEach((m,index)=>{if(groupOf(m)===group)mods[index]=sorted[i++]})}
+  installed=false;library();
+ }]));
+}
+function choose(items){
+ anchorId=null;selection=new Set(items.map(m=>m.id));rows();
+ $('all')?.focus({preventScroll:true});
+}
+function bulkAction(label,items=selected()){
+ const change=()=>{selection.clear();installed=false;library()};
+ if(label==='退出')return choose([]);
+ if(!items.length||busy())return;
+ if(label==='移除')return modal('从配置移除 '+items.length+' 个模组？','<p>不删除本地文件，也不影响其他配置。需要重新安装才会更新游戏目录。</p>','移除',()=>{for(const m of items)mods.splice(mods.indexOf(m),1);change()});
+ if(label==='移动到'){
+  modal('移动到分组',customGroups.map((g,i)=>btn('dest'+i,g,'text')).join(''));
+  customGroups.forEach((g,i)=>$('dest'+i).onclick=()=>{dialog.close();items.forEach(m=>m.group=g);grouping='自定义分组';folded.delete(g);change()});return;
+ }
+ if(label==='更新'||label==='复制链接'){
+  const online=items.filter(m=>m.source!=='本地');
+  return modal(label,`<p>${online.length?online.map(m=>m.name).join('、')+'：'+(label==='更新'?'示例中的版本均为最新。':'仅包含在线来源，设计稿不写入剪贴板。'):'本地模组没有在线来源。'}</p>`);
+ }
+ items.forEach(m=>m.on=label==='启用');change();
+}
+function rowMenu(m){
+ if(busy())return details(m);
+ if(selection.has(m.id)&&selection.size>1)return popup($('more'+m.id),bulkActions.map(label=>[label+'所选',()=>bulkAction(label)]));
+ const local=m.source==='本地';
+ popup($('more'+m.id),[['查看详情',()=>details(m)],[m.on?'禁用':'启用',()=>toggle(m)],['房间同步'+(m.sync?' ✓':''),()=>{m.sync=!m.sync;installed=false;library()}],
+  ...(local?[['打开到资源管理器',()=>modal('定位本地文件','<p>优先定位原文件。原件不存在时，定位 MintCat 保存的副本。</p>')]]:[['打开模组页面',()=>go('online')],['复制链接',()=>bulkAction('复制链接',[m])],['检查更新',()=>bulkAction('更新',[m])]]),
+  ['导出缓存文件',()=>modal('导出 '+m.name,'<p>选择文件夹后，导出当前已下载的版本，不会移走原文件。</p>')],['重命名',()=>askName('重命名模组',m.name,name=>{m.name=name;library()})],
+  ['置顶',()=>reorder(m,mods.find(x=>groupOf(x)===groupOf(m)))],['上移',()=>reorder(m,-1)],['下移',()=>reorder(m,1)],['移动到分组',()=>bulkAction('移动到',[m])],['从配置移除',()=>bulkAction('移除',[m])]]);
+}
+function maintenance(){
+ popup($('actions'),[['检查更新',()=>bulkAction('更新',mods)],['冲突检测',()=>modal('检查文件冲突','<p>示例配置中没有同名文件冲突。若有冲突，调整模组顺序后再安装。</p>')],['刷新列表',()=>{notify('列表已刷新');library()}],['新建分组',newGroup],['复制当前列表链接',()=>bulkAction('复制链接',visible())],['清理缺失的本地模组',()=>issue==='missing'?bulkAction('移除',mods.filter(m=>m.id===3)):modal('本地模组','<p>没有缺失的模组。</p>')],['仅打包',pack],['卸载已安装模组',uninstall]]);
+}
+function pack(){modal('仅打包','<p>将已启用的模组合并为一个文件，供手动安装。不会写入游戏目录。</p>','预览结果',()=>{history.unshift('仅打包 · 已完成');go('downloads')})}
+function uninstall(){modal('从游戏卸载模组？','<p>还原安装前的原件。保留模组配置、已下载的文件和其他程序修改过的文件。</p>','卸载',()=>{installed=false;notify('已卸载模组');go('mods')})}
+
+
+const topics={
+ mods:['安装第一组模组',['点「添加模组」，从在线列表选择，或拖入本地 .pak、.zip。','打开需要的开关。左侧数字表示加载顺序，拖动整行可以调整。','点「一键安装」写入游戏。安装完成后，原按钮变成「启动游戏」。'],'add','添加模组'],
+ online:['挑选模组',['按名称搜索。先核对适配游戏版本，再确认是否需要所有玩家安装。','点「添加」后回到模组管理。添加不等于安装。'],'mods','查看当前配置'],
+ downloads:['处理模组任务',['下载、导入、更新和安装的进度会显示在这里。等待确认时，先核对来源，再决定继续还是取消。','空间不足：看提示中的盘符，清理对应磁盘后继续。清除记录不会删除文件。'],'space','查看存储空间'],
+ space:['哪些文件可以删除？',['选择提示中的盘符。清理前逐项核对文件类型和大小。','清理不会删除配置里的模组、本地导入副本或卸载需要的原件。','如果还不够，改用其他磁盘保存后续下载。'],'downloads','打开任务中心'],
+ games:['找到游戏目录',['在 Steam 游戏库右键游戏，选择「管理 → 浏览本地文件」。','在 MintCat 里选择刚打开的文件夹。不同游戏的配置相互独立。'],'pick','选择游戏目录'],
+ backup:['换电脑或从旧版迁移',['换电脑：先导出 .json，在另一台电脑选择「从备份恢复」。本地模组文件需另行复制。','从旧版升级：选「导入旧版数据」，先核对列表，不必替换当前模组库。'],'legacy','导入旧版数据'],
+ network:['连不上模组来源？',['先确认能否打开来源网站，再检查代理设置。','如果只在下载时提示未授权，重新连接对应账户，不要把令牌发给他人。'],'credentials','检查来源凭据'],
+ look:['调整工作区',['右上角衣服图标可直接换主题。','点左上角侧栏按钮收起文字，指向图标可查看名称。再点一次恢复。'],'skin','切换主题']
+};
+function help(){
+ let [title,steps,action,label]=topics[page];
+ if(page==='mods'||page==='downloads'){
+  if(installed&&page==='mods')[title,steps,action,label]=['配置已安装',['点「启动游戏」使用当前配置。','修改模组或切换配置后，再次安装才会生效。想还原游戏文件，可从扳手菜单卸载模组。'],'install','启动游戏'];
+  if(blocked)[title,steps,action,label]=cleaned.has('C')?['已腾出空间',['返回原任务继续安装，不用重新添加模组。'],'install','继续安装']:['C 盘还差 1.2 GB',['本次下载写入 C 盘，不是游戏所在的 D 盘。','可清理 2.4 GB 已取消的下载和打包临时文件。确认清理后点「继续安装」。'],'review','查看可清理文件'];
+  if(issue==='setup')[title,steps,action,label]=topics.games;
+  if(issue==='offline')[title,steps,action,label]=['后台未连接',['先重新连接后台，不必重复安装软件。','若仍无法连接，在「诊断与恢复」查看后台日志并导出诊断包。'],'diagnostics','检查后台'];
+  if(issue==='missing')[title,steps,action,label]=['原文件移动了？',['重新选择 Nikke_P 的 .pak 文件。','暂时找不到，可以关闭这个模组，先安装其余模组。'],'locate','重新选择文件'];
+  if(issue==='running')[title,steps,action,label]=['游戏还在运行',['退出游戏，等 Steam 的按钮变回「开始游戏」，再继续安装。'],'install','继续安装'];
+  if(job)[title,steps,action,label]=['当前任务：'+job,[job==='正在安装'?'无需停在此页。可从底部「任务」返回。':'确认下载来源与文件信息后，选择继续或取消。'],'tasks','查看当前任务'];
+ }
+ panel($('guide'),labels[page]+'帮助',`<h3>${title}</h3><ol>${steps.map(t=>`<li>${t}</li>`).join('')}</ol>${link(action,label)}${page==='mods'?link('tags','怎么看标签和游戏版本？'):''}${link('keys','键盘快捷键')}${link('diagnostics','诊断与恢复')}<a href="https://www.mintcat.work/docs/" target="_blank" rel="noreferrer">打开完整使用文档 ↗</a>`);
+}
+function applyTheme(name){
+ theme=name;
+ document.body.dataset.palette=name;
+ document.body.classList.toggle('bright',['草莓奶霜','青金雾蓝'].includes(name));
+ if(page==='look')go('look');
+}
+function skins(){
+ popup($('skin'),['草莓奶霜','墨蓝杏橙','石墨曜黑','青金雾蓝','夜城霓虹'].map(name=>[name+(theme===name?'  ✓':''),()=>applyTheme(name)]));
+}
+function cloud(){
+ panel($('cloud'),'云端快照',cloudReady?`<p>最近同步：今天 10:30 · 日常联机</p>${link('upload','保存当前配置到云端')}${link('snapshot','预览云端配置','恢复前先比较差异')}${link('backup','本机备份与恢复')}`:`<p>还未设置同步服务。不同步也可以使用本机备份。</p>${link('service','设置同步服务')}${link('backup','本机备份与恢复')}`);
+}
+function pick(){modal('选择游戏目录',`<p>示例目录：${volumes.D.path}</p><p>检测到 Deep Rock Galactic · Steam 正式版。</p>`,'使用此目录',()=>{if(issue==='setup')issue='';go('mods')})}
+const actions={
+ diagnostics,jobAction,install,guide:help,locate,tasks,skin:skins,add:addMod,review:reviewSpace,pick,pack,uninstall,
+ agent:()=>panel($('agent'),'模组助手',`<p>可用当前配置检查兼容性，结果由你确认后再应用。</p>${link('inspect','检查当前配置')}${link('guide','查看本页使用方法')}`),
+ inspect:()=>modal('当前配置 · '+profile,`<p>${mods.filter(m=>m.on&&!m.games.length).length} 个已启用模组没有标注适配的游戏版本。先核对作者说明，不能直接判定为不兼容。</p>`),
+ bell:()=>{unread=false;$('bell').classList.remove('unread');panel($('bell'),'通知',messages.length?messages.map(t=>`<p>${t}</p>`).join('')+link('clearBell','清空通知'):'<p>没有新通知。</p>')},
+ clearBell:()=>{messages=[];actions.bell()},cloud,
+ user:()=>panel($('user'),'账户与常用操作',link('network','模组源凭据')+link('packOptions','安装与打包')+link('intro','使用引导与旧版导入')),
+ intro,packOptions:()=>modal('安装与打包',link('install',job||'一键安装')+link('pack','仅打包')+link('uninstall','从游戏卸载模组')),
+ keys:()=>modal('键盘快捷键','<p>鼠标移到行首序号就能勾选。表头复选框只选择当前筛选下已展开的行，批量操作也在表头。</p>'+[['搜索','Ctrl + K'],['本页帮助','F1'],['逐个加选或取消','Ctrl + 单击'],['连续选择','Shift + 单击'],['移动焦点行','↑ / ↓'],['调整顺序','Alt + ↑ / ↓'],['切换启用','空格'],['全选可见模组','Ctrl + A'],['多选时勾选当前行','空格'],['启用或禁用所选','Enter'],['移除前确认','Delete'],['返回 / 取消选择','Esc']].map(([name,key])=>entry(name,null,key)).join('')),
+ tags:()=>modal('标签和版本怎么看？','<p>模组版本是你选择的文件版本。适配游戏列只显示作者标注的最高游戏版本，点开看全部。「—」表示未标注，不代表不兼容。</p><p>「所有玩家必装」表示联机时其他玩家也需安装。「沙盒」表示作者标注的认证类别，不是文件安全保证。点标签或 +N 就能看全部。</p>'),
+ resetFilters:()=>{resetView();library()},clearHistory:()=>{history.length=0;go(page);tasks()},
+ reconnect:()=>{if(issue==='offline')issue='';notify('后台已连接');go(page);diagnostics()},
+ log:()=>modal('后台日志与诊断包','<p>预览：后台已启动。诊断包只包含运行信息与脱敏日志，不含模组文件。设计稿不读取真实账户或日志。</p>'),
+ rescue:()=>modal('选择恢复方式',entry('重新加载工作台','刷新界面，不停止后台任务。')+entry('安全模式','关闭工作台扩展后再打开。')+entry('恢复插件','从可用恢复点选择之前的插件版本。')),
+ legacy:()=>{go('backup');$('legacy').click()},credentials:()=>modal('模组来源凭据','<p>登录 mod.io 或 ModCat 后，就可以使用相应来源的订阅和下载。设计稿不收集凭据。</p>'),
+ service:()=>modal('设置同步服务','<p>连接私人同步服务后，才能保存和读取配置快照。设计稿使用示例账户。</p>','预览已连接状态',()=>{cloudReady=true;cloud()}),
+ upload:()=>modal('保存当前配置？','<p>在云端新增一个快照，不会覆盖本地文件。</p>','保存快照',()=>{notify('云端快照已保存');actions.bell()}),
+ snapshot:()=>modal('恢复云端配置？','<p>示例：7 个模组，5 个已启用。将创建独立配置，不覆盖现有配置。</p>','另存为新配置',()=>askName('新配置名称','云端副本',name=>{profiles[name]=structuredClone(original);selectProfile(name)})),
+ url:()=>modal('粘贴链接','<p>每行一个 mod.io 链接，添加前核对模组与游戏。设计稿使用示例链接。</p>','预览添加结果',()=>appendExample(false)),
+ local:()=>modal('本地导入','<p>选择一个或多个 .pak、.zip 文件或所在文件夹。设计稿将添加 Example.pak，不访问磁盘。</p>','预览添加结果',()=>appendExample(true)),
+ example:()=>appendExample(false)
+};
+function route(key){
+ if(Object.hasOwn(actions,key))actions[key]();else go(key);
+}
+function go(id){
+ menu.hidePopover();$('tip').hidden=true;if(page!==id)main.scrollTop=0;page=id;
+ if((page!=='mods'||layout!=='B')&&!gameButton.closest('aside'))$('nav').before(gameButton);
+ document.querySelectorAll('[data-page]').forEach(b=>{if(b.dataset.page===id)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
+ if(id==='mods')return library();if(id==='space')return storage();if(id==='backup')return backups();
+ const pages={
+  games:'<h2>Deep Rock Galactic</h2>'+entry('游戏目录',issue==='setup'?'未关联':volumes.D.path,link('pick',issue==='setup'?'选择目录':'更改目录'))+entry('游戏版本','Steam 正式版')+entry('UE4SS','已启用'),
+  online:`<h2>Deep Rock Galactic · mod.io</h2><div class="tools"><label class="search line">${icon('search',16)}<input id="onlineSearch" type="search" aria-label="搜索在线模组" placeholder="搜索在线模组"><kbd>Ctrl K</kbd></label></div>`+[...original.filter(m=>m.source==='mod.io'),{name:'Quick Start',version:'1.0',games:['1.39']}].map(m=>entry(m.name,'模组 '+m.version+' · 适配游戏 '+m.games.join('、'),mods.some(k=>k.name===m.name)?'已添加':`<button class="text" data-catalog="${m.id||0}">添加</button>`)).join('')+'<p id="noMatches" hidden>没有匹配的模组，试试缩短关键词。</p>',
+  downloads:'<h2>当前任务</h2>'+(blocked?entry('Sandbox Utilities',cleaned.has('C')?'已腾出空间':'C 盘还差 1.2 GB',cleaned.has('C')?link('install','继续安装'):link('review','查看可清理文件')):job?entry(job,'日常联机',link('jobAction',job==='正在安装'?'取消安装':'查看并确认')):'<p>暂无进行中的模组任务。</p>')+'<h2>最近记录</h2>'+history.map(t=>entry(t)).join('')+(history.length?link('clearHistory','清除已结束记录'):'<p>暂无记录。</p>'),
+  network:'<h2>网络</h2>'+entry('代理','直接连接')+'<h2>模组来源</h2>'+entry('mod.io','已连接',link('credentials','管理凭据'))+entry('ModCat','未连接',link('credentials','连接')),
+  look:'<h2>外观</h2>'+entry('主题',theme,link('skin','切换主题'))+entry('语言','简体中文')+'<h2>偏好</h2>'+entry('从剪贴板识别模组链接','已开启')
+ };sheet(pages[id]);
+ if(id==='online')$('onlineSearch').oninput=e=>{
+  const items=main.querySelectorAll('.entry');for(const item of items)item.hidden=!item.querySelector('b').textContent.toLowerCase().includes(e.target.value.trim().toLowerCase());
+  $('noMatches').hidden=!!main.querySelector('.entry:not([hidden])');
+ };
+}
+$('game').onclick=e=>popup(e.currentTarget,[['Deep Rock Galactic  ✓',()=>go('mods')],['Rogue Core · 未关联',()=>modal('关联 Rogue Core','<p>选择游戏安装目录后即可独立管理该游戏的模组。</p>')],['游戏设置',()=>go('games')]]);
+function groupMenu(b,g){
+ const items=mods.filter(m=>groupOf(m)===g);
+ const options=['启用','禁用'].map(label=>[label+'整组',()=>bulkAction(label,items)]);
+ if(grouping==='自定义分组'&&g!=='未分组')options.push(['重命名分组',()=>askName('重命名分组',g,name=>{customGroups[customGroups.indexOf(g)]=name;for(const list of Object.values(profiles))for(const m of list)if(m.group===g)m.group=name;library()})],['删除分组',()=>modal('删除分组？','<p>组内模组移到「未分组」，不会删除文件。</p>','删除分组',()=>{customGroups.splice(customGroups.indexOf(g),1);for(const list of Object.values(profiles))for(const m of list)if(m.group===g)m.group='未分组';library()})]);
+ popup(b,[...options,['新建分组',newGroup]]);
+}
+function selectOne(m,e){
+ if(e.shiftKey&&anchorId!==null){
+  const list=visible(),start=list.findIndex(item=>item.id===anchorId),end=list.indexOf(m);
+  if(!e.ctrlKey&&!e.metaKey)selection.clear();
+  for(const item of list.slice(Math.min(start,end),Math.max(start,end)+1))selection.add(item.id);
+ }else{
+  if(selection.has(m.id))selection.delete(m.id);else selection.add(m.id);
+  anchorId=m.id;
+ }
+ rows();
+ const row=rowEl(m);
+ (e.target.closest('.pick')?row.querySelector('input'):row).focus({preventScroll:true});
+}
+document.addEventListener('click',e=>{
+ const el=e.target,b=el.closest('button'),r=el.closest('[data-id]');$('tip').hidden=true;
+ if(el.id==='all')return choose(el.checked?visible():[]);
+ if(!b){
+  if(!r)return;
+  if(el.closest('.pick')&&!el.matches('input'))e.preventDefault();
+  return selectOne(modAt(r),e);
+ }
+ const d=b.dataset;
+ if(d.do){menu.hidePopover();if(dialog.open)dialog.close();return route(d.do)}
+ if(b.closest('.utilities'))return route(b.id);
+ if(d.page)return go(d.page);
+ if(d.drive){drive=d.drive;return storage()}
+ if(d.filter){filter=Number(d.filter);return rows()}
+ if(d.group){if(folded.has(d.group))folded.delete(d.group);else folded.add(d.group);return rows()}
+ if(d.groupMenu)return groupMenu(b,d.groupMenu);
+ if(d.batch)return bulkAction(d.batch);
+ if(d.catalog){
+  if(busy())return diagnostics();if(issue==='setup')return intro();
+  if(d.catalog==='0')return appendExample(false);
+  mods.push({...original.find(m=>m.id===Number(d.catalog))});installed=false;resetView();return go('mods');
+ }
+ if(!r)return;
+ const m=modAt(r);
+ if(d.switch)return toggle(m);
+ if(d.details)return selection.size||e.ctrlKey||e.metaKey||e.shiftKey?selectOne(m,e):details(m);
+ if(d.tags)return panel(b,'全部标签',`<p>${m.name}</p><div class="tags">${tagsFor(m.tags)}</div>${link('tags','标签和版本怎么看？')}`);
+ if(d.games)return panel(b,'适配游戏版本',`<p>${m.name} · 模组 ${m.version}</p><div class="tags">${tagsFor(m.games)}</div><p>仅列出作者标注的版本。</p>`);
+ if(d.version)return popup(b,[original.find(o=>o.name===m.name)?.version||'1.0','0.9'].map(ver=>[ver+(ver===m.version?'  ✓':''),()=>{m.version=ver;m.games=ver==='0.9'?['1.37']:original.find(o=>o.name===m.name)?.games||['1.39'];installed=false;library()}]));
+ rowMenu(m);
+});
+main.oncontextmenu=e=>{const r=e.target.closest('[data-id]');if(r){e.preventDefault();rowMenu(modAt(r))}};
+let dragging;
+main.ondragstart=e=>{const r=e.target.closest('[data-id]');if(r)dragging=modAt(r)};
+main.ondragover=e=>e.preventDefault();main.ondragend=()=>dragging=null;
+main.ondrop=e=>{e.preventDefault();if(page!=='mods'||busy())return;const r=e.target.closest('[data-id]');if(e.dataTransfer.files.length)actions.local();else if(dragging&&r)reorder(dragging,modAt(r))};
+function hint(e){
+ const b=e.target.closest('.icon[aria-label],.slim aside button,#all'),tip=$('tip');
+ if(!b||dialog.open||menu.matches(':popover-open')||(e.type==='focusin'&&!b.matches(':focus-visible'))){tip.hidden=true;return}
+ const a=b.getBoundingClientRect(),rail=b.closest('.slim aside');tip.textContent=b.ariaLabel;tip.hidden=false;
+ tip.style.left=Math.max(5,Math.min(innerWidth-tip.offsetWidth-8,rail?a.right+10:a.left+(a.width-tip.offsetWidth)/2))+'px';
+ tip.style.top=Math.min(innerHeight-tip.offsetHeight-6,rail?a.top+3:a.bottom+6)+'px';
+}
+for(const ev of ['mouseover','focusin'])document.addEventListener(ev,hint);
+for(const ev of ['mouseout','focusout'])document.addEventListener(ev,()=>$('tip').hidden=true);
+main.onscroll=window.onresize=()=>{menu.hidePopover();$('tip').hidden=true};
+document.onkeydown=e=>{
+ if(dialog.open||e.defaultPrevented)return;
+ const cmd=e.ctrlKey||e.metaKey,key=e.key;
+ if(key==='F1'){e.preventDefault();help();return}
+ if(cmd&&key.toLowerCase()==='k'){
+  e.preventDefault();menu.hidePopover();if(!['mods','online'].includes(page))go('online');($('search')||$('onlineSearch')).select();return;
+ }
+ if(page!=='mods'||menu.matches(':popover-open')||e.target.matches('input:not([type=checkbox])'))return;
+ if(key==='Escape'&&selection.size)return bulkAction('退出');
+ if(cmd&&key.toLowerCase()==='a'){e.preventDefault();choose(visible());return}
+ const r=e.target.closest('[data-id]'),m=r&&modAt(r);
+ if(key==='Delete'&&(m||selection.size)){e.preventDefault();return bulkAction('移除',selection.size?selected():[m])}
+ if(key==='Enter'&&selection.size&&(!r||r===e.target)&&!e.target.closest('button')){e.preventDefault();return bulkAction(selected().every(m=>m.on)?'禁用':'启用')}
+ if(!r)return;
+ if(key==='ArrowUp'||key==='ArrowDown'){
+  e.preventDefault();const step=key==='ArrowUp'?-1:1;
+  if(e.altKey)return reorder(m,step);
+  const list=visible(),next=list[list.indexOf(m)+step];if(next)rowEl(next).focus();return;
+ }
+ if(r===e.target&&(key===' '||key==='Enter')){e.preventDefault();selection.size?selectOne(m,e):toggle(m)}
+};
+window.addEventListener('hashchange',showLayout);
+showLayout();
+</script>
+</html>

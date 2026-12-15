@@ -21,8 +21,8 @@ use crate::{
     },
 };
 
-const RESTORE_SCOPE: &str = "library.restoreLegacyCache";
-const AUTO_RESTORE_SCOPE: &str = "install.restoreLegacyCache";
+pub(crate) const RESTORE_SCOPE: &str = "library.restoreLegacyCache";
+pub(crate) const AUTO_RESTORE_SCOPE: &str = "install.restoreLegacyCache";
 
 /// An enabled, unbound membership and its explicitly recorded legacy cache file.
 /// The file is an unverified local input, not evidence of remote provenance.
@@ -192,7 +192,8 @@ impl OwnerStore {
         }
 
         let mut verified = Vec::with_capacity(candidates.len());
-        let blob_dir = artifacts_dir.join("blobs").join("sha256");
+        let blob_dirs = mintcat_runtime_artifacts::ArtifactStore::blob_locations_for_root(artifacts_dir)
+            .map_err(|_| LibraryError::ArtifactNotVerified(profile_id.to_owned()))?;
         for mut current in candidates {
             let Some((candidate, grant)) = grants.remove(current.profile_mod_id.as_str()) else {
                 continue;
@@ -203,7 +204,7 @@ impl OwnerStore {
             if &current != candidate {
                 return Err(LibraryError::StaleTarget(current.profile_mod_id));
             }
-            verify_grant(&current, source, grant, &blob_dir)?;
+            verify_grant(&current, source, grant, &blob_dirs)?;
             verified.push((candidate, &grant.descriptor));
         }
         if !grants.is_empty() {
@@ -392,7 +393,7 @@ fn verify_grant(
     candidate: &LegacyCacheCandidate,
     mut source: File,
     grant: &ArtifactGrant,
-    blob_dir: &Path,
+    blob_dirs: &[PathBuf],
 ) -> Result<(), LibraryError> {
     let descriptor = &grant.descriptor;
     let unverified = || LibraryError::ArtifactNotVerified(candidate.profile_mod_id.clone());
@@ -401,13 +402,15 @@ fn verify_grant(
             byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
         }))
         .ok_or_else(unverified)?;
-    let blob_path = blob_dir.join(digest_hex);
-    if Path::new(&descriptor.path) != blob_path.as_path() || descriptor.size != candidate.file_size
+    let blob_path = Path::new(&descriptor.path);
+    if blob_path.file_name() != Some(std::ffi::OsStr::new(digest_hex))
+        || !blob_dirs.iter().any(|root| blob_path.parent() == Some(root.as_path()))
+        || descriptor.size != candidate.file_size
         || candidate.fence.stored_digest.as_ref().is_some_and(|digest| digest != &descriptor.digest)
     {
         return Err(unverified());
     }
-    let metadata = fs::symlink_metadata(&blob_path).map_err(|_| unverified())?;
+    let metadata = fs::symlink_metadata(blob_path).map_err(|_| unverified())?;
     if is_link(&metadata) || !metadata.is_file() || metadata.len() != descriptor.size {
         return Err(unverified());
     }
@@ -664,6 +667,8 @@ mod tests {
         let before = store.snapshot().unwrap();
         let publish = |mut bytes: &[u8]| artifacts.publish_blob_reader(&mut bytes, None).unwrap();
         let automatic_artifact = publish(b"auto");
+        // A cache switch does not move the first blob. Both registered roots are valid.
+        artifacts.set_blob_directory(Some(&root)).unwrap();
         let wrong_artifact = publish(b"swap");
         let pinned_artifact = publish(b"keep");
         let attempt = |second| {
@@ -704,6 +709,7 @@ mod tests {
         assert_eq!(after.download_operation_items.len(), 2);
         assert_eq!(after.operation_leases[0].state, "released");
         assert_eq!(after.profiles[0].lease_epoch, 1);
+        assert!(store.online_cleanup_candidates(&auth).unwrap().is_empty());
         assert!(store.legacy_cache_candidates(&auth, "profile", 8, true).unwrap().is_empty());
         assert!(store.restore_legacy_cache(&auth, "profile", 8, &valid, &layout.artifacts_dir, None).is_err());
         assert_eq!(store.snapshot().unwrap(), after);

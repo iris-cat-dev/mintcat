@@ -5,12 +5,16 @@ import * as Antd from 'antd';
 import * as Icons from '@ant-design/icons';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { bindDiagnosticExporter, bindSharedRuntime, kit, setUiTheme, getUiTheme, getUiLanguage, tr } from '@mintcat/sdk-ui';
+import { bindDiagnosticExporter, bindSharedRuntime, kit, setUiTheme, getUiTheme, getUiLanguage, tr, UserFacingError } from '@mintcat/sdk-ui';
 import type { FileDragEvent, PickLocalFilesOptions, PickLocalPathOptions, PickSavePathOptions } from '@mintcat/sdk-ui';
 
 async function openExternalUrl(url: string): Promise<void> {
   if (isTauri()) {
-    await invoke('open_external_url', { url });
+    try { await invoke('open_external_url', { url }); }
+    catch (cause) {
+      throw new UserFacingError(tr('未能打开浏览器。请检查系统默认浏览器，或复制链接后在浏览器中打开。',
+        'Check your default browser or copy the link and open it manually.'), cause);
+    }
     return;
   }
   window.open(url, '_blank', 'noopener,noreferrer');
@@ -51,7 +55,11 @@ async function pickSavePath(options: PickSavePathOptions): Promise<string | null
 
 async function launchSteamGame(appId: string): Promise<void> {
   if (!isTauri()) throw new Error(tr('仅桌面客户端支持直接启动 Steam 游戏', 'Launching Steam games requires the desktop app'));
-  await invoke('launch_steam_game', { appId });
+  try { await invoke('launch_steam_game', { appId }); }
+  catch (cause) {
+    throw new UserFacingError(tr('无法启动游戏。请打开 Steam，确认已登录并安装了所选游戏，再从 Steam 库启动。',
+      'Open Steam, check that you are signed in and the selected game is installed, then launch it from your library.'), cause);
+  }
 }
 
 function onFileDrag(handler: (event: FileDragEvent) => void): () => void {

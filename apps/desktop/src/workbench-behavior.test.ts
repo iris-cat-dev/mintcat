@@ -4,15 +4,17 @@ import './ui-runtime';
 import { Webview, type DragDropEvent } from '@tauri-apps/api/webview';
 import { PhysicalPosition } from '@tauri-apps/api/dpi';
 import { mockIPC, mockWindows, clearMocks } from '@tauri-apps/api/mocks';
-import { getSharedRuntime, mountReactView, navigateUi, SessionStore, setUiTheme } from '@mintcat/sdk-ui';
+import { getSharedRuntime, navigateUi, SessionStore, setUiTheme } from '@mintcat/sdk-ui';
 import type { Disposable } from '@mintcat/sdk-ui';
 import { requestApplication } from './daemon';
 import { Workbench, type WorkbenchOptions } from './workbench';
 import { mountChrome } from './chrome';
-import { NotificationsButton } from './chrome-notifications';
+import { mountDesktop } from './bootstrap';
+import * as windowSurface from './window-surface';
 import type { GameSummary, ModSummary, ProfileSummary } from '@mintcat/sdk-ts';
+import { MintcatRpcError } from '@mintcat/sdk-ts';
 
-vi.mock('./daemon', () => ({ requestApplication: vi.fn() }));
+vi.mock('./daemon', () => ({ requestApplication: vi.fn(), hasNativeDaemonConnector: () => true }));
 const { React } = getSharedRuntime();
 const jobTimes = { createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
 let workbench: Workbench | undefined;
@@ -76,11 +78,32 @@ async function fillInput(container: ParentNode, label: string, value: string): P
 }
 
 describe('bundled workbench pages', () => {
+  it('keeps the first connection error until the desktop actually receives an inventory', async () => {
+    vi.spyOn(windowSurface, 'initializeWindowSurface').mockReturnValue(() => {});
+    const root = document.createElement('div');
+    document.body.append(root);
+    history.replaceState(null, '', '#/mintcat.library/downloads');
+    vi.mocked(requestApplication).mockRejectedValue(new Error('connection failed at /private/desktop/config'));
+    try {
+      await React.act(async () => { await mountDesktop(root, '/isolated-test'); await vi.dynamicImportSettled(); });
+      const panel = root.querySelector<HTMLDetailsElement>('.rescue')!;
+      expect(panel.open).toBe(true);
+      expect(panel.querySelector('.rescue-status .mc-error-title')?.textContent).toContain('后台连接失败');
+      expect(panel.textContent).not.toContain('/private/');
+      expect(root.querySelector('.status-dot--connected')).toBeNull();
+      emptyBackend();
+      await React.act(async () => { panel.querySelector<HTMLButtonElement>('.rescue-btn--primary')!.click(); });
+      expect(root.querySelector('.status-dot--connected')).not.toBeNull();
+      expect(panel.querySelector('.rescue-status .mc-error-title')).toBeNull();
+    } finally {
+      await React.act(async () => { window.dispatchEvent(new Event('pagehide')); });
+    }
+  });
   it('records one safe inbox entry per backend outage and marks it read when opened', async () => {
     const host = document.createElement('div'); document.body.append(host);
     let view!: Disposable;
-    await React.act(async () => { view = mountReactView(host, React.createElement(NotificationsButton)); });
-    const trigger = host.querySelector('button')!;
+    await React.act(async () => { view = mountChrome(host, document.createElement('footer'), document.createElement('div'), vi.fn(), false); });
+    const trigger = labeledButton(host, '通知消息')!;
     try {
       emptyBackend(); await open();
       expect(trigger.getAttribute('aria-label')).toBe('通知消息');
@@ -107,10 +130,10 @@ describe('bundled workbench pages', () => {
   it('keeps official navigation and builtin services usable without any game plugin', async () => {
     emptyBackend(); const { root, toolbar, rescue } = await open();
     expect(root.textContent).toContain('尚未安装游戏支持插件');
-    for (const label of ['模组管理', '在线模组', '下载管理', '设置']) expect(root.textContent).toContain(label);
+    await React.act(async () => { navigateUi('downloads'); });
+    expect(root.querySelector('.library-tasks-empty')).not.toBeNull();
     for (const [route, label] of [
       ['/mintcat.library/game-directories', '尚未安装游戏支持插件'],
-      ['/mintcat.library/downloads', '下载管理'],
       ['/mintcat.install/tasks', '一键安装到游戏'], ['/mintcat.feature.backup/backups', '便携备份（.json）'],
       ['/mintcat.ui.search/search', '尚未安装游戏支持插件'],
     ]) {
@@ -198,9 +221,9 @@ describe('bundled workbench pages', () => {
         default: throw new Error(`Unexpected setup request ${method}`);
       }
     });
-    const { toolbar } = await open({ firstRunSetup: true });
+    const { root, toolbar } = await open({ firstRunSetup: true });
     expect(location.hash).toBe('#/mintcat.library/library');
-    expect(toolbar.textContent).toContain('DRG');
+    expect(root.querySelector('#mc-game-switcher')?.textContent).toContain('DRG');
     expect(toolbar.textContent).toContain('默认配置');
   });
   it('probes a legacy source without starting work, refuses a non-empty Library, and checks the reviewed revision again before import', async () => {
@@ -413,7 +436,7 @@ describe('bundled workbench pages', () => {
     });
     await clickButton(root, '完成引导，进入模组管理');
     expect(location.hash).toBe('#/mintcat.library/library');
-    expect(toolbar.textContent).toContain('DRG');
+    expect(root.querySelector('#mc-game-switcher')?.textContent).toContain('DRG');
     expect(toolbar.textContent).toContain('默认配置');
     expect(calls).toHaveBeenCalledWith('/isolated-test', 'profiles.create', {
       gameId, name: 'Default', displayName: '默认配置', active: true,
@@ -555,13 +578,10 @@ describe('bundled workbench pages', () => {
       }
     });
     const { root, toolbar } = await open();
-    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(false);
+    expect(labeledButton(root, '一键安装')?.disabled).toBe(false);
     await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); });
     expect(location.hash).toBe('#/mintcat.game.drg/settings');
-    const settingsNavText = root.querySelector('.settings-sidebar')?.textContent ?? '';
-    expect(settingsNavText).toContain('DRG');
-    expect(settingsNavText).not.toContain('游戏安装目录');
-    expect(root.querySelector('select[aria-label="游戏"]')).toBeNull();
+    expect(root.querySelector('.app-sidebar [aria-current="page"]')?.getAttribute('href')).toBe('#/mintcat.library/game-directories');
     const select = (label: string) => root.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
     const button = (label: string) => [...root.querySelectorAll('button')].find(item => item.textContent === label)!;
     await fillInput(root, '游戏安装目录', '/steam/game.pak');
@@ -584,9 +604,9 @@ describe('bundled workbench pages', () => {
     let releaseInventory!: () => void;
     inventoryGate = new Promise<void>(resolve => { releaseInventory = resolve; });
     await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
-    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(true);
+    expect(labeledButton(root, '一键安装')?.disabled).toBe(true);
     await React.act(async () => { releaseInventory(); });
-    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(false);
+    expect(labeledButton(root, '一键安装')?.disabled).toBe(false);
     expect(toolbar.textContent).toContain('pinned');
     expect(calls.mock.calls.filter(([, method]) => method === 'install.receipts').map(([, , params]) => params)).toContainEqual({ installationId: 'new' });
     await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); });
@@ -618,8 +638,8 @@ describe('bundled workbench pages', () => {
         default: throw new Error(`Unexpected request ${method}`);
       }
     });
-    const { root, toolbar } = await open();
-    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(true);
+    const { root } = await open();
+    expect(labeledButton(root, '一键安装')?.disabled).toBe(true);
     const warning = root.querySelector('.library-status[role="alert"]')!;
     expect(warning.textContent).toContain('尚未设置游戏安装目录');
     expect(warning.textContent).toContain('验证并关联');
@@ -634,9 +654,9 @@ describe('bundled workbench pages', () => {
     await clickButton(root, '验证并关联');
     await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
     expect(root.textContent).not.toContain('尚未设置游戏安装目录');
-    expect(labeledButton(toolbar, '一键安装')?.disabled).toBe(false);
+    expect(labeledButton(root, '一键安装')?.disabled).toBe(false);
   });
-  it.each(['committed', 'failed', 'cancelled', 'legacy-takeover-denied', 'legacy-takeover-approved', 'foreign-mod-denied', 'foreign-mod-approved', 'switched', 'other-receipt', 'navigated', 'slow-packaging'])('installs in one click unless legacy takeover or unmanaged UE4SS mods need review: %s', async outcome => {
+  it.each(['committed', 'failed', 'cancelled', 'legacy-takeover-denied', 'legacy-takeover-approved', 'foreign-mod-denied', 'foreign-mod-approved', 'switched', 'other-receipt', 'navigated', 'slow-packaging', 'stale-task', 'cancel-during-commit', 'recovery-required', 'unknown-impact'])('installs in one click unless legacy takeover or unmanaged UE4SS mods need review: %s', async outcome => {
     const gameId = 'game:drg', installationId = 'i', variantId = 'steam', planHash = 'sha256:plan';
     const profiles = ['p', 'q'].map(profileId => ({ profileId, gameId, displayName: profileId, name: profileId,
       active: profileId === 'p', revision: 1, contentRevision: 1, incarnationId: profileId, description: '' }));
@@ -645,11 +665,20 @@ describe('bundled workbench pages', () => {
     const denied = outcome === 'legacy-takeover-denied' || outcome === 'foreign-mod-denied';
     const legacyEntryPoint = 'FSD/Binaries/Win64/ue4ss/mods/旧模组/js/main.js';
     let approved = false, finished = false;
+    let cancelRequested = false;
     const delayedPackaging = outcome === 'navigated' || outcome === 'slow-packaging';
     let packedUnits = delayedPackaging ? 2 : 5;
     if (delayedPackaging) vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
-    const unsuccessful = outcome === 'failed' || outcome === 'cancelled';
+    const protectedResult = outcome === 'recovery-required' || outcome === 'unknown-impact';
+    const unsuccessful = outcome === 'failed' || outcome === 'cancelled' || protectedResult;
     const calls = vi.mocked(requestApplication);
+    const session = new SessionStore(localStorage, `mintcat.workbench.session.v1/${encodeURIComponent('/isolated-test')}`);
+    if (outcome === 'stale-task') session.set('mintcat.library/library', 1, {
+      gameId, profileId: 'p', jobs: [{ jobId: 'old-job', profileId: 'p' }],
+    });
+    if (protectedResult) session.set('mintcat.library/library', 1, {
+      gameId, profileId: 'p', jobs: [{ jobId: 'finished-download', profileId: 'p' }],
+    });
     calls.mockImplementation(async (_dir, method, params) => {
       const profileId = 'profileId' in params ? params.profileId : 'p';
       switch (method) {
@@ -670,18 +699,34 @@ describe('bundled workbench pages', () => {
         case 'actions.reject': return {};
         case 'actions.approve': approved = true; return {};
         case 'install.apply': expect(approved).toBe(true); expect(params).toEqual({ approvalRef: 'human', planHash, planId: 'plan' }); return { jobId: 'apply-job' };
+        case 'jobs.get': return { jobId: 'apply-job', command: 'install.apply', state: 'committing', lastSeq: 1, generationId: 'g', ...jobTimes };
+        case 'jobs.cancel': cancelRequested = true; return { jobId: 'apply-job', command: 'install.apply', state: 'committing', lastSeq: 2, generationId: 'g', ...jobTimes };
         case 'jobs.watch': {
+          if ('jobId' in params && params.jobId === 'finished-download') {
+            return { snapshot: { jobId: params.jobId, command: 'library.download.apply', state: 'succeeded', lastSeq: 1, ...jobTimes },
+              events: [], nextAfterSeq: 1 };
+          }
+          if ('jobId' in params && params.jobId === 'old-job') {
+            throw new MintcatRpcError({ code: 'NOT_FOUND', messageKey: 'jobs.not_found', details: {},
+              requestId: 'missing-job', retryable: false, recoveryActions: [] });
+          }
           const planning = 'jobId' in params && params.jobId === 'plan-job';
           const packing = planning && packedUnits < 5;
-          const state = planning ? approved ? 'succeeded' : packing ? 'running' : 'awaiting-approval' : !finished ? 'running' : unsuccessful ? outcome : 'succeeded';
+          const state = planning ? approved ? 'succeeded' : packing ? 'running' : 'awaiting-approval'
+            : !finished ? outcome === 'cancel-during-commit' ? 'committing' : 'running'
+              : unsuccessful ? outcome === 'cancelled' ? 'cancelled' : 'failed' : 'succeeded';
           const seq = planning ? approved ? 5 : packedUnits : finished ? 2 : 1;
           const jobId = planning ? 'plan-job' : 'apply-job';
           return { snapshot: { jobId, command: planning ? 'install.plan' : 'install.apply', state, generationId: 'g', lastSeq: seq,
             ...jobTimes,
+            error: !planning && finished && protectedResult ? {
+              code: outcome === 'recovery-required' ? 'RECOVERY_REQUIRED' : 'INSTALL_FAILED',
+              messageKey: 'install.failed', details: { operation: 'install.apply', impact: 'unknown' },
+            } : undefined,
             result: planning ? { planId: 'plan', planHash,
               ...(requiresTakeover ? { requiredApprovals: ['legacy-install-takeover'] } : {}),
               ...(warnsAboutForeign ? { preservedUe4ssModEntryPoints: [legacyEntryPoint] } : {}),
-            } : finished ? { disposition: 'committed', planHash } : undefined },
+            } : finished && !unsuccessful ? { disposition: 'committed', planHash, cancelRequestedDuringCommit: cancelRequested } : undefined },
             events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state,
               ...(packing ? packedUnits === 4 ? { messageKey: 'install.pack.verify' } : {
                 messageKey: packedUnits === 2 ? 'install.pack.scan' : 'install.pack.merge',
@@ -695,7 +740,7 @@ describe('bundled workbench pages', () => {
     });
     const nativeConfirm = vi.spyOn(window, 'confirm');
     const { root, toolbar } = await open();
-    const button = () => toolbar.querySelector<HTMLButtonElement>('.library-install-button')!;
+    const button = () => root.querySelector<HTMLButtonElement>('.library-install-button')!;
     expect(button().textContent).toContain('一键安装');
     await React.act(async () => { button().click(); button().click(); });
     expect(calls.mock.calls.filter(([, method]) => method === 'install.plan')).toHaveLength(1);
@@ -717,7 +762,6 @@ describe('bundled workbench pages', () => {
       await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
       expect(hud()?.textContent).toContain('校验打包产物');
       expect(hud()?.textContent).not.toContain('Merging Fixture');
-      expect(hud()?.querySelector('.library-deploy-hud-percent')).toBeNull();
       await React.act(async () => { await workbench!.navigate('/mintcat.desktop/settings'); });
       packedUnits = 5;
       await React.act(async () => { await vi.advanceTimersByTimeAsync(250); });
@@ -755,14 +799,18 @@ describe('bundled workbench pages', () => {
       if (denied) {
         expect(calls.mock.calls.some(([, method]) => method === 'actions.reject')).toBe(true);
         expect(calls.mock.calls.some(([, method]) => method === 'install.apply')).toBe(false);
-        expect(button().classList.contains('library-deploy-sweep')).toBe(false);
         return;
       }
     } else {
       expect(document.querySelector('[role="dialog"]')).toBeNull();
     }
     expect(button().disabled).toBe(true);
-    expect(button().textContent).toContain('安装中 40%');
+    expect(button().textContent).toContain(outcome === 'cancel-during-commit' ? '写入游戏目录' : '安装中 40%');
+    if (outcome === 'cancel-during-commit') {
+      await clickButton(root, '取消安装');
+      expect(labeledButton(root, '已请求取消')?.disabled).toBe(true);
+      expect(root.querySelector('.library-deploy-hud[data-state="installing"]')).not.toBeNull();
+    }
     if (outcome === 'switched') {
       for (const name of ['q', 'p']) {
         await React.act(async () => { toolbar.querySelector('.library-profile-select input')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
@@ -773,10 +821,32 @@ describe('bundled workbench pages', () => {
     finished = true;
     await React.act(async () => { await vi.advanceTimersByTimeAsync(750); });
     expect(button().textContent).toContain(unsuccessful ? '一键安装' : '启动游戏');
+    if (outcome === 'stale-task') {
+      session.reload();
+      expect(session.get('mintcat.library/library', 1, { jobs: [] as Array<{ jobId: string }> }).jobs.map(job => job.jobId))
+        .not.toContain('old-job');
+    }
+    if (protectedResult) {
+      await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
+      const cards = () => [...root.querySelectorAll('.library-task-card')];
+      const failed = cards().find(card => card.querySelector('[role="alert"]'))!;
+      const details = failed.querySelector<HTMLDetailsElement>('details')!;
+      expect(details.open).toBe(false);
+      details.open = true;
+      details.dispatchEvent(new Event('toggle'));
+      expect(details.querySelector('pre')?.textContent).toContain('apply-job');
+      expect(labeledButton(failed, '移除记录')).toBeUndefined();
+      expect(cards()).toHaveLength(2);
+      await clickButton(root, '清除已结束记录');
+      expect(cards()).toHaveLength(1);
+      expect(cards()[0].querySelector('[role="alert"]')).not.toBeNull();
+      expect(labeledButton(root, '清除已结束记录')).toBeUndefined();
+      session.reload();
+      expect(session.get('mintcat.library/library', 1, { jobs: [] as Array<{ jobId: string }> }).jobs.map(job => job.jobId)).toEqual(['apply-job']);
+    }
     if (outcome === 'committed') {
       await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); await workbench!.navigate('/mintcat.library/library'); });
       expect(button().textContent).toContain('启动游戏');
-      expect(button().classList.contains('library-deploy-sweep')).toBe(false);
     }
   });
   it('keeps Rogue Core deployable while a DRG deployment is still running', async () => {
@@ -826,10 +896,10 @@ describe('bundled workbench pages', () => {
         default: throw new Error(`Unexpected deployment request ${method}`);
       }
     });
-    const { toolbar } = await open();
-    const button = () => toolbar.querySelector<HTMLButtonElement>('.library-install-button')!;
+    const { root } = await open();
+    const button = () => root.querySelector<HTMLButtonElement>('.library-install-button')!;
     const selectGame = async (name: string): Promise<void> => {
-      await React.act(async () => { toolbar.querySelector('.library-game-select input')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+      await React.act(async () => { root.querySelector('#mc-game-switcher .library-game-select input')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
       await React.act(async () => { [...document.querySelectorAll<HTMLElement>('.ant-select-item-option-content')].find(option => option.textContent === name)!.click(); });
     };
     expect(button().disabled).toBe(true);
@@ -892,6 +962,12 @@ describe('bundled workbench pages', () => {
           const listRevision = outcome === 'legacy-reuse' && restored && !approved ? liveRevision - 1 : liveRevision;
           return { profileId, contentRevision: listRevision, items, total: items.length };
         }
+        case 'mods.get': {
+          const id = 'profileModId' in params ? params.profileModId : undefined;
+          expect(profileId).toBe('p');
+          expect(id).toBe('在线模组');
+          return { summary: mods.find(mod => mod.profileModId === id), versions: [] };
+        }
         case 'groups.list': return { profileId,
           contentRevision: outcome === 'legacy-reuse' && restored && !approved ? liveRevision - 1 : liveRevision, items: [] };
         case 'profiles.contentState': return { profileId, contentRevision: liveRevision, operations: [], recoveryRequired: false,
@@ -944,7 +1020,10 @@ describe('bundled workbench pages', () => {
             messageKey: 'download.transferring', completedUnits: 0, totalUnits: 1,
             details: { displayName: '在线模组', profileModId: '在线模组' },
           } : state === 'awaiting-approval' ? { details: { actionId: downloading ? 'provider' : 'human' } } : {};
-          return { snapshot: { jobId, command, state, generationId: 'g', lastSeq: seq, result, ...jobTimes },
+          return { snapshot: { jobId, command, state, generationId: 'g', lastSeq: seq, result, ...jobTimes,
+            error: downloading && state === 'failed' ? { code: 'DOWNLOAD_FAILED', messageKey: 'download.failed',
+              details: { operation: 'download', impact: 'profile_unchanged',
+                failedMod: { profileModId: '在线模组', modId: '在线模组', displayName: '在线模组' } } } : undefined },
             events: 'afterSeq' in params && params.afterSeq === seq ? [] : [{ jobId, seq, generationId: 'g', state, ...event }],
             nextAfterSeq: seq };
         }
@@ -953,7 +1032,7 @@ describe('bundled workbench pages', () => {
     });
     const nativeConfirm = vi.spyOn(window, 'confirm');
     const { root, toolbar } = await open();
-    const button = () => toolbar.querySelector<HTMLButtonElement>('.library-install-button')!;
+    const button = () => root.querySelector<HTMLButtonElement>('.library-install-button')!;
     const count = (command: string) => calls.mock.calls.filter(([, method]) => method === command).length;
     await React.act(async () => { button().click(); });
     if (outcome === 'legacy-reuse') {
@@ -1015,10 +1094,22 @@ describe('bundled workbench pages', () => {
     if (outcome === 'cancelled') expect(root.textContent).toContain('下载已取消');
     if (outcome === 'switched') expect(button().disabled).toBe(false);
     if (outcome === 'failed' || outcome === 'manual-action') {
-      expect(root.textContent).toContain(outcome === 'failed' ? '下载失败，未安装模组' : '下载需要手动操作');
       await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
-      expect(root.querySelector('.library-task-list')?.textContent).toContain('下载模组到本地缓存');
-      expect(root.querySelector('.library-task-list')?.textContent).toContain(outcome === 'failed' ? '失败' : '打开来源下载页面');
+      const card = root.querySelector('.library-task-card')!;
+      if (outcome === 'manual-action') expect(labeledButton(card, '打开来源下载页面')).toBeDefined();
+      else {
+        expect(labeledButton(card, '重新下载')).toBeUndefined();
+        const selectProfile = async (name: string) => {
+          await React.act(async () => { toolbar.querySelector('.library-profile-select input')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+          await React.act(async () => { [...document.querySelectorAll<HTMLElement>('.ant-select-item-option-content')].find(option => option.textContent === name)!.click(); });
+        };
+        await selectProfile('q');
+        expect(labeledButton(root, '定位模组')).toBeUndefined();
+        await selectProfile('p');
+        await clickButton(root, '定位模组');
+        expect(root.querySelector('tr[data-mod-id="在线模组"]')).not.toBeNull();
+        expect(count('mods.updateBatch')).toBe(1);
+      }
     }
   });
   it('routes both games into the shared renderer with independent drafts and unchanged request revisions', async () => {
@@ -1098,10 +1189,10 @@ describe('bundled workbench pages', () => {
       throw new Error(`Unexpected retained Library request ${method}`);
     });
     const { root, toolbar, rescue } = await open();
-    expect(toolbar.textContent).toContain('保留游戏B'); expect(toolbar.textContent).toContain('旧配置1');
+    expect(root.querySelector('#mc-game-switcher')?.textContent).toContain('保留游戏B'); expect(toolbar.textContent).toContain('旧配置1');
     expect(root.querySelector('table')!.textContent).toContain('保留模组1');
     expect(root.querySelector('table')!.textContent).not.toContain('保留模组0');
-    expect(toolbar.querySelector<HTMLButtonElement>('.library-install-button')!.disabled).toBe(true);
+    expect(root.querySelector<HTMLButtonElement>('.library-install-button')!.disabled).toBe(true);
     const sourceMarker = () => root.querySelector<HTMLElement>('tr[data-mod-id="profile-mod-1"] .library-mod-source-dot')!;
     const statusTab = (name: string) => [...root.querySelectorAll<HTMLButtonElement>('.library-filter-pill')].find(button => button.textContent?.startsWith(name))!;
     expect(sourceMarker().dataset.signal).toBeUndefined();
@@ -1118,7 +1209,7 @@ describe('bundled workbench pages', () => {
       sourceMarker().closest('tr')!.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
     });
     expect(sourceMarker().dataset.signal).toBe('on');
-    await React.act(async () => { toolbar.querySelector<HTMLButtonElement>('button[aria-label="导入 / 添加模组"]')!.click(); });
+    await clickButton(root, '导入 / 添加模组');
     await React.act(async () => {
       [...document.querySelectorAll<HTMLButtonElement>('.library-import-tab')].find(button => button.textContent?.includes('本地文件'))!.click();
     });
@@ -1134,13 +1225,10 @@ describe('bundled workbench pages', () => {
     await React.act(async () => { document.querySelector<HTMLButtonElement>('.mc-profiles-form button[type="submit"]')!.click(); });
     expect(toolbar.textContent).toContain('新配置B');
     pauseNextSelection = true;
-    await React.act(async () => { toolbar.querySelector<HTMLInputElement>('.library-game-select input')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+    await React.act(async () => { root.querySelector<HTMLInputElement>('#mc-game-switcher .library-game-select input')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
     await React.act(async () => { [...document.querySelectorAll<HTMLElement>('.ant-select-item-option-content')].find(option => option.textContent === '保留游戏A')!.click(); });
-    expect(root.querySelector('.atlas-stage header h2')?.textContent).toBe('保留游戏B');
-    expect(root.querySelector('.atlas-stage--switch')).toBeNull();
     await React.act(async () => { pendingSwitch!(); });
-    expect(root.querySelector('.atlas-stage header h2')?.textContent).toBe('保留游戏A');
-    expect(root.querySelector('.atlas-leaving[aria-hidden="true"] h2')?.textContent).toBe('保留游戏B');
+    expect(root.querySelector('#mc-game-switcher')?.textContent).toContain('保留游戏A');
     expect(root.querySelector('table')!.textContent).toContain('保留模组0');
     expect(root.querySelector('table')!.textContent).not.toContain('保留模组1');
     expect(toolbar.textContent).toContain('旧配置0');
@@ -1164,12 +1252,13 @@ describe('bundled workbench pages', () => {
     });
     const { root } = await open();
     await React.act(async () => { await workbench!.navigate('/mintcat.feature.backup/backups'); });
+    await React.act(async () => { root.querySelector<HTMLElement>('.mintcat-backup-advanced-label')!.click(); });
     await React.act(async () => {
       const input = root.querySelector<HTMLInputElement>('input[aria-label="备份导出路径"]')!;
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '/isolated-test/archive.json');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await React.act(async () => { [...root.querySelectorAll('button')].find(button => button.textContent?.includes('导出备份'))!.click(); });
+    await clickButton(root, '导出到指定路径');
     expect(submitted).toBe(true);
     await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); finish({ jobId: snapshot.jobId }); });
     expect(vi.mocked(requestApplication).mock.calls.some(([, method]) => method === 'jobs.cancel')).toBe(false);
@@ -1217,7 +1306,7 @@ describe('bundled workbench pages', () => {
     await React.act(async () => { root.querySelector<HTMLElement>('.mintcat-backup-advanced-label')!.click(); });
     const nativeConfirm = vi.spyOn(window, 'confirm');
     await fillInput(root, '旧版数据路径', sourcePath);
-    await clickButton(root, replacement ? '替换当前模组库' : '导入旧版数据');
+    await clickButton(root, replacement ? '替换当前模组库' : '从指定路径导入');
     expect(calls).toHaveBeenCalledWith('/isolated-test', 'library.import-legacy', {
       sourcePath, ...(replacement ? { replaceExisting: true } : {}),
     }, expect.any(String));
@@ -1292,15 +1381,19 @@ describe('bundled workbench pages', () => {
     expect(root.textContent).toContain('未配置凭据');
     expect(rescue).not.toHaveBeenCalled();
   });
-  it.each([true, false])('keeps accepted online adds in Downloads across navigation (child scheduled: %s)', async scheduled => {
+  it.each([true, false])('keeps accepted online adds in Task Center across navigation (child scheduled: %s)', async scheduled => {
     let searchCalls = 0;
     const game = { gameId: 'game:drg', gameKey: 'drg', displayName: 'Deep Rock Galactic', active: true, installations: [] };
     const profile: ProfileSummary = { profileId: 'profile-1', gameId: game.gameId, name: 'new', displayName: 'new', active: true, description: '', revision: 1, contentRevision: 1, incarnationId: 'inc-1' };
+    const added: ModSummary = { profileModId: 'membership-100', incarnationId: 'membership-inc', modId: 'mod-100',
+      mod: { sourceId: 'modio', remoteGameKey: 'drg', remoteModId: '100' }, displayName: '热门 DRG 模组', tags: [], approvalStatus: '',
+      entityRevision: 1, enabled: true, sortOrder: 0, versionSelection: { kind: 'auto' } };
+    let accepted = false;
     vi.mocked(requestApplication).mockImplementation(async (_directory, method, params) => {
       if (method === 'modules.list') return { generationId: 'drg-gen', modules: [{ moduleId: 'mintcat.game.drg', enabled: true, game: { gameId: game.gameId, displayName: game.displayName, descriptor: { gameId: game.gameId, displayName: game.displayName, settingsSchemaVersion: 1, settingsSchema: { type: 'object', properties: {} }, variants: [], sourceBindings: [{ sourceId: 'modio', remoteGameKey: 'drg' }] } } }] };
       if (method === 'games.list') return { items: [game] };
       if (method === 'profiles.list') return { items: [profile] };
-      if (method === 'mods.list') return { profileId: profile.profileId, contentRevision: 1, total: 0, items: [] };
+      if (method === 'mods.list') return { profileId: profile.profileId, contentRevision: 1, total: Number(accepted), items: accepted ? [added] : [] };
       if (method === 'groups.list') return { profileId: profile.profileId, contentRevision: 1, items: [] };
       if (method === 'profiles.contentState') return { profileId: profile.profileId, contentRevision: 1, writable: true, recoveryRequired: false, operations: [] };
       if (method === 'sources.list') return { sources: [{ sourceId: 'modio', credentialConfigured: true }] };
@@ -1308,12 +1401,13 @@ describe('bundled workbench pages', () => {
         searchCalls++;
         return { items: [{ reference: { sourceId: 'modio', remoteGameKey: 'drg', remoteModId: '100' }, displayName: '热门 DRG 模组' }] };
       }
-      if (method === 'mods.add') return { jobId: 'job-add-1' };
+      if (method === 'mods.add') { accepted = true; return { jobId: 'job-add-1' }; }
       if (method === 'jobs.watch' && 'jobId' in params) {
         const jobId = params.jobId;
         const command = jobId === 'job-add-1' ? 'mods.add' : 'library.download.apply';
         const result = command === 'mods.add'
-          ? scheduled ? { downloadJobId: 'job-download-1' } : { downloadErrorCode: 'DOWNLOAD_QUEUE_FAILED' }
+          ? { profileId: profile.profileId, profileModId: added.profileModId, modId: added.modId,
+            ...(scheduled ? { downloadJobId: 'job-download-1' } : { downloadErrorCode: 'DOWNLOAD_QUEUE_FAILED' }) }
           : {};
         return {
           snapshot: { jobId, command, state: 'succeeded', result, lastSeq: 1, ...jobTimes },
@@ -1333,21 +1427,26 @@ describe('bundled workbench pages', () => {
       [...root.querySelectorAll('button')].find(button => button.textContent === '添加')!.click();
     });
     expect(document.querySelector('.ant-modal')).toBeNull();
-    expect(root.textContent).toContain('已添加');
     expect(root.textContent).toContain('前往模组管理一键安装');
     expect(root.querySelector('.module-notice')?.textContent).toContain('已提交添加到“new”的任务，将尝试下载模组文件');
     // Navigating away and back clears the stale banner and immediately restores cached catalog items.
     await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
     expect(root.querySelector('.module-notice')?.textContent).toBe('');
-    expect(root.querySelector('.library-task-list')?.textContent).toContain('添加在线模组');
     if (scheduled) {
-      const child = [...root.querySelectorAll('.library-task-card')].find(card => card.textContent?.includes('下载模组到本地缓存'))!;
-      expect(child).toBeDefined();
-      expect(child.textContent).toContain('job-download-1');
-      await React.act(async () => { child.querySelector<HTMLButtonElement>('button')!.click(); });
+      const child = [...root.querySelectorAll('.library-task-card')].find(card => card.textContent?.includes('job-download-1'))!;
+      await clickButton(child, '移除记录');
     } else {
-      expect(root.textContent).toContain('模组已添加，但未能启动缓存下载');
-      expect(root.textContent).toContain('DOWNLOAD_QUEUE_FAILED');
+      const failed = root.querySelector('.library-task-card--error')!;
+      expect(failed.textContent).toContain(added.displayName);
+      const details = failed.querySelector<HTMLDetailsElement>('details')!;
+      expect(details.open).toBe(false);
+      details.open = true;
+      details.dispatchEvent(new Event('toggle'));
+      expect(details.querySelector('pre')?.textContent).toContain('DOWNLOAD_QUEUE_FAILED');
+      expect(labeledButton(failed, '重新下载')).toBeUndefined();
+      await clickButton(failed, '定位模组');
+      expect(root.querySelector(`tr[data-mod-id="${added.profileModId}"]`)).not.toBeNull();
+      expect(vi.mocked(requestApplication).mock.calls.filter(([, method]) => method === 'mods.add')).toHaveLength(1);
     }
     await React.act(async () => { await workbench!.navigate('/mintcat.ui.search/search'); });
     expect(root.querySelector('.module-notice')?.textContent).toBe('');
@@ -1355,8 +1454,8 @@ describe('bundled workbench pages', () => {
     expect(root.textContent).toContain('热门 DRG 模组');
     expect(root.textContent).not.toContain('探索在线模组库');
     await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
-    expect(root.textContent).toContain('添加在线模组');
-    expect(root.textContent).not.toContain('下载模组到本地缓存');
+    expect(root.querySelectorAll('.library-task-card')).toHaveLength(1);
+    expect(root.querySelector('.library-task-list')?.textContent).not.toContain('job-download-1');
     expect(rescue).not.toHaveBeenCalled();
   });
   it.each([true, false])('routes native file drops through approval and highlights only a committed insert: %s', async inserted => {
@@ -1419,7 +1518,7 @@ describe('bundled workbench pages', () => {
       Reflect.deleteProperty(document, 'elementFromPoint'); vi.stubGlobal('isTauri', false); clearMocks();
     }
   });
-  it('renders recovery-required local import tasks in Chinese and lets users dismiss them without crashing', async () => {
+  it('retains interrupted local import records until their outcome can be verified', async () => {
     const game = { gameId: 'game:drg', gameKey: 'drg', displayName: 'Deep Rock Galactic', active: true, installations: [] };
     const profile: ProfileSummary = { profileId: 'profile-drg', gameId: game.gameId, name: '深岩日常方案', displayName: '深岩日常方案', active: true, description: '', revision: 1, contentRevision: 1, incarnationId: 'inc-1' };
     const session = new SessionStore(localStorage, `mintcat.workbench.session.v1/${encodeURIComponent('/isolated-test')}`);
@@ -1464,14 +1563,13 @@ describe('bundled workbench pages', () => {
     const { root, rescue } = await open();
     expect(root.textContent).not.toContain('页面加载失败');
     await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
-    expect(root.textContent).toContain('导入本地模组');
-    expect(root.textContent).toContain('需要恢复');
-    expect(root.textContent).toContain('旧版未完成任务已失效');
     expect(root.textContent).toContain('深岩日常方案');
-    await React.act(async () => {
-      [...root.querySelectorAll('button')].find(button => button.textContent?.includes('移除记录'))!.click();
-    });
-    expect(root.textContent).toContain('当前没有进行中的下载或后台任务');
+    expect(labeledButton(root, '移除记录')).toBeUndefined();
+    expect(labeledButton(root, '清除已结束记录')).toBeUndefined();
+    await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
+    session.reload();
+    expect(session.get('mintcat.library/library', 1, { jobs: [] as Array<{ jobId: string }> }).jobs)
+      .toContainEqual(expect.objectContaining({ jobId: 'job-stale-import' }));
     expect(rescue).not.toHaveBeenCalled();
   });
   it('runs one-click install and one-click uninstall from the Install & Package page without exposing plan/receipt steps', async () => {
@@ -1620,7 +1718,6 @@ describe('bundled workbench pages', () => {
       Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => area });
       await React.act(async () => { send({ type: 'drop', paths, position }); });
       expect(approvedPaths).toEqual(paths);
-      expect(root.textContent).toContain('已一键导入 2 个本地模组');
     } finally {
       Reflect.deleteProperty(document, 'elementFromPoint'); vi.stubGlobal('isTauri', false); clearMocks();
     }

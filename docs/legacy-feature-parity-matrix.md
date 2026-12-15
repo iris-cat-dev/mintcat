@@ -54,7 +54,7 @@
 | 编号 | 功能点 | 来源基线 | 旧版本实现细节 | 当前分支现状与对比 | 状态 | 验证依据 |
 | --- | --- | --- | --- | --- | --- | --- |
 | A01 | 窗口框架与标题栏 | `main+dev` | Tauri 桌面窗口，顶部 `TitleBar.tsx` 含彩色渐变 `MINTCAT` 标题、版本号、启动按钮、云同步、通知铃铛、皮肤弹窗、帮助/引导、Agent、头像；底部 `StatusBar.tsx` 显示进度条与日志 | `apps/desktop/src/chrome.ts` + `window-surface.ts`：macOS Overlay 标题栏+系统红黄绿按钮+原生 `NSVisualEffectView` 毛玻璃；Windows 11 22H2+ DWM Acrylic；左侧 172px 标签侧栏；顶部动态工具栏 Portal；底部状态栏含后台连接态与「诊断与恢复」 | **实现但有差异** | 代码核对 + `workbench-behavior.test.ts` |
-| A02 | 左侧导航菜单 | `main+dev` | 50px 图标窄栏：`Home`、`mod.io`（`dev` 改为多源 `SearchPage`）、`Settings`；`main` 曾有注释掉的 `ChatPage`（Easemob iframe），`dev` 曾有注释掉的 `Accelerator` | 172px 带文字侧栏：固定「模组管理」「在线模组」「本地导入」「下载管理」「设置」；顶部快捷入口提供「Agent 助手」「安装与打包」及更多菜单 | **实现但有差异** | `apps/desktop/src/workbench.ts` + `workbench-behavior.test.ts` |
+| A02 | 左侧导航菜单 | `main+dev` | 50px 图标窄栏：`Home`、`mod.io`（`dev` 改为多源 `SearchPage`）、`Settings`；`main` 曾有注释掉的 `ChatPage`（Easemob iframe），`dev` 曾有注释掉的 `Accelerator` | 可折叠侧栏提供「模组管理」「在线模组」「任务中心」和各设置页；从「添加模组」导入本地文件 | **实现但有差异** | `apps/desktop/src/workbench.ts` + `workbench-behavior.test.ts` |
 | A03 | 主题切换与持久化 | `main+dev` | `main` 支持 Light / Dark / Pink 3 套外置 CSS；`dev` 扩充为 Light(紫) / Blue / Dark / Pink 4 套，存数据库与 `localStorage` | 支持 Light（浅色玻璃）/ Dark（深色夜幕）/ Pink（樱粉微光）/ Blue（晴空冷萃）4 套主题，通过 CSS 变量 + Antd ConfigProvider + 原生材质联动即时切换，支持系统「减弱透明度」无障碍感知；存储仅用 `localStorage`（不写入 Library DB） | **已实现** | `settings-overview.ts` + `packages/sdk-ui/src/react-view.ts` + `react-view.test.ts` |
 | A04 | 多语言切换（中/英文 i18n） | `main+dev` | `i18next` + `src/locales/zh-CN.json`、`en.json`；设置页可切换中英文并刷新生效；`dev` 增加后端安装进度 i18n 键 | 前端全部文案硬编码简体中文，无 `i18next`，无英文翻译文件，设置页无语言选项；仅后端错误携带 `messageKey`（如 `source.operation.failed`） | **未实现** | `apps/desktop` grep `i18n` 无结果 |
 | A05 | 禁用 `Ctrl+F` 浏览器查找 | `main+dev` | `App.tsx` 监听 `Ctrl+F` 并 `preventDefault()` 阻止 WebView 默认查找框 | 未拦截 `Ctrl+F`；新增 `Cmd/Ctrl+K` 聚焦模组列表搜索框 | **实现但有差异** | `modules/library/ui/library-view.tsx` |
@@ -63,7 +63,7 @@
 | A08 | 新手指引（`OnboardingTour`）与帮助文档 | `dev` | 首次启动触发 12 步 Antd `Tour` 引导（欢迎→配置导入→游戏选择→用户设置→首页→配置→安装→添加→启动→在线→设置→结束）；标题栏可重看引导或外链打开 `https://www.mintcat.work`（`main` 为 `https://mintcat.v1st.net`） | 完全移除新手指引与帮助文档外链按钮；无插件/空配置时以 Empty Hero 卡片展示引导文案 | **未实现** | `apps/desktop/src/chrome.ts`、`library-view.tsx` |
 | A09 | 开发者工具开关（Open DevTools） | `main+dev` | 设置页「打开工具」按钮调用 `open_devtools` 开关 WebView DevTools | 桌面宿主未暴露 `open_devtools` 命令，设置页无入口（安全边界收紧） | **未实现** | `apps/desktop/src-tauri/src/lib.rs` |
 | A10 | 崩溃转储与上报（Sentry / minidump） | `main+dev` | `dev` 集成 `tauri-plugin-sentry` + `minidump`；`main` commit `2debfad` 加入 crash dump | 已移除 Sentry 与 minidump，改为 Daemon 日志文件 `runtime/daemon.log` + 独立 Rescue 面板查看最近 64 KiB 日志 | **未实现** | `apps/desktop/src-tauri/Cargo.toml` + `rescue_log` |
-| A11 | 状态栏实时进度条与日志 | `main+dev` | 底部 `StatusBar.tsx` 订阅 `status-bar-log` / `status-bar-percent`（`dev` 接入 `tauri-plugin-task-queue` 展示分级彩色日志与任务进度） | 底部状态栏仅展示后台连接态与单条最新通知；详细进度、任务阶段与事件流迁移至「下载管理」「安装与打包」及各页持久任务面板（`jobs.watch`） | **实现但有差异** | `apps/desktop/src/chrome.ts`、`library-view.tsx` |
+| A11 | 状态栏实时进度条与日志 | `main+dev` | 底部 `StatusBar.tsx` 订阅 `status-bar-log` / `status-bar-percent`（`dev` 接入 `tauri-plugin-task-queue` 展示分级彩色日志与任务进度） | 底栏显示后台连接与当前配置状态，从任务弹层或「任务中心」查看进度和处理模组任务，各功能页保留自己的持久任务面板（`jobs.watch`） | **实现但有差异** | `apps/desktop/src/chrome.ts`、`library-view.ts` |
 | A12 | 应用内旧版聊天页（`ChatPage`） | `main` | `src/pages/ChatPage.tsx` 嵌套环信网页 iframe（菜单中已注释） | 已删除（`dev` 已在 `83a2593` 移除） | **未实现** | 历史已废弃 |
 
 ---
@@ -140,7 +140,7 @@
 | D03 | 下载期间列表并发编辑保护 | `dev`（有缺陷） | 旧版进度事件携带整份 `CompleteModData` 易覆盖新名称/启停状态，且编辑与下载无互斥 | **显著增强已实现**：Library 单写者事务内持有 Profile-content lease 与单调 fence，`profiles.contentState` 暴露 `writable` 能力与独立 transfer overlay；下载锁定内容编辑但仍允许搜索、切 Profile、改共享名称；取消先撤销提交权防迟到回调污染 | **已实现** | `mintcat-library-service` + `mintcat-runtime-downloads` + `library-model.test.ts` |
 | D04 | 在线检查 Mod 更新与过期/下架提醒 | `main+dev` | `CheckModUpdateTask`（启动 120s 自动查 + 手动按钮）：拉 mod.io events、ModCat 批量版本、Nexus 元数据，在列表标出时钟（有新版本）与红色叹号（已下架/本地缺失） | **未实现**：`commands.json` 中没有主动批量检查更新或刷新在线元数据的命令；工具栏「刷新列表」仅重读本地 Library 数据库；UI 列表无「发现新版本」「作者已删除」告警图标 | **未实现** | `commands.json` + `library.ts` `refresh` |
 | D05 | 批量并发下载更新（`batchDownloadModFiles`） | `dev` | 多选后点击「更新」并发 3 路刷新元数据并下载；安装前自动补齐缺失缓存 | 后端 `runtime/downloads` 支持多 item 原子批下载（部分失败保留已缓存 artifact 且回滚 Profile 绑定），但 UI 仅提供单 Mod 切版本触发下载，无多选「批量更新」入口 | **实现但有差异** | `mintcat-runtime-downloads` 测试 + `library-view.tsx` |
-| D06 | 下载进度展示与任务管理 | `main+dev` | TreeView 行内圆形进度条 + 底部状态栏进度条，刷新或关窗进度丢失 | 模组行内以 pending 圆点/Tooltip 展示待生效版本与百分比，并升级为独立「下载管理」侧栏页（`/mintcat.library/downloads`）与折叠任务面板展示所有持久后台任务与取消按钮，关窗后 Daemon 继续执行 | **实现但有差异** | `library-view.tsx` + `workbench-behavior.test.ts` |
+| D06 | 下载进度展示与任务管理 | `main+dev` | TreeView 行内圆形进度条 + 底部状态栏进度条，刷新或关窗进度丢失 | 模组行内展示待生效版本与百分比，侧栏「任务中心」（`/mintcat.library/downloads`）支持按状态筛选，底栏任务弹层保留快捷操作。关窗后 Daemon 继续执行 | **实现但有差异** | `library-view.ts` + `workbench-behavior.test.ts` |
 | D07 | 自定义缓存目录与清除当前/旧版缓存 | `main+dev` | 设置页可查看/打开/修改缓存目录（修改时清空 modio 缓存路径），一键清除旧版 MINT 缓存（`main`）或当前全部缓存（`dev`） | 设置页可打开、更改缓存目录和恢复默认；仅切换新写入位置，已有文件留在原处并继续可读。`updates.gc` 可清理当前和历史目录中未被引用的缓存，保护活跃任务、收据、Library 绑定与回滚租约，不执行无条件全量清除 | **实现但有差异** | `system.setCacheDirectory`、`updates.gc`、`settings-overview.ts` |
 
 ---

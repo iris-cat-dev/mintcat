@@ -378,6 +378,12 @@
   border-color: var(--mc-warning-border, var(--ant-color-warning-border));
   background: var(--mc-card-bg);
 }
+.mintcat-agent-confirmation pre {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .mintcat-agent-page .ant-alert-error {
   background: var(--mc-danger-bg, var(--mc-row-alt));
   border-color: var(--mc-danger-border, var(--mc-border));

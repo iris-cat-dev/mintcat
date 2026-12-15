@@ -1224,6 +1224,11 @@ pub fn clone_profile(
                 membership.sync_to_room,
             ],
         )?;
+        transaction.execute(
+            "INSERT INTO library_local_sources(profile_mod_id, path)
+             SELECT ?1, path FROM library_local_sources WHERE profile_mod_id = ?2",
+            params![target_profile_mod_id, membership.profile_mod_id],
+        )?;
         if let Some(binding) = membership.binding {
             transaction.execute(
                 "INSERT INTO library_profile_content_bindings(
@@ -1687,7 +1692,7 @@ pub fn list_mods(
                  FROM library_mod_versions WHERE mod_id = m.mod_id AND current = 1),
                 NULLIF(applied_v.display_version, ''),
                 binding.artifact_digest,
-                NULLIF(m.url, ''),
+                COALESCE(local_source.path, NULLIF(m.url, '')),
                 m.online_available,
                 m.local_missing,
                 m.last_update_at_ms,
@@ -1696,6 +1701,7 @@ pub fn list_mods(
                 pm.updated_at_ms, pm.sync_to_room
          FROM library_profile_mods pm
          JOIN library_mods m ON m.mod_id = pm.mod_id
+         LEFT JOIN library_local_sources local_source USING(profile_mod_id)
          LEFT JOIN library_mod_versions selected
            ON selected.mod_id = pm.mod_id AND selected.version_id = pm.selected_version_id
          LEFT JOIN library_profile_content_bindings binding
@@ -2607,6 +2613,7 @@ struct ClonedContentBinding {
 
 #[derive(Debug)]
 struct ProfileModCloneRow {
+    profile_mod_id: String,
     mod_id: String,
     group_id: Option<String>,
     sort_order: u64,
@@ -2862,7 +2869,7 @@ fn load_profile_mod_rows(
     let mut statement = transaction.prepare(
         "SELECT pm.mod_id, pm.group_id, pm.sort_order, pm.enabled, pm.used_version,
                 pm.version_selection_kind, pm.selected_version_id,
-                b.version_id, b.artifact_digest, b.operation_id, pm.sync_to_room
+                b.version_id, b.artifact_digest, b.operation_id, pm.sync_to_room, pm.profile_mod_id
          FROM library_profile_mods pm
          LEFT JOIN library_profile_content_bindings b
            ON b.profile_mod_id = pm.profile_mod_id
@@ -2886,6 +2893,7 @@ fn load_profile_mod_rows(
             _ => None,
         };
         Ok(ProfileModCloneRow {
+            profile_mod_id: row.get(11)?,
             mod_id: row.get(0)?,
             group_id: row.get(1)?,
             sort_order: row.get(2)?,
@@ -3049,7 +3057,7 @@ fn query_mod_summary(
                      FROM library_mod_versions WHERE mod_id = m.mod_id AND current = 1),
                     NULLIF(applied_v.display_version, ''),
                     binding.artifact_digest,
-                    NULLIF(m.url, ''),
+                    COALESCE(local_source.path, NULLIF(m.url, '')),
                     m.online_available,
                     m.local_missing,
                     m.last_update_at_ms,
@@ -3058,6 +3066,7 @@ fn query_mod_summary(
                     pm.updated_at_ms, pm.sync_to_room
              FROM library_profile_mods pm
              JOIN library_mods m ON m.mod_id = pm.mod_id
+             LEFT JOIN library_local_sources local_source USING(profile_mod_id)
              LEFT JOIN library_mod_versions selected
                ON selected.mod_id = pm.mod_id AND selected.version_id = pm.selected_version_id
              LEFT JOIN library_profile_content_bindings binding

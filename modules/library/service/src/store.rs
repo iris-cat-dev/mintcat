@@ -19,11 +19,11 @@ use crate::{
         MutationResultRecord, OperationLeaseRecord, OutboxRecord, ProfileContentBindingRecord,
         ProfileModRecord, ProfileRecord, SettingRecord, GLOBAL_SETTING_SCOPE,
     },
-    schema::{MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7, MIGRATION_8},
+    schema::{MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7, MIGRATION_8, MIGRATION_9},
     LibraryError,
 };
 
-const CURRENT_SCHEMA_VERSION: u32 = 8;
+const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 #[derive(Clone)]
 pub struct OwnerStore {
@@ -168,6 +168,17 @@ impl OwnerStore {
             transaction.execute(
                 "INSERT INTO library_schema(version, applied_at_ms)
                  VALUES (8, CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
+                [],
+            )?;
+            transaction.commit()?;
+            version = 8;
+        }
+        if version == 8 {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(MIGRATION_9)?;
+            transaction.execute(
+                "INSERT INTO library_schema(version, applied_at_ms)
+                 VALUES (9, CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
                 [],
             )?;
             transaction.commit()?;

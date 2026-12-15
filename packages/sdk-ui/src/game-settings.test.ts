@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createOnlineModJobs, kit, mountGameSettings, SessionStore } from './index';
+import '../../../apps/desktop/src/ui-runtime';
+import { createOnlineModJobs, getSharedRuntime, kit, mountGameSettings, SessionStore } from './index';
 import type { Disposable, GameModuleList, Json, UiContext } from './index';
 
 const inventory: GameModuleList = { generationId: 'games', modules: ['drg', 'rogue-core'].map(id => ({
@@ -13,7 +14,11 @@ const inventory: GameModuleList = { generationId: 'games', modules: ['drg', 'rog
   },
 })) };
 const mounted: Disposable[] = [];
-afterEach(() => { for (const page of mounted.splice(0)) page.dispose(); document.body.replaceChildren(); });
+afterEach(() => {
+  for (const page of mounted.splice(0)) page.dispose();
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
+});
 
 function host() {
   const states = new SessionStore();
@@ -85,5 +90,53 @@ describe('shared game settings renderer', () => {
     // Let the request begin before the page is removed, as in the native request boundary.
     await Promise.resolve(); controller.abort(); page.dispose(); await environment.settle();
     expect(environment.states.get('settings/game:drg', 1, { values: {}, revision: 0, dirty: true })).toEqual({ values: { rootPath: '/accepted' }, revision: 5, dirty: false });
+  });
+  it('reloads after an initial read failure without losing an existing draft', async () => {
+    const environment = host(), root = document.createElement('section');
+    environment.states.set('settings/game:drg', 1, { values: { rootPath: '/draft' }, revision: 4, dirty: true });
+    environment.request.mockImplementationOnce(async () => { throw { code: 'DAEMON_UNAVAILABLE' }; });
+    mounted.push(await mountGameSettings(root, environment.context(new AbortController()), 'game:drg'));
+    const issue = root.querySelector('[role=alert]')!;
+    expect(issue.textContent).toContain('读取游戏设置');
+    expect(issue.querySelector('details')?.open).toBe(false);
+    [...issue.querySelectorAll('button')].find(button => button.textContent === '重新读取游戏设置')!.click();
+    await environment.settle();
+    expect(root.querySelector('[role=alert]')).toBeNull();
+    expect(root.querySelector('input')?.value).toBe('/draft');
+  });
+
+  it('keeps a conflicting draft until the user confirms reloading current settings', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      matches: false, media, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {},
+    }));
+    const { React } = getSharedRuntime();
+    const environment = host(), root = document.createElement('section');
+    document.body.append(root);
+    mounted.push(await mountGameSettings(root, environment.context(new AbortController()), 'game:drg'));
+    edit(root, '/draft');
+    environment.values['game:drg'] = { values: { rootPath: '/saved-elsewhere' }, revision: 5 };
+    environment.request.mockImplementationOnce(async () => { throw { code: 'REVISION_CONFLICT' }; });
+    submit(root); await environment.settle();
+
+    const issue = root.querySelector('[role=alert]')!;
+    expect(issue.textContent).toContain('保存游戏设置');
+    expect(root.querySelector('input')?.value).toBe('/draft');
+    const reload = [...issue.querySelectorAll('button')].find(button => button.textContent === '放弃草稿并重新加载')!;
+    await React.act(async () => { reload.click(); });
+    await React.act(async () => {
+      document.querySelector<HTMLButtonElement>('.mc-confirm-dialog .ant-modal-footer button:not(.ant-btn-primary)')!.click();
+      await environment.settle();
+    });
+    expect(root.querySelector('input')?.value).toBe('/draft');
+    await React.act(async () => { reload.click(); });
+    await React.act(async () => {
+      document.querySelector<HTMLButtonElement>('.mc-confirm-dialog .ant-modal-footer .ant-btn-primary')!.click();
+      await environment.settle();
+    });
+    expect(root.querySelector('input')?.value).toBe('/saved-elsewhere');
+    expect(root.querySelector('[role=alert]')).toBeNull();
+    edit(root, '/new'); submit(root); await environment.settle();
+    expect(environment.values['game:drg']).toEqual({ values: { rootPath: '/new' }, revision: 6 });
   });
 });

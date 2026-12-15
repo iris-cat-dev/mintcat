@@ -6,9 +6,11 @@ import type { Disposable } from './index';
 import { getSharedRuntime } from './index';
 import { nightCityConfig } from './night-city';
 import { getUiLanguage, tr } from './language';
+import { presentUiError } from './error-presentation';
+import { UiErrorDetails } from './error-notice';
 
 export type UiThemeName = 'Dark' | 'Pink' | 'Blue' | 'NightCity';
-export type UiNavigationIcon = 'home' | 'search' | 'settings' | 'robot' | 'cloud' | 'install' | 'proxy' | 'local' | 'downloads';
+export type UiNavigationIcon = 'home' | 'search' | 'settings' | 'robot' | 'cloud' | 'install' | 'proxy' | 'local' | 'downloads' | 'storage' | 'diagnostics';
 export interface UiSelection { gameId: string; gameName: string; profileId?: string }
 const themes: readonly UiThemeName[] = ['Dark', 'Pink', 'Blue', 'NightCity'];
 
@@ -44,10 +46,10 @@ export function getUiThemeConfig(name: UiThemeName): ThemeConfig {
   const { Antd } = getSharedRuntime();
   if (name === 'NightCity') return { ...nightCityConfig, algorithm: Antd.theme.darkAlgorithm };
   const dark = name === 'Dark';
-  const accent = { Dark: '#7ac8a9', Pink: '#ba376d', Blue: '#346883' }[name];
-  const text = { Dark: '#e3ebe5', Pink: '#42263a', Blue: '#24333e' }[name];
-  const muted = { Dark: '#b2bfb6', Pink: '#75566a', Blue: '#516573' }[name];
-  const surface = { Dark: '#202d28', Pink: '#fffbfd', Blue: '#fbfcfd' }[name];
+  const accent = { Dark: '#ffb76e', Pink: '#b82d63', Blue: '#346883' }[name];
+  const text = { Dark: '#f2f2f4', Pink: '#2c2630', Blue: '#24333e' }[name];
+  const muted = { Dark: '#a5a9b9', Pink: '#716673', Blue: '#516573' }[name];
+  const surface = { Dark: '#272a32', Pink: '#fff', Blue: '#fbfcfd' }[name];
   const accentSoft = `${accent}22`;
   const accentHover = `${accent}12`;
   return {
@@ -55,13 +57,21 @@ export function getUiThemeConfig(name: UiThemeName): ThemeConfig {
     ...(dark ? { algorithm: Antd.theme.darkAlgorithm } : {}),
     token: {
       colorPrimary: accent,
-      colorInfo: name === 'Pink' ? '#9b4d8a' : '#376d90',
-      colorSuccess: name === 'Pink' ? accent : '#28815d',
-      colorWarning: '#aa7423',
-      colorError: '#b24245',
+      colorInfo: dark ? '#92bfff' : '#376d90',
+      colorSuccess: dark ? '#6bd5ac' : '#187454',
+      colorWarning: dark ? '#ffd097' : '#946207',
+      colorError: dark ? '#ff969d' : '#b73142',
+      colorWarningBg: dark ? '#3b3025' : '#fff8e9',
+      colorWarningBorder: dark ? '#735734' : '#f2dcaf',
+      colorErrorBg: dark ? '#41282f' : '#fff3f4',
+      colorErrorBorder: dark ? '#74404b' : '#f2cbd1',
+      colorInfoBg: dark ? '#222f42' : '#f0f7fc',
+      colorInfoBorder: dark ? '#3f5978' : '#cce1f0',
+      colorSuccessBg: dark ? '#203830' : '#eff9f4',
+      colorSuccessBorder: dark ? '#3e6b58' : '#c4e7d7',
       colorText: text,
       colorTextSecondary: muted,
-      colorTextTertiary: dark ? '#96a59d' : muted,
+      colorTextTertiary: muted,
       colorBgContainer: surface,
       colorBgElevated: surface,
       colorBgLayout: 'transparent',
@@ -111,7 +121,7 @@ export function getUiThemeConfig(name: UiThemeName): ThemeConfig {
         defaultBorderColor: `${text}38`,
         defaultShadow: 'none',
         primaryShadow: 'none',
-        primaryColor: dark ? '#13211c' : '#fff',
+        primaryColor: dark ? '#241d17' : '#fff',
         fontWeight: 500,
       },
       Select: {
@@ -147,20 +157,16 @@ export function mountReactView(root: HTMLElement, node: ReactNode): Disposable {
     }
     render(): ReactNode {
       if (!this.state.error) return this.props.children;
-      const detail = this.state.error.message?.trim();
+      const failure = presentUiError(this.state.error);
       return React.createElement(
         Antd.Result,
         {
           status: 'error',
           title: tr('页面加载失败', 'Page failed to load'),
-          subTitle: tr('页面加载失败。请重新加载页面；如仍失败，请查看技术详情。', 'The page could not load. Reload the page; if the problem persists, see technical details.'),
+          subTitle: tr('请重新加载页面。若仍无法显示，请复制技术详情反馈。', 'Reload the page. If it still cannot be displayed, copy technical details for support.'),
+          extra: React.createElement(Antd.Button, { onClick: () => window.location.reload() }, tr('重新加载页面', 'Reload page')),
         },
-        detail ? React.createElement(
-          'details',
-          { className: 'mc-error-details' },
-          React.createElement('summary', { className: 'mc-error-summary' }, tr('技术详情', 'Technical details')),
-          React.createElement('pre', { className: 'mc-error-pre' }, detail),
-        ) : null,
+        React.createElement(UiErrorDetails, { error: failure }),
       );
     }
   }
@@ -199,8 +205,8 @@ export function publishUiSelection(selection: UiSelection): void {
   lastSelection = { ...selection };
   window.dispatchEvent(new CustomEvent<UiSelection>('mintcat-ui-selection', { detail: selection }));
 }
-export function navigateUi(icon: UiNavigationIcon): void {
-  window.dispatchEvent(new CustomEvent<UiNavigationIcon>('mintcat-ui-navigate', { detail: icon }));
+export function navigateUi(icon: UiNavigationIcon, volume?: string): void {
+  window.dispatchEvent(new CustomEvent('mintcat-ui-navigate', { detail: { icon, volume } }));
 }
 export function getSearchShortcutLabel(): string {
   const platform = document.documentElement.dataset.windowPlatform ?? navigator.platform;

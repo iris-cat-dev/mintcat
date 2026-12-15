@@ -28,21 +28,68 @@ description.textContent = tr(`独立数据目录：${configuredDataDir || '未�
 const status = document.createElement('div'); status.role = 'status'; status.className = 'rescue-status';
 const recoveryActions = document.createElement('div'); recoveryActions.className = 'rescue-recovery-actions';
 const output = document.createElement('pre'); output.className = 'rescue-output';
+const technical = document.createElement('details');
+const technicalLabel = document.createElement('summary');
+technicalLabel.className = 'mc-error-summary';
+technicalLabel.textContent = tr('技术详情', 'Technical details');
+technical.append(technicalLabel, output);
+technical.hidden = true;
+const showOutput = (text: string, expanded = false): void => {
+  output.textContent = text;
+  technical.hidden = !text;
+  technical.open = expanded;
+};
 const controls = document.createElement('div'); controls.className = 'controls';
 const exportDiagnostics = createDiagnosticExportControl();
 if (exportDiagnostics) controls.append(exportDiagnostics);
 const modules = document.createElement('div'); modules.className = 'rescue-modules';
-rescue.append(summary, description, status, controls, modules, recoveryActions, output);
+rescue.append(summary, description, status, controls, modules, recoveryActions, technical);
 shell.append(sidebar, header, surface, footer, rescue); app.append(shell);
-const chrome = mountChrome(header, footer, brand, () => { rescue.open = !rescue.open; }, native);
-const openRescueHandler = (): void => { rescue.open = true; };
+const openRescueHandler = (): void => { rescue.open = true; summary.focus(); };
+const closeRescue = (event: Event): void => {
+  if (!rescue.open) return;
+  if (event instanceof KeyboardEvent) {
+    if (event.key !== 'Escape') return;
+    footer.querySelector('button')?.focus();
+  } else if (event.target instanceof Node && (rescue.contains(event.target) || footer.contains(event.target))) return;
+  rescue.open = false;
+};
+const chrome = mountChrome(header, footer, brand, () => {
+  if (rescue.open) rescue.open = false; else window.dispatchEvent(new Event('mintcat-open-rescue'));
+}, native);
 window.addEventListener('mintcat-open-rescue', openRescueHandler);
+window.addEventListener('keydown', closeRescue);
+window.addEventListener('pointerdown', closeRescue);
+window.addEventListener('mintcat-ui-active-page', closeRescue);
 const placeholder = document.createElement('div'); placeholder.className = 'workbench-loading';
 placeholder.textContent = native ? tr('正在加载工作台…', 'Loading the workbench…') : tr('浏览器预览只显示桌面框架；游戏、模组与任务需要连接后台服务。', 'Browser preview shows the desktop shell only. Games, mods, and tasks require the background service.');
 surface.append(placeholder);
 let workbench: Workbench | undefined;
 let shellGeneration = 0;
 let starting: Promise<void> | undefined;
+let awaitingWorkbench = false;
+const onConnection = (event: Event) => {
+  if (!workbench) return;
+  if (!(event as CustomEvent<boolean>).detail) {
+    if (!status.querySelector('.mc-error-title')) {
+      status.textContent = tr('未能刷新工作台。请点「启动并诊断」检查后台连接。', 'The workbench could not refresh. Select Start and diagnose to check the connection.');
+    }
+    awaitingWorkbench = true;
+    return;
+  }
+  if (!awaitingWorkbench) return;
+  awaitingWorkbench = false;
+  status.textContent = tr('工作台已加载。', 'Workbench loaded.');
+};
+window.addEventListener('mintcat-connection', onConnection);
+window.addEventListener('pagehide', () => {
+  window.removeEventListener('mintcat-connection', onConnection);
+  window.removeEventListener('mintcat-open-rescue', openRescueHandler);
+  window.removeEventListener('keydown', closeRescue);
+  window.removeEventListener('pointerdown', closeRescue);
+  window.removeEventListener('mintcat-ui-active-page', closeRescue);
+  shellGeneration++; starting = undefined; workbench?.dispose(); chrome.dispose();
+}, { once: true });
 let prefetchedWorkbench: Promise<{ Workbench: typeof Workbench } | undefined> | undefined =
   native && !configuredDataDir ? import('./workbench').catch(() => undefined) : undefined;
 if (native && !configuredDataDir) {
@@ -51,7 +98,18 @@ if (native && !configuredDataDir) {
     configuredDataDir = environment.dataDir;
     description.textContent = tr(`独立数据目录：${configuredDataDir}。不会修改旧版桌面数据库。`, `Dedicated data directory: ${configuredDataDir}. No legacy desktop database is modified.`);
   } catch (error) {
-    renderUiError(status, presentUiError(error));
+    const failure = presentUiError(error, 'host', { operation: tr('打开数据目录', 'Open the data folder') });
+    const hint = failure.kind === 'generic'
+      ? tr('请检查数据目录所在磁盘是否已连接，并确认有读写权限。不要删除原有数据。', 'Check that the data drive is connected and writable. Keep your existing data.')
+      : failure.description;
+    renderUiError(status, { ...failure, action: undefined, description: hint }, false);
+    const reload = document.createElement('button');
+    reload.type = 'button';
+    reload.textContent = tr('重新打开工作台', 'Reload workbench');
+    reload.addEventListener('click', () => window.location.reload());
+    controls.prepend(reload);
+    placeholder.textContent = failure.title;
+    window.dispatchEvent(new CustomEvent('mintcat-connection', { detail: false }));
     rescue.open = true;
     return;
   }
@@ -61,21 +119,23 @@ if (!native || !configuredDataDir) {
     ? tr('使用桌面客户端前，请先配置独立数据目录环境变量 VITE_MINTCAT_VNEXT_DATA_DIR。', 'Set VITE_MINTCAT_VNEXT_DATA_DIR to a dedicated data directory before native use.')
     : tr('浏览器预览仅显示桌面框架与恢复布局；读写后台数据需要桌面客户端。', 'Browser preview shows the shell and recovery layout only. Reading and writing data requires the desktop app.');
   placeholder.textContent = status.textContent;
-  window.dispatchEvent(new CustomEvent('mintcat-ui-notice', { detail: status.textContent }));
 } else {
   const dataDir = configuredDataDir;
-  const showError = (cause: unknown): void => {
+  const showError = (cause: unknown, operation = tr('加载工作台', 'Load workbench')): void => {
+    const error = presentUiError(cause, 'host', { operation });
+    if (awaitingWorkbench && !starting && status.querySelector('.mc-error-title')?.textContent === error.title) return;
     rescue.open = true;
-    const error = presentUiError(cause);
-    renderUiError(status, error);
-    window.dispatchEvent(new CustomEvent('mintcat-ui-notice', { detail: tr(`${error.title}：${error.description}`, `${error.title}: ${error.description}`) }));
+    showOutput('');
+    // The recovery controls are already open. Never offer a link back to this same panel.
+    renderUiError(status, error.action === 'diagnostics' || !workbench ? { ...error, action: undefined } : error, false);
+    if (error.kind === 'daemon-unavailable') window.dispatchEvent(new CustomEvent('mintcat-connection', { detail: false }));
   };
   const button = (label: string, action: () => Promise<unknown>, variant?: 'primary' | 'warn'): HTMLButtonElement => {
     const element = document.createElement('button'); element.type = 'button'; element.textContent = label;
     if (variant) element.className = `rescue-btn--${variant}`;
     element.addEventListener('click', () => {
       element.disabled = true;
-      action().catch(showError).finally(() => { element.disabled = false; });
+      action().catch(cause => showError(cause, label)).finally(() => { element.disabled = false; });
     });
     controls.append(element); return element;
   };
@@ -93,27 +153,40 @@ if (!native || !configuredDataDir) {
         surface.replaceChildren();
         workbench = new framework.Workbench(surface, dataDir, showError, modules, navigation, header.querySelector<HTMLElement>('#mc-page-toolbar') ?? undefined, {
           firstRunSetup: true,
-          detectLegacyDirectories: () => invoke<LegacyDataDirectory[]>('detect_legacy_data_directories').catch(() => []),
+          detectLegacyDirectories: () => invoke<LegacyDataDirectory[]>('detect_legacy_data_directories'),
           openLegacyDirectory: directoryPath => invoke<void>('open_legacy_data_dir', { directoryPath }),
         });
       }
+      // A failed initial inventory read opens rescue and resolves refresh as well.
+      // Only a real connection event, including automatic recovery, means ready.
+      awaitingWorkbench = true;
       await workbench.refresh();
-      if (epoch === shellGeneration) status.textContent = tr('工作台已加载。后台任务会继续在后台服务中运行。', 'Workbench loaded. Background tasks continue running in the background service.');
     })().finally(() => { if (starting === pending) starting = undefined; });
     starting = pending;
     return pending;
   };
-  button(tr('状态', 'Status'), async () => { recoveryActions.replaceChildren(); const result = await readDaemonStatus(dataDir); status.textContent = tr(`后台服务就绪 · ${result.generationId}`, `Background service ready · ${result.generationId}`); output.textContent = JSON.stringify(result, null, 2); });
-  button(tr('启动并诊断', 'Start and diagnose'), async () => { recoveryActions.replaceChildren(); const result = await runDaemonDoctor(dataDir); output.textContent = JSON.stringify(result, null, 2); status.textContent = result.healthy ? tr('后台服务诊断通过', 'Background service diagnostics passed') : tr('后台服务需要恢复', 'Background service needs recovery'); });
+  button(tr('状态', 'Status'), async () => {
+    recoveryActions.replaceChildren();
+    const result = await readDaemonStatus(dataDir);
+    status.textContent = tr('后台服务就绪', 'Background service ready');
+    showOutput(JSON.stringify(result, null, 2));
+  });
+  button(tr('启动并诊断', 'Start and diagnose'), async () => {
+    recoveryActions.replaceChildren();
+    const result = await runDaemonDoctor(dataDir);
+    showOutput(JSON.stringify(result, null, 2));
+    status.textContent = result.healthy ? tr('后台服务诊断通过', 'Background service diagnostics passed')
+      : tr('后台检查未通过。请查看后台日志，或检查本机已确认恢复点。确认恢复前不要删除文件。', 'Checks failed. Review the service log or local recovery points. Keep existing files until recovery is confirmed.');
+  });
   button(tr('查看后台日志', 'View service log'), async () => {
     recoveryActions.replaceChildren();
     const log = await invoke<{ text: string; truncated: boolean }>('rescue_log', { dataDir });
-    output.textContent = `${log.truncated ? tr('[最后 64 KiB]\\n', '[Last 64 KiB]\\n') : ''}${log.text}`;
+    showOutput(`${log.truncated ? tr('[最后 64 KiB]\n', '[Last 64 KiB]\n') : ''}${log.text}`, true);
   });
   button(tr('本机已确认恢复点', 'Confirmed local recovery points'), async () => {
     recoveryActions.replaceChildren();
     const result = await callDaemon(dataDir, 'updates.operations', {});
-    output.replaceChildren(document.createTextNode(JSON.stringify(result, null, 2)));
+    showOutput(JSON.stringify(result, null, 2));
     for (const operation of result.operations) {
       const { operationId, scopeId, previous } = operation;
       if (typeof operationId !== 'string' || typeof scopeId !== 'string') throw new Error('Invalid recovery operation identity');
@@ -129,19 +202,21 @@ if (!native || !configuredDataDir) {
         restore.disabled = true;
         callDaemon(dataDir, 'updates.rollback', { operationId, reason: 'Human rescue UI selected confirmed local recovery set' }, crypto.randomUUID())
           .then(job => { status.textContent = tr(`已启动后台恢复任务 ${job.jobId}，完成后请重新加载工作台。`, `Recovery task ${job.jobId} started in the background service. Reload the workbench after it completes.`); })
-          .catch(showError).finally(() => { restore.disabled = false; });
+          .catch(cause => showError(cause, tr('恢复本机版本', 'Restore local version'))).finally(() => { restore.disabled = false; });
       });
       recoveryActions.append(restore);
     }
+    status.textContent = recoveryActions.childElementCount
+      ? tr('请核对版本后选择恢复点。', 'Check the version before selecting a recovery point.')
+      : tr('暂无已确认的本机恢复点。', 'No confirmed recovery point is available on this device.');
   }).dataset.recoveryControl = 'recovery-points';
   button(tr('加载工作台', 'Load workbench'), startWorkbench, 'primary');
   button(tr('安全模式', 'Safe mode'), async () => { shellGeneration++; starting = undefined; workbench?.dispose(); workbench = undefined; status.textContent = tr('安全模式：工作台已关闭，后台服务中的任务不受影响。', 'Safe mode: workbench closed. Tasks in the background service are unaffected.'); }, 'warn').dataset.recoveryControl = 'safe-mode';
   button(tr('游戏支持插件清单', 'Game support plugin inventory'), async () => {
     recoveryActions.replaceChildren();
     const list = await requestApplication(dataDir, 'modules.list', {});
-    output.replaceChildren(document.createTextNode(JSON.stringify(list, null, 2)));
+    showOutput(JSON.stringify(list, null, 2), true);
   });
   void startWorkbench().catch(showError);
 }
-window.addEventListener('pagehide', () => { window.removeEventListener('mintcat-open-rescue', openRescueHandler); shellGeneration++; starting = undefined; workbench?.dispose(); chrome.dispose(); }, { once: true });
 }
