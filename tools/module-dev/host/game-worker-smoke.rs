@@ -46,8 +46,17 @@ async fn main() -> Result<()> {
         provider_module_id: record.manifest.id.clone(), provider_digest: record.digest.clone(),
     }).await?;
     let workspace = runtime.join("worker-workspaces").join(&instance);
-    let result = exercise(&supervisor, &store, scope, &record.digest, &record.manifest.contributes["games"][0],
-        &proof, &workspace).await;
+    let result = async {
+        let descriptor = &record.manifest.contributes["games"][0];
+        let steam = if scope == "game:drg" { "steam" } else { "steam-release" };
+        let mut evidence = exercise(&supervisor, &store, scope, &record.digest, descriptor,
+            &proof, &workspace, steam).await?;
+        if scope == "game:drg" {
+            evidence["winGdk"] = exercise(&supervisor, &store, scope, &record.digest, descriptor,
+                &proof, &workspace, "xbox").await?;
+        }
+        Ok::<_, anyhow::Error>(evidence)
+    }.await;
     // Always drain our own worker, including after a failed assertion.
     let drained = supervisor.drain_binding(scope, GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION).await;
     let mut evidence = result?;
@@ -130,16 +139,20 @@ fn pak(path: &str, bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &str,
-    digest: &str, signed_descriptor: &Value, proof: &Path, workspace: &Path) -> Result<Value> {
+    digest: &str, signed_descriptor: &Value, proof: &Path, workspace: &Path, variant_id: &str) -> Result<Value> {
     let described = invoke(supervisor, scope, "describe", json!({}), &[]).await?;
     ensure!(&described == signed_descriptor, "actual worker descriptor differs from its signed game manifest");
     let descriptor: GameDescriptor = serde_json::from_value(described)?;
-    let variant = descriptor.variants.iter().find(|variant| variant.store == "steam")
-        .context("signed Steam variant absent")?;
-    let installation_root = proof.join("worker-runtime-test/TEST-ONLY-synthetic-game-layout");
-    fs::create_dir(&installation_root)?;
+    let variant = descriptor.variants.iter().find(|variant| variant.variant_id == variant_id)
+        .context("signed variant absent")?;
+    let selected_root = proof.join("worker-runtime-test").join(format!("TEST-ONLY-{variant_id}"));
+    let (installation_root, binaries_path) = if variant_id == "xbox" {
+        (selected_root.join("Content"), "FSD/Binaries/WinGDK")
+    } else {
+        (selected_root.clone(), variant.binaries_relative_path.as_str())
+    };
     fs::create_dir_all(installation_root.join(&variant.paks_relative_path))?;
-    fs::create_dir_all(installation_root.join(&variant.binaries_relative_path))?;
+    fs::create_dir_all(installation_root.join(binaries_path))?;
     fs::write(installation_root.join("TEST-ONLY"), "Synthetic registry/PAK layout, NOT a licensed game installation.\n")?;
     let content = if scope == "game:drg" { "FSD" } else { "RogueCore" };
     let mut registry = Vec::new();
@@ -152,9 +165,10 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
     let grants = [store.grant_blob(&base)?, store.grant_blob(&mod_artifact)?];
     let hint = json!({"rootPath":installation_root,"variantId":variant.variant_id});
     let discovered = invoke(supervisor, scope, "installation.discover",
-        json!({"roots":[hint.clone()],"includeSteam":false}), &[]).await?;
+        json!({"roots":[{"rootPath":selected_root,"variantId":variant_id}],"includeSteam":false}), &[]).await?;
     let candidates = discovered.as_array().context("discovery did not return an array")?;
     ensure!(candidates.len() == 1 && candidates[0]["gameId"] == scope
+        && candidates[0]["variantId"] == variant_id
         && candidates[0]["rootPath"].as_str().is_some_and(|path| {
             Path::new(path).canonicalize().is_ok_and(|root| root == installation_root)
         }), "discovery escaped the isolated fixture hint");
@@ -169,6 +183,10 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
             "remoteGameKey":scope.strip_prefix("game:").context("game scope prefix absent")?,
             "remoteModId":"TEST-ONLY", "format":"pak", "artifact":mod_artifact, "audioOnlyHint":false}]
     }), &[]).await?)?;
+    if variant_id == "xbox" {
+        ensure!(plan.outputs.iter().any(|output| output.target_relative_path == "FSD/Binaries/WinGDK/d3d9.dll" && output.executable),
+            "WinGDK install plan does not deploy the save hook next to the game executable");
+    }
     let lease = store.acquire_module(digest)?;
     let package = store.module_worker_grant(&lease)?;
     let archive = mintcat_game_api::bundled_resources(&package.manifest)?.into_iter()
@@ -220,6 +238,10 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
         Some(&report), |value, outputs| {
             let built: WorkerGameBuildResponse = serde_json::from_value(value)
                 .map_err(|error| SupervisorError::InvalidOutput(error.to_string()))?;
+            if variant_id == "xbox" && built.outputs.first().is_some_and(|output|
+                output.output.target_relative_path != "FSD/Content/Paks/FSD-WinGDK_Mods.pak") {
+                return Err(SupervisorError::InvalidOutput("WinGDK pack used the wrong PAK name".into()));
+            }
             let [output]: [_; 1] = built.outputs.try_into()
                 .map_err(|_| SupervisorError::InvalidOutput("synthetic mod did not produce exactly one PAK".into()))?;
             let artifact = output.output.artifact;

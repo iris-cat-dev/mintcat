@@ -14,6 +14,14 @@ export interface AvailableGame {
   roomPakSync?: boolean;
 }
 
+export function isDrgMicrosoftStoreVariant(gameId: string | undefined, variant: AvailableGame['variants'][number] | undefined): boolean {
+  return gameId === 'game:drg' && variant?.variantId === 'xbox' && variant.store === 'microsoft-store';
+}
+
+export function drgMicrosoftStoreManualLaunch(): string {
+  return tr('请在 Windows 的 Xbox 应用中手动启动游戏。', 'Launch the game manually from the Xbox app on Windows.');
+}
+
 export function librarySession(context: UiContext) {
   const saved = context.state('library', 1, { gameId: '', profileId: '', query: '', jobs: [] as Array<{ jobId: string; profileId: string; deployTarget?: DeployTarget }> });
   return typeof saved.query === 'string' ? saved : { ...saved, query: '' };

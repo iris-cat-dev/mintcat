@@ -190,6 +190,49 @@ fn add_paksync(
     Ok(())
 }
 
+fn add_drg_wingdk_hook(directory: &Path, target_directory: &Path, manifest: &ModuleManifest, payload: &Path) -> Result<()> {
+    let resource = manifest.contributes["bundledResources"].as_array()
+        .and_then(|resources| resources.iter().find(|resource| resource["resourceId"] == "resource.drg.patch"))
+        .ok_or("DRG project has no declared patch resource")?;
+    let archive = resource["archivePath"].as_str().ok_or("DRG project has no declared patch archive")?;
+    // Keep the standard missing-payload diagnostic; never build a hook without the base patch.
+    let archive = payload.join(archive);
+    if !archive.try_exists()? {
+        return Ok(());
+    }
+    let hook = directory.join("wingdk-hook");
+    let build = target_directory.join("drg-wingdk-hook");
+    // The game is x64, even when hosted by a worker compiled for a different architecture.
+    let target = if manifest.target == "x86_64-pc-windows-gnu" {
+        manifest.target.as_str()
+    } else {
+        "x86_64-pc-windows-msvc"
+    };
+    let status = Command::new("cargo")
+        .args(["build", "--locked", "--release", "--lib", "--target", target, "--target-dir"])
+        .arg(&build)
+        .arg("--manifest-path")
+        .arg(hook.join("Cargo.toml"))
+        .status()?;
+    if !status.success() {
+        return Err("DRG WinGDK hook build failed; diagnostics are above".into());
+    }
+    let dll_path = build.join(target).join("release/d3d9.dll");
+    mintcat_runtime_release::validate_native_payload(&dll_path, target)?;
+    let mut dll = fs::File::open(dll_path)?;
+    let archive = fs::OpenOptions::new().read(true).write(true).open(archive)?;
+    let mut archive = zip::ZipWriter::new_append(archive)?;
+    archive.start_file("DLLs/d3d9.dll", zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated))?;
+    io::copy(&mut dll, &mut archive)?;
+    archive.finish()?;
+
+    let licenses = payload.join("resources/licenses");
+    fs::create_dir_all(&licenses)?;
+    fs::copy(hook.join("LICENSES.txt"), licenses.join("drg-wingdk-hook.txt"))?;
+    Ok(())
+}
+
 fn build(
     directory: &Path, target: Option<&str>, patch_archive: Option<&Path>,
     ue4ss_archive: Option<&Path>, paksync: Option<PakSyncInputs<'_>>,
@@ -247,6 +290,9 @@ fn build(
         let destination = payload.path().join(path);
         fs::create_dir_all(destination.parent().ok_or("patch archive parent is absent")?)?;
         fs::copy(archive, destination)?;
+    }
+    if windows && project.manifest.contributes["scopeId"] == "game:drg" {
+        add_drg_wingdk_hook(&directory, &target_directory, &project.manifest, payload.path())?;
     }
     if let Some(archive) = ue4ss_archive {
         add_ue4ss(archive, payload.path(), &mut project.manifest)?;

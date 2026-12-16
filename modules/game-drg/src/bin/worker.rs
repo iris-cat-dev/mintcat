@@ -171,13 +171,18 @@ fn discover(params: Value) -> Result<Value, DrgError> {
     let mut candidates = Vec::new();
     if params.include_steam { candidates.extend(mintcat_game_drg::discover_steam()?); }
     for hint in params.roots {
-        DrgVariant::from_id(&hint.variant_id)?;
+        let variant = DrgVariant::from_id(&hint.variant_id)?;
         if !hint.root_path.is_absolute() || hint.root_path.as_os_str().len() > 4096 {
             return Err(DrgError::InvalidRequest("discovery hint must be a bounded absolute root".into()));
         }
-        candidates.extend(mintcat_game_drg::discover_roots([
-            (hint.root_path, mintcat_game_api::DiscoveryConfidence::UserSelected),
-        ])?.into_iter().filter(|candidate| candidate.variant_id == hint.variant_id));
+        let confidence = mintcat_game_api::DiscoveryConfidence::UserSelected;
+        let nested_root = (variant == DrgVariant::Xbox)
+            .then(|| hint.root_path.join("Content"))
+            .filter(|root| root.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()));
+        candidates.extend(mintcat_game_drg::discover_roots(
+            std::iter::once((hint.root_path, confidence))
+                .chain(nested_root.map(|root| (root, confidence))),
+        )?.into_iter().filter(|candidate| candidate.variant_id == hint.variant_id));
     }
     candidates.sort_by(|a, b| (&a.root_path, &a.variant_id).cmp(&(&b.root_path, &b.variant_id)));
     candidates.dedup_by(|a, b| a.root_path == b.root_path && a.variant_id == b.variant_id);

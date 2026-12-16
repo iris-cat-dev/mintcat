@@ -17,7 +17,7 @@ const runtime = {
 async function cachedRuntime(t, config) {
   const directory = await mkdtemp(join(tmpdir(), 'mintcat-dev-games-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const online = join(directory, 'online-v25');
+  const online = join(directory, 'online-v27');
   await mkdir(online);
   const path = join(online, 'runtime.json');
   const original = JSON.stringify(config);
@@ -67,7 +67,7 @@ test('requires all four reviewed PakSync inputs on Windows', async () => {
 test('reuses a signed PakSync package only while both executable pins match', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'mintcat-dev-paksync-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const online = join(directory, 'online-v26');
+  const online = join(directory, 'online-v28');
   const packagePath = join(online, 'game-drg');
   const targetRoot = 'ue4ss/mods/UE4SSL.PakSync';
   const payload = join(packagePath, 'payload', 'resources/paksync', targetRoot);

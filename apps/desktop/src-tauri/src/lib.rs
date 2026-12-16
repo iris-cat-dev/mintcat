@@ -1,4 +1,5 @@
 mod diagnostics;
+mod store_game;
 mod window_placement;
 mod window_surface;
 
@@ -1226,6 +1227,7 @@ pub fn run() {
             open_data_dir,
             reveal_local_mod,
             launch_steam_game,
+            store_game::launch_drg_microsoft_store,
             pick_local_path,
             pick_save_path,
             window_surface::desktop_window_surface
