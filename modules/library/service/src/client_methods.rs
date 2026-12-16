@@ -178,6 +178,13 @@ impl LibraryStore {
 ) -> Result<ModDetails, LibraryError> {
         self.owner.get_mod(authorization, request)
     }
+    pub fn get_mod_summary(
+        &self,
+        authorization: &LibraryAuthorization,
+        request: &ModsGetParams,
+    ) -> Result<(String, ModSummary), LibraryError> {
+        self.owner.get_mod_summary(authorization, request)
+    }
     pub fn rename_mod(
     &self,
     authorization: &LibraryAuthorization,
@@ -554,6 +561,16 @@ impl LibraryStore {
         let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
         self.advance_epoch()?;
         self.owner.sync_remote_mod_metadata(authorization, update)
+    }
+    pub fn fill_mod_logo(
+        &self,
+        authorization: &LibraryAuthorization,
+        summary: &ModSummary,
+        logo_url: &str,
+    ) -> Result<(), LibraryError> {
+        let _writer = self.writer.lock().map_err(|_| LibraryError::Poisoned)?;
+        self.advance_epoch()?;
+        self.owner.fill_mod_logo(authorization, summary, logo_url)
     }
     pub fn start_batch_version_download(
         &self,

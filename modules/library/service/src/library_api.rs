@@ -1698,7 +1698,7 @@ pub fn list_mods(
                 m.last_update_at_ms,
                 m.online_update_at_ms,
                 pm.created_at_ms,
-                pm.updated_at_ms, pm.sync_to_room
+                pm.updated_at_ms, pm.sync_to_room, m.logo_url
          FROM library_profile_mods pm
          JOIN library_mods m ON m.mod_id = pm.mod_id
          LEFT JOIN library_local_sources local_source USING(profile_mod_id)
@@ -1752,16 +1752,22 @@ pub fn list_mods(
     })
 }
 
+pub fn get_mod_summary(
+    &self,
+    authorization: &LibraryAuthorization,
+    request: &ModsGetParams,
+) -> Result<(String, ModSummary), LibraryError> {
+    let connection = self.connection()?;
+    query_mod_summary(&connection, authorization, request)
+}
+
 pub fn get_mod(
     &self,
     authorization: &LibraryAuthorization,
     request: &ModsGetParams,
 ) -> Result<ModDetails, LibraryError> {
-    authorization.require(READ_PERMISSION)?;
     let connection = self.connection()?;
-    let profile = load_profile_connection(&connection, &request.profile_id)?;
-    authorize_profile(authorization, &profile)?;
-    let summary = query_mod_summary(&connection, &request.profile_id, &request.profile_mod_id)?;
+    let (_, summary) = query_mod_summary(&connection, authorization, request)?;
     let mut statement = connection.prepare(
         "SELECT version_id, remote_file_id, artifact_digest, availability, current, file_size,
                 NULLIF(display_version, '')
@@ -3041,10 +3047,13 @@ fn update_profile_mod_order(
 
 fn query_mod_summary(
     connection: &rusqlite::Connection,
-    profile_id: &str,
-    profile_mod_id: &str,
-) -> Result<ModSummary, LibraryError> {
-    connection
+    authorization: &LibraryAuthorization,
+    request: &ModsGetParams,
+) -> Result<(String, ModSummary), LibraryError> {
+    authorization.require(READ_PERMISSION)?;
+    let profile = load_profile_connection(connection, &request.profile_id)?;
+    authorize_profile(authorization, &profile)?;
+    let summary = connection
         .query_row(
             "SELECT pm.profile_mod_id, pm.incarnation_id, m.mod_id, m.source_id,
                     m.remote_game_key, m.remote_mod_id, m.display_name, m.revision,
@@ -3063,7 +3072,7 @@ fn query_mod_summary(
                     m.last_update_at_ms,
                     m.online_update_at_ms,
                     pm.created_at_ms,
-                    pm.updated_at_ms, pm.sync_to_room
+                    pm.updated_at_ms, pm.sync_to_room, m.logo_url
              FROM library_profile_mods pm
              JOIN library_mods m ON m.mod_id = pm.mod_id
              LEFT JOIN library_local_sources local_source USING(profile_mod_id)
@@ -3074,11 +3083,12 @@ fn query_mod_summary(
              LEFT JOIN library_mod_versions applied_v
                ON applied_v.mod_id = pm.mod_id AND applied_v.version_id = binding.version_id
              WHERE pm.profile_id = ?1 AND pm.profile_mod_id = ?2",
-            params![profile_id, profile_mod_id],
+            params![request.profile_id, request.profile_mod_id],
             map_mod_summary,
         )
         .optional()?
-        .ok_or_else(|| LibraryError::NotFound(profile_mod_id.to_owned()))
+        .ok_or_else(|| LibraryError::NotFound(request.profile_mod_id.clone()))?;
+    Ok((profile.game_id, summary))
 }
 
 fn map_mod_summary(row: &rusqlite::Row<'_>) -> Result<ModSummary, rusqlite::Error> {
@@ -3124,6 +3134,7 @@ fn map_mod_summary(row: &rusqlite::Row<'_>) -> Result<ModSummary, rusqlite::Erro
         applied_display_version: row.get(19)?,
         applied_artifact_digest: row.get(20)?,
         url,
+        logo_url: row.get(29)?,
         online_available: Some(row.get(22)?),
         local_missing: Some(row.get(23)?),
         last_update_at_ms: u64::try_from(last_update_at_ms.max(0)).ok(),

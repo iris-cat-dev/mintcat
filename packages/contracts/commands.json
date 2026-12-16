@@ -1924,6 +1924,34 @@
       "agentExposed": false
     },
     {
+      "method": "mods.refreshLogo",
+      "contractVersion": 1,
+      "paramsSchema": "#/$defs/ModsGetParams",
+      "resultSchema": "#/$defs/ModSummary",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "library.metadata.write",
+      "idempotency": "optional",
+      "confirmation": "none",
+      "errorCodes": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "PERMISSION_DENIED",
+        "SOURCE_UNAUTHORIZED",
+        "SOURCE_NOT_FOUND",
+        "SOURCE_RATE_LIMITED",
+        "SOURCE_UNAVAILABLE",
+        "SOURCE_INVALID_RESPONSE",
+        "INCOMPATIBLE_CONTRACT"
+      ],
+      "summary": "Fetch and save a missing cover URL for one online profile mod without changing its versions or selection.",
+      "cli": [
+        "mods",
+        "refresh-logo"
+      ],
+      "agentExposed": false
+    },
+    {
       "method": "mods.refreshVersions",
       "contractVersion": 1,
       "paramsSchema": "#/$defs/ModsRefreshVersionsParams",

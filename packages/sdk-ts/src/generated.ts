@@ -599,6 +599,7 @@ export interface ModSummary {
   "appliedDisplayVersion"?: string;
   "appliedArtifactDigest"?: Digest;
   "url"?: string;
+  "logoUrl"?: string;
   "onlineAvailable"?: boolean;
   "localMissing"?: boolean;
   "lastUpdateAtMs"?: number;
@@ -1363,7 +1364,7 @@ export interface InstallRestoreLegacyCacheResult {
   "restoredCount": number;
 }
 
-export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
+export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshLogo" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
 
 export interface CommandParams {
   "system.status": SystemStatusParams;
@@ -1443,6 +1444,7 @@ export interface CommandParams {
   "library.config-import": LibraryConfigImportParams;
   "games.register": GamesRegisterParams;
   "games.discover": GamesDiscoverParams;
+  "mods.refreshLogo": ModsGetParams;
   "mods.refreshVersions": ModsRefreshVersionsParams;
   "mods.checkUpdates": ModsCheckUpdatesParams;
   "mods.updateBatch": ModsUpdateBatchParams;
@@ -1537,6 +1539,7 @@ export interface CommandResult {
   "library.config-import": JobRef;
   "games.register": GamesRegisterResult;
   "games.discover": GamesDiscoverResult;
+  "mods.refreshLogo": ModSummary;
   "mods.refreshVersions": ModDetails;
   "mods.checkUpdates": ModsCheckUpdatesResult;
   "mods.updateBatch": JobRef;
@@ -3861,6 +3864,11 @@ export const CORE_SCHEMA: Record<string, unknown> = {
         },
         "url": {
           "type": "string",
+          "maxLength": 4096
+        },
+        "logoUrl": {
+          "type": "string",
+          "minLength": 1,
           "maxLength": 4096
         },
         "onlineAvailable": {
@@ -8764,6 +8772,34 @@ export const COMMAND_SPECS = [
     "cli": [
       "games",
       "discover"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "mods.refreshLogo",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/ModsGetParams",
+    "resultSchema": "#/$defs/ModSummary",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "library.metadata.write",
+    "idempotency": "optional",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "SOURCE_UNAUTHORIZED",
+      "SOURCE_NOT_FOUND",
+      "SOURCE_RATE_LIMITED",
+      "SOURCE_UNAVAILABLE",
+      "SOURCE_INVALID_RESPONSE",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Fetch and save a missing cover URL for one online profile mod without changing its versions or selection.",
+    "cli": [
+      "mods",
+      "refresh-logo"
     ],
     "agentExposed": false
   },

@@ -243,6 +243,17 @@ export function getSharedRuntime(): Readonly<SharedRuntime> {
   if (!runtime) throw new Error('No shared UI runtime is bound in this WebView');
   return runtime;
 }
+export function publicWebUrl(value?: string): string | undefined {
+  if (!value) return;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return;
+    if (url.username || url.password || /(?:token|signature|api[_-]?key|secret|auth)=/i.test(url.hash)) return;
+    for (const key of url.searchParams.keys()) if (/token|signature|api[_-]?key|secret|auth/i.test(key)) return;
+    return url.href;
+  } catch { return; }
+}
+
 export async function openExternalUrl(rawUrl: string): Promise<void> {
   let parsed: URL;
   try { parsed = new URL(rawUrl); } catch { throw new Error(tr('无效的外部链接地址', 'Invalid external link')); }

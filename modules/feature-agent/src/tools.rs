@@ -56,6 +56,19 @@ pub fn decode_tool(name: &str, arguments: &str, target: &SessionTarget, generati
     })).map_err(|_| AgentError::InvalidTool)
 }
 
+pub(crate) fn observe_content_revision(target: &mut SessionTarget, spec: &CommandDescriptor, result: &Value) {
+    // Only a successful, versioned Library result for the bound profile can advance the snapshot.
+    if !matches!(spec.result_schema,
+        "#/$defs/GroupsListResult" | "#/$defs/ModsListResult" |
+        "#/$defs/ProfilesContentStateResult" | "#/$defs/LibraryMutationResult"
+    ) || result.get("profileId").and_then(Value::as_str) != Some(target.profile_id.as_str()) {
+        return;
+    }
+    if let Some(revision) = result.get("contentRevision").and_then(Value::as_u64) {
+        target.content_revision = target.content_revision.max(revision);
+    }
+}
+
 fn check_target(value: &Value, target: &SessionTarget) -> Result<(), AgentError> {
     match value {
         Value::Object(fields) => {

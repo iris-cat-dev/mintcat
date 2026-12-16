@@ -20,7 +20,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const BACKUP_FORMAT_VERSION: u32 = 2;
-pub const LIBRARY_SCHEMA_VERSION: u32 = 9;
+pub const LIBRARY_SCHEMA_VERSION: u32 = 10;
 #[derive(Debug, Error)]
 pub enum BackupError {
     #[error(transparent)] Io(#[from] std::io::Error),
@@ -224,6 +224,7 @@ fn decode(bytes: &[u8], modules: &BTreeMap<String, ModuleVersion>) -> Result<(Ba
     // and migration 7 only narrows the profile name uniqueness constraint to active rows.
     // Migration 8 adds a membership preference defaulting to false in older archives.
     // Migration 9 only adds host-authorized paths (not in portable archives).
+    // Migration 10 adds an optional cover URL; older archives can fetch it on demand.
     let library_schema = manifest.module_versions.get("mintcat.library").ok_or_else(|| BackupError::Module("mintcat.library".into()))?.schema_version;
     if !matches!(library_schema, 4..=LIBRARY_SCHEMA_VERSION) { return Err(BackupError::Module("mintcat.library".into())); }
     // Stateless archived packages are metadata, not dependencies of data restore.

@@ -2,7 +2,7 @@ import type * as React from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import type { MenuProps } from 'antd';
 import type { DownloadOverlay, GroupSummary, ModConflictItem, ModSummary, SourceSearchItem } from '@mintcat/sdk-ts';
-import { createDiagnosticExportControl, formatInstallProgressDetail, getSearchShortcutLabel, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, safeDiagnosticText, tr, UiErrorAction, UiErrorDetails, UiErrorNotice } from '@mintcat/sdk-ui';
+import { createDiagnosticExportControl, formatInstallProgressDetail, getSearchShortcutLabel, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, publicWebUrl, safeDiagnosticText, tr, UiErrorAction, UiErrorDetails, UiErrorNotice } from '@mintcat/sdk-ui';
 import type { DiagnosticIncident, UiErrorPresentation } from '@mintcat/sdk-ui';
 import {
   deploymentStatus,
@@ -131,9 +131,31 @@ function parseTaskTime(value: string): number {
   return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY;
 }
 
-function SourceMarker({ source, label, enabled }: { source: string; label: string; enabled: boolean }): ReactElement {
+function SourceMarker({ source, label, mod, profileId, requestLogo }: {
+  source: string; label: string; mod: ModSummary; profileId: string; requestLogo?: LibraryActions['requestLogo'];
+}): ReactElement {
   const { React, Antd, Icons } = getSharedRuntime();
   const marker = React.useRef<HTMLSpanElement>(null);
+  const [refreshedLogo, setRefreshedLogo] = React.useState<string>();
+  const logo = requestLogo ? publicWebUrl(mod.logoUrl) ?? refreshedLogo : undefined;
+  React.useLayoutEffect(() => {
+    const node = marker.current;
+    if (!node || !requestLogo || logo || typeof IntersectionObserver === 'undefined') return;
+    let cancel: (() => void) | undefined;
+    let disposed = false;
+    const observer = new IntersectionObserver(entries => {
+      if (disposed) return;
+      if (entries[entries.length - 1].isIntersecting) {
+        cancel ??= requestLogo(profileId, mod, setRefreshedLogo);
+      } else {
+        cancel?.();
+        cancel = undefined;
+      }
+    });
+    observer.observe(node);
+    return () => { disposed = true; observer.disconnect(); cancel?.(); };
+  }, [requestLogo, profileId, mod, logo]);
+  const { enabled } = mod;
   const previous = React.useRef(enabled);
   React.useLayoutEffect(() => {
     if (previous.current === enabled) return;
@@ -143,7 +165,12 @@ function SourceMarker({ source, label, enabled }: { source: string; label: strin
   return React.createElement(Antd.Tooltip, { title: tr(`来源：${label}`, `Source: ${label}`) }, React.createElement('span', {
     ref: marker, className: `library-mod-source-dot library-source-${source}`, 'aria-label': tr(`来源：${label}`, `Source: ${label}`), role: 'img',
     onAnimationEnd: (event: React.AnimationEvent<HTMLSpanElement>) => { delete event.currentTarget.dataset.signal; },
-  }, React.createElement(source === 'local' ? Icons.FileOutlined : Icons.InboxOutlined)));
+  }, React.createElement(source === 'local' ? Icons.FileOutlined : Icons.InboxOutlined),
+  logo ? React.createElement('img', {
+    key: logo, src: logo, alt: '', loading: 'lazy', decoding: 'async', referrerPolicy: 'no-referrer', draggable: false,
+    onLoad: (event: React.SyntheticEvent<HTMLImageElement>) => { event.currentTarget.style.opacity = '1'; },
+    onError: (event: React.SyntheticEvent<HTMLImageElement>) => { event.currentTarget.hidden = true; },
+  }) : null));
 }
 
 export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pageActions }: LibraryViewProps): ReactElement {
@@ -1015,7 +1042,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
               ? h(Antd.Tooltip, { title: pending }, h('span', { className: 'library-pending-dot', 'aria-label': pending })) : null));
       let subline: ReactNode = null;
       if (density === 'detailed') {
-        const updatedMs = mod.onlineUpdateAtMs ?? mod.lastUpdateAtMs ?? mod.updatedAtMs ?? mod.createdAtMs;
+        // Legacy rows use 0 when the online timestamp is unknown.
+        const updatedMs = (mod.onlineUpdateAtMs || mod.lastUpdateAtMs) ?? mod.updatedAtMs ?? mod.createdAtMs;
         const updatedText = typeof updatedMs === 'number' && Number.isFinite(updatedMs) && updatedMs > 0
           ? tr(`更新 ${MOD_DATE.format(updatedMs)}`, `Updated ${MOD_DATE.format(updatedMs)}`)
           : undefined;
@@ -1034,7 +1062,11 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
         className: 'library-mod-name',
         style: depth > 0 && groupBy === 'profile' ? { paddingLeft: Math.min(depth, 4) * 12 } : undefined,
       },
-        h(SourceMarker, { key: mod.incarnationId, source: sourceKey, label: sourceDisplayNames[mod.mod.sourceId] ?? mod.mod.sourceId, enabled: mod.enabled }),
+        h(SourceMarker, {
+          key: JSON.stringify([state.generation, state.profileId, mod.incarnationId, mod.modId]),
+          source: sourceKey, label: sourceDisplayNames[mod.mod.sourceId] ?? mod.mod.sourceId, mod, profileId: state.profileId,
+          requestLogo: density === 'detailed' && !isLocalSource ? actions.requestLogo : undefined,
+        }),
         density === 'detailed'
           ? h('div', { className: 'library-mod-name-stack' }, primaryRow, subline)
           : primaryRow);
@@ -1590,7 +1622,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
               type: 'button',
               className: `library-density-btn${density === 'detailed' ? ' is-active' : ''}`,
               'aria-pressed': density === 'detailed',
-              title: tr('详细模式：双行显示来源、状态、更新时间与更多标签', 'Detailed mode: two-line view with source, status, update time, and more tags'),
+              title: tr('详细模式：显示模组封面、来源、状态、更新时间与更多标签', 'Detailed mode: show mod covers, source, status, update time, and more tags'),
               onClick: () => setDensity('detailed'),
             }, icon('ProfileOutlined'), h('span', null, tr('详细', 'Detailed')))),
           h(Antd.Select<ModGrouping>, {

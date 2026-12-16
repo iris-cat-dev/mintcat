@@ -740,6 +740,7 @@ fn add_local_input(
         &SourceAddMetadata {
             display_name: "Local mod".into(),
             profile_url: None,
+            logo_url: None,
             tags: vec![],
             approval_status: String::new(),
             online_update_at_ms: 0,
@@ -957,6 +958,7 @@ fn library_snapshot(
                 display_name: format!("Mod {}", suffix.to_ascii_uppercase()),
                 original_name: format!("Mod {suffix}"),
                 url: String::new(),
+                logo_url: None,
                 tags: Vec::new(),
                 approval_status: "approved".to_owned(),
                 dependency_mod_id: None,

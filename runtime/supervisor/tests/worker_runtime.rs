@@ -31,6 +31,7 @@ async fn executes_real_worker_computation_and_artifact_grants_across_versions() 
     let target = target_lexicon::HOST.to_string();
     let artifacts =
         ArtifactStore::from_layout(&layout, RuntimeEnvironment::Test, &target, "1", trust).unwrap();
+    let cache = artifacts.set_blob_directory(Some(sandbox.path())).unwrap();
 
     let first = publish_worker(&artifacts, sandbox.path(), &signing_key, &target, "1.0.0");
     let second = publish_worker(&artifacts, sandbox.path(), &signing_key, &target, "2.0.0");
@@ -46,7 +47,7 @@ async fn executes_real_worker_computation_and_artifact_grants_across_versions() 
         .activate(binding("scope-b", &second.digest))
         .await
         .unwrap();
-    let workspaces = layout.runtime_dir.join("worker-workspaces");
+    let workspaces = cache.join("worker-workspaces");
     let first_workspace = workspaces.join(&first_instance);
     let second_workspace = workspaces.join(&second_instance);
     assert_ne!(first_instance, second_instance);
@@ -82,11 +83,13 @@ async fn executes_real_worker_computation_and_artifact_grants_across_versions() 
         instance.instance_id == first_instance && instance.lifecycle == InstanceLifecycle::Active
     ));
 
-    let input_path = sandbox.path().join("large-input.bin");
+    // A completed download must be publishable while both workers hold their workspaces.
+    let input_path = cache.join(format!("{}.part", Uuid::new_v4()));
     fs::write(&input_path, b"real artifact input").unwrap();
     let artifact = artifacts
-        .publish_blob_file(&input_path, Some("application/octet-stream".to_owned()))
+        .publish_staged_blob_file(&input_path, Some("application/octet-stream".to_owned()))
         .unwrap();
+    assert!(!input_path.exists());
     let grant = artifacts.grant_blob(&artifact).unwrap();
     let hashed = supervisor
         .invoke(Invocation {

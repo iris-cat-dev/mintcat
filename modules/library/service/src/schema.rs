@@ -383,3 +383,18 @@ CREATE TABLE library_local_sources (
   path TEXT NOT NULL
 );
 "#;
+
+pub(crate) const MIGRATION_10: &str = r#"
+ALTER TABLE library_mods ADD COLUMN logo_url TEXT;
+
+-- The old importer multiplied even millisecond dates by 1000. Either
+-- column may already have been refreshed independently since the import.
+UPDATE library_mods
+SET last_update_at_ms = last_update_at_ms / 1000
+WHERE mod_id GLOB 'mod:legacy:*'
+  AND last_update_at_ms >= 100000000000000 AND last_update_at_ms % 1000 = 0;
+UPDATE library_mods
+SET online_update_at_ms = online_update_at_ms / 1000
+WHERE mod_id GLOB 'mod:legacy:*'
+  AND online_update_at_ms >= 100000000000000 AND online_update_at_ms % 1000 = 0;
+"#;

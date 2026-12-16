@@ -414,6 +414,7 @@ fn seed_snapshot(
             display_name: format!("Fixture title for {mod_id}"),
             original_name: mod_id.to_owned(),
             url: String::new(),
+            logo_url: None,
             tags: Vec::new(),
             approval_status: "accepted".to_owned(),
             dependency_mod_id: None,
@@ -757,7 +758,7 @@ async fn explicit_cleanup_rechecks_live_downloads_and_a_retired_version_download
     let job = register_job(&fixture, &first.operation);
     fixture.coordinator.execute(&job, &first.operation.operation_id, None).await.unwrap();
     library.sync_remote_mod_metadata(auth, &RemoteModMetadataUpdate {
-        mod_id: "mod-1".into(), profile_url: None, tags: None, approval_status: None,
+        mod_id: "mod-1".into(), profile_url: None, logo_url: None, tags: None, approval_status: None,
         online_update_at_ms: None, online_available: true,
         versions: vec![SourceAddVersion {
             version_id: "v3".into(), remote_file_id: Some("file-3".into()), file_size: 42, display_version: "3".into(),

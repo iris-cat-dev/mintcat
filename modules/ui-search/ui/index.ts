@@ -13,6 +13,7 @@ import {
   navigateUi,
   openExternalUrl,
   presentUiError,
+  publicWebUrl,
   publishUiSelection,
   safeDiagnosticText,
   tr,
@@ -31,17 +32,6 @@ import type {
   UiErrorContext,
   UiErrorPresentation,
 } from '@mintcat/sdk-ui';
-
-function publicWebUrl(value?: string): string | undefined {
-  if (!value) return;
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'https:' && url.protocol !== 'http:') return;
-    if (url.username || url.password || /(?:token|signature|api[_-]?key|secret|auth)=/i.test(url.hash)) return;
-    for (const key of url.searchParams.keys()) if (/token|signature|api[_-]?key|secret|auth/i.test(key)) return;
-    return url.href;
-  } catch { return; }
-}
 
 export async function mountSearch(root: HTMLElement, context: UiContext): Promise<Disposable> {
   const SEARCH_CACHE_TTL_MS = 60_000;

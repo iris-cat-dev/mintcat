@@ -905,8 +905,8 @@ fn parse_v04_archive(files: &[ArchiveFile]) -> Result<LegacyDump, LibraryError> 
 
         let assigned_id = next_mod_id;
         next_mod_id += 1;
-        let last_update_at = normalize_legacy_seconds(raw.last_update_date);
-        let online_update_at = normalize_legacy_seconds(raw.online_update_date);
+        let last_update_at = raw.last_update_date.max(0);
+        let online_update_at = raw.online_update_date.max(0);
         let is_local_flag = source_type.eq_ignore_ascii_case("local");
         let cache_path = raw.cache_path.trim().to_owned();
         let current_version = if raw.file_version.trim().is_empty() {
@@ -1027,7 +1027,7 @@ fn parse_v04_archive(files: &[ArchiveFile]) -> Result<LegacyDump, LibraryError> 
         }
 
         let edit_time = matched_idx
-            .map(|fi| normalize_legacy_seconds(profile_files[fi].data.edit_time))
+            .map(|fi| profile_files[fi].data.edit_time.max(0))
             .unwrap_or(0);
 
         profiles.push(LegacyProfile {
@@ -1336,16 +1336,6 @@ fn unique_profile_slug(raw_name: &str, fallback_id: i64, used: &mut HashSet<Stri
     }
 }
 
-fn normalize_legacy_seconds(raw: i64) -> i64 {
-    if raw <= 0 {
-        0
-    } else if raw > 10_000_000_000 {
-        raw / 1000
-    } else {
-        raw
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, io::Write};
@@ -1472,6 +1462,7 @@ mod tests {
         let by_remote: BTreeMap<_, _> = snap.mods.iter().map(|m| (m.remote_mod_id.as_str(), m)).collect();
         assert_eq!(by_remote["flare-boost"].source_id, "modio");
         assert_eq!(by_remote["flare-boost"].display_name, "Flare Boost");
+        assert_eq!(by_remote["flare-boost"].last_update_at_ms, 1_744_807_232_928);
         assert_eq!(by_remote["1942754"].display_name, "Pickup SFX");
         let active_prof = snap.profiles.iter().find(|p| p.active).unwrap();
         assert_eq!(active_prof.display_name, "中文配置");

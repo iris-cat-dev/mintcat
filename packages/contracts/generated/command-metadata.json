@@ -5079,6 +5079,40 @@
       "confirmation": "none"
     },
     {
+      "command": "mods.refreshLogo",
+      "path": [
+        "mods",
+        "refresh-logo"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "profileId",
+          "profileModId"
+        ],
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "profileModId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      },
+      "resultSchema": "#/$defs/ModSummary",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "library.metadata.write",
+      "idempotency": "optional",
+      "confirmation": "none"
+    },
+    {
       "command": "mods.refreshVersions",
       "path": [
         "mods",

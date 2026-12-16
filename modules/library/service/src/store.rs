@@ -19,11 +19,11 @@ use crate::{
         MutationResultRecord, OperationLeaseRecord, OutboxRecord, ProfileContentBindingRecord,
         ProfileModRecord, ProfileRecord, SettingRecord, GLOBAL_SETTING_SCOPE,
     },
-    schema::{MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7, MIGRATION_8, MIGRATION_9},
+    schema::{MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7, MIGRATION_8, MIGRATION_9, MIGRATION_10},
     LibraryError,
 };
 
-const CURRENT_SCHEMA_VERSION: u32 = 9;
+const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 #[derive(Clone)]
 pub struct OwnerStore {
@@ -179,6 +179,17 @@ impl OwnerStore {
             transaction.execute(
                 "INSERT INTO library_schema(version, applied_at_ms)
                  VALUES (9, CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
+                [],
+            )?;
+            transaction.commit()?;
+            version = 9;
+        }
+        if version == 9 {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(MIGRATION_10)?;
+            transaction.execute(
+                "INSERT INTO library_schema(version, applied_at_ms)
+                 VALUES (10, CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
                 [],
             )?;
             transaction.commit()?;
@@ -520,7 +531,7 @@ fn query_mods(transaction: &Transaction<'_>) -> Result<Vec<LibraryMod>, LibraryE
         "SELECT mod_id, game_id, source_id, remote_game_key, remote_mod_id, revision,
                 incarnation_id, name_id, display_name, original_name, url, tags_json,
                 approval_status, last_update_at_ms, online_update_at_ms, online_available,
-                local_missing, dependency_mod_id, created_at_ms, updated_at_ms
+                local_missing, dependency_mod_id, created_at_ms, updated_at_ms, logo_url
          FROM library_mods ORDER BY mod_id",
     )?;
     let rows = statement.query_map([], |row| {
@@ -545,6 +556,7 @@ fn query_mods(transaction: &Transaction<'_>) -> Result<Vec<LibraryMod>, LibraryE
             row.get::<_, Option<String>>(17)?,
             row.get::<_, i64>(18)?,
             row.get::<_, i64>(19)?,
+            row.get::<_, Option<String>>(20)?,
         ))
     })?;
     let mut result = Vec::new();
@@ -570,6 +582,7 @@ fn query_mods(transaction: &Transaction<'_>) -> Result<Vec<LibraryMod>, LibraryE
             dependency_mod_id,
             created_at_ms,
             updated_at_ms,
+            logo_url,
         ) = row?;
         result.push(LibraryMod {
             mod_id,
@@ -583,6 +596,7 @@ fn query_mods(transaction: &Transaction<'_>) -> Result<Vec<LibraryMod>, LibraryE
             display_name,
             original_name,
             url,
+            logo_url,
             tags: serde_json::from_str(&tags_json)?,
             approval_status,
             dependency_mod_id,
@@ -1015,10 +1029,10 @@ pub(crate) fn insert_snapshot(
                mod_id, game_id, source_id, remote_game_key, remote_mod_id, revision,
                incarnation_id, name_id, display_name, original_name, url, tags_json,
                approval_status, last_update_at_ms, online_update_at_ms, online_available,
-               local_missing, dependency_mod_id, created_at_ms, updated_at_ms
+               local_missing, dependency_mod_id, created_at_ms, updated_at_ms, logo_url
              ) VALUES (
                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-               ?15, ?16, ?17, ?18, ?19, ?20
+               ?15, ?16, ?17, ?18, ?19, ?20, ?21
              )",
             params![
                 record.mod_id,
@@ -1040,7 +1054,8 @@ pub(crate) fn insert_snapshot(
                 record.local_missing,
                 record.dependency_mod_id,
                 record.created_at_ms,
-                record.updated_at_ms
+                record.updated_at_ms,
+                record.logo_url.as_deref().filter(|_| record.source_id != "local")
             ],
         )?;
     }

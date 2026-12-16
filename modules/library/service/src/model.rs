@@ -75,6 +75,8 @@ pub struct LibraryMod {
     pub display_name: String,
     pub original_name: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_url: Option<String>,
     pub tags: Vec<String>,
     pub approval_status: String,
     pub dependency_mod_id: Option<String>,
@@ -297,6 +299,7 @@ pub struct LibrarySnapshot {
     pub installations: Vec<GameInstallation>,
     pub profiles: Vec<ProfileRecord>,
     pub groups: Vec<GroupRecord>,
+    #[serde(deserialize_with = "deserialize_snapshot_mods")]
     pub mods: Vec<LibraryMod>,
     pub versions: Vec<ModContentVersion>,
     pub profile_mods: Vec<ProfileModRecord>,
@@ -319,6 +322,27 @@ pub struct LibrarySnapshot {
     pub mutation_results: Vec<MutationResultRecord>,
     #[serde(default)]
     pub outbox: Vec<OutboxRecord>,
+}
+
+// Older portable snapshots bypass SQLite migrations. Apply the same repair as
+// migration 10 before the backup owner hashes the decoded snapshot for recovery.
+fn deserialize_snapshot_mods<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<LibraryMod>, D::Error> {
+    let mut mods = Vec::<LibraryMod>::deserialize(deserializer)?;
+    for item in &mut mods {
+        if item.source_id == "local" {
+            item.logo_url = None;
+        }
+        if item.mod_id.starts_with("mod:legacy:") {
+            for date in [&mut item.last_update_at_ms, &mut item.online_update_at_ms] {
+                if *date >= 100_000_000_000_000 && *date % 1000 == 0 {
+                    *date /= 1000;
+                }
+            }
+        }
+    }
+    Ok(mods)
 }
 
 impl LibrarySnapshot {

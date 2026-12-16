@@ -1129,6 +1129,7 @@ fn build_snapshot(
             ),
             original_name: legacy_mod.original_name.clone(),
             url: legacy_mod.url.clone(),
+            logo_url: None,
             tags: legacy_mod.tags.clone(),
             approval_status: legacy_mod.approval_status.clone(),
             dependency_mod_id: None,
@@ -1446,8 +1447,12 @@ fn legacy_version(value: &str) -> Option<String> {
     (!trimmed.is_empty() && trimmed != "-").then(|| value.to_owned())
 }
 
-fn legacy_ms(seconds: i64) -> i64 {
-    seconds.saturating_mul(1000)
+fn legacy_ms(timestamp: i64) -> i64 {
+    if timestamp > 10_000_000_000 {
+        timestamp
+    } else {
+        timestamp.saturating_mul(1000)
+    }
 }
 
 fn current_time_ms() -> i64 {

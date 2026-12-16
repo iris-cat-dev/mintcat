@@ -8,7 +8,7 @@ use mintcat_library_service::{LibraryAuthorization, LibraryError, LibraryStore, 
 use mintcat_runtime_broker::{CancellationToken, InteractionContext};
 use mintcat_runtime_downloads::{DownloadCatalog, DownloadCoordinatorError};
 use mintcat_runtime_jobs::{request_hash, CommitState, ConfirmationPolicy, EventUpdate, JobError, JobStore, RecoveryRecord, RegisterJob, ResumePolicy, WorkerCheckpoint};
-use mintcat_sdk::{ActionRequired, AppError, DownloadMode, JobRef, JobState, ModDetails, ModRef, ModUpdateCheckItem, ModsCheckUpdatesResult, ModsGetParams, ModsListParams, ModsUpdateBatchParams};
+use mintcat_sdk::{ActionRequired, AppError, DownloadMode, JobRef, JobState, ModDetails, ModRef, ModSummary, ModUpdateCheckItem, ModsCheckUpdatesResult, ModsGetParams, ModsListParams, ModsUpdateBatchParams};
 use mintcat_source_api::{SearchRequest, SearchSortField, SortDirection, SourceError, SourceGameBinding, SourceMod, SourceVersion};
 use mintcat_source_local::{LocalSource, LocalSourceError};
 use serde::{Deserialize, Serialize};
@@ -174,6 +174,7 @@ impl SourceApplication {
         let metadata = SourceAddMetadata {
             display_name: item.name,
             profile_url: item.profile_url,
+            logo_url: public_logo_url(item.logo_url),
             tags,
             approval_status,
             online_update_at_ms,
@@ -235,6 +236,7 @@ impl SourceApplication {
                     let dep_metadata = SourceAddMetadata {
                         display_name: dep_item.name,
                         profile_url: dep_item.profile_url,
+                        logo_url: public_logo_url(dep_item.logo_url),
                         tags: dep_tags,
                         approval_status: dep_approval,
                         online_update_at_ms: dep_item.updated_at.max(0).saturating_mul(1_000),
@@ -281,6 +283,36 @@ impl SourceApplication {
         self.jobs.finish_commit(job_id, result)?;
         Ok(())
     }
+
+    pub async fn refresh_mod_logo(
+        &self,
+        request: &ModsGetParams,
+        cancellation: &CancellationToken,
+    ) -> Result<ModSummary, SourceApplicationError> {
+        let (game_id, summary) = self.library.get_mod_summary(&self.authorization, request)?;
+        let reference = &summary.r#mod;
+        if summary.logo_url.is_some() || reference.source_id == "local" {
+            return Ok(summary);
+        }
+        let (provider, binding, lock) = self.catalog.lookup(
+            &reference.source_id, &game_id, Some(&reference.remote_game_key),
+        )?;
+        if lock != self.module_lock_digest {
+            return Err(SourceApplicationError::Invalid("active source module lock changed".into()));
+        }
+        // The provider resolves the exact ID (or legacy mod.io slug). A cover
+        // lookup must not fetch versions or change the selected release.
+        let item = provider.get_mod(&binding, reference, cancellation).await?;
+        validate_reference(&binding, &reference.source_id, &item.mod_ref)?;
+        let Some(logo) = public_logo_url(item.logo_url) else {
+            return Ok(summary);
+        };
+        let _admission = MaintenanceGate::enter_mutation(&self.layout)?;
+        self.library.fill_mod_logo(&self.authorization, &summary, &logo)?;
+        let (_, current) = self.library.get_mod_summary(&self.authorization, request)?;
+        Ok(current)
+    }
+
     pub async fn refresh_mod_versions(
         &self,
         profile_id: &str,
@@ -330,6 +362,7 @@ impl SourceApplication {
             &RemoteModMetadataUpdate {
                 mod_id: summary.mod_id.clone(),
                 profile_url: item.profile_url,
+                logo_url: public_logo_url(item.logo_url),
                 tags: Some(tags),
                 approval_status: Some(approval_status),
                 online_update_at_ms: Some(item.updated_at.max(0).saturating_mul(1_000)),
@@ -458,6 +491,7 @@ impl SourceApplication {
                         &RemoteModMetadataUpdate {
                             mod_id: mod_summary.mod_id.clone(),
                             profile_url: remote_mod.profile_url,
+                            logo_url: public_logo_url(remote_mod.logo_url),
                             tags: Some(tags),
                             approval_status: Some(approval_status),
                             online_update_at_ms: Some(remote_mod.updated_at.max(0).saturating_mul(1_000)),
@@ -497,6 +531,7 @@ impl SourceApplication {
                         &RemoteModMetadataUpdate {
                             mod_id: mod_summary.mod_id.clone(),
                             profile_url: None,
+                            logo_url: None,
                             tags: None,
                             approval_status: None,
                             online_update_at_ms: None,
@@ -649,7 +684,7 @@ impl SourceApplication {
         let _admission = MaintenanceGate::enter_mutation(&self.layout)?;
         let imported = match stored.request.input_kind { LocalSelectionKind::File => self.local.import_file(action,&stored.request.remote_game_key)?,LocalSelectionKind::Directory => self.local.import_directory(action,&stored.request.remote_game_key)? };
         let version_id = imported.artifact.digest.clone();
-        let metadata = SourceAddMetadata { display_name:imported.display_name,profile_url:None,tags:Vec::new(),approval_status:String::new(),online_update_at_ms:0,versions:vec![SourceAddVersion { version_id:version_id.clone(),remote_file_id:None,file_size:imported.artifact.size,display_version:String::new() }],selected_version_id:Some(version_id) };
+        let metadata = SourceAddMetadata { display_name:imported.display_name,profile_url:None,logo_url:None,tags:Vec::new(),approval_status:String::new(),online_update_at_ms:0,versions:vec![SourceAddVersion { version_id:version_id.clone(),remote_file_id:None,file_size:imported.artifact.size,display_version:String::new()}],selected_version_id:Some(version_id) };
         let request = SourceAddRequest { profile_id:stored.request.profile_id,reference:imported.mod_ref,expected_content_revision:stored.request.expected_content_revision, group_id: stored.request.group_id, include_dependencies: None };
         self.checkpoint_commit(job_id, job_id, &request, true)?;
         self.jobs.begin_commit(job_id)?;
@@ -762,6 +797,25 @@ impl SourceApplication {
         } else { let mut update = EventUpdate::state("source-failed",JobState::Failed);update.error=Some(app_error);let _=self.jobs.append_event(job_id,update); }
     }
 }
+
+// Cover addresses are persisted in portable backups. Never store temporary
+// download credentials or treat a non-web URI as an image.
+fn public_logo_url(value: Option<String>) -> Option<String> {
+    let value = value.filter(|url| url.len() <= 4096)?;
+    let url = Url::parse(&value).ok()?;
+    if !matches!(url.scheme(), "https" | "http") || !url.username().is_empty()
+        || url.password().is_some() || url.fragment().is_some()
+        || url.query_pairs().any(|(key, _)| {
+            let normalized: String = key.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
+            ["token", "secret", "password", "privatekey", "apikey", "auth", "signature", "cookie"]
+                .iter().any(|part| normalized.contains(part))
+        })
+    {
+        return None;
+    }
+    Some(value)
+}
+
 fn validate_reference(binding: &SourceGameBinding, source_id: &str, reference: &ModRef) -> Result<(),SourceError> {
     if reference.source_id != source_id || reference.remote_game_key != binding.remote_game_key || reference.remote_mod_id.trim().is_empty() { return Err(SourceError::InvalidResponse("source returned a reference outside the signed game binding".into())); }
     Ok(())

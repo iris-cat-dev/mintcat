@@ -315,6 +315,17 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
                 .map_err(|error| source_error(&id, error))?;
             value(&id, result)
         }
+        Command::ModsRefreshLogo(input) => {
+            let application = {
+                let _source_generation = state.composition_lock.lock().await;
+                source(&state, &id)?
+            };
+            let summary = application
+                .refresh_mod_logo(input, &mintcat_runtime_broker::CancellationToken::default())
+                .await
+                .map_err(|error| source_error(&id, error))?;
+            value(&id, summary)
+        }
         Command::ModsRefreshVersions(input) => {
             let application = {
                 let _source_generation = state.composition_lock.lock().await;

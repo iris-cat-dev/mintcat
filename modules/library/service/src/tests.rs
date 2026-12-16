@@ -71,7 +71,7 @@ fn open_store(root: &Path) -> OwnerStore {
 
 #[test]
 fn builtin_library_migrates_every_historical_schema_without_losing_settings() {
-    for version in 1usize..=7 {
+    for version in 1usize..=9 {
         let sandbox = tempdir().unwrap();
         let layout = RuntimePaths::new(sandbox.path().join("data")).unwrap().initialize(RuntimeEnvironment::Test).unwrap();
         let directory = layout.config_dir.clone();
@@ -86,6 +86,8 @@ fn builtin_library_migrates_every_historical_schema_without_losing_settings() {
             crate::schema::MIGRATION_5,
             crate::schema::MIGRATION_6,
             crate::schema::MIGRATION_7,
+            crate::schema::MIGRATION_8,
+            crate::schema::MIGRATION_9,
         ].iter().take(version).enumerate() {
             database.execute_batch(migration).unwrap();
             database.execute("INSERT INTO library_schema VALUES(?1,0)", [index + 1]).unwrap();
@@ -95,6 +97,40 @@ fn builtin_library_migrates_every_historical_schema_without_losing_settings() {
         let library = crate::LibraryStore::open(&layout).unwrap();
         assert_eq!(library.get_global_setting("retained").unwrap().as_deref(), Some("historical-value"));
     }
+}
+
+#[test]
+fn legacy_mod_dates_survive_import_schema_upgrade_and_old_snapshot_restore() {
+    let sandbox = tempdir().unwrap();
+    let source = copy_fixture(sandbox.path(), "legacy-dates.sqlite");
+    Connection::open(&source).unwrap().execute_batch(
+        "UPDATE mod_status SET last_update_date = 1719601530123 WHERE mod_id = 1;
+         UPDATE mod_status SET online_update_date = 1719601530000 WHERE mod_id = 3;",
+    ).unwrap();
+    let store = open_store(sandbox.path());
+    store.import_legacy(&source, &RecordingVault::default()).unwrap();
+    let expected = store.snapshot().unwrap();
+    assert_eq!(expected.mods[0].last_update_at_ms, 1_719_601_530_123);
+    assert_eq!(expected.mods[0].online_update_at_ms, 1_704_067_200_000);
+    assert_eq!(expected.mods[1].online_update_at_ms, 0);
+    assert_eq!(expected.mods[2].online_update_at_ms, 1_719_601_530_000);
+
+    let mut old = serde_json::to_value(&expected).unwrap();
+    assert!(old["mods"][0].get("logoUrl").is_none());
+    old["mods"][0]["lastUpdateAtMs"] = serde_json::json!(1_719_601_530_123_000_i64);
+    old["mods"][2]["onlineUpdateAtMs"] = serde_json::json!(1_719_601_530_000_000_i64);
+    let restored = open_store(&sandbox.path().join("restored"));
+    restored.import_empty_snapshot(&serde_json::from_value(old).unwrap()).unwrap();
+    assert_eq!(restored.snapshot().unwrap(), expected);
+
+    store.connection().unwrap().execute_batch(
+        "ALTER TABLE library_mods DROP COLUMN logo_url;
+         DELETE FROM library_schema WHERE version = 10;
+         UPDATE library_mods SET last_update_at_ms = last_update_at_ms * 1000 WHERE mod_id = 'mod:legacy:1';
+         UPDATE library_mods SET online_update_at_ms = online_update_at_ms * 1000 WHERE mod_id = 'mod:legacy:3';",
+    ).unwrap();
+    drop(store);
+    assert_eq!(open_store(sandbox.path()).snapshot().unwrap(), expected);
 }
 
 
@@ -650,6 +686,64 @@ fn gate_fixture(root: &Path) -> GateFixture {
         library_mod,
         version,
     }
+}
+
+#[test]
+fn filling_a_missing_logo_is_identity_fenced_and_changes_only_the_logo() {
+    let sandbox = tempdir().unwrap();
+    let source = copy_fixture(sandbox.path(), "legacy-logo.sqlite");
+    let store = open_legacy_replacement_store(sandbox.path());
+    store.import_legacy(&source, &RecordingVault::default()).unwrap();
+    let auth = full_authorization("local-user");
+    let get = ModsGetParams {
+        profile_id: "profile:legacy:1".into(),
+        profile_mod_id: "profile-mod:legacy:1".into(),
+    };
+    let (game_id, mut summary) = store.get_mod_summary(&auth, &get).unwrap();
+    assert_eq!(game_id, "game:drg");
+    assert!(summary.logo_url.is_none());
+    let mut expected = store.snapshot().unwrap();
+    let logo = "https://example.org/cover.jpg";
+    let reader = LibraryAuthorization::new("local-user", [READ_PERMISSION]);
+    let other = full_authorization("other");
+    assert!(matches!(store.get_mod_summary(&other, &get), Err(LibraryError::PermissionDenied(_))));
+    for denied in [&reader, &other] {
+        assert!(matches!(store.fill_mod_logo(denied, &summary, logo), Err(LibraryError::PermissionDenied(_))));
+    }
+    for field in 0..6 {
+        let mut stale = summary.clone();
+        let id = match field {
+            0 => &mut stale.profile_mod_id,
+            1 => &mut stale.incarnation_id,
+            2 => &mut stale.mod_id,
+            3 => &mut stale.r#mod.source_id,
+            4 => &mut stale.r#mod.remote_game_key,
+            _ => &mut stale.r#mod.remote_mod_id,
+        };
+        id.push_str("-stale");
+        assert!(matches!(store.fill_mod_logo(&auth, &stale, logo), Err(LibraryError::NotFound(_))));
+    }
+    let local = ModsGetParams { profile_id: get.profile_id.clone(), profile_mod_id: "profile-mod:legacy:2".into() };
+    let (_, local) = store.get_mod_summary(&auth, &local).unwrap();
+    assert!(store.fill_mod_logo(&auth, &local, logo).is_err());
+    assert_eq!(store.snapshot().unwrap(), expected);
+
+    let epoch = store.write_epoch().unwrap();
+    store.fill_mod_logo(&auth, &summary, logo).unwrap();
+    assert!(store.write_epoch().unwrap() > epoch);
+    store.fill_mod_logo(&auth, &summary, "https://example.org/late.jpg").unwrap();
+    summary.logo_url = Some(logo.into());
+    expected.mods.iter_mut().find(|item| item.mod_id == summary.mod_id).unwrap().logo_url = Some(logo.into());
+    assert_eq!(store.snapshot().unwrap(), expected);
+    assert_eq!(store.get_mod(&auth, &get).unwrap().summary, summary);
+    let listed = store.list_mods(&auth, &ModsListParams {
+        profile_id: get.profile_id.clone(), page_size: 10, cursor: None, query: None,
+        source_id: Some("modio".into()), enabled: None, group_id: None,
+    }).unwrap();
+    assert_eq!(listed.items, vec![summary]);
+    let restored = open_store(&sandbox.path().join("restored"));
+    restored.import_empty_snapshot(&serde_json::from_slice(&serde_json::to_vec(&expected).unwrap()).unwrap()).unwrap();
+    assert_eq!(restored.snapshot().unwrap(), expected);
 }
 
 #[test]

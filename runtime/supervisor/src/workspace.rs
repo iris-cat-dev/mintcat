@@ -182,7 +182,7 @@ struct WorkspaceRoot {
 
 fn open_root(runtime_dir: &Path, create: bool) -> io::Result<WorkspaceRoot> {
     let runtime_path = fs::canonicalize(runtime_dir)?;
-    let runtime = Directory::open(&runtime_path)?;
+    let runtime = Directory::open_parent(&runtime_path)?;
     let name = OsStr::new(ROOT);
     if create {
         match runtime.create_child(name) {
@@ -191,8 +191,12 @@ fn open_root(runtime_dir: &Path, create: bool) -> io::Result<WorkspaceRoot> {
         }
     }
     let dir = runtime.child(name)?;
+    let path = fs::canonicalize(runtime_path.join(name))?;
+    if path.parent() != Some(runtime_path.as_path()) {
+        return Err(invalid_entry("workspace root resolved outside its parent"));
+    }
     Ok(WorkspaceRoot {
-        path: fs::canonicalize(runtime_path.join(name))?,
+        path,
         dir,
         #[cfg(windows)]
         _runtime: runtime,
@@ -283,7 +287,7 @@ mod platform {
     pub(super) struct Directory(OwnedFd);
 
     impl Directory {
-        pub(super) fn open(path: &Path) -> io::Result<Self> {
+        pub(super) fn open_parent(path: &Path) -> io::Result<Self> {
             open_dir(fd::open(path, DIRECTORY, Mode::empty()))
         }
 
@@ -361,20 +365,22 @@ mod platform {
 
     pub(super) struct Directory {
         path: PathBuf,
-        // Do not share write/delete on visited directories: holding the handle prevents
-        // replacement or reparse modification while we resolve descendant paths by name.
+        // All pins deny replacement. Only the shared parent allows writes.
         _pin: File,
     }
 
     impl Directory {
-        pub(super) fn open(path: &Path) -> io::Result<Self> {
-            Self::open_path(path.to_owned())
+        pub(super) fn open_parent(path: &Path) -> io::Result<Self> {
+            // The cache also receives .part -> digest renames, which need write
+            // sharing on the destination directory. Keep denying delete, and pin
+            // worker-workspaces itself and all descendants without write sharing.
+            Self::open_path(path.to_owned(), FILE_SHARE_READ | FILE_SHARE_WRITE)
         }
 
-        fn open_path(path: PathBuf) -> io::Result<Self> {
+        fn open_path(path: PathBuf, share: u32) -> io::Result<Self> {
             let pin = fs::OpenOptions::new()
                 .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
-                .share_mode(FILE_SHARE_READ)
+                .share_mode(share)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&path)?;
             let metadata = pin.metadata()?;
@@ -390,7 +396,7 @@ mod platform {
             if !metadata.is_dir() || is_reparse(&metadata) {
                 return Err(invalid_entry("workspace entry is not a real directory"));
             }
-            Self::open_path(path)
+            Self::open_path(path, FILE_SHARE_READ)
         }
 
         pub(super) fn create_child(&self, name: &OsStr) -> io::Result<()> {
@@ -427,7 +433,7 @@ mod platform {
                     if reparse {
                         return fs::remove_dir(path);
                     }
-                    let child = Self::open_path(path)?;
+                    let child = Self::open_path(path, FILE_SHARE_READ)?;
                     child.remove_contents(None)?;
                     drop(child._pin);
                     fs::remove_dir(child.path)

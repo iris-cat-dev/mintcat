@@ -155,3 +155,71 @@ async fn abandoned_provider_turn_preserves_user_turn_and_rejects_concurrent_send
     assert_eq!(recovered.error_code.as_deref(), Some("TURN_INTERRUPTED"));
     assert!(recovered.timeline.iter().any(|item| item.role == "user" && item.content == "Keep this turn"));
 }
+
+#[tokio::test]
+async fn group_read_and_move_receipt_advance_content_revision_without_rebinding() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Library(AtomicU64);
+    #[async_trait]
+    impl ApplicationGateway for Library {
+        async fn execute(&self, request: ValidatedRequest) -> Result<Value, AppError> {
+            let params = request.envelope.params;
+            assert_eq!(params["profileId"], "profile-1", "the bound profile cannot change");
+            let revision = self.0.load(Ordering::Relaxed);
+            if request.envelope.method == "groups.list" {
+                return Ok(json!({"profileId":"profile-1","contentRevision":revision,"items":[
+                    {"groupId":"group-1","profileId":"profile-1","name":"Preload","groupType":"folder","sortOrder":0,"expanded":true}
+                ]}));
+            }
+            assert_eq!(params["expectedContentRevision"], revision, "unobserved or stale version reached the library");
+            let next = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(match request.envelope.method.as_str() {
+                "groups.create" => json!({"groupId":"group-1","profileId":"profile-1","name":"Preload","groupType":"folder","sortOrder":0,"expanded":true}),
+                "mods.move" => json!({"operationId":"move-1","profileId":"profile-1","revision":7,"contentRevision":next,"changed":true}),
+                method => panic!("unexpected command: {method}"),
+            })
+        }
+    }
+
+    let move_mod = |profile: &str, revision: u64| json!({
+        "profileId":profile,"expectedContentRevision":revision,"profileModId":"mod-1","groupId":"group-1","position":0
+    });
+    let tool = |id: &str, name: &str, params: Value| json!({
+        "id":id,"type":"function","function":{"name":name,"arguments":params.to_string()}
+    });
+    let batch = |calls: Vec<Value>| (200, json!({"choices":[{"message":{"role":"assistant","tool_calls":calls}}]}));
+    let (url, server) = provider(vec![
+        batch(vec![tool("create", "groups__create", json!({
+            "profileId":"profile-1","expectedContentRevision":11,"name":"Preload","groupType":"folder","position":0
+        }))]),
+        batch(vec![tool("read", "groups__list", json!({"profileId":"profile-1"}))]),
+        batch(vec![
+            tool("wrong-profile", "mods__move", move_mod("other-profile", 12)),
+            tool("unobserved-revision", "mods__move", move_mod("profile-1", 13)),
+            tool("move", "mods__move", move_mod("profile-1", 12)),
+        ]),
+        (200, final_response()),
+        batch(vec![tool("continue", "mods__move", move_mod("profile-1", 13))]),
+        (200, final_response()),
+    ], None);
+    let sandbox = TempDir::new().unwrap();
+    let db = sandbox.path().join("sessions.sqlite3");
+    let (_, network) = broker();
+    let gateway = Arc::new(Library(AtomicU64::new(11)));
+    let sessions = AgentSessions::open(&db, network.clone(), gateway.clone()).unwrap();
+    let session = sessions.create(CreateSession {
+        configuration: AgentConfiguration { base_url: url, model: "controlled".into(), credential_ref: None }, target: target(),
+    }).unwrap();
+    let first = sessions.send(SendMessage { session_id: session.session_id, expected_revision: 1, content: "Group and move a mod".into() }, "daemon-1").await.unwrap();
+    let moves: Vec<_> = first.timeline.iter().filter(|entry| entry.tool_name.as_deref() == Some("mods.move"))
+        .map(|entry| serde_json::from_str::<Value>(&entry.content).unwrap()).collect();
+    assert_eq!(moves.iter().map(|result| result["ok"].as_bool()).collect::<Vec<_>>(), [Some(false), Some(false), Some(true)]);
+    drop(sessions);
+
+    let reopened = AgentSessions::open(&db, network, gateway.clone()).unwrap();
+    let second = reopened.send(SendMessage { session_id: first.session_id, expected_revision: first.revision, content: "Move again".into() }, "daemon-1").await.unwrap();
+    assert_eq!(second.target.content_revision, 14);
+    assert_eq!(gateway.0.load(Ordering::Relaxed), 14);
+    server.join().unwrap();
+}

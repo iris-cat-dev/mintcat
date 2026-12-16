@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, path::{Path, PathBuf}};
 
-use mintcat_sdk::{ArtifactRef, ModRef};
+use mintcat_sdk::{ArtifactRef, ModRef, ModSummary};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -40,6 +40,8 @@ pub struct SourceAddVersion {
 pub struct SourceAddMetadata {
     pub display_name: String,
     pub profile_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_url: Option<String>,
     pub tags: Vec<String>,
     #[serde(default)]
     pub approval_status: String,
@@ -53,6 +55,8 @@ pub struct SourceAddMetadata {
 pub struct RemoteModMetadataUpdate {
     pub mod_id: String,
     pub profile_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_url: Option<String>,
     pub tags: Option<Vec<String>>,
     pub approval_status: Option<String>,
     pub online_update_at_ms: Option<i64>,
@@ -177,12 +181,15 @@ impl OwnerStore {
         }
         let existing = transaction.query_row("SELECT mod_id, game_id FROM library_mods WHERE source_id=?1 AND remote_game_key=?2 AND remote_mod_id=?3", params![reference.source_id, reference.remote_game_key, reference.remote_mod_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).optional()?;
         let approval_status = metadata.approval_status.trim();
+        let logo_url = metadata.logo_url.as_deref().map(str::trim)
+            .filter(|url| artifact.is_none() && !url.is_empty());
         let mod_id = if let Some((id, game_id)) = existing {
             if game_id != profile.game_id { return Err(LibraryError::InvalidRecord("source identity belongs to another game".into())); }
             if artifact.is_none() {
                 transaction.execute(
                     "UPDATE library_mods
                      SET url = CASE WHEN ?2 <> '' THEN ?2 ELSE url END,
+                         logo_url = COALESCE(?7, logo_url),
                          tags_json = ?3,
                          approval_status = ?4,
                          online_update_at_ms = CASE WHEN ?5 > 0 THEN ?5 ELSE online_update_at_ms END,
@@ -196,14 +203,28 @@ impl OwnerStore {
                         serde_json::to_string(&metadata.tags)?,
                         approval_status,
                         metadata.online_update_at_ms.max(0),
-                        now
+                        now,
+                        logo_url
                     ],
                 )?;
             }
             id
         } else {
             let id = Uuid::new_v4().to_string();
-            transaction.execute("INSERT INTO library_mods(mod_id,game_id,source_id,remote_game_key,remote_mod_id,name_id,display_name,original_name,url,tags_json,approval_status,last_update_at_ms,online_update_at_ms,online_available,local_missing,created_at_ms,updated_at_ms,revision,incarnation_id) VALUES(?1,?2,?3,?4,?5,?5,?6,?6,?7,?8,?9,0,?10,?11,0,?12,?12,1,?13)", params![id, profile.game_id, reference.source_id, reference.remote_game_key, reference.remote_mod_id, metadata.display_name.trim(), metadata.profile_url.as_deref().unwrap_or(""), serde_json::to_string(&metadata.tags)?, approval_status, metadata.online_update_at_ms.max(0), artifact.is_none(), now, Uuid::new_v4().to_string()])?;
+            transaction.execute(
+                "INSERT INTO library_mods(
+                    mod_id,game_id,source_id,remote_game_key,remote_mod_id,name_id,display_name,
+                    original_name,url,tags_json,approval_status,last_update_at_ms,online_update_at_ms,
+                    online_available,local_missing,created_at_ms,updated_at_ms,revision,incarnation_id,logo_url
+                 ) VALUES(?1,?2,?3,?4,?5,?5,?6,?6,?7,?8,?9,0,?10,?11,0,?12,?12,1,?13,?14)",
+                params![
+                    id, profile.game_id, reference.source_id, reference.remote_game_key,
+                    reference.remote_mod_id, metadata.display_name.trim(),
+                    metadata.profile_url.as_deref().unwrap_or(""), serde_json::to_string(&metadata.tags)?,
+                    approval_status, metadata.online_update_at_ms.max(0), artifact.is_none(), now,
+                    Uuid::new_v4().to_string(), logo_url
+                ],
+            )?;
             id
         };
         let mut version_ids = std::collections::HashSet::new();
@@ -284,6 +305,48 @@ impl OwnerStore {
         Ok(result)
     }
 
+    pub fn fill_mod_logo(
+        &self,
+        authorization: &LibraryAuthorization,
+        summary: &ModSummary,
+        logo_url: &str,
+    ) -> Result<(), LibraryError> {
+        authorization.require(METADATA_WRITE_PERMISSION)?;
+        let logo_url = logo_url.trim();
+        if logo_url.is_empty() || summary.r#mod.source_id == "local" {
+            return Err(LibraryError::InvalidRecord("expected a remote mod logo".into()));
+        }
+        // The remote lookup ran outside the writer lock. Recheck the exact
+        // membership and source, not merely another profile sharing the mod.
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (owned, missing): (bool, bool) = transaction.query_row(
+            "SELECT p.owner_scope = ?1, NULLIF(TRIM(m.logo_url), '') IS NULL
+             FROM library_profile_mods pm
+             JOIN library_profiles p ON p.profile_id = pm.profile_id
+             JOIN library_mods m ON m.mod_id = pm.mod_id
+             WHERE p.deleted_at_ms IS NULL AND pm.profile_mod_id = ?2 AND pm.incarnation_id = ?3
+               AND m.mod_id = ?4 AND m.source_id = ?5 AND m.remote_game_key = ?6 AND m.remote_mod_id = ?7",
+            params![
+                authorization.owner_scope(), summary.profile_mod_id, summary.incarnation_id,
+                summary.mod_id, summary.r#mod.source_id, summary.r#mod.remote_game_key,
+                summary.r#mod.remote_mod_id
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.ok_or_else(|| LibraryError::NotFound(summary.profile_mod_id.clone()))?;
+        if !owned {
+            return Err(LibraryError::PermissionDenied(summary.profile_mod_id.clone()));
+        }
+        if missing {
+            transaction.execute(
+                "UPDATE library_mods SET logo_url = ?2 WHERE mod_id = ?1",
+                params![summary.mod_id, logo_url],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn sync_remote_mod_metadata(
         &self,
         authorization: &LibraryAuthorization,
@@ -337,6 +400,7 @@ impl OwnerStore {
         transaction.execute(
             "UPDATE library_mods
              SET url = COALESCE(NULLIF(?2, ''), url),
+                 logo_url = COALESCE(?7, logo_url),
                  tags_json = COALESCE(?3, tags_json),
                  approval_status = COALESCE(?4, approval_status),
                  online_update_at_ms = CASE WHEN ?5 IS NOT NULL AND ?5 > 0 THEN ?5 ELSE online_update_at_ms END,
@@ -350,7 +414,8 @@ impl OwnerStore {
                 tags_json,
                 approval_status,
                 update.online_update_at_ms,
-                now
+                now,
+                update.logo_url.as_deref().map(str::trim).filter(|url| !url.is_empty())
             ],
         )?;
         if !update.versions.is_empty() {
@@ -425,7 +490,39 @@ mod tests {
         (root, store, auth, request)
     }
     fn metadata() -> SourceAddMetadata {
-        SourceAddMetadata { display_name:"Remote mod".into(),profile_url:Some("https://mod.io/g/drg/m/remote-mod".into()),tags:vec!["QoL".into()],approval_status:"Verified".into(),online_update_at_ms:1_700_000_000_000,versions:vec![SourceAddVersion {version_id:"v1".into(),remote_file_id:Some("file1".into()),file_size:42,display_version:"1.0.0".into()}],selected_version_id:Some("v1".into()) }
+        SourceAddMetadata { display_name:"Remote mod".into(),profile_url:Some("https://mod.io/g/drg/m/remote-mod".into()),logo_url:None,tags:vec!["QoL".into()],approval_status:"Verified".into(),online_update_at_ms:1_700_000_000_000,versions:vec![SourceAddVersion {version_id:"v1".into(),remote_file_id:Some("file1".into()),file_size:42,display_version:"1.0.0".into()}],selected_version_id:Some("v1".into()) }
+    }
+
+    #[test]
+    fn add_and_sync_replace_logos_only_with_nonempty_values() {
+        let (_root, store, auth, mut request) = fixture();
+        let first = "https://example.org/first.jpg";
+        let second = "https://example.org/second.jpg";
+        let mut data = metadata();
+        data.logo_url = Some(first.into());
+        let target = store.source_add_target(&auth, &request).unwrap();
+        let added = store.commit_source_add(&auth, "add", &request, &target, &data).unwrap();
+        let logo = || store.snapshot().unwrap().mods.remove(0).logo_url;
+        assert_eq!(logo().as_deref(), Some(first));
+
+        request.expected_content_revision = added.content_revision;
+        let target = store.source_add_target(&auth, &request).unwrap();
+        data.logo_url = Some(second.into());
+        store.commit_source_add(&auth, "replace", &request, &target, &data).unwrap();
+        data.logo_url = None;
+        store.commit_source_add(&auth, "missing", &request, &target, &data).unwrap();
+        assert_eq!(logo().as_deref(), Some(second));
+
+        let writer = LibraryAuthorization::new("owner", [METADATA_WRITE_PERMISSION]);
+        let mut update = RemoteModMetadataUpdate {
+            mod_id: added.mod_id, profile_url: None, logo_url: Some(first.into()), tags: None,
+            approval_status: None, online_update_at_ms: None, online_available: true,
+            versions: Vec::new(), current_version_id: None,
+        };
+        store.sync_remote_mod_metadata(&writer, &update).unwrap();
+        update.logo_url = Some("  ".into());
+        store.sync_remote_mod_metadata(&writer, &update).unwrap();
+        assert_eq!(logo().as_deref(), Some(first));
     }
 
     #[test]
@@ -574,7 +671,7 @@ mod tests {
         let digest = format!("sha256:{}", "a".repeat(64));
         request.reference.source_id="local".into();
         request.reference.remote_mod_id=digest.clone();
-        let metadata=SourceAddMetadata {display_name:"Local directory".into(),profile_url:None,tags:vec![],approval_status:String::new(),online_update_at_ms:0,versions:vec![SourceAddVersion {version_id:digest.clone(),remote_file_id:None,file_size:42,display_version:String::new()}],selected_version_id:Some(digest.clone())};
+        let metadata=SourceAddMetadata {display_name:"Local directory".into(),profile_url:None,logo_url:Some("https://example.org/ignored.jpg".into()),tags:vec![],approval_status:String::new(),online_update_at_ms:0,versions:vec![SourceAddVersion {version_id:digest.clone(),remote_file_id:None,file_size:42,display_version:String::new()}],selected_version_id:Some(digest.clone())};
         let mut artifact = ArtifactRef {digest:digest.clone(),size:42,verified:false,media_type:None};
         let before=store.snapshot().unwrap();
         assert!(store.commit_local_source_add(&auth,"local",&request,&target,&metadata,&artifact,&path,"generation").is_err());
@@ -583,6 +680,7 @@ mod tests {
         let added=store.commit_local_source_add(&auth,"local",&request,&target,&metadata,&artifact,&path,"generation").unwrap();
         assert!(added.profile_mod_created);
         let snapshot=store.snapshot().unwrap();
+        assert!(snapshot.mods[0].logo_url.is_none());
         assert_eq!(snapshot.profile_content_bindings[0].artifact_digest,digest);
         assert_eq!(snapshot.profile_content_bindings[0].profile_mod_id,added.profile_mod_id);
         assert_eq!(snapshot.profile_mods[0].used_version.as_deref(),Some(digest.as_str()));

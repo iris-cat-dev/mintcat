@@ -68,23 +68,29 @@
 
 - 左栏可折叠，游戏设置、存储、备份、网络与外观直接可达。保留顶栏快捷工具和底栏诊断；按 F1 查看当前页面的操作步骤。
 - 模组列表分开显示模组版本、适配游戏与精简标签。勾选行首或表头即可批量操作。添加旁的「同步订阅」读取 mod.io 订阅，启用旁的「房间同步」选择 DRG 联机要分享的模组。
+- 模组列表的「详细」模式显示在线模组封面。旧存档缺图时，滚动到对应模组即可自动补全并保存封面地址，无需重新导入。修复部分旧存档的更新时间显示为数万年后的问题。
 - 「下载管理」更名为「任务中心」。模组下载、导入、更新和安装共用紧凑列表，按进行中、待处理、已完成、已取消筛选。失败原因和解决入口直接显示在任务下方，底栏任务列表滚动时仍可打开任务中心。
 - Windows 新增模组缓存避开 C 盘和系统卷。更改目录不搬旧文件；可单独校验搬迁，或按盘预览并确认清理。在线旧版本默认保留。
+- 修复 Windows 游戏插件运行时，模组下载并校验完成后仍因缓存目录被占用而失败的问题。重试同一文件时可复用保留的完整下载断点。
 - 相同受管文件跳过重复写入，安全提交后释放中间备份；保留恢复和卸载所需原件。下载断点和打包工作区跟随缓存位置。
 - 空间不足时显示已知的盘符、缺口及清理入口。区分授权失效、目录占用、后台断开和失效任务记录。修复 Windows 代理子进程因缺少系统目录环境变量无法启动的问题。
 - 下载和安装失败时，显示已知的模组名、原因及处理方法。可从任务定位原配置中的模组，或直接打开授权、存储、恢复页面。只有确认过写入结果才说明版本未变、未写入游戏或已回滚。需要恢复或结果未确认的记录不会被清空。
 - 搜索授权可在原页完成，设置保存冲突保留草稿。后台断开不再误报加载成功，同一次断连只通知一次。技术详情默认收起，诊断包默认不含数据库快照。
+- 修复 Agent 助手建组后在原对话里移动或排序模组时报 `TARGET_MISMATCH`。助手跟进同一配置的内容版本，外部并发修改仍会阻止基于旧版本的写入。
 
 **Workbench and disk usage (unreleased)**
 
 - Collapsible navigation, page-specific F1 help, top shortcuts and status-bar diagnostics. Select rows in the table header for batch actions. Game compatibility and mod versions are separate; tags expand on demand.
 - Sync mod.io subscriptions next to Add mods. Choose DRG Room sync separately next to Enable.
+- Detailed view shows online mod covers. Missing cover URLs are fetched and saved as you scroll, without reimporting your library. Fixed update dates thousands of years in the future on some legacy imports.
 - Downloads is now Task Center. Filter mod downloads, imports, updates and installations by status. Failed tasks show the cause and next action inline. The shortcut to Task Center stays visible while scrolling the status-bar task list.
 - New Windows mod caches avoid C: and the system volume. Moving verified files is separate from changing the destination. Preview cleanup by drive; older online versions are optional.
+- Fixed a Windows cache lock that blocked verified mod downloads while game plugins were running. Retrying the same file can reuse the complete download checkpoint.
 - Skip unchanged managed files and release intermediate backups after a safe commit. Keep originals for uninstall and recovery. New partial downloads and build scratch follow the cache location.
 - Show actionable storage, authorization, lock and task errors. Keep Windows socket initialization working in the isolated proxy process.
 - Failed downloads and installs name the affected mod when known and link to the original profile, authorization, storage or recovery. File and version changes are reported only when confirmed. Clearing finished tasks keeps records with an unknown outcome or pending recovery.
 - Authorize a source directly in search. Keep settings drafts on a save conflict. A disconnected service no longer reports a successful load or sends repeated alerts. Technical details start collapsed; diagnostic exports exclude database snapshots by default.
+- Fixed `TARGET_MISMATCH` when moving or reordering mods after creating a group in the same Agent conversation. The assistant follows the bound profile's content revision without bypassing concurrent-edit checks.
 
 ### 桌面包标识
 

@@ -20,6 +20,7 @@ import {
   pickLocalFiles,
   pickSavePath,
   presentUiError,
+  publicWebUrl,
   publishUiSelection,
   runOneClickInstall,
   runOneClickUninstall,
@@ -130,6 +131,7 @@ export interface LibraryActions {
   moveMod(mod: ModSummary, position: number, groupId?: string): Promise<void>;
   moveModsBatch(ids: string[], groupId?: string): Promise<void>;
   sortMods(mode: ModSortMode): Promise<void>;
+  requestLogo(profileId: string, mod: ModSummary, apply: (url: string) => void): () => void;
   loadVersions(mod: ModSummary, refreshRemote?: boolean): Promise<void>;
   setVersion(mod: ModSummary, value: string): Promise<void>;
   importLocal(kind: 'file' | 'directory', groupId?: string): Promise<void>;
@@ -327,6 +329,16 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   let importJobs = new Set<string>(), importMarkTimer: number | undefined;
   const listeners = new Set<() => void>();
   const cache = new Map<string, { mods: ModsListResult; groups: GroupSummary[] }>(warm?.cache ?? []);
+  const logoRequests = new Map<string, Promise<string | undefined>>();
+  const pendingLogos = new Set<() => void>();
+  let activeLogos = 0;
+  const pumpLogos = () => {
+    for (const start of pendingLogos) {
+      if (activeLogos >= 2) break;
+      pendingLogos.delete(start);
+      start();
+    }
+  };
   const defaultProfileCreation = new Map<string, Promise<ProfileSummary | undefined>>();
   for (const task of tracked.values()) {
     // A new view needs its own initial job and receipt refresh.
@@ -1044,6 +1056,37 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       await mutate((profileId, revision) => context.call('mods.reorder', {
         profileId, expectedContentRevision: revision, profileModIds: ordered.map(mod => mod.profileModId),
       }, crypto.randomUUID()));
+    },
+    requestLogo(profileId, mod, apply) {
+      const { profileModId, incarnationId, modId } = mod;
+      const session = epoch;
+      const key = JSON.stringify([session, profileId, profileModId, incarnationId, modId]);
+      let visible = true;
+      const start = () => {
+        if (!alive() || session !== epoch || state.profileId !== profileId || mod.mod.sourceId === 'local') return;
+        let request = logoRequests.get(key);
+        if (!request) {
+          activeLogos++;
+          request = context.call('mods.refreshLogo', { profileId, profileModId }).then(result => {
+            if (!alive() || session !== epoch || result.profileModId !== profileModId
+              || result.incarnationId !== incarnationId || result.modId !== modId) return;
+            const url = publicWebUrl(result.logoUrl);
+            if (url) invalidate(profileId);
+            return url;
+          }, () => undefined).finally(() => {
+            activeLogos--;
+            pumpLogos();
+          });
+          // Remember misses too: scrolling and polling must not repeatedly query the source.
+          logoRequests.set(key, request);
+        }
+        void request.then(url => {
+          if (url && visible && alive() && session === epoch && state.profileId === profileId) apply(url);
+        });
+      };
+      if (logoRequests.has(key)) start();
+      else { pendingLogos.add(start); pumpLogos(); }
+      return () => { visible = false; pendingLogos.delete(start); };
     },
     async loadVersions(mod, refreshRemote = true) {
       const target = state.profileId, generation = renderGeneration, session = epoch;

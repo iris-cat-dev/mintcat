@@ -2206,6 +2206,11 @@
           "type": "string",
           "maxLength": 4096
         },
+        "logoUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
         "onlineAvailable": {
           "type": "boolean"
         },
