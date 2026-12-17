@@ -12,6 +12,7 @@ use mintcat_game_api::{
 };
 use mintcat_loader_ue4ss::{
     DeploymentContentKind, DeploymentManifest, is_empty_drg_paksync_receiver,
+    UE4SSL_LEGACY_CORE_TARGETS,
 };
 use mintcat_sdk::ArtifactRef;
 use serde::{Deserialize, Serialize};
@@ -412,10 +413,12 @@ pub fn detect_legacy_install(
         &loader,
         &loader_proxy,
         &loader_settings,
-    ] {
-        if legacy_file_type(root, relative)?.is_some_and(|kind| kind.is_file()) {
+    ].into_iter().map(str::to_owned).chain(
+        UE4SSL_LEGACY_CORE_TARGETS.iter().map(|target| format!("{binaries}/{target}")),
+    ) {
+        if legacy_file_type(root, &relative)?.is_some_and(|kind| kind.is_file()) {
             files.push(LegacyFileCandidate {
-                relative_path: relative.to_owned(),
+                relative_path: relative,
                 disposition: LegacyFileDisposition::TakeoverRequired,
                 reason:
                     "recognized legacy Mint/Mintcat output; backup and approve before replacement"
@@ -490,13 +493,8 @@ fn detect_legacy_ue4ss_mods(
         }
         let mod_dir = entry.path();
         for entry_point in ["main.dll", "js/main.js", "scripts/main.lua", "dlls/main.dll"] {
-            // The stock UE4SSL resource binds exactly these two entry points.
-            // They are loader files, not leftover profile mods. An unrelated
-            // entry point in either directory still needs to be reported.
-            if (name.eq_ignore_ascii_case("UE4SSL.JavaScript") && entry_point == "main.dll")
-                || (name.eq_ignore_ascii_case("UE4SSL.JavaScript.Framework")
-                    && entry_point == "js/main.js")
-            {
+            let loader_target = format!("ue4ss/mods/{name}/{entry_point}");
+            if UE4SSL_LEGACY_CORE_TARGETS.iter().any(|path| path.eq_ignore_ascii_case(&loader_target)) {
                 continue;
             }
             if legacy_file_type(&mod_dir, entry_point)?.is_some_and(|kind| kind.is_file()) {

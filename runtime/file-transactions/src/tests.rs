@@ -79,6 +79,8 @@ impl Fixture {
             plan_hash: "sha256:plan".to_owned(),
             module_lock_digest: "sha256:module-lock".to_owned(),
             files,
+            discard_originals: BTreeSet::new(),
+            prior_discards: PriorOriginalDiscards::new(),
         }
     }
 
@@ -176,7 +178,7 @@ fn original_is_retained_when_uninstall_preserves_an_external_change() {
     let first = fixture.install_files(&[("data", b"managed")]);
     let backup = backup_path(&fixture, &first);
     fs::write(&target, b"edited").unwrap();
-    let report = fixture.manager.uninstall_chain(&[first.receipt_id], &stopped, &FileCancellation::default()).unwrap();
+    let report = fixture.manager.uninstall_chain(&[first.receipt_id], &stopped, &FileCancellation::default(), &Default::default()).unwrap();
     assert_eq!(report.preserved_modified, ["data"]);
     assert_eq!(fixture.manager.cleanup_history(&fixture.root).unwrap(),
         TransactionCleanup { files: 0, bytes: 0, retained_bytes: 8 });
@@ -222,7 +224,7 @@ fn ten_identical_and_ten_changing_megabyte_installs_leave_no_intermediate_files(
             ids.push(receipt.receipt_id);
         }
         ids.reverse();
-        fixture.manager.uninstall_chain(&ids, &stopped, &FileCancellation::default()).unwrap();
+        fixture.manager.uninstall_chain(&ids, &stopped, &FileCancellation::default(), &Default::default()).unwrap();
         assert!(!fixture.root.join("data").exists());
         assert_eq!(transaction_bytes(&fixture.root, "backups"), 0);
         assert_eq!(transaction_bytes(&fixture.root, "saved"), 0);
@@ -283,6 +285,63 @@ fn preflight_sums_only_new_staging_and_restored_originals() {
 }
 
 #[test]
+fn takeover_backup_survives_a_crash_until_the_commit_decision() {
+    for crash in 1..=3 {
+        let fixture = Fixture::new();
+        let target = fixture.root.join("data");
+        fs::write(&target, b"legacy").unwrap();
+        let grant = fixture.grant(b"installed");
+        let mut request = fixture.request(vec![DeployFile {
+            relative_path: "data".into(), artifact: &grant,
+            expected_target: ExpectedTarget::Digest(content_digest(b"legacy")),
+            owner: "module:loader".into(), install_mode: None,
+        }]);
+        request.discard_originals.insert("data".into());
+        let prepared = fixture.manager.prepare(request, &stopped).unwrap();
+        assert!(matches!(fixture.manager.commit_with_crash(prepared, crash), Err(FileTransactionError::SimulatedCrash)));
+        assert_eq!(transaction_bytes(&fixture.root, "backups"), 6);
+        let manager = fixture.reopen_manager();
+        let mut reports = manager.recover_incomplete(&stopped).unwrap();
+        let recovered = reports.pop().unwrap();
+        if crash == 3 {
+            assert_eq!(recovered.disposition, RecoveryDisposition::RecoveredCommitted);
+            assert_eq!(fs::read(&target).unwrap(), b"installed");
+            assert_eq!(transaction_bytes(&fixture.root, "backups"), 0);
+            let receipt = recovered.receipt.unwrap();
+            let result = manager.uninstall_chain(
+                &[receipt.receipt_id], &stopped, &FileCancellation::default(), &Default::default(),
+            ).unwrap();
+            assert_eq!(result.removed, ["data"]);
+            assert!(!target.exists());
+        } else {
+            assert_eq!(recovered.disposition, RecoveryDisposition::RolledBack);
+            assert_eq!(fs::read(&target).unwrap(), b"legacy");
+        }
+    }
+}
+
+#[test]
+fn replacing_a_pre_fix_takeover_prunes_without_reviving_the_old_file() {
+    let fixture = Fixture::new();
+    let retired = fixture.root.join("retired");
+    fs::write(&retired, b"legacy").unwrap();
+    let pre_fix = fixture.install_files(&[("retired", b"installed")]);
+    let grant = fixture.grant(b"next");
+    let mut request = fixture.request(vec![DeployFile {
+        relative_path: "next".into(), artifact: &grant, expected_target: ExpectedTarget::Absent,
+        owner: "module:loader".into(), install_mode: None,
+    }]);
+    request.prior_discards.insert(pre_fix.receipt_id, ["retired".into()].into());
+    let replacement = fixture.manager.prepare(request, &stopped).unwrap();
+    let receipt = fixture.manager.commit(replacement, &FileCancellation::default()).unwrap().receipt.unwrap();
+    assert_eq!(receipt.pruned_files, [PrunedFile {
+        relative_path: "retired".into(), disposition: PruneDisposition::Removed,
+    }]);
+    assert!(!retired.exists());
+    assert_eq!(transaction_bytes(&fixture.root, "backups"), 0);
+}
+
+#[test]
 fn recovery_releases_only_after_a_durable_index_and_keeps_originals_until_restored() {
     for crash in 1..=3 {
         let fixture = Fixture::new();
@@ -306,7 +365,7 @@ fn recovery_releases_only_after_a_durable_index_and_keeps_originals_until_restor
         }
         ids.push(original.receipt_id);
         assert_eq!(transaction_bytes(&fixture.root, "backups"), 8);
-        manager.uninstall_chain(&ids, &stopped, &FileCancellation::default()).unwrap();
+        manager.uninstall_chain(&ids, &stopped, &FileCancellation::default(), &Default::default()).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"original");
         assert_eq!(transaction_bytes(&fixture.root, "backups"), 0);
         assert_eq!(transaction_bytes(&fixture.root, "saved"), 0);
@@ -347,7 +406,7 @@ fn historical_cleanup_is_opt_in_revalidates_and_does_not_scan_unknown_files() {
     assert_eq!(manager.cleanup_history(&fixture.root).unwrap().bytes, 0);
     assert!(!old.exists());
     assert_eq!(fs::read(&unknown).unwrap(), b"user");
-    manager.uninstall_chain(&[third.receipt_id, second.receipt_id, first.receipt_id], &stopped, &FileCancellation::default()).unwrap();
+    manager.uninstall_chain(&[third.receipt_id, second.receipt_id, first.receipt_id], &stopped, &FileCancellation::default(), &Default::default()).unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"original");
     let id: String = fixture.database.connection().unwrap().query_row(
         "SELECT transaction_id FROM file_transactions WHERE kind='uninstall'", [], |row| row.get(0),
@@ -469,7 +528,7 @@ fn commit_persists_complete_receipt_and_uninstall_preserves_modified_and_foreign
     fs::write(fixture.root.join("config/mintcat.ini"), b"user-edit").unwrap();
     let report = fixture
         .manager
-        .uninstall_chain(&[receipt.receipt_id.clone()], &stopped, &FileCancellation::default())
+        .uninstall_chain(&[receipt.receipt_id.clone()], &stopped, &FileCancellation::default(), &Default::default())
         .unwrap();
 
     assert_eq!(
@@ -762,7 +821,7 @@ fn uninstall_recovers_every_rename_before_phase_update_and_the_commit_decision()
         let receipt = fixture.install_files(&[("original", b"installed"), ("added", b"addition")]);
         let ids = vec![receipt.receipt_id.clone()];
         let error = fixture.manager.uninstall_chain_internal(
-            &ids, &stopped, &FileCancellation::default(), Some(crash), None,
+            &ids, &stopped, &FileCancellation::default(), &Default::default(), Some(crash), None,
         ).unwrap_err();
         assert!(matches!(error, FileTransactionError::SimulatedCrash));
         let manager = fixture.reopen_manager();
@@ -795,7 +854,7 @@ fn uninstall_validates_all_original_backups_before_any_target_write() {
         .join(receipt.files[1].backup_relative_path.as_ref().unwrap());
     fs::write(backup, b"corruption").unwrap();
     assert!(matches!(
-        fixture.manager.uninstall_chain(&[receipt.receipt_id.clone()], &stopped, &FileCancellation::default()),
+        fixture.manager.uninstall_chain(&[receipt.receipt_id.clone()], &stopped, &FileCancellation::default(), &Default::default()),
         Err(FileTransactionError::RecoveryRequired { .. })
     ));
     assert_eq!(fs::read(fixture.root.join("a")).unwrap(), b"installed-a");
@@ -812,13 +871,13 @@ fn uninstall_chain_restores_oldest_original_once_and_rejects_partial_or_wrong_or
     assert!(!fixture.root.join("first-only").exists());
     for invalid in [vec![newest.receipt_id.clone()], vec![oldest.receipt_id.clone(), newest.receipt_id.clone()]] {
         assert!(matches!(
-            fixture.manager.uninstall_chain(&invalid, &stopped, &FileCancellation::default()),
+            fixture.manager.uninstall_chain(&invalid, &stopped, &FileCancellation::default(), &Default::default()),
             Err(FileTransactionError::InvalidRequest(_))
         ));
         assert_eq!(fs::read(fixture.root.join("shared")).unwrap(), b"second");
     }
     let ids = vec![newest.receipt_id.clone(), oldest.receipt_id.clone()];
-    let report = fixture.manager.uninstall_chain(&ids, &stopped, &FileCancellation::default()).unwrap();
+    let report = fixture.manager.uninstall_chain(&ids, &stopped, &FileCancellation::default(), &Default::default()).unwrap();
     assert_eq!(report.processed_receipt_ids, ids);
     assert_eq!(report.restored, ["shared"]);
     assert_eq!(report.removed, ["second-only"]);
@@ -836,13 +895,13 @@ fn uninstall_cancellation_before_mutation_keeps_receipts_and_during_commit_compl
     let ids = vec![newest.receipt_id.clone(), oldest.receipt_id.clone()];
     let cancelled = FileCancellation::default();
     cancelled.request();
-    let report = fixture.manager.uninstall_chain(&ids, &stopped, &cancelled).unwrap();
+    let report = fixture.manager.uninstall_chain(&ids, &stopped, &cancelled, &Default::default()).unwrap();
     assert_eq!(report.disposition, UninstallDisposition::Cancelled);
     assert!(report.processed_receipt_ids.is_empty());
     assert_eq!(fs::read(fixture.root.join("shared")).unwrap(), b"second");
     assert_eq!(fixture.manager.active_receipts_for_installation("install-1").unwrap(), [newest, oldest]);
     let during = FileCancellation::default();
-    let report = fixture.manager.uninstall_chain_internal(&ids, &stopped, &during, None, Some(1)).unwrap();
+    let report = fixture.manager.uninstall_chain_internal(&ids, &stopped, &during, &Default::default(), None, Some(1)).unwrap();
     assert_eq!(report.disposition, UninstallDisposition::Completed);
     assert!(report.cancel_requested_during_commit);
     assert_eq!(report.processed_receipt_ids, ids);
@@ -858,7 +917,7 @@ fn uninstall_recovery_fences_unknown_external_changes_and_blocks_new_installs() 
     let receipt = fixture.install_files(&[("original", b"installed"), ("added", b"addition")]);
     let ids = vec![receipt.receipt_id.clone()];
     assert!(matches!(
-        fixture.manager.uninstall_chain_internal(&ids, &stopped, &FileCancellation::default(), Some(2), None),
+        fixture.manager.uninstall_chain_internal(&ids, &stopped, &FileCancellation::default(), &Default::default(), Some(2), None),
         Err(FileTransactionError::SimulatedCrash)
     ));
     fs::write(fixture.root.join("original"), b"user-change").unwrap();
@@ -887,7 +946,7 @@ fn uninstall_preserves_missing_and_modified_paths_across_entire_chain() {
     fs::write(fixture.root.join("modified"), b"user").unwrap();
     fs::remove_file(fixture.root.join("missing")).unwrap();
     let report = fixture.manager.uninstall_chain(
-        &[newest.receipt_id, oldest.receipt_id], &stopped, &FileCancellation::default(),
+        &[newest.receipt_id, oldest.receipt_id], &stopped, &FileCancellation::default(), &Default::default(),
     ).unwrap();
     assert_eq!(report.preserved_modified, ["modified"]);
     assert_eq!(report.missing, ["missing"]);
@@ -911,13 +970,13 @@ fn uninstall_physical_root_alias_excludes_conflicting_operation() {
     request.root = alias;
     let held = fixture.manager.prepare(request, &stopped).unwrap();
     assert!(matches!(
-        fixture.reopen_manager().uninstall_chain(&[receipt.receipt_id.clone()], &stopped, &FileCancellation::default()),
+        fixture.reopen_manager().uninstall_chain(&[receipt.receipt_id.clone()], &stopped, &FileCancellation::default(), &Default::default()),
         Err(FileTransactionError::RootBusy(_))
     ));
     assert_eq!(fs::read(fixture.root.join("installed")).unwrap(), b"installed");
     drop(held);
     assert_eq!(fixture.manager.recover_incomplete(&stopped).unwrap()[0].disposition, RecoveryDisposition::RolledBack);
-    let report = fixture.manager.uninstall_chain(&[receipt.receipt_id], &stopped, &FileCancellation::default()).unwrap();
+    let report = fixture.manager.uninstall_chain(&[receipt.receipt_id], &stopped, &FileCancellation::default(), &Default::default()).unwrap();
     assert_eq!(report.removed, ["installed"]);
 }
 
@@ -929,7 +988,7 @@ fn interrupted_multi_receipt_uninstall_keeps_the_whole_newest_install_active() {
     let newest = fixture.install_files(&[("shared", b"second"), ("old-added", b"old-added"), ("new-added", b"new-added")]);
     let ids = vec![newest.receipt_id.clone(), oldest.receipt_id.clone()];
     assert!(matches!(
-        fixture.manager.uninstall_chain_internal(&ids, &stopped, &FileCancellation::default(), Some(3), None),
+        fixture.manager.uninstall_chain_internal(&ids, &stopped, &FileCancellation::default(), &Default::default(), Some(3), None),
         Err(FileTransactionError::SimulatedCrash)
     ));
     let manager = fixture.reopen_manager();
@@ -938,7 +997,7 @@ fn interrupted_multi_receipt_uninstall_keeps_the_whole_newest_install_active() {
     assert_eq!(fs::read(fixture.root.join("old-added")).unwrap(), b"old-added");
     assert_eq!(fs::read(fixture.root.join("new-added")).unwrap(), b"new-added");
     assert_eq!(manager.active_receipts_for_installation("install-1").unwrap(), [newest, oldest]);
-    let report = manager.uninstall_chain(&ids, &stopped, &FileCancellation::default()).unwrap();
+    let report = manager.uninstall_chain(&ids, &stopped, &FileCancellation::default(), &Default::default()).unwrap();
     assert_eq!(report.processed_receipt_ids, ids);
     assert_eq!(fs::read(fixture.root.join("shared")).unwrap(), b"original");
     assert!(!fixture.root.join("old-added").exists());
@@ -992,7 +1051,7 @@ fn reapply_reconciles_pre_upgrade_receipts_without_reclaiming_pruned_paths() {
     fs::write(fixture.root.join(V1), b"v1").unwrap();
     fs::write(fixture.root.join("modified"), b"managed").unwrap();
     let ids = [fourth, third, second, first].map(|receipt| receipt.receipt_id);
-    fixture.manager.uninstall_chain(&ids, &stopped, &FileCancellation::default()).unwrap();
+    fixture.manager.uninstall_chain(&ids, &stopped, &FileCancellation::default(), &Default::default()).unwrap();
     assert_eq!(fs::read(fixture.root.join(ORIGINAL)).unwrap(), b"new external original");
     assert_eq!(fs::read(fixture.root.join(V1)).unwrap(), b"v1");
     assert_eq!(fs::read(fixture.root.join("modified")).unwrap(), b"managed");
@@ -1047,7 +1106,7 @@ fn reapply_preserves_a_stale_path_redirected_outside_the_game() {
         disposition: PruneDisposition::PreservedModified,
     }]);
     fixture.manager.uninstall_chain(
-        &[second.receipt_id, first.receipt_id], &stopped, &FileCancellation::default(),
+        &[second.receipt_id, first.receipt_id], &stopped, &FileCancellation::default(), &Default::default(),
     ).unwrap();
     assert_eq!(fs::read_link(&old_mod).unwrap(), outside);
     assert_eq!(fs::read(outside.join("main.dll")).unwrap(), b"installed");
@@ -1064,7 +1123,7 @@ fn committed_uninstall_lookup_recovers_exact_chain_result_without_replaying_file
     assert!(!fixture.manager.has_unresolved_for_installation("install-1").unwrap());
     let cancellation = FileCancellation::default();
     assert!(matches!(
-        fixture.manager.uninstall_chain_internal(&ids, &stopped, &cancellation, Some(4), Some(1)),
+        fixture.manager.uninstall_chain_internal(&ids, &stopped, &cancellation, &Default::default(), Some(4), Some(1)),
         Err(FileTransactionError::SimulatedCrash)
     ));
     let manager = fixture.reopen_manager();

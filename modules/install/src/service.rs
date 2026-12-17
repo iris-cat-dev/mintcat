@@ -6,18 +6,22 @@ use std::{
 
 use mintcat_engine_unreal_pak::{UnrealEngineLimits, UnrealZipInput};
 use mintcat_game_api::{
-    canonical_digest, DeployPrecondition, GameBuildProgress, GameInputFormat, LegacyFileDisposition, LegacyInstallReport,
+    canonical_digest, DeployPrecondition, GameBuildProgress, GameDeployFile, GameInputFormat,
+    LegacyFileDisposition, LegacyInstallReport,
     ValidatedGameInstallation,
 };
 use mintcat_library_service::{
     LibraryAuthorization, LibraryError, LibraryStore, ProfileContentGuard,
     CONTENT_WRITE_PERMISSION, READ_PERMISSION,
 };
-use mintcat_loader_ue4ss::{DRG_PAKSYNC_RESOURCE_ID, supports_drg_paksync_receiver};
+use mintcat_loader_ue4ss::{
+    supports_drg_paksync_receiver, DRG_PAKSYNC_RESOURCE_ID, UE4SSL_LEGACY_CORE_TARGETS,
+};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore};
 use mintcat_runtime_file_transactions::{
     CommitDisposition, DeployFile, DeployRequest, ExpectedTarget, FileCancellation,
-    FileTransactionError, FileTransactionManager, UninstallDisposition,
+    FileTransactionError, FileTransactionManager, PriorOriginalDiscards,
+    UninstallDisposition,
 };
 use mintcat_runtime_kernel::KernelDatabase;
 use mintcat_source_local::LocalSource;
@@ -183,20 +187,24 @@ impl InstallService {
         // A receiver-only install does not take over legacy integration paths.
         // On reapply the transaction separately prunes exact receipt-owned bytes.
         let build_plan = &executed.product.build_plan;
-        if active_receipts.is_empty()
-            && build_plan.game_id == "game:drg"
+        let receiver_only = build_plan.game_id == "game:drg"
             && build_plan.variant_id == "steam"
             && build_plan.ordered_inputs.is_empty()
             && build_plan.outputs.is_empty()
             && executed.product.companion_manifests.iter().flat_map(|manifest| &manifest.resource_locks)
-                .any(|lock| lock.resource_id == DRG_PAKSYNC_RESOURCE_ID && supports_drg_paksync_receiver(&lock.version))
-        {
+                .any(|lock| lock.resource_id == DRG_PAKSYNC_RESOURCE_ID && supports_drg_paksync_receiver(&lock.version));
+        if active_receipts.is_empty() {
             for candidate in &mut legacy_install.files {
+                let loader_core = is_drg_legacy_loader_core(build_plan.game_id.as_str(), &candidate.relative_path);
                 if candidate.disposition == LegacyFileDisposition::TakeoverRequired
-                    && !deploy_plan.files.iter().any(|file| file.target_relative_path.eq_ignore_ascii_case(&candidate.relative_path))
+                    && (receiver_only || loader_core)
+                    && !deploy_plan.files.iter().any(|file| {
+                        file.target_relative_path.eq_ignore_ascii_case(&candidate.relative_path)
+                            && (!loader_core || file.owner == "game:drg/loader-resource")
+                    })
                 {
                     candidate.disposition = LegacyFileDisposition::ForeignPreserved;
-                    candidate.reason = "outside the Room Pak Sync receiver deployment; ownership is unverified".into();
+                    candidate.reason = "outside the deployment; ownership is unverified".into();
                 }
             }
             legacy_install.requires_approval = legacy_install.files.iter()
@@ -334,6 +342,11 @@ impl InstallService {
             .map(|file| self.artifacts.grant_blob(&file.artifact))
             .collect::<Result<Vec<_>, _>>()?;
         let files = deploy_files(&stored.plan, &grants);
+        let discard_originals = stored.plan.deploy_plan.files.iter()
+            .filter(|file| approved_takeover(&stored.plan, file))
+            .map(|file| file.target_relative_path.clone())
+            .collect();
+        let prior_discards = self.prior_original_discards(&stored.plan.profile.installation_id)?;
         let guard_adapter = adapter.clone();
         let process_guard = move |root: &Path| guard_adapter.ensure_stopped(root);
 
@@ -354,6 +367,8 @@ impl InstallService {
                 plan_hash: stored.plan.plan_hash.clone(),
                 module_lock_digest: stored.plan.module_closure.digest.clone(),
                 files,
+                discard_originals,
+                prior_discards,
             },
             &process_guard,
         ) {
@@ -417,9 +432,42 @@ impl InstallService {
             .ok_or_else(|| InstallError::PlanNotFound(newest.plan_hash.clone()))?;
         let adapter = self.adapters.get(&plan.profile.game_id, &plan.module_closure.digest)?;
         let process_guard = move |root: &Path| adapter.ensure_stopped(root);
+        let prior_discards = self.prior_original_discards(&request.installation_id)?;
         let receipt_ids = active.into_iter().map(|receipt| receipt.receipt_id).collect::<Vec<_>>();
-        let report = self.transactions.uninstall_chain(&receipt_ids, &process_guard, cancellation)?;
+        let report = self.transactions.uninstall_chain(
+            &receipt_ids, &process_guard, cancellation, &prior_discards,
+        )?;
         Ok(uninstall_result(request, report))
+    }
+
+    fn prior_original_discards(
+        &self,
+        installation_id: &str,
+    ) -> Result<PriorOriginalDiscards, InstallError> {
+        let mut discards = PriorOriginalDiscards::new();
+        let takeovers = self.plans.active_takeovers(
+            installation_id, self.authorization.owner_scope(), LEGACY_TAKEOVER_APPROVAL,
+        )?;
+        for (receipt, plan) in takeovers {
+            if receipt.owner_scope != plan.owner_scope {
+                continue;
+            }
+            verify_install_plan(&plan)?;
+            let paths = plan.deploy_plan.files.iter().filter(|file| approved_takeover(&plan, file))
+                .filter_map(|file| {
+                    let DeployPrecondition::Digest(digest) = &file.precondition else { return None };
+                    receipt.files.iter().find(|old| {
+                        !old.discard_original && old.backup_relative_path.is_some()
+                            && old.relative_path == file.target_relative_path && old.owner == file.owner
+                            && old.before_digest.as_ref() == Some(digest)
+                            && old.installed_digest == file.artifact.digest
+                    }).map(|old| old.relative_path.clone())
+                }).collect::<BTreeSet<_>>();
+            if !paths.is_empty() {
+                discards.insert(receipt.receipt_id, paths);
+            }
+        }
+        Ok(discards)
     }
 
     pub fn uninstall_receipt(
@@ -832,6 +880,31 @@ fn mod_input_error(input: &ProfileInputSnapshot, error: impl std::fmt::Display) 
         failed_mod: failed_mod_context(input),
         reason: error.to_string(),
     }
+}
+
+fn is_drg_legacy_loader_core(game_id: &str, path: &str) -> bool {
+    if game_id != "game:drg" {
+        return false;
+    }
+    let mut parts = path.splitn(4, '/');
+    matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(fsd), Some(binaries), Some(variant), Some(target))
+            if fsd.eq_ignore_ascii_case("FSD") && binaries.eq_ignore_ascii_case("Binaries")
+                && (variant.eq_ignore_ascii_case("Win64") || variant.eq_ignore_ascii_case("WinGDK"))
+                && UE4SSL_LEGACY_CORE_TARGETS.iter().any(|path| path.eq_ignore_ascii_case(target)))
+}
+
+fn approved_takeover(plan: &ImmutableInstallPlan, file: &GameDeployFile) -> bool {
+    // Older DRG workers only reported the top-level legacy files. The same
+    // approval covered these exact, digest-bound stock loader deployment paths.
+    plan.required_approvals.contains(LEGACY_TAKEOVER_APPROVAL)
+        && plan.legacy_install.requires_approval
+        && matches!(&file.precondition, DeployPrecondition::Digest(_))
+        && (plan.legacy_install.files.iter().any(|candidate| {
+            candidate.disposition == LegacyFileDisposition::TakeoverRequired
+                && candidate.relative_path.eq_ignore_ascii_case(&file.target_relative_path)
+        }) || (file.owner == "game:drg/loader-resource"
+            && is_drg_legacy_loader_core(&plan.profile.game_id, &file.target_relative_path)))
 }
 
 fn deploy_files<'a>(

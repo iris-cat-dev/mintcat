@@ -1,18 +1,20 @@
 use super::*;
-use std::collections::{hash_map::Entry, BTreeSet, HashSet};
+use std::collections::{hash_map::Entry, HashSet};
 
 pub(super) struct TrackedFile<'a> {
     pub relative: PathBuf,
     pub newest: &'a ReceiptFile,
     pub oldest: &'a ReceiptFile,
     pub source: &'a InstallReceipt,
+    pub discard_original: bool,
 }
 
 // A retire record ends the ownership history of one path, not of its whole receipt.
 // A later installation of that path starts a new history with a new original.
-pub(super) fn tracked_files(
-    receipts: &[InstallReceipt],
-) -> Result<Vec<TrackedFile<'_>>, FileTransactionError> {
+pub(super) fn tracked_files<'a>(
+    receipts: &'a [InstallReceipt],
+    prior_discards: &PriorOriginalDiscards,
+) -> Result<Vec<TrackedFile<'a>>, FileTransactionError> {
     let mut files: Vec<TrackedFile<'_>> = Vec::new();
     let mut by_path = HashMap::<String, (usize, Option<usize>)>::new();
     for (receipt_index, receipt) in receipts.iter().enumerate() {
@@ -37,6 +39,7 @@ pub(super) fn tracked_files(
                             newest: file,
                             oldest: file,
                             source: receipt,
+                            discard_original: false,
                         });
                         index
                     });
@@ -63,6 +66,11 @@ pub(super) fn tracked_files(
                 }
             }
         }
+    }
+    for file in &mut files {
+        file.discard_original = file.oldest.discard_original
+            || prior_discards.get(&file.source.receipt_id)
+                .is_some_and(|paths| paths.contains(&file.oldest.relative_path));
     }
     Ok(files)
 }
@@ -122,6 +130,9 @@ impl<'a> Staging<'a> {
         index: usize,
         file: &'a TrackedFile<'a>,
     ) -> Result<Option<(String, u64)>, FileTransactionError> {
+        if file.discard_original {
+            return Ok(None);
+        }
         let Some(digest) = &file.oldest.before_digest else {
             return Ok(None);
         };
@@ -286,9 +297,10 @@ pub(super) fn plan_prune<'a>(
             after_size,
             staged_relative_path,
             retires_path: true,
+            discard_original: file.discard_original,
             backup_relative_path: Some(format!("backups/{index:08}")),
             original_mode,
-            install_mode: file.oldest.original_mode,
+            install_mode: if file.discard_original { None } else { file.oldest.original_mode },
             created_parent_dirs: Vec::new(),
             state: EntryState::Prepared,
         });

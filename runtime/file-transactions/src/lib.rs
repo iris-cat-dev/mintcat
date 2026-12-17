@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -138,6 +138,10 @@ pub struct DeployFile<'a> {
     pub install_mode: Option<u32>,
 }
 
+/// Confirmed takeover originals in receipts written before `discardOriginal` was recorded.
+/// Keys are source receipt IDs and exact receipt-relative paths.
+pub type PriorOriginalDiscards = BTreeMap<String, BTreeSet<String>>;
+
 pub struct DeployRequest<'a> {
     pub installation_id: String,
     pub owner_scope: String,
@@ -147,6 +151,8 @@ pub struct DeployRequest<'a> {
     pub plan_hash: String,
     pub module_lock_digest: String,
     pub files: Vec<DeployFile<'a>>,
+    pub discard_originals: BTreeSet<String>,
+    pub prior_discards: PriorOriginalDiscards,
 }
 
 pub trait TargetProcessGuard: Send + Sync {
@@ -233,6 +239,8 @@ struct JournalEntry {
     staged_relative_path: Option<String>,
     #[serde(default)]
     retires_path: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    discard_original: bool,
     backup_relative_path: Option<String>,
     original_mode: Option<u32>,
     install_mode: Option<u32>,
@@ -296,6 +304,8 @@ pub struct ReceiptFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_mode: Option<u32>,
     pub backup_relative_path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discard_original: bool,
     pub created_parent_dirs: Vec<String>,
 }
 
@@ -478,7 +488,7 @@ impl FileTransactionManager {
         create_dir_all(&backup_root)?;
         ensure_same_filesystem(&root, &target_area)?;
 
-        let tracked = tracked_files(&receipts)?;
+        let tracked = tracked_files(&receipts, &request.prior_discards)?;
         let owned: HashMap<_, _> = tracked.iter()
             .map(|file| (path_identity_key(&file.relative), file))
             .collect();
@@ -493,7 +503,10 @@ impl FileTransactionManager {
             let (before_digest, original_mode) =
                 validate_expected_target(&target, &relative, &file.expected_target)?;
             let descriptor = &file.artifact.descriptor;
-            let unchanged = if let Some(previous) = owned.get(&key) {
+            let previous = owned.get(&key);
+            let discard_original = previous.is_none() && before_digest.is_some()
+                && request.discard_originals.contains(&file.relative_path);
+            let unchanged = if let Some(previous) = previous {
                 if relative != previous.relative {
                     return Err(FileTransactionError::DuplicateTarget(file.relative_path));
                 }
@@ -534,6 +547,7 @@ impl FileTransactionManager {
                 after_size: descriptor.size,
                 staged_relative_path,
                 retires_path: false,
+                discard_original,
                 backup_relative_path,
                 original_mode,
                 install_mode: file.install_mode,
@@ -1556,6 +1570,7 @@ fn build_receipt(journal: &FileTransactionJournal) -> Result<InstallReceipt, Fil
             installed_mode: mode(&metadata),
             requested_mode: entry.install_mode,
             backup_relative_path: entry.backup_relative_path.clone(),
+            discard_original: entry.discard_original,
             created_parent_dirs: entry.created_parent_dirs.clone(),
         });
     }

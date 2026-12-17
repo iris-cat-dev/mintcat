@@ -1,3 +1,4 @@
+use mintcat_runtime_file_transactions::InstallReceipt;
 use mintcat_runtime_kernel::KernelDatabase;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
@@ -178,6 +179,26 @@ impl InstallPlanStore {
             .optional()?;
         raw.map(|raw| serde_json::from_str(&raw).map_err(InstallError::from))
             .transpose()
+    }
+
+    pub(crate) fn active_takeovers(
+        &self, installation_id: &str, owner_scope: &str, approval: &str,
+    ) -> Result<Vec<(InstallReceipt, ImmutableInstallPlan)>, InstallError> {
+        let connection = self.database.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT i.receipt_json, p.plan_json FROM install_receipts i
+             JOIN install_plans p ON p.plan_hash = json_extract(i.receipt_json, '$.planHash')
+               AND p.installation_id = i.installation_id AND p.state IN ('applying', 'applied')
+             WHERE i.installation_id = ?1 AND i.owner_scope = ?2 AND i.state = 'active'
+               AND EXISTS (SELECT 1 FROM json_each(p.plan_json, '$.requiredApprovals') WHERE value = ?3)",
+        )?;
+        let rows = statement.query_map(params![installation_id, owner_scope, approval], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (receipt, plan) = row?;
+            Ok((serde_json::from_str(&receipt)?, serde_json::from_str(&plan)?))
+        }).collect()
     }
 
     pub fn plans(&self) -> Result<Vec<StoredPlan>, InstallError> {

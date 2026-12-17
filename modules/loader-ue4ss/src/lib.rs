@@ -22,6 +22,12 @@ pub use archive::decode_zip_entry_name;
 pub use settings::Ue4ssSettings;
 
 const UE4SS_SETTINGS_TARGET: &str = "ue4ss/UE4SS-settings.ini";
+pub const UE4SSL_LEGACY_CORE_TARGETS: &[&str] = &[
+    "ue4ss/UE4SSL.dll",
+    "ue4ss/mods/UE4SSL.JavaScript/main.dll",
+    "ue4ss/mods/UE4SSL.JavaScript.Framework/js/main.js",
+];
+
 pub const DRG_PAKSYNC_RESOURCE_ID: &str = "resource.drg.paksync";
 pub const DRG_PAKSYNC_ORDERED_RESOURCE_VERSION: &str = "1.2.0";
 const PAKSYNC_PAKS_TARGET: &str = "ue4ss/mods/UE4SSL.PakSync/paks";

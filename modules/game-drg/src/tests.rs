@@ -957,11 +957,9 @@ fn legacy_ue4ss_detection_reports_entry_points_without_claiming_the_mods() {
         "native/dlls/main.dll",
         "UE4SSL.JavaScript/js/main.js",
     ];
-    for entry in foreign.into_iter().chain([
-        "UE4SSL.JavaScript/main.dll",
-        "UE4SSL.JavaScript.Framework/js/main.js",
-        "not-a-mod/main.lua",
-        "not-a-mod/js/helper.js",
+    let stock = ["UE4SSL.JavaScript/main.dll", "UE4SSL.JavaScript.Framework/js/main.js"];
+    for entry in foreign.into_iter().chain(stock).chain([
+        "not-a-mod/main.lua", "not-a-mod/js/helper.js",
     ]) {
         let path = mods.join(entry);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -970,8 +968,14 @@ fn legacy_ue4ss_detection_reports_entry_points_without_claiming_the_mods() {
     fs::create_dir_all(mods.join("entry-is-a-directory/main.dll")).unwrap();
 
     let report = detect_legacy_install(root.path(), DrgVariant::Steam).unwrap();
-    assert!(!report.requires_approval);
-    assert_eq!(report.files.len(), foreign.len());
+    assert!(report.requires_approval);
+    assert_eq!(report.files.len(), foreign.len() + stock.len());
+    for entry in stock {
+        assert!(report.files.iter().any(|file| {
+            file.relative_path == format!("FSD/Binaries/Win64/ue4ss/mods/{entry}")
+                && file.disposition == LegacyFileDisposition::TakeoverRequired
+        }));
+    }
     for entry in foreign {
         assert!(report.files.iter().any(|file| {
             file.relative_path == format!("FSD/Binaries/Win64/ue4ss/mods/{entry}")

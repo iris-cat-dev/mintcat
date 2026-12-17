@@ -646,7 +646,7 @@ RC builder 与 DRG 一样只在 staging 消费 grants；支持的 Mod PAK 实际
 
 install plan 作为带有效期和完整 hash 的 JSON 写入 kernel SQLite；approval 同时绑定 planId、planHash、风险集合和有效期。apply 先取得 Library Profile content guard，因而同一提交窗口中的增删、启停、切版本和排序不能越过最终 revision/order 检查；随后再次验证 game fingerprint，并交给 R17 的物理 root lock、旧摘要前置条件、journal、commit marker 与 receipt。build/cancel/stale approval/target mismatch 都发生在修改游戏目录之前；commit 中取消继续到一致结果。
 
-pack 调用完全相同的 adapter BuildPlan，但禁止返回 DeployPlan，也不创建游戏目录 transaction。无 receipt 的已知 legacy 文件只有在 DeployPlan 绑定当前 digest 且批准 `legacy-install-takeover` 后才能接管，receipt 保留其备份。替换安装不再“先卸载”：每次成功生成新 receipt；统一卸载按新到旧回放 active receipt 链，最终恢复接管前文件或删除最初不存在的文件，并始终保留 modified/foreign 文件。旧 WebView bridge 的 install 调用也改为直接返回本次调用结果，不再用无 jobId 的全局 success/error 事件判断完成。
+pack 调用完全相同的 adapter BuildPlan，但禁止返回 DeployPlan，也不创建游戏目录 transaction。无 receipt 的已知 legacy 文件只有在 DeployPlan 绑定当前 digest 且批准 `legacy-install-takeover` 后才能接管。接管备份只用于提交前回滚；提交后，未被修改的接管文件在卸载或替换安装移除该路径时删除，不还原旧版产物。已有 active receipt 则按其原始批准计划和摘要判定接管范围。替换安装不再「先卸载」：每次成功生成新 receipt；统一卸载按新到旧处理 active receipt 链，恢复普通外部备份、删除新建或接管的文件，并保留 modified/foreign 文件。旧 WebView bridge 的 install 调用也改为直接返回本次调用结果，不再用无 jobId 的全局 success/error 事件判断完成。
 
 ### 9.6 安装、打包、应用发布是不同操作
 

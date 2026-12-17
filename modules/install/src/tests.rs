@@ -37,9 +37,10 @@ use mintcat_library_service::{
     SetProfileModEnabled, CONTENT_WRITE_PERMISSION, LIBRARY_BACKUP_FORMAT,
 };
 use mintcat_library_service::{SourceAddMetadata, SourceAddRequest, SourceAddVersion};
+use mintcat_loader_ue4ss::{DeploymentContentKind, DeploymentFile, DeploymentManifest};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore, TrustStore};
 use mintcat_runtime_file_transactions::{
-    FileCancellation, FileTransactionError, FileTransactionManager,
+    DeployFile, DeployRequest, ExpectedTarget, FileCancellation, FileTransactionError, FileTransactionManager,
 };
 use mintcat_runtime_kernel::{KernelDatabase, RuntimeEnvironment, RuntimePaths};
 use mintcat_sdk::ArtifactRef;
@@ -52,6 +53,12 @@ use super::*;
 const OWNER: &str = "owner:test";
 const PROFILE_REVISION: u64 = 7;
 const CONTENT_REVISION: u64 = 3;
+const DRG_BIN: &str = "FSD/Binaries/Win64";
+const DRG_UE4SSL_CORE: [&str; 3] = [
+    "ue4ss/UE4SSL.dll", "ue4ss/mods/UE4SSL.JavaScript/main.dll",
+    "ue4ss/mods/UE4SSL.JavaScript.Framework/js/main.js",
+];
+const DRG_EXTERNAL_SETTING: &str = "ue4ss/external.ini";
 
 #[derive(Clone, Copy)]
 enum FixtureGame {
@@ -92,6 +99,7 @@ impl FixtureGame {
 #[derive(Default)]
 struct AdapterControl {
     fail_build: AtomicBool,
+    old_drg_legacy_report: AtomicBool,
     block_guard_countdown: AtomicUsize,
     entered: (Mutex<bool>, Condvar),
     released: (Mutex<bool>, Condvar),
@@ -167,7 +175,12 @@ impl GameInstallAdapter for DrgTestAdapter {
         variant_id: &str,
     ) -> Result<LegacyInstallReport, String> {
         let variant = DrgVariant::from_id(variant_id).map_err(|error| error.to_string())?;
-        detect_drg_legacy(root, variant).map_err(|error| error.to_string())
+        let mut report = detect_drg_legacy(root, variant).map_err(|error| error.to_string())?;
+        if self.control.old_drg_legacy_report.load(Ordering::SeqCst) {
+            report.files.retain(|file| !DRG_UE4SSL_CORE.iter()
+                .any(|target| file.relative_path == format!("{DRG_BIN}/{target}")));
+        }
+        Ok(report)
     }
 
     fn build(&self, request: AdapterBuildRequest<'_>) -> Result<AdapterBuildProduct, AdapterBuildError> {
@@ -277,16 +290,36 @@ impl GameInstallAdapter for DrgTestAdapter {
                 ).into());
             }
         }
-        let preconditions = output_preconditions(root, &outputs)?;
+        let companions = if DrgSettings::from_snapshot(request.settings).map_err(|error| error.to_string())?.ue4ss_enabled {
+            vec![DeploymentManifest {
+                schema_version: 1,
+                game_id: DRG_GAME_ID.into(),
+                files: ["dwmapi.dll"].into_iter().chain(DRG_UE4SSL_CORE).chain([DRG_EXTERNAL_SETTING])
+                    .map(|path| DeploymentFile {
+                        target_relative_path: format!("{DRG_BIN}/{path}"),
+                        artifact: publish(&self.store, b"fixture loader deployment"),
+                        owner: "game:drg/loader-resource".into(),
+                        content_kind: DeploymentContentKind::SignedResource,
+                        executable: false,
+                    }).collect(),
+                resource_locks: Vec::new(),
+                approval_requirements: Vec::new(),
+                ignored_inputs: Vec::new(),
+            }]
+        } else {
+            Vec::new()
+        };
+        let preconditions = target_preconditions(root, outputs.iter().map(|output| &output.target_relative_path)
+            .chain(companions.iter().flat_map(|manifest| manifest.files.iter().map(|file| &file.target_relative_path))))?;
         let deploy_plan =
-            create_drg_deploy_plan(&install_plan, outputs.clone(), Vec::new(), preconditions)
+            create_drg_deploy_plan(&install_plan, outputs.clone(), companions.clone(), preconditions)
                 .map_err(|error| error.to_string())?;
         Ok(AdapterBuildProduct {
             build_plan: install_plan,
             outputs,
             deploy_plan: Some(deploy_plan),
             conflicts,
-            companion_manifests: Vec::new(),
+            companion_manifests: companions,
         })
     }
 }
@@ -469,7 +502,7 @@ impl GameInstallAdapter for RogueCoreTestAdapter {
             ordered_inputs: inputs,
         })
         .map_err(|error| error.to_string())?;
-        let preconditions = output_preconditions(root, &built.outputs)?;
+        let preconditions = target_preconditions(root, built.outputs.iter().map(|output| &output.target_relative_path))?;
         let deploy_plan = create_rc_deploy_plan(
             &install_plan,
             built.outputs.clone(),
@@ -492,6 +525,8 @@ struct GameFixture {
     root: PathBuf,
     library: LibraryStore,
     artifacts: ArtifactStore,
+    database: KernelDatabase,
+    transactions: FileTransactionManager,
     service: InstallService,
     control: Arc<AdapterControl>,
     requests: Vec<BuildRequest>,
@@ -623,12 +658,12 @@ impl GameFixture {
             store.clone(), interactions, Default::default(),
         ).unwrap();
         let service = InstallService::open(
-            database,
+            database.clone(),
             library.clone(),
             OWNER,
             "generation:test",
             store.clone(),
-            transactions,
+            transactions.clone(),
             GameAdapterRegistry::new([(closure.clone(), adapter)]).unwrap(),
             local,
         )
@@ -675,6 +710,8 @@ impl GameFixture {
             root,
             library,
             artifacts: store,
+            database,
+            transactions,
             service,
             control,
             requests,
@@ -1056,22 +1093,21 @@ fn inspect_conflicts(
         })
 }
 
-fn output_preconditions(
+fn target_preconditions<'a>(
     root: &Path,
-    outputs: &[BuiltGameOutput],
+    targets: impl Iterator<Item = &'a String>,
 ) -> Result<BTreeMap<String, DeployPrecondition>, String> {
     group_preconditions(
-        outputs
-            .iter()
-            .map(|output| {
-                let path = root.join(&output.target_relative_path);
+        targets
+            .map(|relative_path| {
+                let path = root.join(relative_path);
                 let precondition = if path.is_file() {
                     let bytes = fs::read(&path).map_err(|error| error.to_string())?;
                     DeployPrecondition::Digest(format!("sha256:{:x}", Sha256::digest(bytes)))
                 } else {
                     DeployPrecondition::Absent
                 };
-                Ok((output.target_relative_path.clone(), precondition))
+                Ok((relative_path.clone(), precondition))
             })
             .collect::<Result<Vec<_>, String>>()?,
     )
@@ -1357,7 +1393,7 @@ fn rogue_core_pack_install_and_uninstall_run_without_a_gui() {
 }
 
 #[test]
-fn legacy_takeover_requires_bound_approval_and_uninstall_restores_backup() {
+fn legacy_takeover_requires_bound_approval_and_uninstall_removes_owned_file() {
     let fixture = GameFixture::new(FixtureGame::RogueCore, 1);
     let old = b"legacy managed output";
     let target = fixture.root.join(&fixture.output_path);
@@ -1389,7 +1425,7 @@ fn legacy_takeover_requires_bound_approval_and_uninstall_restores_backup() {
         .receipt
         .unwrap();
     assert_ne!(fs::read(&target).unwrap(), old);
-    fixture
+    let result = fixture
         .service
         .uninstall(
             &UninstallRequest {
@@ -1400,7 +1436,86 @@ fn legacy_takeover_requires_bound_approval_and_uninstall_restores_backup() {
             &FileCancellation::default(),
         )
         .unwrap();
-    assert_eq!(fs::read(target).unwrap(), old);
+    assert_eq!(result.removed, [fixture.output_path.as_str()]);
+    assert!(!target.exists());
+}
+
+#[test]
+fn drg_takeover_uninstall_removes_all_six_paths_without_prompting_on_reinstall() {
+    for pre_fix_receipt in [false, true] {
+        let mut fixture = GameFixture::new(FixtureGame::Drg, 1);
+        fixture.requests[0].settings = DrgSettings::default().snapshot(1).unwrap();
+        fixture.control.old_drg_legacy_report.store(pre_fix_receipt, Ordering::SeqCst);
+        let loader_paths = ["x3daudio1_7.dll", "dwmapi.dll"].into_iter().chain(DRG_UE4SSL_CORE)
+            .map(|path| format!("{DRG_BIN}/{path}")).collect::<Vec<_>>();
+        let takeover_paths = std::iter::once(&fixture.output_path).chain(&loader_paths).collect::<Vec<_>>();
+        let external = format!("{DRG_BIN}/{DRG_EXTERNAL_SETTING}");
+        let foreign_pak = "FSD/Content/Paks/FSD-WindowsNoEditor_audio_foreign_P.pak";
+        let foreign_mod = format!("{DRG_BIN}/ue4ss/mods/ThirdParty/scripts/main.lua");
+        for relative in takeover_paths.iter().map(|path| path.as_str()).chain([external.as_str(), foreign_pak, &foreign_mod]) {
+            let path = fixture.root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"preexisting").unwrap();
+        }
+
+        let plan = fixture.plan(0);
+        assert!(plan.required_approvals.contains("legacy-install-takeover"));
+        let apply = |plan: &ImmutableInstallPlan| {
+            fixture.service.apply(&plan.plan_id, &plan.plan_hash, &GameFixture::approval(plan), &FileCancellation::default())
+                .unwrap().receipt.unwrap()
+        };
+        let first = if pre_fix_receipt {
+            // Commit real files with the previous runtime's disposition and only
+            // its recorded top-level takeover paths in the immutable plan.
+            let plans = crate::store::InstallPlanStore::open(fixture.database.clone()).unwrap();
+            plans.begin_apply(&plan.plan_id, plan.created_at_ms).unwrap();
+            let grants = plan.deploy_plan.files.iter().map(|file| fixture.artifacts.grant_blob(&file.artifact).unwrap())
+                .collect::<Vec<_>>();
+            let files = plan.deploy_plan.files.iter().zip(&grants).map(|(file, grant)| DeployFile {
+                relative_path: file.target_relative_path.clone(),
+                artifact: grant,
+                expected_target: match &file.precondition {
+                    DeployPrecondition::Absent => ExpectedTarget::Absent,
+                    DeployPrecondition::Digest(digest) => ExpectedTarget::Digest(digest.clone()),
+                },
+                owner: file.owner.clone(),
+                install_mode: file.executable.then_some(0o755),
+            }).collect();
+            let stopped = |_: &Path| Ok(());
+            let prepared = fixture.transactions.prepare(DeployRequest {
+                installation_id: plan.profile.installation_id.clone(), owner_scope: plan.owner_scope.clone(),
+                root: fixture.root.clone(), game_fingerprint: plan.build_plan.game_fingerprint.clone(),
+                profile_revision: plan.profile.profile_revision, plan_hash: plan.plan_hash.clone(),
+                module_lock_digest: plan.module_closure.digest.clone(), files,
+                discard_originals: Default::default(), prior_discards: Default::default(),
+            }, &stopped).unwrap();
+            let receipt = fixture.transactions.commit(prepared, &FileCancellation::default()).unwrap().receipt.unwrap();
+            plans.mark_applied(&plan.plan_id, &receipt.receipt_id, plan.created_at_ms).unwrap();
+            receipt
+        } else {
+            apply(&plan)
+        };
+        let reapply_plan = fixture.plan(0);
+        assert!(!reapply_plan.required_approvals.contains("legacy-install-takeover"));
+        let second = apply(&reapply_plan);
+        let report = fixture.service.uninstall(&UninstallRequest {
+            installation_id: plan.profile.installation_id.clone(),
+            receipt_id: second.receipt_id.clone(),
+            expected_profile_revision: PROFILE_REVISION,
+        }, &FileCancellation::default()).unwrap();
+        assert_eq!(report.processed_receipt_ids, [second.receipt_id, first.receipt_id]);
+        for path in takeover_paths {
+            assert!(report.removed.contains(path), "{path}: {report:?}");
+            assert!(!fixture.root.join(path).exists());
+        }
+        assert_eq!(report.restored, [external.as_str()]);
+        for path in [&external, foreign_pak, &foreign_mod] {
+            assert_eq!(fs::read(fixture.root.join(path)).unwrap(), b"preexisting");
+        }
+        let reinstall = fixture.plan(0);
+        assert!(!reinstall.required_approvals.contains("legacy-install-takeover"));
+        apply(&reinstall);
+    }
 }
 
 #[test]

@@ -24,6 +24,8 @@ pub(super) struct UninstallEntry {
     pub before: Snapshot,
     pub desired: Snapshot,
     pub mutate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discard_original: bool,
     pub staged_relative_path: String,
     pub saved_relative_path: String,
     pub phase: Phase,
@@ -153,8 +155,9 @@ impl FileTransactionManager {
         receipt_ids: &[String],
         process_guard: &dyn TargetProcessGuard,
         cancellation: &FileCancellation,
+        prior_discards: &PriorOriginalDiscards,
     ) -> Result<UninstallChainReport, FileTransactionError> {
-        self.uninstall_chain_internal(receipt_ids, process_guard, cancellation, None, None)
+        self.uninstall_chain_internal(receipt_ids, process_guard, cancellation, prior_discards, None, None)
     }
 
     pub(super) fn uninstall_chain_internal(
@@ -162,6 +165,7 @@ impl FileTransactionManager {
         receipt_ids: &[String],
         process_guard: &dyn TargetProcessGuard,
         cancellation: &FileCancellation,
+        prior_discards: &PriorOriginalDiscards,
         crash_after_mutation: Option<usize>,
         cancel_after_mutation: Option<usize>,
     ) -> Result<UninstallChainReport, FileTransactionError> {
@@ -193,7 +197,7 @@ impl FileTransactionManager {
         };
         if cancellation.is_requested() { return Ok(cancelled()); }
 
-        let targets = tracked_files(&receipts)?;
+        let targets = tracked_files(&receipts, prior_discards)?;
         let transaction_id = Uuid::new_v4().to_string();
         let area = root.join(TARGET_TRANSACTION_DIR).join(&transaction_id);
         validate_existing_ancestors(&root, Path::new(&format!("{TARGET_TRANSACTION_DIR}/{transaction_id}/staged/file")))?;
@@ -217,6 +221,7 @@ impl FileTransactionManager {
                 }
             } else { before.clone() };
             entries.push(UninstallEntry { relative_path: newest.relative_path.clone(), before, desired, mutate,
+                discard_original: mutate && file.discard_original,
                 staged_relative_path, saved_relative_path: format!("saved/{index:08}"), phase: Phase::Prepared });
         }
         staging.execute(&root, &area)?;

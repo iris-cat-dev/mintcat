@@ -329,6 +329,7 @@ pub(super) fn read_decision(
                 || prune.disposition != disposition
                 || entry.before_digest.is_none()
                 || entry.staged_relative_path.is_some() != entry.after_digest.is_some()
+                || (entry.discard_original && entry.after_digest.is_some())
             {
                 return Err(inconsistent());
             }
@@ -339,6 +340,8 @@ pub(super) fn read_decision(
                 || file.before_digest != entry.before_digest
                 || Some(&file.installed_digest) != entry.after_digest.as_ref()
                 || file.backup_relative_path != entry.backup_relative_path
+                || file.discard_original != entry.discard_original
+                || (file.discard_original && file.backup_relative_path.is_none())
                 || file.original_mode != entry.original_mode
                 || file.created_parent_dirs != entry.created_parent_dirs
                 || (file.requested_mode.is_some() && file.requested_mode != entry.install_mode)
@@ -409,6 +412,15 @@ impl History {
                 if file.backup_relative_path.is_some() != (before != Snapshot::Missing) {
                     return Err(inconsistent());
                 }
+                let mut original = file.backup_relative_path.map(|p| Backup {
+                    relative: area.join(p),
+                    expected: before,
+                });
+                let mut intermediate = Vec::new();
+                if file.discard_original {
+                    // Until the commit decision, this backup is still needed for rollback.
+                    intermediate.extend(original.take().filter(|_| selected));
+                }
                 self.active.insert(
                     key,
                     Segment {
@@ -416,11 +428,8 @@ impl History {
                         current: after,
                         trusted: true,
                         restored: false,
-                        intermediate: Vec::new(),
-                        original: file.backup_relative_path.map(|p| Backup {
-                            relative: area.join(p),
-                            expected: before,
-                        }),
+                        intermediate,
+                        original,
                     },
                 );
             }
@@ -443,6 +452,7 @@ impl History {
                     area.join(backup),
                     expected(entry.before_digest.clone(), entry.original_mode),
                     expected(entry.after_digest.clone(), entry.install_mode),
+                    entry.discard_original,
                 ));
             }
         }
@@ -479,6 +489,7 @@ impl History {
                     area.join(entry.saved_relative_path),
                     entry.before,
                     entry.desired,
+                    entry.discard_original,
                 );
             } else {
                 segment.trusted = false;
@@ -493,7 +504,11 @@ impl History {
 }
 
 impl Segment {
-    fn retire(mut self, path: PathBuf, before: Snapshot, desired: Snapshot) -> Self {
+    fn retire(mut self, path: PathBuf, before: Snapshot, desired: Snapshot, discard_original: bool) -> Self {
+        if discard_original && desired == Snapshot::Missing {
+            // A pre-fix receipt may have kept an approved takeover backup as an original.
+            self.intermediate.extend(self.original.take());
+        }
         self.trusted &= before == self.current
             && match &self.original {
                 Some(original) => desired == original.expected,
