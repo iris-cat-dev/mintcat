@@ -140,8 +140,8 @@ function verifyCachedPakSync(destination, { dllSha, helperSha }) {
 
 export async function provisionOnlineGames(root, directory, { env = process.env, windows = bundleUe4ss } = {}) {
   const paksync = reviewedPakSync(env, windows);
-  // Older signed workers stage whole Mod archives before merging.
-  const cacheVersion = paksync ? 26 : 25;
+  // Rebuild older signed DRG workers that still require the Steam layout on WinGDK.
+  const cacheVersion = paksync ? 28 : 27;
   const archives = windows ? [...games, ue4ssArchive] : games;
   const destination = join(directory, `online-v${cacheVersion}`);
   const config = join(destination, 'runtime.json');
@@ -151,7 +151,7 @@ export async function provisionOnlineGames(root, directory, { env = process.env,
     return config;
   }
   const assets = await downloadArchives(archives, archives.map(archive => {
-    for (const cache of ['', 'online-v25', 'online-v24', 'online-v23', 'online-v22', 'online-v21', 'online-v20', 'online-v19', 'online-v18', 'online-v17', 'online-v16', 'online-v15', 'online-v14', 'online-v13', 'online-v12', 'online-v11', 'online-v10', 'online-v9', 'online-v8', 'online-v6', 'online-v4', 'online-v2', 'online']) {
+    for (const cache of ['', 'online-v28', 'online-v27', 'online-v26', 'online-v25', 'online-v24', 'online-v23', 'online-v22', 'online-v21', 'online-v20', 'online-v19', 'online-v18', 'online-v17', 'online-v16', 'online-v15', 'online-v14', 'online-v13', 'online-v12', 'online-v11', 'online-v10', 'online-v9', 'online-v8', 'online-v6', 'online-v4', 'online-v2', 'online']) {
       const path = join(directory, cache, archive.file);
       if (existsSync(path)) {
         const bytes = readFileSync(path);
@@ -199,7 +199,7 @@ export async function provisionOnlineGames(root, directory, { env = process.env,
     });
     const pinned = join(stage, 'root.json');
     // Keep the original local trust pin while advancing release sequence numbers.
-    const previousRoot = ['online', 'online-v2', 'online-v4', 'online-v5', 'online-v6', 'online-v8', 'online-v9', 'online-v10', 'online-v11', 'online-v12', 'online-v13', 'online-v14', 'online-v15', 'online-v16', 'online-v17', 'online-v18', 'online-v19', 'online-v20', 'online-v21', 'online-v22', 'online-v23', 'online-v24', 'online-v25']
+    const previousRoot = ['online', 'online-v2', 'online-v4', 'online-v6', 'online-v8', 'online-v9', 'online-v10', 'online-v11', 'online-v12', 'online-v13', 'online-v14', 'online-v15', 'online-v16', 'online-v17', 'online-v18', 'online-v19', 'online-v20', 'online-v21', 'online-v22', 'online-v23', 'online-v24', 'online-v25', 'online-v26', 'online-v27', 'online-v28']
       .map(cache => join(directory, cache, 'root.json')).find(path => existsSync(path));
     const expires = Math.floor(Date.now() / 1000) + 365 * 24 * 3600;
     if (previousRoot) {

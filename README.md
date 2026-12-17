@@ -226,6 +226,8 @@ Both game workers read the installed main PAK through a build-scoped read grant 
 
 Registering a verified game root reconciles an imported path to the same main PAK without creating a duplicate installation.
 
+For the Windows Microsoft Store / PC Game Pass edition, select **Microsoft Store / Xbox** and point MintCat at the folder containing `FSD`, or its parent Xbox Games title folder. The adapter writes `FSD-WinGDK_Mods.pak` and deploys the signed `d3d9.dll` save hook to `FSD/Binaries/WinGDK`; Steam keeps its existing `Win64` files. The Store hook leaves the `Player` save slot to the game and redirects custom mod slots to `FSD/Saved/SaveGames`. On Windows, **Launch game** uses the current user's registered Microsoft Store app. UE4SS uses the same per-game toggle and targets `WinGDK` when enabled. Actual WinGDK game startup, save round trips and UE4SS initialization need verification in the Windows game; for a PAK-only setup, UE4SS can be disabled.
+
 DRG installation-path algorithms, Blueprint patches, raw assets, and compatibility PAK integration live in `modules/game-drg/src/integrator`. Rogue Core owns its separate `modules/game-rogue-core/src/integrator`, including the UE 5.6 UE4SS policy. `algorithms/mintcat-integrator-core` contains only shared `common`, `uasset_utils`, and validation helpers; it has no game-builder features or game-specific exports. Each game's normal dependency graph excludes the other game.
 
 ```shell
@@ -356,7 +358,9 @@ pnpm game release --help
 
 `check` and `pack` build only the selected game and validate its required signed payload. Supply the patch archive in the project's `payload/resources/` directory, or use `pack --patch-archive <zip>` to stage it without modifying the source tree. The development launcher uses the latter for the verified OSS downloads; production packaging does not fetch or sign them automatically.
 
-For mechanism-only verification, `node tools/module-dev/smoke-games.mjs --help` describes isolated TEST-ONLY fixtures using real workers. It exercises check/pack/stage and actual worker authorization, and rejects marker-only archives before deployment. Those fixtures are not installable game resources.
+For Windows DRG packages, the tool builds `modules/game-drg/wingdk-hook` from its locked dependencies and appends the resulting `DLLs/d3d9.dll` to the staged patch archive before signing. Supply the original DRG patch archive, not a ZIP already containing that entry. The Steam DLL in the input archive is not replaced.
+
+For mechanism-only verification, `node tools/module-dev/smoke-games.mjs --help` describes isolated TEST-ONLY fixtures using real workers. On macOS it exercises the signed DRG worker against both Steam and WinGDK layouts, including WinGDK discovery through the title folder, pack naming and the save-hook deployment plan. It rejects marker-only archives before deployment. The fixtures are not installable game resources and do not load Windows DLLs.
 
 # Packaging and runtime data
 

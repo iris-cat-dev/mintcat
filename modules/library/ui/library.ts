@@ -43,7 +43,7 @@ import type { DeployProgress, DeployTarget, ModSortMode } from './library-model'
 import { LibraryView } from './library-view';
 import type { LibraryPage } from './library-view';
 
-import { gameTargetPreference, librarySession, loadAvailableGames, selectedTarget } from './game-inventory';
+import { drgMicrosoftStoreManualLaunch, gameTargetPreference, isDrgMicrosoftStoreVariant, librarySession, loadAvailableGames, selectedTarget } from './game-inventory';
 import type { AvailableGame } from './game-inventory';
 
 export interface LibraryTask {
@@ -1553,8 +1553,13 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
       if (state.deployments.has(state.gameId)) return;
       const game = state.games.find(item => item.gameId === state.gameId);
       const variant = game?.variants.find(item => item.variantId === state.variantId) ?? game?.variants[0];
-      if (!variant?.storeAppId) {
-        throw new UserFacingError(tr('当前游戏版本未声明 Steam App ID，请手动启动游戏。', 'This game variant does not specify a Steam App ID. Launch the game manually.'));
+      const storeVariant = isDrgMicrosoftStoreVariant(game?.gameId, variant);
+      const steamAppId = variant?.store === 'microsoft-store' ? undefined : variant?.storeAppId;
+      const launch = storeVariant ? getSharedRuntime().launchDrgMicrosoftStore
+        : steamAppId ? () => launchSteamGame(steamAppId) : undefined;
+      if (!launch) {
+        throw new UserFacingError(storeVariant ? drgMicrosoftStoreManualLaunch()
+          : tr('当前游戏版本未声明 Steam App ID，请手动启动游戏。', 'This game variant does not specify a Steam App ID. Launch the game manually.'));
       }
       const target: DeployTarget = {
         gameId: state.gameId,
@@ -1571,12 +1576,14 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           id: launchId,
           target,
           title: tr(`正在启动 ${game?.displayName ?? state.gameId}`, `Launching ${game?.displayName ?? state.gameId}`),
-          subtitle: tr(`已向 Steam 发送启动指令（Steam App ID ${variant.storeAppId}），请稍候…`,
-            `Sent launch request to Steam (Steam App ID ${variant.storeAppId})…`),
+          subtitle: storeVariant
+            ? tr('正在请求 Windows 启动微软商店版，请稍候…', 'Asking Windows to launch the Microsoft Store edition…')
+            : tr(`已向 Steam 发送启动指令（Steam App ID ${steamAppId}），请稍候…`,
+              `Sent launch request to Steam (Steam App ID ${steamAppId})…`),
         },
       });
       try {
-        await launchSteamGame(variant.storeAppId);
+        await launch();
       } catch (error) {
         if (alive() && state.deployFeedback?.id === launchId) update({ deployFeedback: undefined });
         throw error;

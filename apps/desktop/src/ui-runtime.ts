@@ -62,6 +62,14 @@ async function launchSteamGame(appId: string): Promise<void> {
   }
 }
 
+async function launchDrgMicrosoftStore(): Promise<void> {
+  try { await invoke('launch_drg_microsoft_store'); }
+  catch (cause) {
+    throw new UserFacingError(tr('无法启动微软商店版。请在 Windows 的 Xbox 应用中确认已安装《深岩银河》，再从游戏库手动启动。',
+      'Could not launch the Microsoft Store edition. Check that Deep Rock Galactic is installed in the Xbox app on Windows, then launch it manually from your library.'), cause);
+  }
+}
+
 function onFileDrag(handler: (event: FileDragEvent) => void): () => void {
   if (!isTauri()) return () => {};
   let disposed = false;
@@ -109,6 +117,10 @@ bindSharedRuntime({
   pickLocalFiles,
   pickSavePath,
   launchSteamGame,
+  get launchDrgMicrosoftStore() {
+    const platform = document.documentElement.dataset.windowPlatform ?? navigator.platform;
+    return isTauri() && /^win/i.test(platform) ? launchDrgMicrosoftStore : undefined;
+  },
   onFileDrag,
 });
 if (isTauri()) {

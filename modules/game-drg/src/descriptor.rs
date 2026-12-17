@@ -8,7 +8,7 @@ use mintcat_sdk::{
 };
 use serde_json::json;
 
-use crate::{DRG_GAME_ID, DRG_MODULE_ID, DRG_MODULE_VERSION};
+use crate::{installation::DrgVariant, DRG_GAME_ID, DRG_MODULE_ID, DRG_MODULE_VERSION};
 
 pub const STEAM_VARIANT_ID: &str = "steam";
 pub const XBOX_VARIANT_ID: &str = "xbox";
@@ -18,7 +18,6 @@ pub const XBOX_MAIN_PAK: &str = "FSD/Content/Paks/FSD-WinGDK.pak";
 pub const STEAM_MOD_PAK: &str = "FSD/Content/Paks/FSD-WindowsNoEditor_Mods.pak";
 pub const XBOX_MOD_PAK: &str = "FSD/Content/Paks/FSD-WinGDK_Mods.pak";
 pub const PAKS_PATH: &str = "FSD/Content/Paks";
-pub const BINARIES_PATH: &str = "FSD/Binaries/Win64";
 pub const DRG_PATCH_RESOURCE_ID: &str = "resource.drg.patch";
 pub const UE4SS_RESOURCE_ID: &str = "resource.ue4ss";
 
@@ -47,7 +46,7 @@ pub fn descriptor() -> GameDescriptor {
                 target: "x86_64-pc-windows-msvc".to_owned(),
                 main_pak_relative_path: STEAM_MAIN_PAK.to_owned(),
                 paks_relative_path: PAKS_PATH.to_owned(),
-                binaries_relative_path: BINARIES_PATH.to_owned(),
+                binaries_relative_path: DrgVariant::Steam.binaries_path().to_owned(),
                 mod_pak_relative_path: STEAM_MOD_PAK.to_owned(),
                 process_names: vec!["FSD-Win64-Shipping.exe".to_owned(), "FSD.exe".to_owned()],
             },
@@ -59,7 +58,7 @@ pub fn descriptor() -> GameDescriptor {
                 target: "x86_64-pc-windows-msvc".to_owned(),
                 main_pak_relative_path: XBOX_MAIN_PAK.to_owned(),
                 paks_relative_path: PAKS_PATH.to_owned(),
-                binaries_relative_path: BINARIES_PATH.to_owned(),
+                binaries_relative_path: DrgVariant::Xbox.binaries_path().to_owned(),
                 mod_pak_relative_path: XBOX_MOD_PAK.to_owned(),
                 process_names: vec!["FSD-WinGDK-Shipping.exe".to_owned(), "FSD.exe".to_owned()],
             },
@@ -91,7 +90,7 @@ pub fn descriptor() -> GameDescriptor {
                 resource_id: DRG_PATCH_RESOURCE_ID.to_owned(),
                 version_range: ">=1,<2".to_owned(),
                 optional: false,
-                purpose: "signed DRG integration assets and x3daudio hook".to_owned(),
+                purpose: "signed DRG integration assets and storefront-specific hooks".to_owned(),
             },
             GameResourceRequirement {
                 resource_id: UE4SS_RESOURCE_ID.to_owned(),

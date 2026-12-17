@@ -21,7 +21,7 @@ use tempfile::Builder;
 use zip::ZipArchive;
 
 use crate::{
-    descriptor::{descriptor, DRG_PATCH_RESOURCE_ID},
+    descriptor::{DRG_PATCH_RESOURCE_ID, PAKS_PATH},
     integrator::pak_integrator::{ModInput, ModSource, PakIntegrator},
     plan::{is_room_sync_receiver_only, DrgCompression, DrgSettings},
     DrgError, DrgVariant, DRG_GAME_ID,
@@ -212,24 +212,19 @@ impl<E: UnrealEngineBackend> DrgBuilder<E> {
                 source,
             })?;
         let game_root = workspace.path().join("game");
-        let variant_descriptor = descriptor()
-            .variants
-            .into_iter()
-            .find(|candidate| candidate.variant_id == variant.id())
-            .expect("descriptor contains every DRG variant");
-        fs::create_dir_all(game_root.join(&variant_descriptor.paks_relative_path)).map_err(
+        fs::create_dir_all(game_root.join(PAKS_PATH)).map_err(
             |source| DrgError::Io {
                 scope: "creating staged DRG PAK directory".to_owned(),
                 source,
             },
         )?;
-        fs::create_dir_all(game_root.join(&variant_descriptor.binaries_relative_path)).map_err(
+        fs::create_dir_all(game_root.join(variant.binaries_path())).map_err(
             |source| DrgError::Io {
                 scope: "creating staged DRG binaries directory".to_owned(),
                 source,
             },
         )?;
-        let base_path = game_root.join(&variant_descriptor.main_pak_relative_path);
+        let base_path = game_root.join(variant.main_pak());
 
         let mut mod_inputs = Vec::with_capacity(request.plan.ordered_inputs.len());
         let mut ordered_input_digests = Vec::with_capacity(request.plan.ordered_inputs.len());
@@ -270,7 +265,7 @@ impl<E: UnrealEngineBackend> DrgBuilder<E> {
         let patch_path = match (expected_patch.as_deref(), request.patch_package) {
             (Some(expected), Some(package)) => {
                 report(GameBuildProgress::Patch);
-                Some(validate_patch_package(package, expected, self.limits)?)
+                Some(validate_patch_package(package, expected, variant, self.limits)?)
             }
             (None, None) => None,
             (Some(_), None) => {
@@ -573,6 +568,7 @@ fn materialize_snapshot(
 fn validate_patch_package(
     package: DrgPatchPackage<'_>,
     expected_digest: &str,
+    variant: DrgVariant,
     limits: DrgBuildLimits,
 ) -> Result<PathBuf, DrgError> {
     let installed = package.package.module();
@@ -588,11 +584,15 @@ fn validate_patch_package(
         return Err(DrgError::InvalidRequest("DRG patch archive must be a non-executable signed payload file".to_owned()));
     }
     let path = installed.entry_path(&package.archive_path)?;
-    validate_patch_archive(&path, limits)?;
+    validate_patch_archive(&path, variant, limits)?;
     Ok(path)
 }
 
-pub(crate) fn validate_patch_archive(path: &Path, limits: DrgBuildLimits) -> Result<(), DrgError> {
+pub(crate) fn validate_patch_archive(
+    path: &Path,
+    variant: DrgVariant,
+    limits: DrgBuildLimits,
+) -> Result<(), DrgError> {
     let metadata = fs::metadata(path).map_err(|source| DrgError::Io {
         scope: "inspecting signed DRG patch archive".to_owned(),
         source,
@@ -619,6 +619,7 @@ pub(crate) fn validate_patch_archive(path: &Path, limits: DrgBuildLimits) -> Res
     }
     let mut paths = BTreeSet::new();
     let mut expanded = 0_u64;
+    let hook_name = variant.hook_name();
     let mut hook = false;
     let mut spawn_uasset = false;
     let mut spawn_uexp = false;
@@ -656,7 +657,9 @@ pub(crate) fn validate_patch_archive(path: &Path, limits: DrgBuildLimits) -> Res
         if entry.is_dir() {
             continue;
         }
-        let allowed = normalized == "DLLs/x3daudio1_7.dll" || normalized.starts_with("Paks/");
+        let dll = normalized.strip_prefix("DLLs/");
+        let allowed = matches!(dll, Some("x3daudio1_7.dll" | "d3d9.dll"))
+            || normalized.starts_with("Paks/");
         if !allowed {
             return Err(DrgError::Archive {
                 input_id: "drg-patch-resource".to_owned(),
@@ -688,14 +691,14 @@ pub(crate) fn validate_patch_archive(path: &Path, limits: DrgBuildLimits) -> Res
                 reason: "expanded size exceeds configured limit".to_owned(),
             });
         }
-        hook |= normalized == "DLLs/x3daudio1_7.dll";
+        hook |= dll == Some(hook_name) && entry.size() > 0;
         spawn_uasset |= normalized == "Paks/_AssemblyStorm/ModIntegration/MI_SpawnMods.uasset";
         spawn_uexp |= normalized == "Paks/_AssemblyStorm/ModIntegration/MI_SpawnMods.uexp";
     }
     if !(hook && spawn_uasset && spawn_uexp) {
         return Err(DrgError::Archive {
             input_id: "drg-patch-resource".to_owned(),
-            reason: "patch archive lacks the hook or MI_SpawnMods asset pair".to_owned(),
+            reason: format!("patch archive lacks DLLs/{hook_name} or the MI_SpawnMods asset pair"),
         });
     }
     Ok(())

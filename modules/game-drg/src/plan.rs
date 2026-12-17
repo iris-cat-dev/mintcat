@@ -17,7 +17,7 @@ use mintcat_sdk::ArtifactRef;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    descriptor::{descriptor, BINARIES_PATH, PAKS_PATH},
+    descriptor::PAKS_PATH,
     installation::DrgVariant,
     DrgError, DRG_GAME_ID,
 };
@@ -160,11 +160,6 @@ pub fn create_build_plan(request: DrgBuildPlanRequest) -> Result<GameBuildPlan, 
             }
         }
     }
-    let variant_descriptor = descriptor()
-        .variants
-        .into_iter()
-        .find(|candidate| candidate.variant_id == variant.id())
-        .expect("descriptor contains every DRG variant");
     let ordered_ids = request
         .ordered_inputs
         .iter()
@@ -191,14 +186,14 @@ pub fn create_build_plan(request: DrgBuildPlanRequest) -> Result<GameBuildPlan, 
         ]);
         outputs.push(PlannedGameOutput {
             role: GameOutputRole::ModPak,
-            target_relative_path: variant_descriptor.mod_pak_relative_path,
+            target_relative_path: variant.mod_pak().to_owned(),
             owner: "game:drg/integration".to_owned(),
             executable: false,
         });
         if patch_resource_lock_digest.is_some() {
             outputs.push(PlannedGameOutput {
                 role: GameOutputRole::HookDll,
-                target_relative_path: format!("{BINARIES_PATH}/x3daudio1_7.dll"),
+                target_relative_path: variant.hook_path(),
                 owner: "game:drg/patch-resource".to_owned(),
                 executable: true,
             });
@@ -279,7 +274,7 @@ pub(crate) fn validate_receiver_manifests(manifests: &[DeploymentManifest]) -> R
     };
     if !matches!(ue4ss.resource_locks.as_slice(), [lock] if lock.resource_id == "resource.ue4ss")
         || ue4ss.files.is_empty()
-        || !is_empty_drg_paksync_receiver(paksync, BINARIES_PATH)
+        || !is_empty_drg_paksync_receiver(paksync, DrgVariant::Steam.binaries_path())
     {
         return Err(DrgError::InvalidRequest(
             "DRG Room Pak Sync receiver requires signed UE4SS, receiver-capable PakSync, and an empty Pak inventory".into(),
@@ -287,9 +282,12 @@ pub(crate) fn validate_receiver_manifests(manifests: &[DeploymentManifest]) -> R
     }
     for (manifest, owner) in [(ue4ss, "game:drg/loader-resource"), (paksync, "game:drg/room-pak-sync")] {
         for file in &manifest.files {
-            let relative = file.target_relative_path.strip_prefix(BINARIES_PATH).and_then(|path| path.strip_prefix('/'));
+            let relative = file
+                .target_relative_path
+                .strip_prefix(DrgVariant::Steam.binaries_path())
+                .and_then(|path| path.strip_prefix('/'));
             if file.owner != owner
-                || relative.is_none_or(|path| path.eq_ignore_ascii_case("x3daudio1_7.dll"))
+                || relative.is_none_or(|path| path.eq_ignore_ascii_case(DrgVariant::Steam.hook_name()))
                 || !matches!(file.content_kind, DeploymentContentKind::SignedResource
                     | DeploymentContentKind::GeneratedSettings | DeploymentContentKind::RoomPakInventory)
             {
@@ -401,19 +399,19 @@ pub fn detect_legacy_install(
     root: &Path,
     variant: DrgVariant,
 ) -> Result<LegacyInstallReport, DrgError> {
-    let variant_descriptor = descriptor()
-        .variants
-        .into_iter()
-        .find(|candidate| candidate.variant_id == variant.id())
-        .expect("descriptor contains every DRG variant");
+    let binaries = variant.binaries_path();
+    let hook = variant.hook_path();
+    let loader = format!("{binaries}/UE4SS.dll");
+    let loader_proxy = format!("{binaries}/dwmapi.dll");
+    let loader_settings = format!("{binaries}/ue4ss/UE4SS-settings.ini");
     let mut files = Vec::new();
     for relative in [
         "FSD/Content/Paks/mods_P.pak",
-        variant_descriptor.mod_pak_relative_path.as_str(),
-        "FSD/Binaries/Win64/x3daudio1_7.dll",
-        "FSD/Binaries/Win64/UE4SS.dll",
-        "FSD/Binaries/Win64/dwmapi.dll",
-        "FSD/Binaries/Win64/ue4ss/UE4SS-settings.ini",
+        variant.mod_pak(),
+        &hook,
+        &loader,
+        &loader_proxy,
+        &loader_settings,
     ] {
         if legacy_file_type(root, relative)?.is_some_and(|kind| kind.is_file()) {
             files.push(LegacyFileCandidate {
@@ -458,7 +456,7 @@ pub fn detect_legacy_install(
             }
         }
     }
-    detect_legacy_ue4ss_mods(root, &mut files)?;
+    detect_legacy_ue4ss_mods(root, &format!("{binaries}/ue4ss/mods"), &mut files)?;
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(LegacyInstallReport {
         game_id: DRG_GAME_ID.to_owned(),
@@ -472,13 +470,13 @@ pub fn detect_legacy_install(
 
 fn detect_legacy_ue4ss_mods(
     root: &Path,
+    mods_relative: &str,
     files: &mut Vec<LegacyFileCandidate>,
 ) -> Result<(), DrgError> {
-    const MODS_RELATIVE: &str = "FSD/Binaries/Win64/ue4ss/mods";
-    if !legacy_file_type(root, MODS_RELATIVE)?.is_some_and(|kind| kind.is_dir()) {
+    if !legacy_file_type(root, mods_relative)?.is_some_and(|kind| kind.is_dir()) {
         return Ok(());
     }
-    let mods = root.join(MODS_RELATIVE);
+    let mods = root.join(mods_relative);
     let scan_error = |source| DrgError::Io {
         scope: format!("reading legacy DRG UE4SS mods directory {}", mods.display()),
         source,
@@ -503,7 +501,7 @@ fn detect_legacy_ue4ss_mods(
             }
             if legacy_file_type(&mod_dir, entry_point)?.is_some_and(|kind| kind.is_file()) {
                 files.push(LegacyFileCandidate {
-                    relative_path: format!("{MODS_RELATIVE}/{name}/{entry_point}"),
+                    relative_path: format!("{mods_relative}/{name}/{entry_point}"),
                     disposition: LegacyFileDisposition::ForeignPreserved,
                     reason: "UE4SS mod entry point; legacy Mintcat ownership is unverified"
                         .to_owned(),

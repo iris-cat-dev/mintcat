@@ -231,6 +231,8 @@ export interface SharedRuntime {
   pickLocalFiles?: (options: PickLocalFilesOptions) => Promise<string[] | null>;
   pickSavePath?: (options: PickSavePathOptions) => Promise<string | null>;
   launchSteamGame?: (appId: string) => Promise<void>;
+  /** Available only on Windows desktop; launches the registered DRG Microsoft Store edition. */
+  launchDrgMicrosoftStore?: () => Promise<void>;
   onFileDrag?: (handler: (event: FileDragEvent) => void) => () => void;
 }
 const runtimeRealm = globalThis as typeof globalThis & Record<symbol, Readonly<SharedRuntime> | undefined>;

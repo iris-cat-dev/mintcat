@@ -557,13 +557,17 @@ fn install_binding(plan: &ImmutableInstallPlan) -> ActionBinding {
 }
 
 fn preserved_ue4ss_mod_entry_points(plan: &ImmutableInstallPlan) -> Vec<&str> {
-    const MODS_PREFIX: &str = "FSD/Binaries/Win64/ue4ss/mods/";
     if plan.profile.game_id != "game:drg" {
         return Vec::new();
     }
+    let mods_prefix = if plan.deploy_plan.variant_id == "xbox" {
+        "FSD/Binaries/WinGDK/ue4ss/mods/"
+    } else {
+        "FSD/Binaries/Win64/ue4ss/mods/"
+    };
     let mut paths: Vec<_> = plan.legacy_install.files.iter()
         .filter(|file| file.disposition == LegacyFileDisposition::ForeignPreserved
-            && file.relative_path.starts_with(MODS_PREFIX))
+            && file.relative_path.starts_with(mods_prefix))
         .map(|file| file.relative_path.as_str())
         .collect();
     if !paths.is_empty() {

@@ -2,7 +2,7 @@
   "manifest": {
     "schemaVersion": 1,
     "id": "mintcat.game.drg",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "publisher": "mintcat.official",
     "target": "host",
     "hostApi": "1",
@@ -42,7 +42,7 @@
           "schemaVersion": 1,
           "gameId": "game:drg",
           "displayName": "Deep Rock Galactic",
-          "adapterVersion": "0.1.1",
+          "adapterVersion": "0.1.2",
           "settingsSchemaVersion": 1,
           "settingsSchema": {
             "type": "object",
@@ -88,7 +88,7 @@
               "target": "x86_64-pc-windows-msvc",
               "mainPakRelativePath": "FSD/Content/Paks/FSD-WinGDK.pak",
               "paksRelativePath": "FSD/Content/Paks",
-              "binariesRelativePath": "FSD/Binaries/Win64",
+              "binariesRelativePath": "FSD/Binaries/WinGDK",
               "modPakRelativePath": "FSD/Content/Paks/FSD-WinGDK_Mods.pak",
               "processNames": [
                 "FSD-WinGDK-Shipping.exe",
@@ -123,7 +123,7 @@
               "resourceId": "resource.drg.patch",
               "versionRange": ">=1,<2",
               "optional": false,
-              "purpose": "signed DRG integration assets and x3daudio hook"
+              "purpose": "signed DRG integration assets and storefront-specific hooks"
             },
             {
               "resourceId": "resource.ue4ss",

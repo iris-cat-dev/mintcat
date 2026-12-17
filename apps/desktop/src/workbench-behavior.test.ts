@@ -849,6 +849,70 @@ describe('bundled workbench pages', () => {
       expect(button().textContent).toContain('启动游戏');
     }
   });
+  it.each(['store-windows', 'store-failure', 'store-macos', 'store-browser', 'steam'] as const)('launches the applied game through the correct desktop store: %s', async outcome => {
+    const steam = outcome === 'steam';
+    const variantId = steam ? 'steam' : 'xbox';
+    const gameId = 'game:drg', installationId = 'i', profileId = 'p';
+    const displayName = 'Deep Rock Galactic';
+    const variant = steam
+      ? { variantId, displayName: 'Steam', store: 'steam', storeAppId: '548430' }
+      : { variantId, displayName: 'Microsoft Store / Xbox', store: 'microsoft-store', storeAppId: null };
+    vi.mocked(requestApplication).mockImplementation(async (_dir, method) => {
+      switch (method) {
+        case 'modules.list': return { generationId: 'games', modules: [{ moduleId: 'mintcat.game.drg', enabled: true,
+          game: { gameId, displayName, descriptor: { variants: [variant], sourceBindings: [] } } }] };
+        case 'games.list': return { items: [{ gameId, displayName, gameKey: 'drg', active: true,
+          installations: [{ installationId, incarnationId: 'i:1', state: 'configured', rootPath: '/fixture' }] }] };
+        case 'profiles.list': return { items: [{ profileId, gameId, name: 'Default', displayName: 'Default',
+          active: true, revision: 1, contentRevision: 1, incarnationId: 'p:1', description: '' }] };
+        case 'mods.list': case 'groups.list': return { profileId, contentRevision: 1, items: [], total: 0 };
+        case 'profiles.contentState': return { profileId, contentRevision: 1, writable: true, operations: [], recoveryRequired: false };
+        case 'install.receipts': return { installationId,
+          items: [{ receiptId: 'r', installationId, planHash: 'sha256:plan', fileCount: 1, profileRevision: 1, committedAtMs: 1 }],
+          deployedProfile: { profileId, profileIncarnationId: 'p:1', installationIncarnationId: 'i:1', contentRevision: 1, variantId } };
+        case 'settings.get': return { values: {}, revision: 1 };
+        default: throw new Error(`Unexpected launch request ${method}`);
+      }
+    });
+    const nativeLaunch = vi.fn((command: string, _args: unknown) => {
+      if (outcome === 'store-failure' && command === 'launch_drg_microsoft_store') throw new Error('No registered game');
+      return null;
+    });
+    const oldPlatform = document.documentElement.dataset.windowPlatform;
+    document.documentElement.dataset.windowPlatform = steam || outcome === 'store-macos' ? 'macos' : 'windows';
+    vi.stubGlobal('isTauri', outcome !== 'store-browser');
+    mockWindows('main');
+    mockIPC((command, args) => command.startsWith('launch_') ? nativeLaunch(command, args) : null, { shouldMockEvents: true });
+    try {
+      const { root } = await open();
+      const button = root.querySelector<HTMLButtonElement>('.library-install-button')!;
+      if (outcome === 'store-macos' || outcome === 'store-browser') {
+        expect(button.disabled).toBe(true);
+        expect(button.textContent).toContain('请从 Xbox 应用启动');
+        expect(button.getAttribute('aria-label')).toContain('Windows');
+        expect(nativeLaunch).not.toHaveBeenCalled();
+        return;
+      }
+      expect(button.disabled).toBe(false);
+      await React.act(async () => { button.click(); });
+      expect(nativeLaunch.mock.calls).toEqual(steam ? [['launch_steam_game', { appId: '548430' }]] : [['launch_drg_microsoft_store', {}]]);
+      const feedback = root.querySelector<HTMLElement>('.library-deploy-hud[data-state="launching"]');
+      if (outcome === 'store-failure') {
+        expect(feedback).toBeNull();
+        expect(root.querySelector('[role="alert"]')?.textContent).toContain('从游戏库手动启动');
+        expect(button.disabled).toBe(false);
+      } else {
+        expect(feedback?.title).toContain(steam ? 'Steam App ID 548430' : '微软商店版');
+        expect(button.disabled).toBe(true);
+      }
+    } finally {
+      if (oldPlatform === undefined) delete document.documentElement.dataset.windowPlatform;
+      else document.documentElement.dataset.windowPlatform = oldPlatform;
+      vi.stubGlobal('isTauri', false);
+      clearMocks();
+    }
+  });
+
   it('keeps Rogue Core deployable while a DRG deployment is still running', async () => {
     const drg = { gameId: 'game:drg', displayName: 'DRG', installationId: 'drg-install', profileId: 'drg-profile', variantId: 'steam', storeAppId: '548430' };
     const rc = { gameId: 'game:rogue-core', displayName: 'Rogue Core', installationId: 'rc-install', profileId: 'rc-profile', variantId: 'steam-release', storeAppId: '2605790' };

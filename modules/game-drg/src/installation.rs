@@ -13,7 +13,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     descriptor::{
-        descriptor, STEAM_APP_ID, STEAM_MAIN_PAK, STEAM_VARIANT_ID, XBOX_MAIN_PAK, XBOX_VARIANT_ID,
+        descriptor, STEAM_APP_ID, STEAM_MAIN_PAK, STEAM_MOD_PAK, STEAM_VARIANT_ID, XBOX_MAIN_PAK,
+        XBOX_MOD_PAK, XBOX_VARIANT_ID,
     },
     DrgError, DRG_GAME_ID,
 };
@@ -38,6 +39,31 @@ impl DrgVariant {
             Self::Steam => STEAM_MAIN_PAK,
             Self::Xbox => XBOX_MAIN_PAK,
         }
+    }
+
+    pub(crate) fn mod_pak(self) -> &'static str {
+        match self {
+            Self::Steam => STEAM_MOD_PAK,
+            Self::Xbox => XBOX_MOD_PAK,
+        }
+    }
+
+    pub(crate) fn binaries_path(self) -> &'static str {
+        match self {
+            Self::Steam => "FSD/Binaries/Win64",
+            Self::Xbox => "FSD/Binaries/WinGDK",
+        }
+    }
+
+    pub(crate) fn hook_name(self) -> &'static str {
+        match self {
+            Self::Steam => "x3daudio1_7.dll",
+            Self::Xbox => "d3d9.dll",
+        }
+    }
+
+    pub(crate) fn hook_path(self) -> String {
+        format!("{}/{}", self.binaries_path(), self.hook_name())
     }
 
     pub fn from_id(value: &str) -> Result<Self, DrgError> {

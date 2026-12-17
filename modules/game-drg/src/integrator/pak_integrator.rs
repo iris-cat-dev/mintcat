@@ -98,7 +98,7 @@ impl PakIntegrator {
             &mut deferred_assets,
         )?;
 
-        let mod_pak_path = installation.paks_path().join(installation.mod_pak_name());
+        let mod_pak_path = installation.mod_pak_path();
         let bundle = ModBundleWriter::new(
             BufWriter::new(
                 fs::OpenOptions::new()
@@ -188,7 +188,7 @@ impl PakIntegrator {
             for (path, asset) in &mint_files {
                 self.process_loose_asset_file(path, asset, |name| mint_files.get(name))?;
             }
-            Self::write_hook_dll_from_drg_zip(drg_zip, &self.installation.binaries_directory())?;
+            self.write_hook_dll_from_drg_zip(drg_zip)?;
 
             self.apply_mint_patch(&mint_files)?;
             self.apply_pcb_patch()?;
@@ -761,22 +761,20 @@ impl PakIntegrator {
         Ok(())
     }
 
-    /// Extract DLLs/x3daudio1_7.dll from DRG.zip to binaries directory.
-    fn write_hook_dll_from_drg_zip(zip_path: &Path, binaries_dir: &Path) -> Result<()> {
-        const HOOK_ENTRY: &str = "DLLs/x3daudio1_7.dll";
+    fn write_hook_dll_from_drg_zip(&self, zip_path: &Path) -> Result<()> {
+        let hook = self.installation.variant.hook_name();
+        let entry_name = format!("DLLs/{hook}");
         let file = fs::File::open(zip_path)
             .with_context(|| format!("Failed to open DRG zip: {:?}", zip_path))?;
         let mut archive = ZipArchive::new(file).context("Failed to parse DRG zip")?;
         let mut entry = archive
-            .by_name(HOOK_ENTRY)
-            .with_context(|| format!("Missing {} in DRG zip", HOOK_ENTRY))?;
-        let mut content = Vec::new();
-        entry
-            .read_to_end(&mut content)
-            .context("Failed to read hook dll from zip")?;
-        let hook_path = binaries_dir.join("x3daudio1_7.dll");
-        fs::write(&hook_path, content)
-            .with_context(|| format!("Failed to write hook dll: {:?}", hook_path))?;
+            .by_name(&entry_name)
+            .with_context(|| format!("Missing {entry_name} in DRG zip"))?;
+        let hook_path = self.installation.binaries_directory().join(hook);
+        let mut output = fs::File::create(&hook_path)
+            .with_context(|| format!("Failed to create hook dll: {hook_path:?}"))?;
+        std::io::copy(&mut entry, &mut output)
+            .with_context(|| format!("Failed to write hook dll: {hook_path:?}"))?;
         Ok(())
     }
 
@@ -803,6 +801,33 @@ mod tests {
     use super::*;
     use crate::descriptor::{STEAM_MAIN_PAK, STEAM_MOD_PAK};
     use crate::tests::{base_pak, pak, zip};
+
+    #[test]
+    fn staged_hooks_use_only_the_binary_for_the_selected_store() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let archive = sandbox.path().join("patch.zip");
+        zip(&archive, &[
+            ("DLLs/x3daudio1_7.dll", b"Steam hook"),
+            ("DLLs/d3d9.dll", b"WinGDK save hook"),
+        ]);
+        let base = base_pak();
+        for (game_pak, binaries, dll, content, wrong_dll) in [
+            (STEAM_MAIN_PAK, "FSD/Binaries/Win64", "x3daudio1_7.dll",
+             b"Steam hook".as_slice(), "d3d9.dll"),
+            ("FSD/Content/Paks/FSD-WinGDK.pak", "FSD/Binaries/WinGDK", "d3d9.dll",
+             b"WinGDK save hook".as_slice(), "x3daudio1_7.dll"),
+        ] {
+            let game = tempfile::tempdir_in(sandbox.path()).unwrap();
+            let path = game.path().join(game_pak);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let binaries = game.path().join(binaries);
+            fs::create_dir_all(&binaries).unwrap();
+            let integrator = PakIntegrator::new(&path, Cursor::new(&base), &PakBuildTarget::default()).unwrap();
+            integrator.write_hook_dll_from_drg_zip(&archive).unwrap();
+            assert_eq!(fs::read(binaries.join(dll)).unwrap(), content);
+            assert!(!binaries.join(wrong_dll).exists());
+        }
+    }
 
     #[test]
     fn the_drg_patch_owns_conflicting_paths_without_dropping_other_mod_files() {

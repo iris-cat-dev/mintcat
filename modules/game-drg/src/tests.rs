@@ -272,6 +272,59 @@ fn native_only_zip_requires_ue4ss_instead_of_a_pak() {
     );
 }
 
+#[test]
+fn wingdk_plans_signed_loader_and_native_mod_under_the_store_exe() {
+    use mintcat_engine_unreal_pak::{UnrealEngineLimits, UnrealPakEngine};
+    use mintcat_game_api::{WorkerGameBuildRequest, WorkerInputGrant};
+    use mintcat_sdk::{WorkerRequest, WorkerRequestKind};
+
+    let fixture = Fixture::new();
+    let xbox = fixture._sandbox.path().join("XboxGames/Deep Rock Galactic/Content");
+    fs::create_dir_all(xbox.join("FSD/Content/Paks")).unwrap();
+    fs::create_dir_all(xbox.join("FSD/Binaries/WinGDK")).unwrap();
+    let base_bytes = base_pak();
+    fs::write(xbox.join("FSD/Content/Paks/FSD-WinGDK.pak"), &base_bytes).unwrap();
+    let installation = validate_installation(&xbox, DrgVariant::Xbox).unwrap();
+    let (base, base_grant) = fixture.blob(&base_bytes, "application/vnd.unreal.pak");
+    let mut dll = [0_u8; 88];
+    dll[..2].copy_from_slice(b"MZ");
+    dll[0x3c] = 64;
+    dll[64..68].copy_from_slice(b"PE\0\0");
+    dll[87] = 0x20;
+    let archive = fixture._sandbox.path().join("wingdk-native.zip");
+    zip(&archive, &[("main.dll", &dll)]);
+    let (artifact, grant) = fixture.blob(&fs::read(archive).unwrap(), "application/zip");
+    let mut input = planned_input("native", artifact);
+    input.format = GameInputFormat::Zip;
+    let plan = build_plan(installation, base, DrgSettings::default(),
+        Some(format!("sha256:{:064x}", 1)), vec![input]);
+    assert_eq!(plan.outputs.iter().find(|output| output.role == GameOutputRole::HookDll)
+        .unwrap().target_relative_path, "FSD/Binaries/WinGDK/d3d9.dll");
+    let request = WorkerRequest {
+        id: "wingdk-native".into(), kind: WorkerRequestKind::Invoke, contract_id: None,
+        contract_version: None, method: None, params: serde_json::Value::Null,
+        grants: vec![base_grant.descriptor.clone(), grant.descriptor.clone()],
+    };
+    let params = WorkerGameBuildRequest {
+        plan, base_grant_id: base_grant.descriptor.grant_id.clone(), dependencies: Vec::new(),
+        inputs: vec![WorkerInputGrant {
+            input_id: "native".into(), mod_id: "native".into(), grant_id: grant.descriptor.grant_id.clone(),
+        }],
+        patch_package: None, patch_archive_path: None,
+        resources: vec![signed_room_package(&fixture, Some("1.1.0"))],
+    };
+    let engine = UnrealPakEngine::open(fixture.store.clone(),
+        fixture._sandbox.path().join("wingdk-engine"), UnrealEngineLimits::default()).unwrap();
+    let result = worker_execution::prepare(&request, params, &engine, &fixture.store, &|_| {}).unwrap();
+    let targets: std::collections::BTreeSet<_> = result.companion_manifests.iter()
+        .flat_map(|manifest| manifest.files.iter().map(|file| file.target_relative_path.as_str()))
+        .collect();
+    assert_eq!(targets, [
+        "FSD/Binaries/WinGDK/UE4SS.dll",
+        "FSD/Binaries/WinGDK/ue4ss/mods/native/main.dll",
+    ].into_iter().collect());
+}
+
 fn signed_room_package(fixture: &Fixture, paksync_version: Option<&str>) -> mintcat_runtime_artifacts::WorkerModuleGrant {
     signed_room_package_with_helper(fixture, paksync_version, None)
 }
@@ -844,14 +897,17 @@ fn patch_archives_and_legacy_takeover_are_strict_and_non_destructive() {
             ),
         ],
     );
-    validate_patch_archive(&valid, DrgBuildLimits::default()).unwrap();
+    validate_patch_archive(&valid, DrgVariant::Steam, DrgBuildLimits::default()).unwrap();
+    let error = validate_patch_archive(&valid, DrgVariant::Xbox, DrgBuildLimits::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("DLLs/d3d9.dll"));
 
     let traversal = fixture.root.join("traversal.zip");
     zip(
         &traversal,
         &[("../escape", b"bad"), ("DLLs/x3daudio1_7.dll", b"MZ hook")],
     );
-    assert!(validate_patch_archive(&traversal, DrgBuildLimits::default()).is_err());
+    assert!(validate_patch_archive(&traversal, DrgVariant::Steam, DrgBuildLimits::default()).is_err());
 
     fs::write(fixture.root.join(STEAM_MOD_PAK), b"old managed output").unwrap();
     fs::write(

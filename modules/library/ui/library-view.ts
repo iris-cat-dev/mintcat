@@ -32,6 +32,7 @@ import {
   toggleModSelection,
 } from './library-model';
 import type { ModFacetFilters, ModGrouping, ModListDensity, ModSortMode, ModStatusFilter } from './library-model';
+import { drgMicrosoftStoreManualLaunch, isDrgMicrosoftStoreVariant } from './game-inventory';
 import type { LibraryActions, LibraryState, LibraryTask, UrlBatchAddReport } from './library';
 import { ProfileManager } from './profile-manager';
 import { useLibraryFileDrop, FileListArea } from './library-file-drop';
@@ -174,7 +175,7 @@ function SourceMarker({ source, label, mod, profileId, requestLogo }: {
 }
 
 export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pageActions }: LibraryViewProps): ReactElement {
-  const { React, Antd, Icons, createPortal } = getSharedRuntime();
+  const { React, Antd, Icons, createPortal, launchDrgMicrosoftStore } = getSharedRuntime();
   const h = React.createElement;
   const state = React.useSyncExternalStore(subscribe, getSnapshot);
   const [detailId, setDetailId] = React.useState<string>();
@@ -312,7 +313,10 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
     }, tr('导入本地模组', 'Import local mods'));
   };
   const modioSupported = !!currentGame?.sourceIds.includes('modio');
-  const canLaunchSteam = Boolean(currentVariant?.storeAppId);
+  const storeVariant = isDrgMicrosoftStoreVariant(currentGame?.gameId, currentVariant);
+  const canLaunch = currentVariant?.store === 'microsoft-store'
+    ? storeVariant && Boolean(launchDrgMicrosoftStore)
+    : Boolean(currentVariant?.storeAppId);
   const overlays = React.useMemo(() => state.content ? indexDownloadOverlays(state.content) : undefined, [state.content]);
   const pendingIds = React.useMemo(() => {
     const pending = new Set<string>();
@@ -461,6 +465,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
     ? state.deployFeedback : undefined;
   const isLaunching = deployFeedback?.kind === 'launching';
   const isApplied = !progress && deployment === 'applied';
+  const manualStoreLaunch = isApplied && storeVariant && !canLaunch;
   const needsApply = deployment === 'changed' || deployment === 'not-deployed';
   const missingInstallation = page === 'mods' && deployment === 'missing-installation';
   const enabledModCount = items.reduce((count, mod) => count + (mod.enabled ? 1 : 0), 0);
@@ -1529,13 +1534,15 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
       type: 'primary',
       className: 'library-install-button',
       'aria-live': 'polite', 'aria-atomic': true,
-      title: activeDeployment && !progress ? tr('此游戏的另一配置正在处理模组', 'Another profile for this game is deploying mods') : undefined,
+      title: activeDeployment && !progress ? tr('此游戏的另一配置正在处理模组', 'Another profile for this game is deploying mods')
+        : manualStoreLaunch ? drgMicrosoftStoreManualLaunch() : undefined,
+      'aria-label': manualStoreLaunch ? drgMicrosoftStoreManualLaunch() : undefined,
       icon: progress
         ? h(Icons.LoadingOutlined, { spin: true })
         : isLaunching
           ? icon('RocketOutlined')
           : icon(isApplied ? 'CaretRightOutlined' : 'DeploymentUnitOutlined'),
-      disabled: !!activeDeployment || isLaunching || (isApplied ? !canLaunchSteam || state.pending
+      disabled: !!activeDeployment || isLaunching || (isApplied ? !canLaunch || state.pending
         : !needsApply || !writable || !state.variantId || pendingInstallRecovery || unconfirmedInstall),
       onClick: () => actions.run(isApplied ? actions.launchGame : actions.quickInstall, isApplied ? tr('启动游戏', 'Launch game') : tr('安装模组', 'Install mods')),
     }, progress
@@ -1543,7 +1550,7 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
       : isLaunching
         ? tr('正在启动…', 'Launching…')
         : isApplied
-          ? tr('启动游戏', 'Launch game')
+          ? manualStoreLaunch ? tr('请从 Xbox 应用启动', 'Launch from Xbox app') : tr('启动游戏', 'Launch game')
           : tr('一键安装', 'Install mods')));
   const showMessage = Boolean(state.message && (typeof state.message !== 'string' || (state.games.length && (page !== 'mods' || state.profileId))));
   const statusPills: Array<{ value: ModStatusFilter; label: string; count: number }> = [

@@ -1,48 +1,27 @@
-use anyhow::{Context, Result};
+use crate::{descriptor::PAKS_PATH, validate_main_pak_path, DrgVariant};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DRGInstallation {
     pub pak_path: PathBuf,
-    pub root: PathBuf,
-}
-
-#[derive(Debug)]
-pub enum DRGInstallationType {
-    Steam,
-    Xbox,
+    root: PathBuf,
+    pub variant: DrgVariant,
 }
 
 impl DRGInstallation {
     pub fn from_pak_path<P: AsRef<Path>>(pak_path: P) -> Result<Self> {
         let pak = pak_path.as_ref();
-        let root = pak
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .with_context(|| format!("Failed to get pak parent directory: {:?}", pak))?
-            .to_path_buf();
+        let (root, variant) = validate_main_pak_path(pak)?;
         Ok(Self {
             pak_path: pak.to_path_buf(),
             root,
+            variant,
         })
     }
 
-    pub fn install_type(&self) -> DRGInstallationType {
-        let pak_name = self.pak_path.file_name().unwrap();
-        let name_str = pak_name.to_str().expect("Invalid UTF-8 path name");
-        match name_str {
-            "FSD-WindowsNoEditor.pak" => DRGInstallationType::Steam,
-            "FSD-WinGDK.pak" => DRGInstallationType::Xbox,
-            _ => panic!("Unknown DRG installation type (not FSD): {}", name_str),
-        }
-    }
-
-    pub fn mod_pak_name(&self) -> PathBuf {
-        match self.install_type() {
-            DRGInstallationType::Steam => "FSD-WindowsNoEditor_Mods.pak".parse().unwrap(),
-            DRGInstallationType::Xbox => "FSD-WinGDK_Mods.pak".parse().unwrap(),
-        }
+    pub fn mod_pak_path(&self) -> PathBuf {
+        self.root.join(self.variant.mod_pak())
     }
 
     /// Pak 内 AssetRegistry 路径（仅 FSD）
@@ -61,19 +40,11 @@ impl DRGInstallation {
     }
 
     pub fn binaries_directory(&self) -> PathBuf {
-        self.root.join("Binaries").join("Win64")
+        self.root.join(self.variant.binaries_path())
     }
 
     pub fn paks_path(&self) -> PathBuf {
-        self.root.join("Content").join("Paks")
-    }
-
-    #[allow(dead_code)]
-    pub fn main_pak(&self) -> PathBuf {
-        self.root
-            .join("Content")
-            .join("Paks")
-            .join("FSD-WindowsNoEditor.pak")
+        self.root.join(PAKS_PATH)
     }
 
     #[allow(dead_code)]
