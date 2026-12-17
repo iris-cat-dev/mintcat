@@ -1,0 +1,20 @@
+[package]
+name = "mintcat-mod-authoring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+glob = "0.3"
+mintcat-integrator-core.workspace = true
+mintcat-sdk.workspace = true
+mintcat-unreal-pak.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+unreal_asset = { git = "https://github.com/trumank/unrealmodding", branch = "patches" }
+walkdir = "2"

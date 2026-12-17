@@ -10,6 +10,7 @@ members = [
     "algorithms/mintcat-integrator-core",
     "modules/library/service",
     "modules/engine-unreal-pak",
+    "modules/mod-authoring",
     "modules/source/api",
     "modules/source/service",
     "modules/loader-ue4ss",
@@ -88,6 +89,7 @@ uuid = { version = "1", features = ["v4"] }
 mintcat-sdk = { path = "packages/sdk-rust" }
 mintcat-unreal-pak = { path = "algorithms/unreal-pak" }
 mintcat-engine-unreal-pak = { path = "modules/engine-unreal-pak" }
+mintcat-mod-authoring = { path = "modules/mod-authoring" }
 mintcat-loader-ue4ss = { path = "modules/loader-ue4ss" }
 mintcat-game-api = { path = "modules/game/api" }
 mintcat-game-drg = { path = "modules/game-drg" }

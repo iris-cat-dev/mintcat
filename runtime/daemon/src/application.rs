@@ -130,6 +130,9 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
             return Err(failure(&id,"RECOVERY_REQUIRED","runtime.readonly_rescue",json!({"reason":reason,"method":method})));
         }
     }
+    if method.starts_with("drg.") {
+        return super::authoring::handle(&state, request, principal).await;
+    }
     if let Some(result) = agent_proxy::handle(&state, &request).await {
         return result;
     }

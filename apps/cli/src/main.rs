@@ -42,6 +42,8 @@ fn application_error(error: AppError) -> anyhow::Error {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    windows_launch::isolate_standard_streams();
     let args = std::env::args_os();
     #[cfg(windows)]
     if args.len() == 1 {
@@ -217,7 +219,13 @@ async fn run(matches: &ArgMatches) -> Result<()> {
             .ok_or_else(|| anyhow!("No canonical command for {}", path.join(" ")))?
     };
     catalog::validate_operation_options(spec, leaf)?;
-    let params = if path == ["api"] { read_params(leaf)? } else { catalog::parameters(spec, leaf)? };
+    let mut params = if path == ["api"] { read_params(leaf)? } else { catalog::parameters(spec, leaf)? };
+    // The daemon's working directory is independent of the invoking shell.
+    if spec.method.starts_with("drg.") {
+        if let Some(root) = params.get("workspace").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            params["workspace"] = json!(std::path::absolute(root)?);
+        }
+    }
     if spec.confirmation == "required" && !leaf.get_flag("yes") {
         return Err(failure("APPROVAL_REQUIRED", json!({"method":spec.method,"message":"Use --yes to acknowledge this explicitly supplied human operation. It does not create or bypass a durable approval, revision, plan hash, or module lock."})));
     }

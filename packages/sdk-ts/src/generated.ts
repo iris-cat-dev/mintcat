@@ -944,6 +944,145 @@ export interface UpdatesGcParams {
 
 export type UpdatesGcResult = Record<string, unknown>;
 
+export type DrgWorkspacePath = string;
+
+export type DrgPath = string;
+
+export type DrgInclude = Array<string>;
+
+export type DrgCursor = string;
+
+export type DrgLimit = number;
+
+export interface DrgWorkspaceParams {
+  "workspace"?: DrgWorkspacePath;
+  "directory"?: DrgPath;
+  "cursor"?: DrgCursor;
+  "limit"?: DrgLimit;
+}
+
+export interface DrgWorkspaceResult {
+  "root": string;
+  "total": number;
+  "items": Array<{ "path": string; "directory": boolean; }>;
+  "nextCursor"?: DrgCursor;
+}
+
+export interface DrgPakInfoParams {
+  "workspace"?: DrgWorkspacePath;
+  "input"?: DrgPath;
+  "installationId"?: Identifier;
+}
+
+export interface DrgPakInfoResult {
+  "version": string;
+  "mountPoint": string;
+  "encryptedIndex": boolean;
+  "codecs": Array<string>;
+  "fileCount": number;
+}
+
+export interface DrgPakListParams {
+  "workspace"?: DrgWorkspacePath;
+  "input"?: DrgPath;
+  "installationId"?: Identifier;
+  "include"?: DrgInclude;
+  "hashes"?: boolean;
+  "cursor"?: DrgCursor;
+  "limit"?: DrgLimit;
+}
+
+export interface DrgPakListResult {
+  "total": number;
+  "items": Array<{ "path": string; "digest"?: Digest; "size"?: number; }>;
+  "nextCursor"?: DrgCursor;
+}
+
+export interface DrgPakUnpackParams {
+  "workspace"?: DrgWorkspacePath;
+  "input"?: DrgPath;
+  "installationId"?: Identifier;
+  "include"?: DrgInclude;
+  "output": DrgPath;
+}
+
+export interface DrgPakPackParams {
+  "workspace"?: DrgWorkspacePath;
+  "input": DrgPath;
+  "output": DrgPath;
+  "include"?: DrgInclude;
+  "compression"?: "none" | "zlib";
+}
+
+export interface DrgPakWriteResult {
+  "fileCount": number;
+  "bytes": number;
+  "output": DrgPath;
+  "digest"?: Digest;
+}
+
+export interface DrgAssetInspectParams {
+  "workspace"?: DrgWorkspacePath;
+  "input": DrgPath;
+  "filter"?: string;
+  "cursor"?: DrgCursor;
+  "limit"?: DrgLimit;
+}
+
+export interface DrgAssetInspectResult {
+  "total": number;
+  "items": Array<Record<string, unknown>>;
+  "digest": Digest;
+  "nextCursor"?: DrgCursor;
+}
+
+export interface DrgAssetChange {
+  "path": string;
+  "value": boolean | number | string | Array<string>;
+}
+
+export interface DrgAssetEditParams {
+  "workspace"?: DrgWorkspacePath;
+  "input": DrgPath;
+  "output": DrgPath;
+  "expectedDigest": Digest;
+  "changes": Array<DrgAssetChange>;
+}
+
+export interface DrgAssetEditResult {
+  "output": DrgPath;
+  "digest": Digest;
+  "changed": number;
+}
+
+export interface DrgAssetValidateParams {
+  "workspace"?: DrgWorkspacePath;
+  "input": DrgPath;
+}
+
+export interface DrgAssetValidateResult {
+  "digest": Digest;
+  "importCount": number;
+  "exportCount": number;
+  "binaryEqual": boolean;
+}
+
+export interface DrgAssetBlueprintParams {
+  "workspace"?: DrgWorkspacePath;
+  "input": DrgPath;
+  "function"?: string;
+  "cursor"?: DrgCursor;
+  "limit"?: DrgLimit;
+}
+
+export interface DrgAssetBlueprintResult {
+  "total": number;
+  "items": Array<Record<string, unknown>>;
+  "nextCursor"?: DrgCursor;
+}
+
+export type AgentMode = "general" | "drg-modding";
+
 export interface AgentConfiguration {
   "baseUrl": string;
   "model": string;
@@ -972,6 +1111,7 @@ export interface AgentTaskBinding {
 }
 
 export interface AgentSession {
+  "mode"?: AgentMode;
   "sessionId": Identifier;
   "revision": number;
   "state": "idle" | "sending" | "failed";
@@ -983,6 +1123,7 @@ export interface AgentSession {
 }
 
 export interface AgentSessionsCreateParams {
+  "mode"?: AgentMode;
   "configuration": AgentConfiguration;
   "target": AgentSessionTarget;
 }
@@ -1379,7 +1520,7 @@ export interface InstallRestoreLegacyCacheResult {
   "restoredCount": number;
 }
 
-export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshLogo" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "supporter.status" | "supporter.signIn" | "supporter.signOut" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
+export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "drg.workspace" | "drg.pak.info" | "drg.pak.list" | "drg.pak.unpack" | "drg.pak.pack" | "drg.asset.inspect" | "drg.asset.blueprint" | "drg.asset.edit" | "drg.asset.validate" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshLogo" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "supporter.status" | "supporter.signIn" | "supporter.signOut" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
 
 export interface CommandParams {
   "system.status": SystemStatusParams;
@@ -1441,6 +1582,15 @@ export interface CommandParams {
   "updates.operations": UpdatesOperationsParams;
   "updates.channel": UpdatesChannelParams;
   "updates.gc": UpdatesGcParams;
+  "drg.workspace": DrgWorkspaceParams;
+  "drg.pak.info": DrgPakInfoParams;
+  "drg.pak.list": DrgPakListParams;
+  "drg.pak.unpack": DrgPakUnpackParams;
+  "drg.pak.pack": DrgPakPackParams;
+  "drg.asset.inspect": DrgAssetInspectParams;
+  "drg.asset.blueprint": DrgAssetBlueprintParams;
+  "drg.asset.edit": DrgAssetEditParams;
+  "drg.asset.validate": DrgAssetValidateParams;
   "agent.sessions.create": AgentSessionsCreateParams;
   "agent.sessions.get": AgentSessionsGetParams;
   "agent.sessions.send": AgentSessionsSendParams;
@@ -1539,6 +1689,15 @@ export interface CommandResult {
   "updates.operations": UpdatesOperationsResult;
   "updates.channel": JobRef;
   "updates.gc": UpdatesGcResult;
+  "drg.workspace": DrgWorkspaceResult;
+  "drg.pak.info": DrgPakInfoResult;
+  "drg.pak.list": DrgPakListResult;
+  "drg.pak.unpack": DrgPakWriteResult;
+  "drg.pak.pack": DrgPakWriteResult;
+  "drg.asset.inspect": DrgAssetInspectResult;
+  "drg.asset.blueprint": DrgAssetBlueprintResult;
+  "drg.asset.edit": DrgAssetEditResult;
+  "drg.asset.validate": DrgAssetValidateResult;
   "agent.sessions.create": AgentSession;
   "agent.sessions.get": AgentSession;
   "agent.sessions.send": JobRef;
@@ -5172,6 +5331,533 @@ export const CORE_SCHEMA: Record<string, unknown> = {
     "UpdatesGcResult": {
       "type": "object"
     },
+    "DrgWorkspacePath": {
+      "type": "string",
+      "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "DrgPath": {
+      "type": "string",
+      "description": "Workspace-relative path with / separators. Outputs must be new.",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "DrgInclude": {
+      "type": "array",
+      "description": "Any matching case-insensitive path glob, e.g. [\"**/BP_MyActor.*\"]. Omit for all files.",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024
+      }
+    },
+    "DrgCursor": {
+      "type": "string",
+      "description": "nextCursor from a preceding page with the same filters.",
+      "minLength": 1,
+      "maxLength": 20
+    },
+    "DrgLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "DrgWorkspaceParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/DrgWorkspacePath"
+        },
+        "directory": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "cursor": {
+          "$ref": "#/$defs/DrgCursor"
+        },
+        "limit": {
+          "$ref": "#/$defs/DrgLimit"
+        }
+      }
+    },
+    "DrgWorkspaceResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "total",
+        "items"
+      ],
+      "properties": {
+        "root": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "directory"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "directory": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "nextCursor": {
+          "$ref": "#/$defs/DrgCursor"
+        }
+      }
+    },
+    "DrgPakInfoParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/DrgWorkspacePath"
+        },
+        "input": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "installationId": {
+          "$ref": "#/$defs/Identifier"
+        }
+      }
+    },
+    "DrgPakInfoResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "mountPoint",
+        "encryptedIndex",
+        "codecs",
+        "fileCount"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "mountPoint": {
+          "type": "string"
+        },
+        "encryptedIndex": {
+          "type": "boolean"
+        },
+        "codecs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fileCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "DrgPakListParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/DrgWorkspacePath"
+        },
+        "input": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "installationId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "include": {
+          "$ref": "#/$defs/DrgInclude"
+        },
+        "hashes": {
+          "type": "boolean",
+          "description": "Compute decompressed sizes and SHA-256 for this page."
+        },
+        "cursor": {
+          "$ref": "#/$defs/DrgCursor"
+        },
+        "limit": {
+          "$ref": "#/$defs/DrgLimit"
+        }
+      }
+    },
+    "DrgPakListResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "items"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "digest": {
+                "$ref": "#/$defs/Digest"
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "nextCursor": {
+          "$ref": "#/$defs/DrgCursor"
+        }
+      }
+    },
+    "DrgPakUnpackParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "output"
+      ],
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/DrgWorkspacePath"
+        },
+        "input": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "installationId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "include": {
+          "$ref": "#/$defs/DrgInclude"
+        },
+        "output": {
+          "$ref": "#/$defs/DrgPath"
+        }
+      }
+    },
+    "DrgPakPackParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input",
+        "output"
+      ],
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/DrgWorkspacePath"
+        },
+        "input": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "output": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "include": {
+          "$ref": "#/$defs/DrgInclude"
+        },
+        "compression": {
+          "type": "string",
+          "enum": [
+            "none",
+            "zlib"
+          ]
+        }
+      }
+    },
+    "DrgPakWriteResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fileCount",
+        "bytes",
+        "output"
+      ],
+      "properties": {
+        "fileCount": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        }
+      }
+    },
+    "DrgAssetInspectParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input"
+      ],
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/DrgWorkspacePath"
+        },
+        "input": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "filter": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Case-insensitive substring filter."
+        },
+        "cursor": {
+          "$ref": "#/$defs/DrgCursor"
+        },
+        "limit": {
+          "$ref": "#/$defs/DrgLimit"
+        }
+      }
+    },
+    "DrgAssetInspectResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "items",
+        "digest"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "nextCursor": {
+          "$ref": "#/$defs/DrgCursor"
+        }
+      }
+    },
+    "DrgAssetChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "value"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Exact editable property path from drg.asset.inspect."
+        },
+        "value": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string",
+              "maxLength": 16384
+            },
+            {
+              "type": "array",
+              "maxItems": 1024,
+              "items": {
+                "type": "string",
+                "maxLength": 1024
+              }
+            }
+          ]
+        }
+      }
+    },
+    "DrgAssetEditParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input",
+        "output",
+        "expectedDigest",
+        "changes"
+      ],
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/DrgWorkspacePath"
+        },
+        "input": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "output": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "expectedDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "changes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/DrgAssetChange"
+          }
+        }
+      }
+    },
+    "DrgAssetEditResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "output",
+        "digest",
+        "changed"
+      ],
+      "properties": {
+        "output": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "changed": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "DrgAssetValidateParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input"
+      ],
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/DrgWorkspacePath"
+        },
+        "input": {
+          "$ref": "#/$defs/DrgPath"
+        }
+      }
+    },
+    "DrgAssetValidateResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "digest",
+        "importCount",
+        "exportCount",
+        "binaryEqual"
+      ],
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "importCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "exportCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "binaryEqual": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DrgAssetBlueprintParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input"
+      ],
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/DrgWorkspacePath"
+        },
+        "input": {
+          "$ref": "#/$defs/DrgPath"
+        },
+        "function": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "Exact function name. Omit to list functions."
+        },
+        "cursor": {
+          "$ref": "#/$defs/DrgCursor"
+        },
+        "limit": {
+          "$ref": "#/$defs/DrgLimit"
+        }
+      }
+    },
+    "DrgAssetBlueprintResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "items"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "nextCursor": {
+          "$ref": "#/$defs/DrgCursor"
+        }
+      }
+    },
+    "AgentMode": {
+      "type": "string",
+      "enum": [
+        "general",
+        "drg-modding"
+      ]
+    },
     "AgentConfiguration": {
       "type": "object",
       "additionalProperties": false,
@@ -5276,6 +5962,9 @@ export const CORE_SCHEMA: Record<string, unknown> = {
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "mode": {
+          "$ref": "#/$defs/AgentMode"
+        },
         "sessionId": {
           "$ref": "#/$defs/Identifier"
         },
@@ -5327,6 +6016,9 @@ export const CORE_SCHEMA: Record<string, unknown> = {
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "mode": {
+          "$ref": "#/$defs/AgentMode"
+        },
         "configuration": {
           "$ref": "#/$defs/AgentConfiguration"
         },
@@ -8340,6 +9032,227 @@ export const COMMAND_SPECS = [
     "agentExposed": false
   },
   {
+    "method": "drg.workspace",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/DrgWorkspaceParams",
+    "resultSchema": "#/$defs/DrgWorkspaceResult",
+    "classification": "read",
+    "execution": "sync",
+    "permission": "drg.author.read",
+    "idempotency": "none",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY"
+    ],
+    "summary": "Locate the DRG mod workspace and list one directory. All authoring paths are relative to its root.",
+    "cli": [
+      "drg",
+      "workspace"
+    ],
+    "agentExposed": true
+  },
+  {
+    "method": "drg.pak.info",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/DrgPakInfoParams",
+    "resultSchema": "#/$defs/DrgPakInfoResult",
+    "classification": "read",
+    "execution": "sync",
+    "permission": "drg.author.read",
+    "idempotency": "none",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY"
+    ],
+    "summary": "Read PAK mount, version, codecs and file count. Supply either input (.pak) or installationId (read-only DRG main PAK).",
+    "cli": [
+      "drg",
+      "pak",
+      "info"
+    ],
+    "agentExposed": true
+  },
+  {
+    "method": "drg.pak.list",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/DrgPakListParams",
+    "resultSchema": "#/$defs/DrgPakListResult",
+    "classification": "read",
+    "execution": "sync",
+    "permission": "drg.author.read",
+    "idempotency": "none",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY"
+    ],
+    "summary": "Search mounted paths and optionally hash entries. Supply either input (.pak) or installationId (DRG main PAK).",
+    "cli": [
+      "drg",
+      "pak",
+      "list"
+    ],
+    "agentExposed": true
+  },
+  {
+    "method": "drg.pak.unpack",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/DrgPakUnpackParams",
+    "resultSchema": "#/$defs/DrgPakWriteResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "drg.author.write",
+    "idempotency": "optional",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY",
+      "CONFLICT",
+      "RECOVERY_REQUIRED"
+    ],
+    "summary": "Extract into a new directory. Supply input (.pak) or installationId (DRG main PAK, include required). Select both .uasset and .uexp.",
+    "cli": [
+      "drg",
+      "pak",
+      "unpack"
+    ],
+    "agentExposed": true
+  },
+  {
+    "method": "drg.pak.pack",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/DrgPakPackParams",
+    "resultSchema": "#/$defs/DrgPakWriteResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "drg.author.write",
+    "idempotency": "optional",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY",
+      "CONFLICT",
+      "RECOVERY_REQUIRED"
+    ],
+    "summary": "Pack the input directory's contents into a new verified V11 .pak mounted at ../../../. For DRG overrides put FSD/Content under input.",
+    "cli": [
+      "drg",
+      "pak",
+      "pack"
+    ],
+    "agentExposed": true
+  },
+  {
+    "method": "drg.asset.inspect",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/DrgAssetInspectParams",
+    "resultSchema": "#/$defs/DrgAssetInspectResult",
+    "classification": "read",
+    "execution": "sync",
+    "permission": "drg.author.read",
+    "idempotency": "none",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY"
+    ],
+    "summary": "Inspect UE4.27 .uasset + sibling .uexp. Returns imports, exports, exact property paths, typed values, editable flags and pair digest.",
+    "cli": [
+      "drg",
+      "asset",
+      "inspect"
+    ],
+    "agentExposed": true
+  },
+  {
+    "method": "drg.asset.blueprint",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/DrgAssetBlueprintParams",
+    "resultSchema": "#/$defs/DrgAssetBlueprintResult",
+    "classification": "read",
+    "execution": "sync",
+    "permission": "drg.author.read",
+    "idempotency": "none",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY"
+    ],
+    "summary": "List Blueprint functions in a .uasset or disassemble one function into Kismet instructions with control-flow edges.",
+    "cli": [
+      "drg",
+      "asset",
+      "blueprint"
+    ],
+    "agentExposed": true
+  },
+  {
+    "method": "drg.asset.edit",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/DrgAssetEditParams",
+    "resultSchema": "#/$defs/DrgAssetEditResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "drg.author.write",
+    "idempotency": "optional",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY",
+      "CONFLICT",
+      "RECOVERY_REQUIRED"
+    ],
+    "summary": "Edit inspected typed properties with the current expectedDigest. Write and re-read a new .uasset + .uexp pair; never overwrite the source.",
+    "cli": [
+      "drg",
+      "asset",
+      "edit"
+    ],
+    "agentExposed": true
+  },
+  {
+    "method": "drg.asset.validate",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/DrgAssetValidateParams",
+    "resultSchema": "#/$defs/DrgAssetValidateResult",
+    "classification": "read",
+    "execution": "sync",
+    "permission": "drg.author.read",
+    "idempotency": "none",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "NOT_FOUND",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY"
+    ],
+    "summary": "Check .uasset + .uexp package references, serialize and reparse in memory, and report byte equality.",
+    "cli": [
+      "drg",
+      "asset",
+      "validate"
+    ],
+    "agentExposed": true
+  },
+  {
     "method": "agent.sessions.create",
     "contractVersion": 1,
     "paramsSchema": "#/$defs/AgentSessionsCreateParams",
@@ -8351,6 +9264,7 @@ export const COMMAND_SPECS = [
     "confirmation": "none",
     "errorCodes": [
       "INVALID_ARGUMENT",
+      "TARGET_MISMATCH",
       "NOT_FOUND",
       "STALE_REVISION",
       "SESSION_BUSY",
@@ -8366,7 +9280,7 @@ export const COMMAND_SPECS = [
       "TURN_INTERRUPTED",
       "CANCELLED"
     ],
-    "summary": "create a module-owned conversation; jobs/actions remain daemon-owned.",
+    "summary": "Create a conversation for mod management or select mode drg-modding to author mods for game:drg.",
     "cli": [
       "agent",
       "sessions",

@@ -1,5 +1,5 @@
 import type {
-  ActionRequired, AgentConnectionTestResult, GameSummary, JobSnapshot, ProfileSummary,
+  ActionRequired, AgentConnectionTestResult, AgentMode, GameSummary, JobSnapshot, ProfileSummary,
 } from '@mintcat/sdk-ts';
 import {
   getLastUiSelection,
@@ -22,6 +22,7 @@ import type { Disposable, UiContext, UiErrorPresentation } from '@mintcat/sdk-ui
 interface Configuration { baseUrl: string; model: string; credentialRef?: string }
 interface Target { gameId: string; profileId: string; profileRevision: number; contentRevision: number; installationId: string; installationRevision: number }
 interface Session {
+  mode?: AgentMode;
   sessionId: string; revision: number; state: 'idle' | 'sending' | 'failed'; configuration: Configuration; target: Target;
   timeline: Array<{ id: string; role: string; content: string; toolName?: string }>;
   bindings: Array<{ jobId?: string; actionId?: string }>; errorCode?: string;
@@ -56,9 +57,33 @@ const QUICK_PROMPTS: Array<{ label: string; text: string }> = [
   },
 ];
 
+const MODDING_PROMPTS = [
+  {
+    label: tr('检查制作素材', 'Inspect project files'),
+    text: tr('列出制作工作区中的素材，检查有哪些 PAK 和配对资产可以使用。先不要写文件。', 'List the mod workspace and identify usable PAKs and paired assets. Do not write anything yet.'),
+  },
+  {
+    label: tr('分析游戏蓝图', 'Analyze a Blueprint'),
+    text: tr('帮我从当前 DRG 主包定位蓝图，分析它的属性和函数。先问我想改什么。', 'Help me find a Blueprint in the linked DRG PAK and analyze its properties and functions. Ask what I want to change first.'),
+  },
+  {
+    label: tr('打包并校验', 'Pack and verify'),
+    text: tr('检查工作区中的 FSD/Content 覆盖目录，确认打包范围后生成新 PAK，核对路径和哈希。', 'Inspect FSD/Content override directories, confirm what to include, then create a new PAK and verify paths and hashes.'),
+  },
+];
+
 class ValidationError extends Error {}
 
 const TOOL_LABELS: Record<string, string> = {
+  'drg.workspace': tr('浏览制作工作区', 'Browse mod workspace'),
+  'drg.pak.info': tr('检查 PAK 信息', 'Inspect PAK'),
+  'drg.pak.list': tr('查找 PAK 文件', 'List PAK entries'),
+  'drg.pak.unpack': tr('提取 PAK 文件', 'Extract PAK entries'),
+  'drg.pak.pack': tr('生成并校验 PAK', 'Build and verify PAK'),
+  'drg.asset.inspect': tr('读取资产属性', 'Inspect asset'),
+  'drg.asset.blueprint': tr('分析蓝图指令', 'Analyze Blueprint'),
+  'drg.asset.edit': tr('另存修改后的资产', 'Save edited asset'),
+  'drg.asset.validate': tr('校验资产', 'Validate asset'),
   'system.status': tr('查看系统状态', 'Check system status'),
   'system.doctor': tr('运行系统诊断', 'Run system diagnostics'),
   'games.list': tr('获取游戏列表', 'List games'),
@@ -235,6 +260,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
   };
   let targetLoading = false, keySaving = false, keyClearing = false, testing = false;
   let viewMode: 'chat' | 'settings' = 'chat';
+  let newMode: AgentMode = 'general';
   let showAdvancedTargets = false;
   const active = (): boolean => alive && !context.signal.aborted;
   const saved = context.state('conversation', 1, { sessionId: '', turnJobId: '', baseUrl: 'https://api.openai.com/v1', model: '' });
@@ -348,6 +374,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
         ?? games[0];
       if (chosenGame) {
         fields.gameId = chosenGame.gameId;
+        if (fields.gameId !== 'game:drg') newMode = 'general';
         const chosenInst = chosenGame.installations.find(inst => inst.installationId === fields.installationId)
           ?? chosenGame.installations[0];
         fields.installationId = chosenInst?.installationId ?? '';
@@ -552,6 +579,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     persistConfig();
     const credentialRef = fields.credentialRef.trim();
     const next = await context.request<Session>('agent.sessions.create', {
+      ...(fields.gameId === 'game:drg' && newMode === 'drg-modding' ? { mode: newMode } : {}),
       configuration: { baseUrl: fields.baseUrl.trim(), model: fields.model.trim(), ...(credentialRef ? { credentialRef } : {}) },
       target: {
         gameId: fields.gameId.trim(),
@@ -588,6 +616,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
       if (!active()) return;
     }
     session = undefined; fields.sessionId = ''; turnJobId = ''; turnPending = false; jobs = []; actions = [];
+    newMode = 'general';
     waiting = false; unread = false; notice = '';
     persistConfig();
     await syncTargetsFromWorkbench({ gameId: fields.gameId, profileId: fields.profileId });
@@ -712,6 +741,16 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
     const activeProfile = profiles.find(item => item.profileId === fields.profileId);
     const installations = activeGame?.installations ?? [];
     const displayModel = (session?.configuration.model || fields.model || '').trim();
+    const modding = session ? session.mode === 'drg-modding' : fields.gameId === 'game:drg' && newMode === 'drg-modding';
+    const modeSelector = !session && fields.gameId === 'game:drg' ? h(Antd.Segmented<AgentMode>, {
+      disabled: busy || targetLoading,
+      value: newMode,
+      options: [
+        { value: 'general', label: tr('管理模组', 'Manage mods') },
+        { value: 'drg-modding', label: tr('制作 DRG Mod', 'Create DRG mods') },
+      ],
+      onChange: (value: AgentMode) => { newMode = value; notice = ''; update(); },
+    }) : null;
     const chatGame = session ? games.find(item => item.gameId === session?.target.gameId) : activeGame;
     const chatProfile = session ? profiles.find(item => item.profileId === session?.target.profileId) : activeProfile;
     const contextLabel = chatGame
@@ -747,7 +786,8 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
           displayModel ? h('span', { className: 'mintcat-agent-model-pill', title: displayModel }, displayModel) : null),
         h('span', { className: 'mintcat-agent-subtitle' }, viewMode === 'settings'
           ? tr('配置模型服务与工作目标', 'Configure model service & target')
-          : tr('对话与模组管理助手', 'Chat & mod management assistant'))));
+          : modding ? tr('DRG 模组制作助手 · UE 4.27', 'DRG mod author · UE 4.27')
+            : tr('对话与模组管理助手', 'Chat & mod management assistant'))));
     const headerExtra = h('div', { className: 'mintcat-agent-header-actions' },
       session ? h(Antd.Tooltip, { title: tr('开启新对话', 'New conversation') },
         h(Antd.Button, {
@@ -854,6 +894,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
                 options: games.map(item => ({ value: item.gameId, label: item.displayName })),
                 onChange: (value: string) => {
                   fields.gameId = value;
+                  if (value !== 'game:drg') newMode = 'general';
                   const chosen = games.find(g => g.gameId === value);
                   fields.installationId = chosen?.installations[0]?.installationId ?? '';
                   fields.installationRevision = '0';
@@ -910,6 +951,7 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
             onClick: () => run(deleteLabel, resetSession),
           }, tr('删除当前会话', 'Delete current session')) : null)),
       h('div', { className: 'mintcat-agent-settings-footer' },
+        modeSelector,
         session ? h('p', null, tr('模型和目标的更改只应用于新对话。要使用新的设置，请点顶部的「开启新对话」。', 'Model and target changes apply only to a new conversation. Select New conversation at the top to use them.')) : null,
         h(Antd.Button, {
           type: 'primary',
@@ -934,6 +976,13 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
           h(Icons.AppstoreOutlined),
           h('span', { className: 'mintcat-agent-context-text' }, contextLabel)),
         h('div', { className: 'mintcat-agent-context-actions' },
+          modding ? h(Antd.Button, {
+            size: 'small', type: 'text', icon: h(Icons.FolderOpenOutlined), disabled: busy || turnPending,
+            onClick: () => run(tr('定位制作工作区', 'Locate workspace'), async () => {
+              const { root } = await context.call('drg.workspace', { limit: 1 });
+              notice = tr(`制作工作区（首次写入时创建）：${root}`, `Workspace (created on first write): ${root}`);
+            }),
+          }, tr('工作区', 'Workspace')) : null,
           h(Antd.Tooltip, { title: tr('同步当前页面目标', 'Sync target from current page') },
             h(Antd.Button, {
               size: 'small',
@@ -955,14 +1004,17 @@ export function mountAgentPage(root: HTMLElement, context: UiContext): AgentPane
       h('div', { className: 'mintcat-agent-message-list' },
         !session?.timeline.length ? h('div', { className: 'mintcat-agent-empty' },
           h('div', { className: 'mintcat-agent-empty-orb' }, h(Icons.RobotOutlined)),
+          modeSelector,
           h('div', { className: 'mintcat-agent-empty-title' }, modelConfigured
-            ? tr('有什么可以帮你？', 'How can I help?')
+            ? modding ? tr('想改动哪个资产？', 'What would you like to change?') : tr('有什么可以帮你？', 'How can I help?')
             : tr('先配置模型，开始对话', 'Configure a model to get started')),
           h('div', { className: 'mintcat-agent-empty-desc' }, modelConfigured
-            ? tr('直接提问即可自动开始对话；我可以帮你整理模组、排查冲突和搜索在线模组。', 'Ask anything below to start chatting. I can organize mods, check conflicts, and search online catalogs.')
+            ? modding
+              ? tr('从游戏主包或工作区查找资产，分析蓝图、另存修改并生成 PAK。文件名和检查结果会发送给所选模型。不会安装到游戏。', 'Find assets in the game PAK or workspace, inspect Blueprints, save edits and build a PAK. Filenames and inspection results go to the selected model. Nothing is installed.')
+              : tr('直接提问即可自动开始对话；我可以帮你整理模组、排查冲突和搜索在线模组。', 'Ask anything below to start chatting. I can organize mods, check conflicts, and search online catalogs.')
             : tr('填写任意 OpenAI 兼容服务地址和 API 密钥（加密保存在系统凭据库）即可开始使用。', 'Add any OpenAI-compatible service URL and API key (stored securely in the system credential store).')),
           modelConfigured
-            ? h('div', { className: 'mintcat-agent-suggestions' }, ...QUICK_PROMPTS.map(item =>
+            ? h('div', { className: 'mintcat-agent-suggestions' }, ...(modding ? MODDING_PROMPTS : QUICK_PROMPTS).map(item =>
               h('button', {
                 key: item.label,
                 type: 'button',

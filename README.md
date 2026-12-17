@@ -192,6 +192,38 @@ Recovery rolls an uncommitted apply back only when observed digests still match 
 cargo test -p mintcat-runtime-file-transactions
 ```
 
+### DRG mod authoring (cooked UE 4.27)
+
+With a DRG Profile selected, start a new Agent conversation in **制作 DRG Mod** mode. The equivalent `agent sessions create` request sets `mode` to `drg-modding` alongside its normal `configuration` and `target`. This mode has only the nine `drg.*` tools. It can read the selected installation's main PAK and work under `<data-dir>/modding/drg`; it cannot change that root, deploy a mod or run a shell. Tool results, including inspected properties and Blueprint instructions, go to the configured model provider. General mod-management sessions do not receive authoring tools.
+
+External agents can call the CLI directly, without an Agent session or a model key. Use `--json` for machine output and `--params-file -` to pass a JSON parameters object on stdin. `mintcat --json drg workspace` reports the shared root; add `--workspace .` to each command to work in an existing local project instead. All input and output paths are relative to the chosen root, use `/`, and cannot traverse links. Outputs must be new paths. Use a separate staging tree containing **only** the paths to override.
+
+Example (Bash and `jq`): put `Source.pak` in the current project. This example changes one input binding in a PAK containing `BP_PlayerControllerBase`. Review the selected export and property before applying a change; paths are specific to the exact source pair.
+
+```bash
+# For a development build, set MINTCAT_DATA_DIR to the absolute MintCat data directory first.
+drg() { mintcat --json drg "$@" --workspace .; }
+asset=FSD/Content/Game/BP_PlayerControllerBase.uasset
+include='["FSD/Content/Game/BP_PlayerControllerBase.*"]'
+drg pak info --input Source.pak
+drg pak list --input Source.pak --include "$include" --hashes true
+drg pak unpack --input Source.pak --include "$include" --output raw
+drg asset blueprint --input "raw/$asset" --function ExecuteUbergraph_BP_PlayerControllerBase
+drg asset inspect --input "raw/$asset" --filter bConsumeInput > inspection.json
+jq '.result.items' inspection.json
+jq -e --arg file "$asset" '.result | (.items | map(select(.editable and .type=="BoolProperty" and .name=="bConsumeInput")) | first) as $p |
+  if $p then {workspace:".",input:("raw/"+$file),output:("stage/"+$file),
+    expectedDigest:.digest,changes:[{path:$p.path,value:($p.value|not)}]} else error("no editable binding") end' inspection.json |
+  mintcat --json drg asset edit --params-file -
+drg asset validate --input "stage/$asset"
+drg pak pack --input stage --output Example.pak --compression zlib
+drg pak list --input Example.pak --hashes true
+```
+
+- For an already registered DRG installation, replace `--input Source.pak` with `--installation-id <id>` on `info`, `list` and `unpack`. Extraction from the main PAK requires `--include` (a JSON array of globs). For paged results, pass `result.nextCursor` as `--cursor` with the same filters. Omit `--function` to list Blueprint functions; disassembly is read-only, not a Blueprint compiler.
+- `inspect` lists imports, exports and nested properties. Edit only `editable: true` rows. Values include booleans, numeric scalars, strings, names, object indices, soft paths and soft-object arrays. `expectedDigest` guards both `.uasset` and `.uexp`; edits are written as a new pair and parsed again before publication. `validate` reports structural round-trip results and `binaryEqual`, not in-game compatibility. Assets require a sibling `.uexp` (128 MiB per file); additional sidecars such as `.ubulk` are not rewritten.
+- Build with the original `FSD/Content/...` paths beneath the pack input. PAKs use V11, mount `../../../`, and `none` or `zlib` compression. Packing reopens the archive and verifies every entry's path, size and SHA-256. Packing and extraction accept at most 65,536 files, 512 MiB per entry and 8 GiB total. No command in this workflow installs or launches the result.
+
 ### vNext Unreal PAK engine
 
 `modules/engine-unreal-pak` accepts immutable `ArtifactGrant` inputs in PAK, ZIP containing one or more PAKs, or versioned directory-snapshot form. It inspects index metadata, normalizes portable paths, reports first-wins conflicts in caller order, and emits a verified content-addressed PAK artifact plus a complete file/digest/winner manifest. Within one ZIP, both game workers merge all PAK members in case-insensitive archive-path order; the first member wins on overlapping assets. It never receives a game installation path. Entry payloads stream into a bounded temporary file and are memory-mapped only for repak's contiguous writer API; an entire input archive is not copied into process memory.

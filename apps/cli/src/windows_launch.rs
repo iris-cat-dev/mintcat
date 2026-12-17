@@ -7,12 +7,28 @@ use std::{
 
 use anyhow::{Context, Result};
 use windows_sys::Win32::{
-    Foundation::INVALID_HANDLE_VALUE,
+    Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE},
     System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     },
 };
+
+pub(super) fn isolate_standard_streams() {
+    // The caller may be an agent waiting for EOF on a pipe. Even with the
+    // daemon's stdio redirected, Windows also passes other inheritable handles.
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            // SAFETY: only change the inheritance flag on a borrowed standard
+            // handle. Some launchers provide no usable handle for a stream.
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
 
 pub(super) fn open_desktop_from_explorer() -> Result<bool> {
     if !parent_is_explorer() {

@@ -1578,6 +1578,516 @@
     {
       "type": "function",
       "function": {
+        "name": "drg_workspace",
+        "description": "Locate the DRG mod workspace and list one directory. All authoring paths are relative to its root.",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "workspace": {
+              "type": "string",
+              "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "directory": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "cursor": {
+              "type": "string",
+              "description": "nextCursor from a preceding page with the same filters.",
+              "minLength": 1,
+              "maxLength": 20
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        }
+      },
+      "xMintcat": {
+        "command": "drg.workspace",
+        "contractVersion": 1,
+        "classification": "read",
+        "execution": "sync",
+        "permission": "drg.author.read",
+        "idempotency": "none",
+        "confirmation": "none"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "drg_pak_info",
+        "description": "Read PAK mount, version, codecs and file count. Supply either input (.pak) or installationId (read-only DRG main PAK).",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "workspace": {
+              "type": "string",
+              "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "input": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "installationId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          }
+        }
+      },
+      "xMintcat": {
+        "command": "drg.pak.info",
+        "contractVersion": 1,
+        "classification": "read",
+        "execution": "sync",
+        "permission": "drg.author.read",
+        "idempotency": "none",
+        "confirmation": "none"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "drg_pak_list",
+        "description": "Search mounted paths and optionally hash entries. Supply either input (.pak) or installationId (DRG main PAK).",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "workspace": {
+              "type": "string",
+              "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "input": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "installationId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "include": {
+              "type": "array",
+              "description": "Any matching case-insensitive path glob, e.g. [\"**/BP_MyActor.*\"]. Omit for all files.",
+              "minItems": 1,
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              }
+            },
+            "hashes": {
+              "type": "boolean",
+              "description": "Compute decompressed sizes and SHA-256 for this page."
+            },
+            "cursor": {
+              "type": "string",
+              "description": "nextCursor from a preceding page with the same filters.",
+              "minLength": 1,
+              "maxLength": 20
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        }
+      },
+      "xMintcat": {
+        "command": "drg.pak.list",
+        "contractVersion": 1,
+        "classification": "read",
+        "execution": "sync",
+        "permission": "drg.author.read",
+        "idempotency": "none",
+        "confirmation": "none"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "drg_pak_unpack",
+        "description": "Extract into a new directory. Supply input (.pak) or installationId (DRG main PAK, include required). Select both .uasset and .uexp.",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "output"
+          ],
+          "properties": {
+            "workspace": {
+              "type": "string",
+              "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "input": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "installationId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "include": {
+              "type": "array",
+              "description": "Any matching case-insensitive path glob, e.g. [\"**/BP_MyActor.*\"]. Omit for all files.",
+              "minItems": 1,
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              }
+            },
+            "output": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          }
+        }
+      },
+      "xMintcat": {
+        "command": "drg.pak.unpack",
+        "contractVersion": 1,
+        "classification": "mutation",
+        "execution": "sync",
+        "permission": "drg.author.write",
+        "idempotency": "optional",
+        "confirmation": "none"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "drg_pak_pack",
+        "description": "Pack the input directory's contents into a new verified V11 .pak mounted at ../../../. For DRG overrides put FSD/Content under input.",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "input",
+            "output"
+          ],
+          "properties": {
+            "workspace": {
+              "type": "string",
+              "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "input": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "output": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "include": {
+              "type": "array",
+              "description": "Any matching case-insensitive path glob, e.g. [\"**/BP_MyActor.*\"]. Omit for all files.",
+              "minItems": 1,
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              }
+            },
+            "compression": {
+              "type": "string",
+              "enum": [
+                "none",
+                "zlib"
+              ]
+            }
+          }
+        }
+      },
+      "xMintcat": {
+        "command": "drg.pak.pack",
+        "contractVersion": 1,
+        "classification": "mutation",
+        "execution": "sync",
+        "permission": "drg.author.write",
+        "idempotency": "optional",
+        "confirmation": "none"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "drg_asset_inspect",
+        "description": "Inspect UE4.27 .uasset + sibling .uexp. Returns imports, exports, exact property paths, typed values, editable flags and pair digest.",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "input"
+          ],
+          "properties": {
+            "workspace": {
+              "type": "string",
+              "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "input": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "filter": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "description": "Case-insensitive substring filter."
+            },
+            "cursor": {
+              "type": "string",
+              "description": "nextCursor from a preceding page with the same filters.",
+              "minLength": 1,
+              "maxLength": 20
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        }
+      },
+      "xMintcat": {
+        "command": "drg.asset.inspect",
+        "contractVersion": 1,
+        "classification": "read",
+        "execution": "sync",
+        "permission": "drg.author.read",
+        "idempotency": "none",
+        "confirmation": "none"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "drg_asset_blueprint",
+        "description": "List Blueprint functions in a .uasset or disassemble one function into Kismet instructions with control-flow edges.",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "input"
+          ],
+          "properties": {
+            "workspace": {
+              "type": "string",
+              "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "input": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "function": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Exact function name. Omit to list functions."
+            },
+            "cursor": {
+              "type": "string",
+              "description": "nextCursor from a preceding page with the same filters.",
+              "minLength": 1,
+              "maxLength": 20
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        }
+      },
+      "xMintcat": {
+        "command": "drg.asset.blueprint",
+        "contractVersion": 1,
+        "classification": "read",
+        "execution": "sync",
+        "permission": "drg.author.read",
+        "idempotency": "none",
+        "confirmation": "none"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "drg_asset_edit",
+        "description": "Edit inspected typed properties with the current expectedDigest. Write and re-read a new .uasset + .uexp pair; never overwrite the source.",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "input",
+            "output",
+            "expectedDigest",
+            "changes"
+          ],
+          "properties": {
+            "workspace": {
+              "type": "string",
+              "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "input": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "output": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "expectedDigest": {
+              "type": "string",
+              "minLength": 71,
+              "maxLength": 71,
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "changes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 128,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "path",
+                  "value"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "description": "Exact editable property path from drg.asset.inspect."
+                  },
+                  "value": {
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 16384
+                      },
+                      {
+                        "type": "array",
+                        "maxItems": 1024,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 1024
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "xMintcat": {
+        "command": "drg.asset.edit",
+        "contractVersion": 1,
+        "classification": "mutation",
+        "execution": "sync",
+        "permission": "drg.author.write",
+        "idempotency": "optional",
+        "confirmation": "none"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "drg_asset_validate",
+        "description": "Check .uasset + .uexp package references, serialize and reparse in memory, and report byte equality.",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "input"
+          ],
+          "properties": {
+            "workspace": {
+              "type": "string",
+              "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "input": {
+              "type": "string",
+              "description": "Workspace-relative path with / separators. Outputs must be new.",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          }
+        }
+      },
+      "xMintcat": {
+        "command": "drg.asset.validate",
+        "contractVersion": 1,
+        "classification": "read",
+        "execution": "sync",
+        "permission": "drg.author.read",
+        "idempotency": "none",
+        "confirmation": "none"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
         "name": "proxy_status",
         "description": "Read actual daemon-owned proxy readiness and leased service identity.",
         "parameters": {
@@ -4373,6 +4883,506 @@
       "confirmation": "none"
     },
     {
+      "command": "drg.workspace",
+      "path": [
+        "drg",
+        "workspace"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "directory": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "cursor": {
+            "type": "string",
+            "description": "nextCursor from a preceding page with the same filters.",
+            "minLength": 1,
+            "maxLength": 20
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      },
+      "resultSchema": "#/$defs/DrgWorkspaceResult",
+      "classification": "read",
+      "execution": "sync",
+      "permission": "drg.author.read",
+      "idempotency": "none",
+      "confirmation": "none"
+    },
+    {
+      "command": "drg.pak.info",
+      "path": [
+        "drg",
+        "pak",
+        "info"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "input": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "installationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      },
+      "resultSchema": "#/$defs/DrgPakInfoResult",
+      "classification": "read",
+      "execution": "sync",
+      "permission": "drg.author.read",
+      "idempotency": "none",
+      "confirmation": "none"
+    },
+    {
+      "command": "drg.pak.list",
+      "path": [
+        "drg",
+        "pak",
+        "list"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "input": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "installationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "include": {
+            "type": "array",
+            "description": "Any matching case-insensitive path glob, e.g. [\"**/BP_MyActor.*\"]. Omit for all files.",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "hashes": {
+            "type": "boolean",
+            "description": "Compute decompressed sizes and SHA-256 for this page."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "nextCursor from a preceding page with the same filters.",
+            "minLength": 1,
+            "maxLength": 20
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      },
+      "resultSchema": "#/$defs/DrgPakListResult",
+      "classification": "read",
+      "execution": "sync",
+      "permission": "drg.author.read",
+      "idempotency": "none",
+      "confirmation": "none"
+    },
+    {
+      "command": "drg.pak.unpack",
+      "path": [
+        "drg",
+        "pak",
+        "unpack"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "input": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "installationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "include": {
+            "type": "array",
+            "description": "Any matching case-insensitive path glob, e.g. [\"**/BP_MyActor.*\"]. Omit for all files.",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "output": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "resultSchema": "#/$defs/DrgPakWriteResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "drg.author.write",
+      "idempotency": "optional",
+      "confirmation": "none"
+    },
+    {
+      "command": "drg.pak.pack",
+      "path": [
+        "drg",
+        "pak",
+        "pack"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "input",
+          "output"
+        ],
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "input": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "output": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "include": {
+            "type": "array",
+            "description": "Any matching case-insensitive path glob, e.g. [\"**/BP_MyActor.*\"]. Omit for all files.",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "compression": {
+            "type": "string",
+            "enum": [
+              "none",
+              "zlib"
+            ]
+          }
+        }
+      },
+      "resultSchema": "#/$defs/DrgPakWriteResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "drg.author.write",
+      "idempotency": "optional",
+      "confirmation": "none"
+    },
+    {
+      "command": "drg.asset.inspect",
+      "path": [
+        "drg",
+        "asset",
+        "inspect"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "input"
+        ],
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "input": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "filter": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Case-insensitive substring filter."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "nextCursor from a preceding page with the same filters.",
+            "minLength": 1,
+            "maxLength": 20
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      },
+      "resultSchema": "#/$defs/DrgAssetInspectResult",
+      "classification": "read",
+      "execution": "sync",
+      "permission": "drg.author.read",
+      "idempotency": "none",
+      "confirmation": "none"
+    },
+    {
+      "command": "drg.asset.blueprint",
+      "path": [
+        "drg",
+        "asset",
+        "blueprint"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "input"
+        ],
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "input": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "function": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Exact function name. Omit to list functions."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "nextCursor from a preceding page with the same filters.",
+            "minLength": 1,
+            "maxLength": 20
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      },
+      "resultSchema": "#/$defs/DrgAssetBlueprintResult",
+      "classification": "read",
+      "execution": "sync",
+      "permission": "drg.author.read",
+      "idempotency": "none",
+      "confirmation": "none"
+    },
+    {
+      "command": "drg.asset.edit",
+      "path": [
+        "drg",
+        "asset",
+        "edit"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "input",
+          "output",
+          "expectedDigest",
+          "changes"
+        ],
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "input": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "output": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "expectedDigest": {
+            "type": "string",
+            "minLength": 71,
+            "maxLength": 71,
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "changes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 128,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "value"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096,
+                  "description": "Exact editable property path from drg.asset.inspect."
+                },
+                "value": {
+                  "oneOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "string",
+                      "maxLength": 16384
+                    },
+                    {
+                      "type": "array",
+                      "maxItems": 1024,
+                      "items": {
+                        "type": "string",
+                        "maxLength": 1024
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "resultSchema": "#/$defs/DrgAssetEditResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "drg.author.write",
+      "idempotency": "optional",
+      "confirmation": "none"
+    },
+    {
+      "command": "drg.asset.validate",
+      "path": [
+        "drg",
+        "asset",
+        "validate"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "input"
+        ],
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "input": {
+            "type": "string",
+            "description": "Workspace-relative path with / separators. Outputs must be new.",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "resultSchema": "#/$defs/DrgAssetValidateResult",
+      "classification": "read",
+      "execution": "sync",
+      "permission": "drg.author.read",
+      "idempotency": "none",
+      "confirmation": "none"
+    },
+    {
       "command": "agent.sessions.create",
       "path": [
         "agent",
@@ -4384,6 +5394,13 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "general",
+              "drg-modding"
+            ]
+          },
           "configuration": {
             "type": "object",
             "additionalProperties": false,

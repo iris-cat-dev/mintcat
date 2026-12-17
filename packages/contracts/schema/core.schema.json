@@ -3415,6 +3415,259 @@
     "UpdatesGcResult": {
       "type": "object"
     },
+    "DrgWorkspacePath": {
+      "type": "string",
+      "description": "CLI only: existing project root. Omit to share the built-in Agent's <data-dir>/modding/drg workspace.",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "DrgPath": {
+      "type": "string",
+      "description": "Workspace-relative path with / separators. Outputs must be new.",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "DrgInclude": {
+      "type": "array",
+      "description": "Any matching case-insensitive path glob, e.g. [\"**/BP_MyActor.*\"]. Omit for all files.",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 1024 }
+    },
+    "DrgCursor": {
+      "type": "string",
+      "description": "nextCursor from a preceding page with the same filters.",
+      "minLength": 1,
+      "maxLength": 20
+    },
+    "DrgLimit": { "type": "integer", "minimum": 1, "maximum": 100 },
+    "DrgWorkspaceParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": { "$ref": "#/$defs/DrgWorkspacePath" },
+        "directory": { "$ref": "#/$defs/DrgPath" },
+        "cursor": { "$ref": "#/$defs/DrgCursor" },
+        "limit": { "$ref": "#/$defs/DrgLimit" }
+      }
+    },
+    "DrgWorkspaceResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root", "total", "items"],
+      "properties": {
+        "root": { "type": "string" },
+        "total": { "type": "integer", "minimum": 0 },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "directory"],
+            "properties": {
+              "path": { "type": "string" },
+              "directory": { "type": "boolean" }
+            }
+          }
+        },
+        "nextCursor": { "$ref": "#/$defs/DrgCursor" }
+      }
+    },
+    "DrgPakInfoParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": { "$ref": "#/$defs/DrgWorkspacePath" },
+        "input": { "$ref": "#/$defs/DrgPath" },
+        "installationId": { "$ref": "#/$defs/Identifier" }
+      }
+    },
+    "DrgPakInfoResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "mountPoint", "encryptedIndex", "codecs", "fileCount"],
+      "properties": {
+        "version": { "type": "string" },
+        "mountPoint": { "type": "string" },
+        "encryptedIndex": { "type": "boolean" },
+        "codecs": { "type": "array", "items": { "type": "string" } },
+        "fileCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "DrgPakListParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": { "$ref": "#/$defs/DrgWorkspacePath" },
+        "input": { "$ref": "#/$defs/DrgPath" },
+        "installationId": { "$ref": "#/$defs/Identifier" },
+        "include": { "$ref": "#/$defs/DrgInclude" },
+        "hashes": { "type": "boolean", "description": "Compute decompressed sizes and SHA-256 for this page." },
+        "cursor": { "$ref": "#/$defs/DrgCursor" },
+        "limit": { "$ref": "#/$defs/DrgLimit" }
+      }
+    },
+    "DrgPakListResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "items"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+              "path": { "type": "string" },
+              "digest": { "$ref": "#/$defs/Digest" },
+              "size": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "nextCursor": { "$ref": "#/$defs/DrgCursor" }
+      }
+    },
+    "DrgPakUnpackParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["output"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/DrgWorkspacePath" },
+        "input": { "$ref": "#/$defs/DrgPath" },
+        "installationId": { "$ref": "#/$defs/Identifier" },
+        "include": { "$ref": "#/$defs/DrgInclude" },
+        "output": { "$ref": "#/$defs/DrgPath" }
+      }
+    },
+    "DrgPakPackParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "output"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/DrgWorkspacePath" },
+        "input": { "$ref": "#/$defs/DrgPath" },
+        "output": { "$ref": "#/$defs/DrgPath" },
+        "include": { "$ref": "#/$defs/DrgInclude" },
+        "compression": { "type": "string", "enum": ["none", "zlib"] }
+      }
+    },
+    "DrgPakWriteResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fileCount", "bytes", "output"],
+      "properties": {
+        "fileCount": { "type": "integer", "minimum": 1 },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "output": { "$ref": "#/$defs/DrgPath" },
+        "digest": { "$ref": "#/$defs/Digest" }
+      }
+    },
+    "DrgAssetInspectParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/DrgWorkspacePath" },
+        "input": { "$ref": "#/$defs/DrgPath" },
+        "filter": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Case-insensitive substring filter." },
+        "cursor": { "$ref": "#/$defs/DrgCursor" },
+        "limit": { "$ref": "#/$defs/DrgLimit" }
+      }
+    },
+    "DrgAssetInspectResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "items", "digest"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "items": { "type": "array", "items": { "type": "object" } },
+        "digest": { "$ref": "#/$defs/Digest" },
+        "nextCursor": { "$ref": "#/$defs/DrgCursor" }
+      }
+    },
+    "DrgAssetChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "value"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "maxLength": 4096, "description": "Exact editable property path from drg.asset.inspect." },
+        "value": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "number" },
+            { "type": "string", "maxLength": 16384 },
+            { "type": "array", "maxItems": 1024, "items": { "type": "string", "maxLength": 1024 } }
+          ]
+        }
+      }
+    },
+    "DrgAssetEditParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "output", "expectedDigest", "changes"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/DrgWorkspacePath" },
+        "input": { "$ref": "#/$defs/DrgPath" },
+        "output": { "$ref": "#/$defs/DrgPath" },
+        "expectedDigest": { "$ref": "#/$defs/Digest" },
+        "changes": { "type": "array", "minItems": 1, "maxItems": 128, "items": { "$ref": "#/$defs/DrgAssetChange" } }
+      }
+    },
+    "DrgAssetEditResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["output", "digest", "changed"],
+      "properties": {
+        "output": { "$ref": "#/$defs/DrgPath" },
+        "digest": { "$ref": "#/$defs/Digest" },
+        "changed": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "DrgAssetValidateParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/DrgWorkspacePath" },
+        "input": { "$ref": "#/$defs/DrgPath" }
+      }
+    },
+    "DrgAssetValidateResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["digest", "importCount", "exportCount", "binaryEqual"],
+      "properties": {
+        "digest": { "$ref": "#/$defs/Digest" },
+        "importCount": { "type": "integer", "minimum": 0 },
+        "exportCount": { "type": "integer", "minimum": 0 },
+        "binaryEqual": { "type": "boolean" }
+      }
+    },
+    "DrgAssetBlueprintParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/DrgWorkspacePath" },
+        "input": { "$ref": "#/$defs/DrgPath" },
+        "function": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "Exact function name. Omit to list functions." },
+        "cursor": { "$ref": "#/$defs/DrgCursor" },
+        "limit": { "$ref": "#/$defs/DrgLimit" }
+      }
+    },
+    "DrgAssetBlueprintResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "items"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "items": { "type": "array", "items": { "type": "object" } },
+        "nextCursor": { "$ref": "#/$defs/DrgCursor" }
+      }
+    },
+    "AgentMode": { "type": "string", "enum": ["general", "drg-modding"] },
     "AgentConfiguration": {
       "type": "object",
       "additionalProperties": false,
@@ -3519,6 +3772,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "mode": { "$ref": "#/$defs/AgentMode" },
         "sessionId": {
           "$ref": "#/$defs/Identifier"
         },
@@ -3570,6 +3824,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "mode": { "$ref": "#/$defs/AgentMode" },
         "configuration": {
           "$ref": "#/$defs/AgentConfiguration"
         },

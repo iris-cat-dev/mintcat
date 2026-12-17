@@ -1,4 +1,6 @@
 mod agent_proxy;
+mod authoring;
+pub use authoring::run_worker as run_drg_worker;
 mod artifacts_ops;
 mod backup;
 mod composition;

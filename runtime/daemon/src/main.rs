@@ -37,6 +37,8 @@ enum EnvironmentArg {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    DrgWorker,
     /// Initialize and validate the isolated runtime layout, then exit.
     Init,
     /// Print the resolved runtime paths without mutating the filesystem.
@@ -75,6 +77,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     let paths = RuntimePaths::new(cli.data_dir).context("invalid runtime data directory")?;
     match cli.command {
+        Command::DrgWorker => mintcat_daemon::run_drg_worker(paths.data_dir())?,
         Command::Init => {
             let layout = paths
                 .initialize(cli.environment.into())

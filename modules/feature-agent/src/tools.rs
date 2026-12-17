@@ -1,4 +1,4 @@
-use mintcat_sdk::{command_spec, decode_request_value, CommandDescriptor, ValidatedRequest, COMMAND_SPECS, CORE_SCHEMA_JSON};
+use mintcat_sdk::{command_spec, decode_request_value, AgentMode, CommandDescriptor, ValidatedRequest, COMMAND_CATALOG_JSON, COMMAND_SPECS, CORE_SCHEMA_JSON};
 use serde_json::{json, Value};
 use crate::{AgentError, SessionTarget};
 
@@ -9,18 +9,33 @@ pub fn agent_allowed(method: &str) -> bool {
 
 pub fn function_name(method: &str) -> String { method.replace('.', "__") }
 
-pub fn tool_descriptors() -> &'static Value {
-    static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+fn in_mode(mode: &AgentMode, method: &str) -> bool {
+    method.starts_with("drg.") == (*mode == AgentMode::DrgModding) && agent_allowed(method)
+}
+
+pub fn tool_descriptors(mode: &AgentMode) -> &'static Value {
+    static GENERAL: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| build_tools(AgentMode::General));
+    static DRG: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| build_tools(AgentMode::DrgModding));
+    match mode {
+        AgentMode::General => &GENERAL,
+        AgentMode::DrgModding => &DRG,
+    }
+}
+
+fn build_tools(mode: AgentMode) -> Value {
     let schema: Value = serde_json::from_str(CORE_SCHEMA_JSON).expect("generated SDK schema");
-    Value::Array(COMMAND_SPECS.iter().filter(|spec| agent_allowed(spec.method)).map(|spec| {
+    let catalog: Value = serde_json::from_str(COMMAND_CATALOG_JSON).expect("generated SDK catalog");
+    Value::Array(COMMAND_SPECS.iter().zip(catalog["commands"].as_array().unwrap()).filter(|(spec, _)| in_mode(&mode, spec.method)).map(|(spec, entry)| {
+        let mut parameters = inline_schema(&schema, &json!({"$ref":spec.params_schema}), 0);
+        if mode == AgentMode::DrgModding {
+            parameters["properties"].as_object_mut().unwrap().remove("workspace");
+        }
         json!({"type":"function", "function": {
             "name":function_name(spec.method),
-            "description":format!("Application command {}. Classification: {}. Explicit target and revisions required by the schema; never infer an active profile. Approval is human-only.", spec.method, spec.classification),
-            "parameters":inline_schema(&schema, &json!({"$ref":spec.params_schema}), 0)
+            "description":format!("{} Classification: {}. Approval is human-only.", entry["summary"].as_str().unwrap_or(spec.method), spec.classification),
+            "parameters":parameters
         }})
     }).collect())
-    });
-    &TOOLS
 }
 
 fn inline_schema(root: &Value, value: &Value, depth: usize) -> Value {
@@ -43,11 +58,15 @@ pub(crate) fn display_tool_name(name: &str) -> &'static str {
     named_spec(name).map_or("unavailable-tool", |spec| spec.method)
 }
 
-pub fn decode_tool(name: &str, arguments: &str, target: &SessionTarget, generation: &str, key: &str) -> Result<ValidatedRequest, AgentError> {
+pub fn decode_tool(mode: &AgentMode, name: &str, arguments: &str, target: &SessionTarget, generation: &str, key: &str) -> Result<ValidatedRequest, AgentError> {
     let spec = named_spec(name).ok_or(AgentError::PermissionDenied)?;
     // This is independent of which tools were advertised to the provider.
-    if !agent_allowed(spec.method) { return Err(AgentError::PermissionDenied); }
+    if !in_mode(mode, spec.method) { return Err(AgentError::PermissionDenied); }
     let params: Value = serde_json::from_str(arguments).map_err(|_| AgentError::InvalidTool)?;
+    if *mode == AgentMode::DrgModding {
+        if target.game_id != "game:drg" { return Err(AgentError::TargetMismatch); }
+        if params.get("workspace").is_some() { return Err(AgentError::PermissionDenied); }
+    }
     check_target(&params, target)?;
     decode_request_value(json!({
         "jsonrpc":"2.0", "id":key, "method":spec.method,

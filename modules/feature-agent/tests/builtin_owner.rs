@@ -19,7 +19,7 @@ impl Fixture {
         Self { sandbox, vault, agent }
     }
     fn request(&self, url: &str, credential_ref: Option<String>) -> CreateSession {
-        CreateSession { configuration: AgentConfiguration { base_url: url.into(), model: "controlled".into(), credential_ref }, target: SessionTarget { game_id: "game:drg".into(), profile_id: "profile-1".into(), profile_revision: 7, content_revision: 11, installation_id: "installation-1".into(), installation_revision: 3 } }
+        CreateSession { mode: None, configuration: AgentConfiguration { base_url: url.into(), model: "controlled".into(), credential_ref }, target: SessionTarget { game_id: "game:drg".into(), profile_id: "profile-1".into(), profile_revision: 7, content_revision: 11, installation_id: "installation-1".into(), installation_revision: 3 } }
     }
 }
 async fn http_request(stream:&mut tokio::net::TcpStream,secret:&str)->Value {

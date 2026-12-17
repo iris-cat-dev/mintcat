@@ -60,16 +60,28 @@ fn final_response() -> Value { json!({"choices":[{"message":{"role":"assistant",
 #[test]
 fn manual_approval_and_wrong_target_are_rejected_before_execution() {
     for name in ["actions__approve", "actions.approve", "install__apply", "install__uninstall", "updates__activate"] {
-        assert_eq!(decode_tool(name, "{}", &target(), "daemon-1", "key").unwrap_err(), AgentError::PermissionDenied);
+        assert_eq!(decode_tool(&AgentMode::General, name, "{}", &target(), "daemon-1", "key").unwrap_err(), AgentError::PermissionDenied);
     }
-    let call = decode_tool("mods__list", r#"{"profileId":"other-profile"}"#, &target(), "daemon-1", "key").unwrap_err();
+    let call = decode_tool(&AgentMode::General, "mods__list", r#"{"profileId":"other-profile"}"#, &target(), "daemon-1", "key").unwrap_err();
     assert_eq!(call, AgentError::TargetMismatch);
-    let missing = decode_tool("mods__list", "{}", &target(), "daemon-1", "key").unwrap_err();
+    let missing = decode_tool(&AgentMode::General, "mods__list", "{}", &target(), "daemon-1", "key").unwrap_err();
     assert_eq!(missing, AgentError::InvalidTool);
-    let stale = decode_tool("mods__setEnabledBatch", r#"{"profileId":"profile-1","expectedContentRevision":10,"enabled":true,"profileMods":[]}"#, &target(), "daemon-1", "key").unwrap_err();
+    let stale = decode_tool(&AgentMode::General, "mods__setEnabledBatch", r#"{"profileId":"profile-1","expectedContentRevision":10,"enabled":true,"profileMods":[]}"#, &target(), "daemon-1", "key").unwrap_err();
     assert_eq!(stale, AgentError::TargetMismatch);
-    let plan = decode_tool("install__plan", r#"{"profileId":"profile-1","revision":8,"contentRevision":11,"gameId":"game:drg","installationId":"installation-1","options":{}}"#, &target(), "daemon-1", "key").unwrap_err();
+    let plan = decode_tool(&AgentMode::General, "install__plan", r#"{"profileId":"profile-1","revision":8,"contentRevision":11,"gameId":"game:drg","installationId":"installation-1","options":{}}"#, &target(), "daemon-1", "key").unwrap_err();
     assert_eq!(plan, AgentError::TargetMismatch);
+}
+
+#[test]
+fn mod_author_cannot_switch_workspace_installation_or_role_via_fabricated_tool_calls() {
+    let author = AgentMode::DrgModding;
+    let call = |mode, name, args| decode_tool(mode, name, args, &target(), "daemon-1", "key").unwrap_err();
+    assert_eq!(call(&author, "drg__workspace", r#"{"workspace":"C:/"}"#), AgentError::PermissionDenied);
+    assert_eq!(call(&author, "drg.pak.list", r#"{"installationId":"other"}"#), AgentError::TargetMismatch);
+    assert_eq!(call(&author, "mods__list", r#"{"profileId":"profile-1"}"#), AgentError::PermissionDenied);
+    assert_eq!(call(&AgentMode::General, "drg__workspace", "{}"), AgentError::PermissionDenied);
+    let other = SessionTarget { game_id: "game:rogue-core".into(), ..target() };
+    assert_eq!(decode_tool(&author, "drg__workspace", "{}", &other, "daemon-1", "key").unwrap_err(), AgentError::TargetMismatch);
 }
 
 #[tokio::test]
@@ -96,7 +108,7 @@ async fn actual_model_suggestion_cannot_approve_and_session_disposal_retains_act
     let gateway = Arc::new(ReadGateway { jobs: jobs.clone() });
     let db = sandbox.path().join("conversations.sqlite3");
     let sessions = AgentSessions::open(&db, network.clone(), gateway.clone()).unwrap();
-    let session = sessions.create(CreateSession { configuration: AgentConfiguration { base_url: url, model: "controlled".into(), credential_ref: Some(credential.as_str().into()) }, target: target() }).unwrap();
+    let session = sessions.create(CreateSession { mode: None, configuration: AgentConfiguration { base_url: url, model: "controlled".into(), credential_ref: Some(credential.as_str().into()) }, target: target() }).unwrap();
     let result = sessions.send(SendMessage { session_id: session.session_id.clone(), expected_revision: 1, content: "Suggest the requested installation".into() }, "daemon-1").await.unwrap();
     assert_eq!(result.state, "idle"); assert_eq!(result.revision, 3);
     assert!(result.timeline.iter().any(|item| item.content.contains("PERMISSION_DENIED")));
@@ -122,7 +134,7 @@ async fn provider_error_never_exposes_bearer_or_prompt_and_failed_turn_can_resum
     let (vault, network) = broker();
     let credential = vault.store(SecretValue::new(b"secret-token".to_vec()).unwrap()).unwrap();
     let sessions = AgentSessions::open(sandbox.path().join("sessions.sqlite3"), network, Arc::new(UnusedGateway)).unwrap();
-    let session = sessions.create(CreateSession { configuration: AgentConfiguration { base_url: url, model: "controlled".into(), credential_ref: Some(credential.as_str().into()) }, target: target() }).unwrap();
+    let session = sessions.create(CreateSession { mode: None, configuration: AgentConfiguration { base_url: url, model: "controlled".into(), credential_ref: Some(credential.as_str().into()) }, target: target() }).unwrap();
     let error = sessions.send(SendMessage { session_id: session.session_id.clone(), expected_revision: 1, content: "private-user-prompt".into() }, "daemon-1").await.err().unwrap();
     assert_eq!(error, AgentError::Provider);
     assert!(!error.to_string().contains("secret-token")); assert!(!error.to_string().contains("private-user-prompt"));
@@ -141,7 +153,7 @@ async fn abandoned_provider_turn_preserves_user_turn_and_rejects_concurrent_send
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (_, network) = broker();
     let sessions = AgentSessions::open(sandbox.path().join("sessions.sqlite3"), network, Arc::new(UnusedGateway)).unwrap();
-    let session = sessions.create(CreateSession { configuration: AgentConfiguration { base_url: format!("http://{}/v1", listener.local_addr().unwrap()), model: "controlled".into(), credential_ref: None }, target: target() }).unwrap();
+    let session = sessions.create(CreateSession { mode: None, configuration: AgentConfiguration { base_url: format!("http://{}/v1", listener.local_addr().unwrap()), model: "controlled".into(), credential_ref: None }, target: target() }).unwrap();
     {
         let turn = sessions.send(SendMessage { session_id: session.session_id.clone(), expected_revision: 1, content: "Keep this turn".into() }, "daemon-1");
         tokio::pin!(turn);
@@ -209,6 +221,7 @@ async fn group_read_and_move_receipt_advance_content_revision_without_rebinding(
     let gateway = Arc::new(Library(AtomicU64::new(11)));
     let sessions = AgentSessions::open(&db, network.clone(), gateway.clone()).unwrap();
     let session = sessions.create(CreateSession {
+        mode: None,
         configuration: AgentConfiguration { base_url: url, model: "controlled".into(), credential_ref: None }, target: target(),
     }).unwrap();
     let first = sessions.send(SendMessage { session_id: session.session_id, expected_revision: 1, content: "Group and move a mod".into() }, "daemon-1").await.unwrap();

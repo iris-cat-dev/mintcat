@@ -87,7 +87,7 @@ impl AgentSessions {
         let mut ids = std::collections::BTreeSet::new();
         for session in sessions {
             if !ids.insert(&session.session_id) || session.revision == 0 || !["idle", "failed"].contains(&session.state.as_str()) || session.configuration.credential_ref.is_some() || !session.bindings.is_empty() { return Err(AgentError::InvalidRequest); }
-            validate_configuration_target(&session.configuration, &session.target)?;
+            validate_configuration_target(&session.configuration, &session.target, session.mode.as_ref())?;
         }
         Ok(())
     }

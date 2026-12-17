@@ -20,6 +20,7 @@ parking_lot.workspace = true
 async-trait.workspace = true
 mintcat-install.workspace = true
 mintcat-engine-unreal-pak.workspace = true
+mintcat-mod-authoring.workspace = true
 mintcat-loader-ue4ss.workspace = true
 mintcat-unreal-pak.workspace = true
 zip.workspace = true
