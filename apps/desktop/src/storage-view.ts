@@ -1,10 +1,11 @@
-import type { StorageCategory, StorageVolume, SystemSetCacheDirectoryResult, SystemStoragePreviewResult } from '@mintcat/sdk-ts';
+import type { GameSummary, InstallReceiptSummary, StorageCategory, StorageVolume, SystemSetCacheDirectoryResult, SystemStoragePreviewResult } from '@mintcat/sdk-ts';
 import {
   getSharedRuntime, getUiLanguage, mountReactView, navigateUi, openConfirmDialog, openDataDir,
   pickLocalPath, presentUiError, tr, UiErrorNotice, type PageMount, type UiErrorPresentation,
 } from '@mintcat/sdk-ui';
 import { invoke } from '@tauri-apps/api/core';
 import { formatBytes } from '../../../modules/feature-backup/ui';
+import { displayGamePath } from '../../../modules/library/ui';
 
 const categories: Record<StorageCategory['kind'], { clean: string; keep: string }> = {
   artifacts: {
@@ -36,6 +37,13 @@ function chooseVolume(volumes: StorageVolume[], target?: string): StorageVolume 
   return volumes.find(v => v.label.toUpperCase() === id || v.volumeId === target);
 }
 
+interface InstallationHistory {
+  installationId: string;
+  gameName: string;
+  rootPath?: string;
+  receipts: InstallReceiptSummary[];
+}
+
 export const mountStorageSettings: PageMount = (root, context) => {
   const { React, Antd, Icons, createPortal } = getSharedRuntime();
   const h = React.createElement;
@@ -48,6 +56,8 @@ export const mountStorageSettings: PageMount = (root, context) => {
   const active = () => !context.signal.aborted && !disposed;
   let preview: SystemStoragePreviewResult | undefined;
   let directory: SystemSetCacheDirectoryResult | undefined;
+  let history: InstallationHistory[] = [];
+  let historyFailure: UiErrorPresentation | undefined;
   let target = storageVolume;
   let includeOnline = false;
   let busy = false;
@@ -56,6 +66,23 @@ export const mountStorageSettings: PageMount = (root, context) => {
   let failure: UiErrorPresentation | undefined;
   let redraw = (): void => {};
 
+  async function loadHistory(): Promise<InstallationHistory[]> {
+    const games: GameSummary[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await context.call('games.list', { pageSize: 100, ...(cursor ? { cursor } : {}) });
+      games.push(...page.items);
+      cursor = page.nextCursor;
+    } while (cursor && active());
+
+    const histories = await Promise.all(games.flatMap(game => game.installations.map(async ({ installationId, rootPath }) => {
+      const { items } = await context.call('install.receipts', { installationId });
+      // The newest receipt for each folder belongs to the current deployment.
+      return { installationId, gameName: game.displayName, rootPath, receipts: items.slice(1) };
+    })));
+    return histories.filter(group => group.receipts.length > 0);
+  }
+
   async function refresh(): Promise<void> {
     if (!active() || reading || busy) return;
     reading = true;
@@ -63,12 +90,17 @@ export const mountStorageSettings: PageMount = (root, context) => {
     preview = undefined;
     directory = undefined;
     redraw();
-    const [usage, paths] = await Promise.allSettled([
+    const [usage, paths, records] = await Promise.allSettled([
       context.call('system.storagePreview', {}),
       context.call('system.status', {}).then(({ dataDir }) => invoke<SystemSetCacheDirectoryResult>('data_directories', { dataDir })),
+      loadHistory(),
     ]);
     if (!active()) return;
     if (paths.status === 'fulfilled') directory = paths.value;
+    history = records.status === 'fulfilled' ? records.value : [];
+    historyFailure = records.status === 'rejected'
+      ? presentUiError(records.reason, 'host', { operation: tr('读取安装历史', 'Read installation history') })
+      : undefined;
     if (usage.status === 'fulfilled') {
       preview = usage.value;
       const selected = chooseVolume(preview.volumes, target);
@@ -211,6 +243,32 @@ export const mountStorageSettings: PageMount = (root, context) => {
         ...paths.map(path => h('div', { key: path, className: 'settings-directory-path' }, path))) : null);
   }
 
+  function renderHistory() {
+    const language = getUiLanguage();
+    return h('section', { className: 'settings-row-list' },
+      h('h3', { className: 'settings-group-title' }, tr('安装历史', 'Installation history')),
+      historyFailure ? h(UiErrorNotice, { error: historyFailure })
+        : history.length ? h(React.Fragment, null,
+          h('p', { className: 'settings-flat-row-desc' }, tr(
+            '显示所有已关联游戏目录的安装历史。记录里的文件数不代表可清理的文件数。',
+            'Shows previous installations across all linked game folders. The file counts do not indicate what can be cleaned up.')),
+          h(Antd.Collapse, { size: 'small', items: history.map(({ installationId, gameName, rootPath, receipts }) => ({
+            key: installationId,
+            label: h('div', { className: 'settings-flat-row-info' },
+              h('strong', null, gameName),
+              rootPath ? h('span', { className: 'settings-directory-path' }, displayGamePath(rootPath)) : null),
+            children: receipts.map(({ receiptId, committedAtMs, fileCount }) => {
+              const date = new Date(committedAtMs);
+              const count = fileCount.toLocaleString(language);
+              return h('div', { key: receiptId, className: 'settings-flat-row' },
+                h('time', { dateTime: date.toISOString() }, date.toLocaleString(language)),
+                h('span', { className: 'mc-storage-size' },
+                  tr(`${count} 个文件`, `${count} ${fileCount === 1 ? 'file' : 'files'}`)));
+            }),
+          })) }))
+        : h('p', { className: 'settings-flat-row-desc' }, tr('暂无安装历史。', 'No previous installations.')));
+  }
+
   function StorageView() {
     const [, update] = React.useState(0);
     redraw = () => update(value => value + 1);
@@ -268,6 +326,7 @@ export const mountStorageSettings: PageMount = (root, context) => {
         h('h3', { className: 'settings-group-title' }, tr('无法读取的位置', 'Unavailable locations')),
         h('p', { className: 'settings-flat-row-desc' }, tr('未计入上方用量。请检查磁盘连接和读取权限后刷新。', 'Not included in the figures above. Check drive connections and read permissions, then refresh.')),
         ...preview.unavailable.map(path => h('div', { key: path, className: 'settings-directory-path' }, path))) : null,
+      !reading ? renderHistory() : null,
       cacheDir ? cache : null,
       storageBack !== 'true' && outcome ? h(Antd.Space, { wrap: true },
         h(Antd.Button, { onClick: () => navigateUi('home') }, tr('返回模组管理', 'Go to Mod Library')),

@@ -3647,6 +3647,45 @@
         "deleted"
       ]
     },
+    "SupporterStatusParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "SupporterSignInParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["secret"],
+      "properties": {
+        "secret": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32768,
+          "writeOnly": true,
+          "description": "MintCat access token from the supporter portal. Never returned or stored outside the credential vault."
+        }
+      }
+    },
+    "SupporterSignOutParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "SupporterStatusResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["signed-out", "active", "expired", "non-supporter", "invalid"]
+        },
+        "expiresAt": {
+          "type": "string",
+          "maxLength": 100
+        }
+      }
+    },
     "AgentCredentialStatusParams": {
       "type": "object",
       "additionalProperties": false,

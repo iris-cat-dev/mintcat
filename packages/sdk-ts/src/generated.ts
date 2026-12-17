@@ -1006,6 +1006,21 @@ export interface AgentSessionsDeleteResult {
   "deleted": true;
 }
 
+export interface SupporterStatusParams {
+}
+
+export interface SupporterSignInParams {
+  "secret": string;
+}
+
+export interface SupporterSignOutParams {
+}
+
+export interface SupporterStatusResult {
+  "status": "signed-out" | "active" | "expired" | "non-supporter" | "invalid";
+  "expiresAt"?: string;
+}
+
 export interface AgentCredentialStatusParams {
 }
 
@@ -1364,7 +1379,7 @@ export interface InstallRestoreLegacyCacheResult {
   "restoredCount": number;
 }
 
-export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshLogo" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
+export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshLogo" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "supporter.status" | "supporter.signIn" | "supporter.signOut" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
 
 export interface CommandParams {
   "system.status": SystemStatusParams;
@@ -1455,6 +1470,9 @@ export interface CommandParams {
   "install.receipts": InstallReceiptsParams;
   "install.detectInputs": InstallDetectInputsParams;
   "install.restoreLegacyCache": InstallRestoreLegacyCacheParams;
+  "supporter.status": SupporterStatusParams;
+  "supporter.signIn": SupporterSignInParams;
+  "supporter.signOut": SupporterSignOutParams;
   "agent.credentials.status": AgentCredentialStatusParams;
   "agent.credentials.set": AgentCredentialSetParams;
   "agent.credentials.clear": AgentCredentialClearParams;
@@ -1550,6 +1568,9 @@ export interface CommandResult {
   "install.receipts": InstallReceiptsResult;
   "install.detectInputs": InstallDetectInputsResult;
   "install.restoreLegacyCache": InstallRestoreLegacyCacheResult;
+  "supporter.status": SupporterStatusResult;
+  "supporter.signIn": SupporterStatusResult;
+  "supporter.signOut": SupporterStatusResult;
   "agent.credentials.status": AgentCredentialStatusResult;
   "agent.credentials.set": AgentCredentialStatusResult;
   "agent.credentials.clear": AgentCredentialStatusResult;
@@ -5383,6 +5404,55 @@ export const CORE_SCHEMA: Record<string, unknown> = {
         "deleted"
       ]
     },
+    "SupporterStatusParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "SupporterSignInParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "secret"
+      ],
+      "properties": {
+        "secret": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32768,
+          "writeOnly": true,
+          "description": "MintCat access token from the supporter portal. Never returned or stored outside the credential vault."
+        }
+      }
+    },
+    "SupporterSignOutParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "SupporterStatusResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "signed-out",
+            "active",
+            "expired",
+            "non-supporter",
+            "invalid"
+          ]
+        },
+        "expiresAt": {
+          "type": "string",
+          "maxLength": 100
+        }
+      }
+    },
     "AgentCredentialStatusParams": {
       "type": "object",
       "additionalProperties": false,
@@ -9050,6 +9120,80 @@ export const COMMAND_SPECS = [
     "cli": [
       "install",
       "restore-legacy-cache"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "supporter.status",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/SupporterStatusParams",
+    "resultSchema": "#/$defs/SupporterStatusResult",
+    "classification": "read",
+    "execution": "sync",
+    "permission": "supporter.read",
+    "idempotency": "none",
+    "confirmation": "none",
+    "errorCodes": [
+      "PERMISSION_DENIED",
+      "SUPPORTER_STORAGE",
+      "SUPPORTER_UNAVAILABLE",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Read the saved MintCat account's supporter status from the official service.",
+    "cli": [
+      "supporter",
+      "status"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "supporter.signIn",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/SupporterSignInParams",
+    "resultSchema": "#/$defs/SupporterStatusResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "supporter.write",
+    "idempotency": "required",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY",
+      "RECOVERY_REQUIRED",
+      "SUPPORTER_INVALID",
+      "SUPPORTER_STORAGE",
+      "SUPPORTER_UNAVAILABLE",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Verify and save a MintCat access token in the daemon's system credential vault.",
+    "cli": [
+      "supporter",
+      "sign-in"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "supporter.signOut",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/SupporterSignOutParams",
+    "resultSchema": "#/$defs/SupporterStatusResult",
+    "classification": "mutation",
+    "execution": "sync",
+    "permission": "supporter.write",
+    "idempotency": "required",
+    "confirmation": "none",
+    "errorCodes": [
+      "PERMISSION_DENIED",
+      "RESOURCE_BUSY",
+      "RECOVERY_REQUIRED",
+      "SUPPORTER_STORAGE",
+      "INCOMPATIBLE_CONTRACT"
+    ],
+    "summary": "Disconnect the saved MintCat account from this data directory.",
+    "cli": [
+      "supporter",
+      "sign-out"
     ],
     "agentExposed": false
   },

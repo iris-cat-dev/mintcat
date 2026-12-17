@@ -23,7 +23,7 @@ export function BrandEmblem({ size, className = 'brand-icon-shell' }: { size: nu
   return h('span', { className, 'aria-hidden': true }, h('img', { width: size, height: size, alt: '', src: new URL('./assets/icon.ico', import.meta.url).href }));
 }
 
-export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot: HTMLElement, openRescue: () => void, native: boolean): Disposable {
+export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot: HTMLElement, openRescue: () => void, native: boolean, getDataDir?: () => string | undefined): Disposable {
   const { React, Antd, Icons } = getSharedRuntime();
   const h = React.createElement;
   const shell = header.closest('.app');
@@ -181,8 +181,11 @@ export function mountChrome(header: HTMLElement, footer: HTMLElement, brandRoot:
           : h(React.Fragment, null,
             h(Antd.Button, { type: 'text', title: tr('云端快照同步', 'Cloud snapshot sync'), 'aria-label': tr('云端快照同步', 'Cloud snapshot sync'), icon: h(Icons.CloudSyncOutlined), disabled: !available('cloud'),
               onClick: () => { dismiss(); window.dispatchEvent(new Event('mintcat-open-cloud-sync')); } }),
-            h(NotificationsButton, { open: panel === 'inbox', setOpen: toggle('inbox') }),
-            h(AvatarButton, { open: panel === 'account', setOpen: toggle('account'), canInstall: available('install'), canManageSources: available('proxy') }))));
+            h(NotificationsButton, { open: panel === 'inbox', setOpen: toggle('inbox') })),
+        h(AvatarButton, {
+          open: panel === 'account', setOpen: toggle('account'), hideTrigger: isOnboarding,
+          canInstall: available('install'), canManageSources: available('proxy'), getDataDir: native ? getDataDir : undefined,
+        })));
   }
   function StatusBar(): ReactElement {
     const connected = useConnection();

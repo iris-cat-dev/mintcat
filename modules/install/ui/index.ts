@@ -102,7 +102,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   let installationId = saved.installationId, variantId = saved.variantId;
   let descriptors: GameUiDescriptor[] = [], profiles: ProfileSummary[] = [], mods: ModSummary[] = [];
   let installations: InstallationSummary[] = [];
-  let receipts: InstallReceiptSummary[] | undefined;
+  let installedReceipt: InstallReceiptSummary | null | undefined;
   let receiptFailure: UiErrorPresentation | undefined;
   let detectionFailure: UiErrorPresentation | undefined;
   let detectedInputs: Record<string, DetectedInstallInput> = {};
@@ -174,13 +174,13 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   };
   const loadReceipts = async (): Promise<void> => {
     const currentInstallation = installationId;
-    receipts = undefined;
+    installedReceipt = undefined;
     receiptFailure = undefined;
     if (!currentInstallation) return;
     try {
       const result = await context.call('install.receipts', { installationId: currentInstallation });
       if (!active() || installationId !== currentInstallation) return;
-      receipts = result.items;
+      installedReceipt = result.items[0] ?? null;
     } catch (cause) {
       if (active() && installationId === currentInstallation) {
         receiptFailure = presentUiError(cause, 'host', { operation: tr('读取安装记录', 'Load installation records') });
@@ -244,7 +244,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const previousProfile = metadataProfileId;
     const previousMetadata = structuredClone(metadata);
     loading = true;
-    receipts = undefined;
+    installedReceipt = undefined;
     receiptFailure = undefined;
     detectionFailure = undefined;
     profiles = [];
@@ -607,6 +607,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
     const enabledMods = mods.filter(item => item.enabled);
     const selectedInstallation = installations.find(item => item.installationId === installationId);
     const hasInstallation = selectedInstallation?.state === 'configured' && Boolean(selectedInstallation.rootPath?.trim());
+    const receipt = installedReceipt;
     const canInstall = Boolean(descriptor && profileId && hasInstallation && variantId && metadataProfileId === profileId && !loading);
     const pendingTasks = tracked.filter(task => !finished(snapshots[task.jobId])
       && task.jobId !== activeProgress?.jobId && task.jobId !== failedTaskId);
@@ -706,26 +707,20 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
         h('h3', null, tr('安装状态', 'Installation status')),
         h(Antd.Button, { size: 'small', type: 'text', icon: h(Icons.ReloadOutlined), disabled: busy, onClick: () => run(loadReceipts) }, tr('刷新状态', 'Refresh status'))),
       receiptFailure && !error ? h(UiErrorNotice, { error: receiptFailure })
-        : !receipts ? null : receipts.length ? h(Antd.List<InstallReceiptSummary>, {
-        size: 'small',
-        dataSource: receipts,
-        renderItem: (item: InstallReceiptSummary, index: number) => h(Antd.List.Item, {
-          actions: [
-            h(Antd.Button, {
-              key: 'uninstall',
-              size: 'small',
-              danger: true,
-              icon: h(Icons.DeleteOutlined),
-              disabled: busy || !installationId,
-              onClick: () => run(() => oneClickUninstall(item), jobCommandLabels['install.uninstall']),
-            }, tr('一键卸载', 'Uninstall')),
-          ],
-        }, h(Antd.List.Item.Meta, {
-          title: h(Antd.Space, { size: 8 },
-            h(Antd.Tag, { color: 'success' }, index === 0 ? tr('已安装', 'Installed') : tr('历史安装', 'Previous installation')),
-            h('span', null, formatReceiptFiles(item))),
-        })),
-      }) : h('div', { className: 'mintcat-install-clean-state' },
+        : receipt === undefined ? null : receipt ? h(Antd.Flex, {
+          align: 'center', justify: 'space-between', wrap: true, gap: 8,
+        },
+        h(Antd.Space, { size: 8 },
+          h(Antd.Tag, { color: 'success' }, tr('已安装', 'Installed')),
+          h('span', null, formatReceiptFiles(receipt))),
+        h(Antd.Button, {
+          size: 'small',
+          danger: true,
+          icon: h(Icons.DeleteOutlined),
+          disabled: busy || !installationId,
+          onClick: () => run(() => oneClickUninstall(receipt), jobCommandLabels['install.uninstall']),
+        }, tr('一键卸载', 'Uninstall')))
+        : h('div', { className: 'mintcat-install-clean-state' },
         tr('当前游戏目录未安装模组', 'No mods installed in this game folder.'))) : null,
       pendingTasks.length ? h('section', { className: 'mintcat-install-section' },
         h('h3', null, tr('待处理任务', 'Pending tasks')),

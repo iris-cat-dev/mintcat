@@ -37,6 +37,11 @@ export async function callDaemon<M extends CommandName>(
   return validateResponse<CommandResult[M]>(response, method);
 }
 
+export async function confirmSupporterLink(dataDir: string): Promise<CommandResult['supporter.signIn']> {
+  const response = await invoke<unknown>('supporter_link_confirm', { dataDir });
+  return validateResponse<CommandResult['supporter.signIn']>(response, 'supporter.signIn');
+}
+
 export async function requestApplication<Result>(
   dataDir: string,
   method: string,

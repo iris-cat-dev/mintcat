@@ -1,4 +1,5 @@
 mod diagnostics;
+mod supporter_link;
 mod window_placement;
 mod window_surface;
 
@@ -1149,9 +1150,21 @@ pub fn run() {
         println!("{}", json!({"embeddedUi":true,"entry":"index.html"}));
         return;
     }
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default().manage(supporter_link::SupporterLink::default());
+    #[cfg(any(windows, target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        if !supporter_link::receive(app, args.iter().skip(1)) {
+            supporter_link::focus_main(app);
+        }
+    }));
+    let app = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                let args = std::env::args_os().skip(1).filter_map(|arg| arg.into_string().ok());
+                supporter_link::receive(app.handle(), args);
+            }
             let runtime =
                 configure_packaged_runtime(app.handle()).map_err(std::io::Error::other)?;
             app.manage(runtime);
@@ -1222,6 +1235,9 @@ pub fn run() {
             rescue_log,
             diagnostics::export_diagnostics,
             open_external_url,
+            supporter_link::supporter_link_pending,
+            supporter_link::supporter_link_discard,
+            supporter_link::supporter_link_confirm,
             data_directories,
             open_data_dir,
             reveal_local_mod,
@@ -1233,6 +1249,10 @@ pub fn run() {
         .build(context)
         .expect("vNext desktop host failed");
     app.run(|app, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls, .. } = &event {
+            supporter_link::receive(app, urls.iter().map(tauri::Url::as_str));
+        }
         if matches!(event, tauri::RunEvent::Exit) {
             if let (Some(window), Some(placement)) = (
                 app.get_webview_window("main"),

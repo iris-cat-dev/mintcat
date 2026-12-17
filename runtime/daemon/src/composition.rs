@@ -120,12 +120,19 @@ impl RuntimeConfiguration {
         };
         UpdatesCoordinator::open(layout.clone(), database, artifacts, verifier, policy, installation_id).map_err(message)
     }
-    pub(super) fn cloud(&self, broker: mintcat_runtime_broker::NetworkBroker) -> Result<Option<(Arc<CloudBackupTransport>, Option<CredentialRef>)>> {
-        self.cloud.as_ref().map(|cloud| {
-            let origins = cloud.download_origins.iter().map(|origin| Origin::parse(origin).map_err(message)).collect::<Result<Vec<_>>>()?;
-            let transport = CloudBackupTransport::new(&cloud.origin, broker, origins).map_err(message)?;
-            Ok((Arc::new(transport), cloud.credential_ref.clone()))
-        }).transpose()
+    pub(super) fn cloud(configuration: Option<&Self>, broker: mintcat_runtime_broker::NetworkBroker) -> Result<(Arc<CloudBackupTransport>, Option<CredentialRef>)> {
+        const MINTCAT_STORAGE: &[&str] = &[
+            "https://yuri-oss-hz.oss-cn-hangzhou.aliyuncs.com",
+            "https://yuri-oss-sg.oss-ap-southeast-1.aliyuncs.com",
+        ];
+        let custom = configuration.and_then(|configuration| configuration.cloud.as_ref());
+        let origin = custom.map_or(super::MINTCAT_API_ORIGIN, |cloud| cloud.origin.as_str());
+        let storage = if custom.is_some() { &[] } else { MINTCAT_STORAGE };
+        let origins = custom.into_iter().flat_map(|cloud| cloud.download_origins.iter().map(String::as_str))
+            .chain(storage.iter().copied())
+            .map(|origin| Origin::parse(origin).map_err(message)).collect::<Result<Vec<_>>>()?;
+        let transport = CloudBackupTransport::new(origin, broker, origins).map_err(message)?;
+        Ok((Arc::new(transport), custom.and_then(|cloud| cloud.credential_ref.clone())))
     }
 }
 

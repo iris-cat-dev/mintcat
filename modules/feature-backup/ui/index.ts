@@ -1,7 +1,7 @@
 import type { ActionRequired, AppError, JobRef, JobSnapshot } from '@mintcat/sdk-ts';
 import { getSharedRuntime, mountReactView, openConfirmDialog, presentUiError, tr, UserFacingError } from '@mintcat/sdk-ui';
 import type { Disposable, UiContext, UiErrorPresentation } from '@mintcat/sdk-ui';
-import { backupOperation, BackupView, ImportProfileList, isLegacyImportAction, isLegacyReplacementAction, isTerminalJob, legacyReplacementScope, parseLegacyImportReport } from './view';
+import { backupOperation, BackupView, ImportProfileList, isLegacyCloudDownload, isLegacyImportAction, isLegacyReplacementAction, isTerminalJob, legacyReplacementScope, parseLegacyImportReport } from './view';
 import type { BackupModel, PendingRequest, TaskView, TrackedTask } from './view';
 
 export type { BackupModel, TrackedTask, TaskView, PendingRequest, LibraryCountSummary, LegacyImportSummary, PortableRestoreSummary } from './view';
@@ -431,7 +431,9 @@ export function createBackupController(context: UiContext, options?: { legacyPat
       await poll();
     },
     reject,
-    restoreDownload: task => submit('backup.restore', { sourcePath: task.targetPath }, task.targetPath),
+    restoreDownload: task => isLegacyCloudDownload(model.views.get(task.jobId)?.snapshot)
+      ? submit('library.import-legacy', { sourcePath: task.targetPath }, task.targetPath)
+      : submit('backup.restore', { sourcePath: task.targetPath }, task.targetPath),
     poll,
     attach: async () => {
       const generation = pageGeneration;

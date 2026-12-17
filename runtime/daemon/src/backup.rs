@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}, sync::Arc};
 
-use mintcat_feature_backup::{BackupBlockers, BackupError, BackupRuntimeState, BackupService, CloudBackupTransport, CloudCredentialProvider, CloudMetadata, MaintenanceGate, MaintenanceMarker, MaintenancePhase, ModuleVersion, PortableOwners, PortableSnapshot};
+use mintcat_feature_backup::{BackupBlockers, BackupCodec, BackupError, BackupRuntimeState, BackupService, CloudBackupTransport, CloudCredentialProvider, CloudMetadata, MaintenanceGate, MaintenanceMarker, MaintenancePhase, ModuleVersion, PortableOwners, PortableSnapshot};
 use mintcat_library_service::{CredentialVault as LibraryVault, ImportProfileSummary, LegacyCredential, LibrarySnapshot};
 use mintcat_runtime_broker::{CredentialRef, SecretValue};
 use mintcat_runtime_jobs::{request_hash, ActionBinding, ActionSpec, EventUpdate, RegisterJob, ConfirmationPolicy};
@@ -238,8 +238,9 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
             let state2 = state.clone(); let job2 = job_id.to_owned();
             let bytes = tokio::task::spawn_blocking(move || service.export_bytes(|| inspect(&state2, Some(&job2)))).await
                 .map_err(|e| Box::new(super::internal_error(request_id, e.to_string())))?.map_err(|e| error(request_id, e))?;
-            let metadata: CloudMetadata = serde_json::from_value(target.params.get("metadata").cloned().ok_or_else(|| error(request_id, BackupError::Invalid("metadata required".into())))?)
+            let mut metadata: CloudMetadata = serde_json::from_value(target.params.get("metadata").cloned().ok_or_else(|| error(request_id, BackupError::Invalid("metadata required".into())))?)
                 .map_err(|e| error(request_id, e.into()))?;
+            metadata.app_version = Some(env!("CARGO_PKG_VERSION").into());
             // Never retry an ambiguous POST: the server has no specified keyed upload API.
             state.jobs.begin_commit(job_id).map_err(|e| Box::new(super::job_error(request_id, e)))?;
             json!(cloud.upload(bytes, metadata, &credentials).await.map_err(|e| error(request_id, e))?)
@@ -254,8 +255,9 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
                 let gate=MaintenanceGate::exclusive(&state2.layout,false).map_err(|e|error(&job2,e))?;
                 let runtime=inspect(&state2,Some(&job2)).map_err(|e|error(&job2,e))?;
                 ensure_quiescent(&runtime.blockers)?;
-                let result=admitted_codec.validate(&bytes,&runtime.modules).map_err(|e|error(&job2,e))?;
-                let result=commit_output(&state2,&job2,&path,&bytes,json!(result))?;
+                let result = validate_cloud_download(&state2.layout, &admitted_codec, &bytes, &runtime.modules)
+                    .map_err(|e| error(&job2, e))?;
+                let result = commit_output(&state2,&job2,&path,&bytes,result)?;
                 drop(gate); Ok::<_,Box<AppError>>(result)
             }).await.map_err(|e|Box::new(super::internal_error(request_id,e.to_string())))??
         }
@@ -263,6 +265,24 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
     };
     state.jobs.finish_commit(job_id, value).map_err(|e| Box::new(super::job_error(request_id, e)))?;
     Ok(())
+}
+
+fn validate_cloud_download(
+    layout: &mintcat_runtime_kernel::RuntimeLayout,
+    codec: &BackupCodec,
+    bytes: &[u8],
+    modules: &BTreeMap<String, ModuleVersion>,
+) -> Result<Value, BackupError> {
+    if bytes.starts_with(b"SQLite format 3\0") {
+        // 0.6 uploaded whole SQLite files. Inspect privately before publishing
+        // a user-selected copy; restoration still uses the approved legacy importer.
+        let stage = tempfile::tempdir_in(&layout.state_dir)?;
+        let path = stage.path().join("legacy.sqlite");
+        fs::write(&path, bytes)?;
+        mintcat_library_service::LibraryStore::inspect_legacy_source(&path)?;
+        return Ok(json!({"sourceFormat": "legacy-sqlite"}));
+    }
+    Ok(serde_json::to_value(codec.validate(bytes, modules)?)?)
 }
 
 fn import(state: &Arc<DaemonState>, job_id: &str, target: &Target, action_id: &str,admitted_codec:Arc<mintcat_feature_backup::BackupCodec>) -> Result<Option<Value>, Box<AppError>> {
@@ -675,14 +695,11 @@ impl CloudCredentialProvider for CloudCredential {
 }
 
 fn cloud(state: &DaemonState, request_id: &str) -> Result<(Arc<CloudBackupTransport>, CloudCredential), Box<AppError>> {
-    let transport = state.backup_cloud.clone().ok_or_else(|| prerequisite(request_id, "A deployed HTTPS Mintcat /v1/backups endpoint and signed-download origin allowlist must be configured by the daemon operator."))?;
+    let transport = state.backup_cloud.clone().ok_or_else(|| prerequisite(request_id, "The MintCat cloud service configuration is invalid."))?;
     let reference = if let Some(reference) = &state.backup_cloud_credential {
         Some(reference.clone())
     } else {
-        state.library.legacy_credential_refs().map_err(|e| error(request_id, e.into()))?
-            .into_iter().find(|(provider, _)| provider == "mintcat")
-            .map(|(_, reference)| serde_json::from_value(Value::String(reference)))
-            .transpose().map_err(|e| error(request_id, BackupError::Json(e)))?
+        super::supporter::credential_ref(state).map_err(|_| prerequisite(request_id, "The saved MintCat credential could not be read."))?
     }.ok_or_else(|| prerequisite(request_id, "Sign in to Mintcat OAuth; a daemon-owned credential vault reference is required. Application arguments cannot supply endpoint or bearer-token authority."))?;
     Ok((transport, CloudCredential(reference)))
 }
@@ -763,6 +780,29 @@ fn error(request_id: &str, failure: BackupError) -> Box<AppError> {
 mod tests {
     use super::*;
     use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
+
+    #[test]
+    fn downloaded_legacy_database_must_pass_legacy_schema_inspection() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(sandbox.path().join("data")).unwrap();
+        let layout = paths.initialize(RuntimeEnvironment::Test).unwrap();
+        let codec = BackupCodec;
+        let modules = BTreeMap::new();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/baseline/legacy/mintcat-v0.6.sqlite");
+        assert_eq!(
+            validate_cloud_download(&layout, &codec, &fs::read(fixture).unwrap(), &modules).unwrap(),
+            json!({"sourceFormat": "legacy-sqlite"}),
+        );
+
+        let unrelated = sandbox.path().join("unrelated.sqlite");
+        let db = rusqlite::Connection::open(&unrelated).unwrap();
+        db.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)", []).unwrap();
+        drop(db);
+        assert!(matches!(
+            validate_cloud_download(&layout, &codec, &fs::read(unrelated).unwrap(), &modules),
+            Err(BackupError::Library(mintcat_library_service::LibraryError::MissingLegacyTable(_))),
+        ));
+    }
 
     #[tokio::test]
     async fn replacement_recovery_distinguishes_prior_same_source_from_new_commit() {

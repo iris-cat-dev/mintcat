@@ -73,6 +73,7 @@
 - Windows 新增模组缓存避开 C 盘和系统卷。更改目录不搬旧文件；可单独校验搬迁，或按盘预览并确认清理。在线旧版本默认保留。
 - 修复 Windows 游戏插件运行时，模组下载并校验完成后仍因缓存目录被占用而失败的问题。重试同一文件时可复用保留的完整下载断点。
 - 相同受管文件跳过重复写入，安全提交后释放中间备份；保留恢复和卸载所需原件。下载断点和打包工作区跟随缓存位置。
+- 历史安装记录移到「设置 → 存储空间」，按游戏目录查看安装时间和文件数；「安装与打包」只保留当前部署和卸载入口。
 - 空间不足时显示已知的盘符、缺口及清理入口。区分授权失效、目录占用、后台断开和失效任务记录。修复 Windows 代理子进程因缺少系统目录环境变量无法启动的问题。
 - 下载和安装失败时，显示已知的模组名、原因及处理方法。可从任务定位原配置中的模组，或直接打开授权、存储、恢复页面。只有确认过写入结果才说明版本未变、未写入游戏或已回滚。需要恢复或结果未确认的记录不会被清空。
 - 搜索授权可在原页完成，设置保存冲突保留草稿。后台断开不再误报加载成功，同一次断连只通知一次。技术详情默认收起，诊断包默认不含数据库快照。
@@ -87,6 +88,7 @@
 - New Windows mod caches avoid C: and the system volume. Moving verified files is separate from changing the destination. Preview cleanup by drive; older online versions are optional.
 - Fixed a Windows cache lock that blocked verified mod downloads while game plugins were running. Retrying the same file can reuse the complete download checkpoint.
 - Skip unchanged managed files and release intermediate backups after a safe commit. Keep originals for uninstall and recovery. New partial downloads and build scratch follow the cache location.
+- Moved previous installations to Settings → Storage, grouped by game folder with dates and file counts. Install & package shows only the current deployment and its uninstall action.
 - Show actionable storage, authorization, lock and task errors. Keep Windows socket initialization working in the isolated proxy process.
 - Failed downloads and installs name the affected mod when known and link to the original profile, authorization, storage or recovery. File and version changes are reported only when confirmed. Clearing finished tasks keeps records with an unknown outcome or pending recovery.
 - Authorize a source directly in search. Keep settings drafts on a save conflict. A disconnected service no longer reports a successful load or sends repeated alerts. Technical details start collapsed; diagnostic exports exclude database snapshots by default.

@@ -5485,6 +5485,74 @@
       "confirmation": "none"
     },
     {
+      "command": "supporter.status",
+      "path": [
+        "supporter",
+        "status"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "resultSchema": "#/$defs/SupporterStatusResult",
+      "classification": "read",
+      "execution": "sync",
+      "permission": "supporter.read",
+      "idempotency": "none",
+      "confirmation": "none"
+    },
+    {
+      "command": "supporter.signIn",
+      "path": [
+        "supporter",
+        "sign-in"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "secret"
+        ],
+        "properties": {
+          "secret": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32768,
+            "writeOnly": true,
+            "description": "MintCat access token from the supporter portal. Never returned or stored outside the credential vault."
+          }
+        }
+      },
+      "resultSchema": "#/$defs/SupporterStatusResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "supporter.write",
+      "idempotency": "required",
+      "confirmation": "none"
+    },
+    {
+      "command": "supporter.signOut",
+      "path": [
+        "supporter",
+        "sign-out"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "resultSchema": "#/$defs/SupporterStatusResult",
+      "classification": "mutation",
+      "execution": "sync",
+      "permission": "supporter.write",
+      "idempotency": "required",
+      "confirmation": "none"
+    },
+    {
       "command": "agent.credentials.status",
       "path": [
         "agent",

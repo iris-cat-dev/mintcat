@@ -59,7 +59,7 @@ const closeRescue = (event: Event): void => {
 };
 const chrome = mountChrome(header, footer, brand, () => {
   if (rescue.open) rescue.open = false; else window.dispatchEvent(new Event('mintcat-open-rescue'));
-}, native);
+}, native, () => configuredDataDir);
 window.addEventListener('mintcat-open-rescue', openRescueHandler);
 window.addEventListener('keydown', closeRescue);
 window.addEventListener('pointerdown', closeRescue);

@@ -140,6 +140,8 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
         return update_command(state, &request).await;
     }
     match &request.command {
+        Command::SupporterStatus(_) | Command::SupporterSignIn(_) | Command::SupporterSignOut(_) =>
+            super::supporter::handle(&state, &request.command, &id).await,
         Command::SystemStoragePreview(_) | Command::SystemStorageCleanup(_) | Command::SystemMigrateCache(_) => {
             let id2 = id.clone();
             tokio::task::spawn_blocking(move || storage::run(&state, &id2, &request.command))

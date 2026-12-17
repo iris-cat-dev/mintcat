@@ -28,11 +28,11 @@
 1. **未实现 / 缺失的高感知功能**：
    - **一键启动游戏（`steam://run/...`）与「启动前自动安装」**：新版主按钮仅为「安装模组」，彻底无启动游戏 API/按钮。
    - **游戏内/界面多语言（i18n 中英文切换）**：新版前端界面硬编码简体中文，移除了 `i18next` 与语言切换设置。
-   - **账号与凭据管理 UI（`UserSettingDialog`）**：新版无 mod.io / ModCat / Nexus Mods / MintCat OAuth 令牌录入界面、无用户头像/ID 展示、无 VIP 支持者状态检测与 `mintcat://` / `nxm://` Deep Link 回调监听。
+   - **账号与凭据管理 UI（`UserSettingDialog`）**：支持头像菜单登录及 `mintcat://` 唤起确认，不恢复旧版 mod.io 头像/ID 或 `nxm://` 自动回调。模组源凭据独立管理。
    - **粘贴链接批量添加 Mod & 剪贴板自动监控 & mod.io 订阅同步**：新版搜索页仅支持关键词搜索，无法直接粘贴 URL（`OnlineTab`），无剪贴板监听自动弹窗，也无 `mod.io Subscribed` 订阅列表导入。
    - **Mod 列表检查更新 / 批量更新 / 元数据刷新 / 过期红点告警**：新版无主动轮询在线更新（`CheckModUpdateTask`）入口，无列表内红点/时钟过期提示，无「批量更新」操作。
    - **Mod 独立文件冲突检测 UI（`ModConflictCheckTask`）**：虽然 `modules/engine-unreal-pak` 在打包/安装阶段会产出 `conflicts` 报告，但 Mod 管理页没有独立的「检测冲突」按钮和冲突详情展示。
-   - **列表辅助功能缺失**：复制单个 Mod 链接、复制整个列表 URL、导出单个 Mod 缓存文件（`.zip`/`.pak`）、标签/来源/审批状态多选组合筛选（旧 `SearchBox`）、按时间/认证状态排序、搜索结果一键翻译（Google 翻译代理）、新手引导（`OnboardingTour`）、应用整包自动更新弹窗（`UpdateDialog`）、开发者工具按钮、单实例防多开插件、内置崩溃上报（Sentry/minidump）。
+   - **列表辅助功能缺失**：复制单个 Mod 链接、复制整个列表 URL、导出单个 Mod 缓存文件（`.zip`/`.pak`）、标签/来源/审批状态多选组合筛选（旧 `SearchBox`）、按时间/认证状态排序（Google 翻译代理）、新手引导（`OnboardingTour`）、应用整包自动更新弹窗（`UpdateDialog`）、开发者工具按钮、内置崩溃上报（Sentry/minidump）。
    - **C# Mod（`UE4SSL.CSharp.dll` / `csmods`）与 .NET Runtime 安装**：`origin/main` 最后一个 commit 引入了 C# Mod 与 `csmods`，`dev` 引入了 .NET Runtime 支持；当前 `modules/loader-ue4ss` 仅实现了 Signed Resource、JS（`js/main.js`）、Native DLL（`main.dll`）与音频 PAK（`*_P.pak`），未显式覆盖 `csmods` C# Mod 和 .NET 运行时安装。
    - **游戏补丁二进制资产缺失导致无法端到端真实安装**：仓库内已移除 `DRG.zip` / `RC.zip` / `UE4SSL.zip` / `x3daudio1_7.dll` / `oo2core_9_win64.dll`，当前 `mintcat-module check/pack` 在未提供签名 `resources/drg-patch.zip` 与 `resources/rogue-core-patch.zip` 时会主动拒绝打包。
 2. **实测发现的文档/实现偏差与重要约束**：
@@ -58,8 +58,8 @@
 | A03 | 主题切换与持久化 | `main+dev` | `main` 支持 Light / Dark / Pink 3 套外置 CSS；`dev` 扩充为 Light(紫) / Blue / Dark / Pink 4 套，存数据库与 `localStorage` | 支持 Light（浅色玻璃）/ Dark（深色夜幕）/ Pink（樱粉微光）/ Blue（晴空冷萃）4 套主题，通过 CSS 变量 + Antd ConfigProvider + 原生材质联动即时切换，支持系统「减弱透明度」无障碍感知；存储仅用 `localStorage`（不写入 Library DB） | **已实现** | `settings-overview.ts` + `packages/sdk-ui/src/react-view.ts` + `react-view.test.ts` |
 | A04 | 多语言切换（中/英文 i18n） | `main+dev` | `i18next` + `src/locales/zh-CN.json`、`en.json`；设置页可切换中英文并刷新生效；`dev` 增加后端安装进度 i18n 键 | 前端全部文案硬编码简体中文，无 `i18next`，无英文翻译文件，设置页无语言选项；仅后端错误携带 `messageKey`（如 `source.operation.failed`） | **未实现** | `apps/desktop` grep `i18n` 无结果 |
 | A05 | 禁用 `Ctrl+F` 浏览器查找 | `main+dev` | `App.tsx` 监听 `Ctrl+F` 并 `preventDefault()` 阻止 WebView 默认查找框 | 未拦截 `Ctrl+F`；新增 `Cmd/Ctrl+K` 聚焦模组列表搜索框 | **实现但有差异** | `modules/library/ui/library-view.tsx` |
-| A06 | 单实例防多开（Single Instance） | `dev` | `tauri-plugin-single-instance` 阻止第二进程并聚焦主窗口，同时转发 `mintcat://` / `nxm://` 参数 | 桌面端未集成 `tauri-plugin-single-instance`；改为 **Daemon 按 data-dir 独占文件锁**（`runtime/ipc`），多客户端共享同一 Daemon 实例，但未阻止启动多个桌面窗口 | **实现但有差异** | `apps/desktop/src-tauri/Cargo.toml` + `mintcat-runtime-ipc` 单测 |
-| A07 | Deep Link 协议处理（`mintcat://` & `nxm://`） | `dev` | `tauri-plugin-deep-link` + `useDeepLinkHandler.ts` + `useOAuthCallback.ts` 接收系统拉起的 OAuth 回调与 Nexus NXM 链接 | 桌面宿主未注册 `tauri-plugin-deep-link`；`nxm://` 回调逻辑在后端 `runtime/broker` + `modules/source-nexusmods` 中实现为 durable `browser-download` Action，但桌面端无 Deep Link 自动捕获接入 | **仅后端/契约已实现** | `apps/desktop/src-tauri/Cargo.toml` + `mintcat-source-nexusmods` 6 项测试 |
+| A06 | 单实例防多开（Single Instance） | `dev` | `tauri-plugin-single-instance` 阻止第二进程并聚焦主窗口，同时转发 `mintcat://` / `nxm://` 参数 | Windows/Linux 桌面按应用标识共享一个窗口并转发 MintCat 登录链接；Daemon 仍按 data-dir 独占，供 GUI/CLI 客户端连接 | **实现但有差异** | `apps/desktop/src-tauri/src/lib.rs` |
+| A07 | Deep Link 协议处理（`mintcat://` & `nxm://`） | `dev` | 接收系统拉起的 OAuth 回调与 Nexus NXM 链接 | 安装包关联 `mintcat://`，支持支持者登录的冷启动和运行中回调；不接管 `nxm://`，Nexus 下载仍走后端 Broker | **实现但有差异** | `apps/desktop/src-tauri/tauri.conf.json`、`apps/desktop/src-tauri/src/supporter_link.rs` |
 | A08 | 新手指引（`OnboardingTour`）与帮助文档 | `dev` | 首次启动触发 12 步 Antd `Tour` 引导（欢迎→配置导入→游戏选择→用户设置→首页→配置→安装→添加→启动→在线→设置→结束）；标题栏可重看引导或外链打开 `https://www.mintcat.work`（`main` 为 `https://mintcat.v1st.net`） | 完全移除新手指引与帮助文档外链按钮；无插件/空配置时以 Empty Hero 卡片展示引导文案 | **未实现** | `apps/desktop/src/chrome.ts`、`library-view.tsx` |
 | A09 | 开发者工具开关（Open DevTools） | `main+dev` | 设置页「打开工具」按钮调用 `open_devtools` 开关 WebView DevTools | 桌面宿主未暴露 `open_devtools` 命令，设置页无入口（安全边界收紧） | **未实现** | `apps/desktop/src-tauri/src/lib.rs` |
 | A10 | 崩溃转储与上报（Sentry / minidump） | `main+dev` | `dev` 集成 `tauri-plugin-sentry` + `minidump`；`main` commit `2debfad` 加入 crash dump | 已移除 Sentry 与 minidump，改为 Daemon 日志文件 `runtime/daemon.log` + 独立 Rescue 面板查看最近 64 KiB 日志 | **未实现** | `apps/desktop/src-tauri/Cargo.toml` + `rescue_log` |
@@ -166,9 +166,9 @@
 
 | 编号 | 功能点 | 来源基线 | 旧版本实现细节 | 当前分支现状与对比 | 状态 | 验证依据 |
 | --- | --- | --- | --- | --- | --- | --- |
-| U01 | 用户设置弹窗与头像/用户信息展示 | `main+dev` | 标题栏头像打开 `UserSettingDialog`（`main` 仅在设置页填 mod.io key + 弹窗看用户名/ID；`dev` 升级为统一头像弹窗显示 mod.io 头像、用户名、UID、4 平台密钥标签页） | **未实现**：新版无头像入口、无用户信息拉取、无 OAuth/API Key 管理界面 | **未实现** | `apps/desktop/src/chrome.ts`、`settings-overview.ts` |
-| U02 | 各平台 OAuth / API Key 录入与安全存储 | `main+dev` | 旧版将 MintCat / mod.io / ModCat / Nexus 令牌明文存 SQLite `oauths` 表（`dev` 仅 Agent API Key 存 OS keyring） | **后端安全升级，前端缺失**：`runtime/broker` 实现 `OsCredentialStore`（OS keyring）且 Library 绝不存储明文 token（仅存 `CredentialRef` 引用）；旧库导入时可勾选迁移凭据入 vault；但**无 UI/CLI 命令用于日常增删改凭据**（需通过 `runtime.json` 引用已有 `credentialRef`） | **仅后端/契约已实现** | `runtime/broker/src/credential.rs` + `commands.json` |
-| U03 | MintCat VIP 支持者状态校验与徽章 | `dev` | 调 MintCat API 验证支持者状态（Active/Expired/None）与到期时间，展示皇冠徽章与 `vip.mintcat.work` 链接 | **未实现**：新版完全移除 VIP 状态检测逻辑与相关 UI | **未实现** | 仓库全局检索无 VIP 逻辑 |
+| U01 | 用户设置弹窗与头像/用户信息展示 | `main+dev` | 标题栏头像打开 `UserSettingDialog`，展示 mod.io 头像、用户名、UID 和平台凭据入口 | 标题栏头像打开账户菜单，可登录 MintCat 支持者和查看支持状态；不将 mod.io 个人资料作为 MintCat 身份 | **实现但有差异** | `apps/desktop/src/chrome-avatar.ts` |
+| U02 | 各平台 OAuth / API Key 录入与安全存储 | `main+dev` | 旧版将 MintCat / mod.io / ModCat / Nexus 令牌明文存 SQLite `oauths` 表 | MintCat 授权密钥核验后才写入系统凭据库，和模组源凭据分开。库中只存引用；已批准迁移的旧版 MintCat 凭据可继续使用，主动退出后不回退到旧凭据 | **实现但有差异** | `runtime/daemon/src/supporter.rs`、`runtime/broker/src/credential.rs` |
+| U03 | MintCat VIP 支持者状态校验与徽章 | `feature_0.6` | 调 MintCat API 验证支持者状态（Active/Expired/None）与到期时间，展示皇冠徽章与 `vip.mintcat.work` 链接 | 支持官网深链唤起。没有 OAuth `state` 的回调只暂存指纹，用户确认网页复制的密钥匹配后才核验和登录；也可直接手动粘贴 | **实现但有差异** | `apps/desktop/src-tauri/src/supporter_link.rs`、`runtime/daemon/src/supporter.rs` |
 | U04 | 401 鉴权失败快捷引导跳转用户管理 | `dev` | 监听 `modio-unauthorized` 弹出带「前往用户管理」链接的错误提示 | 搜索页实现了中文友好错误提示组件（`presentUiError`），区分鉴权失败并允许手动切换其他可用来源，但因无用户设置页故无一键跳转录入密钥入口 | **实现但有差异** | `modules/ui-search/ui/index.ts` + `packages/sdk-ui/src/error-presentation.ts` |
 
 ---
@@ -177,7 +177,7 @@
 
 | 编号 | 功能点 | 来源基线 | 旧版本实现细节 | 当前分支现状与对比 | 状态 | 验证依据 |
 | --- | --- | --- | --- | --- | --- | --- |
-| B01 | 云端备份列表、上传、下载与恢复 | `dev` | `CloudBackupApi` + `CloudBackupSettings` + 标题栏一键云同步按钮；直接上传/下载 `mintcat.sqlite` 并在下次重启替换文件 | 完整实现 `backup.cloud.list` / `backup.cloud.upload` / `backup.cloud.download` 契约与 UI；改为逻辑快照传输 + 人工审批恢复；**差异**：1) 默认本地应用未内置云端 endpoint，调用返回 `CLOUD_PREREQUISITE`（需在 `runtime.json` 的 `cloud` 字段配置 HTTPS 端点与 `credentialRef`）；2) **未暴露 `backup.cloud.delete` 命令**（后端 `cloud.rs` 有 `delete` 方法但未进入 `commands.json` 与 UI）；3) 标题栏无一键云同步按钮 | **实现但有差异** | CLI 实测 `CLOUD_PREREQUISITE` + `modules/feature-backup/src/cloud.rs` + `commands.json` |
+| B01 | 云端备份列表、上传、下载与恢复 | `feature_0.6` | 直接上传/下载 `mintcat.sqlite` 并在下次重启时替换数据库 | 默认连接官方 `/v1/backups`，使用已登录的 MintCat 凭据。新版上传逻辑快照，下载后经审批恢复；旧版 SQLite 下载后由旧库导入器审阅，不直接覆盖数据库。未暴露云备份删除命令 | **实现但有差异** | `runtime/daemon/src/composition.rs`、`runtime/daemon/src/backup.rs`、`modules/feature-backup/ui/index.ts` |
 | B02 | 旧版配置自动发现与导入（v0.2 / v0.3 / v0.4 JSON & v0.6 SQLite） | `main+dev` | `ConfigManageDialog` 自动扫描本机旧版 MINT 0.2/0.3/0.4 JSON 配置目录，支持勾选导入、打开目录、删除旧配置文件夹 | **实现但有差异**：新版仅支持显式传入路径导入 **v0.6 SQLite 数据库**（`library.import-legacy`）或 **format2 便携归档 / SQLite 快照**（`library.config-import`），通过只读事务保留 WAL 写入与全部映射，需人工审批；**不再自动扫描/导入 v0.2/v0.3/v0.4 的 JSON 配置文件**，也不支持删除旧配置目录 | **实现但有差异** | CLI 实测导入 `fixtures/baseline/legacy/mintcat-v0.6.sqlite` + `modules/feature-backup/ui/view.ts` |
 | B03 | 配置目录查看与一键打开 | `main+dev` | 设置页展示当前配置目录路径并点击「打开」调系统文件管理器 | 仅在「后台状态与恢复（Rescue）」面板显示 `Isolated vNext data` 路径，无「打开文件夹」按钮 | **实现但有差异** | `apps/desktop/src/bootstrap.ts` |
 

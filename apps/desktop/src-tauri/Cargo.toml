@@ -33,6 +33,7 @@ regex = "1"
 rusqlite = { workspace = true, features = ["backup"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tauri = { version = "=2.9.1", features = ["macos-private-api"] }
 tauri-macros = "=2.5.0"
 tauri-plugin-clipboard-manager = "=2.3.2"
@@ -43,6 +44,9 @@ uuid.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 zip.workspace = true
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+tauri-plugin-single-instance = "=2.3.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

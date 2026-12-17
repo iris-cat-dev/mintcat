@@ -9,7 +9,14 @@
   padding: 4px 0 10px;
   border-bottom: 1px solid var(--mc-border);
 }
-.chrome-avatar-identity strong,
-.chrome-avatar-identity small { display: block; }
 .chrome-avatar-identity strong { color: var(--mc-text); font-size: 14px; font-weight: 650; }
-.chrome-avatar-identity small { margin-top: 2px; color: var(--mc-muted); font-size: 12px; }
+.chrome-avatar-identity .chrome-avatar-supporter {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ffd700;
+  color: #725e0c;
+  font-size: 12px;
+  font-weight: 700;
+}
+.chrome-supporter-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.chrome-supporter-status span { color: var(--mc-muted); font-size: 12px; }

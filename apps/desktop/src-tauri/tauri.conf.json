@@ -31,6 +31,11 @@
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' https: data: blob:; connect-src ipc: http://ipc.localhost"
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": { "schemes": ["mintcat"] }
+    }
+  },
   "bundle": {
     "active": false,
     "icon": ["icons/bundle-icon.png", "../src/assets/icon.ico"],

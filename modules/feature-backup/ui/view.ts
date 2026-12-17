@@ -97,6 +97,11 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+export function isLegacyCloudDownload(snapshot?: JobSnapshot): boolean {
+  return snapshot?.command === 'backup.cloud.download' && snapshot.state === 'succeeded'
+    && asRecord(snapshot.result)?.sourceFormat === 'legacy-sqlite';
+}
+
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
@@ -304,8 +309,12 @@ export function BackupView({ model }: { model: BackupModel }) {
     disabled: !!model.busy,
     onChange: (event: { target: { value: string } }) => model.updateField(key, event.target.value),
   });
-  const save = async (action: () => Promise<void>) => {
-    const path = await pickSavePath({ title: tr('选择备份保存位置', 'Save backup as'), defaultName: 'mintcat-backup.json', extensions: ['json'] });
+  const save = async (action: () => Promise<void>, legacy = false) => {
+    const path = await pickSavePath({
+      title: tr('选择备份保存位置', 'Save backup as'),
+      defaultName: legacy ? 'mintcat-backup.sqlite' : 'mintcat-backup.json',
+      extensions: legacy ? ['sqlite'] : ['json'],
+    });
     if (!path) return;
     model.updateField('output', path);
     await action();
@@ -391,7 +400,9 @@ export function BackupView({ model }: { model: BackupModel }) {
           h('p', { role: 'status' }, state ? stateLabels[state] : '', progress),
           done && snapshot ? h('small', null, formatDate(snapshot.updatedAt)) : null),
         h('div', { className: 'mintcat-backup-controls' },
-          downloaded ? button(`restore:${task.jobId}`, tr('恢复已下载的备份', 'Restore downloaded backup'), () => model.restoreDownload(task)) : null,
+          downloaded ? button(`restore:${task.jobId}`, isLegacyCloudDownload(snapshot)
+            ? tr('导入已下载的旧版备份', 'Import downloaded legacy backup')
+            : tr('恢复已下载的备份', 'Restore downloaded backup'), () => model.restoreDownload(task)) : null,
           done ? remove : null)),
       snapshot && done ? h(ImportResultCard, { snapshot, replacement: task.replaceExisting }) : null);
   };
@@ -401,7 +412,8 @@ export function BackupView({ model }: { model: BackupModel }) {
     { title: tr('版本', 'Version'), dataIndex: 'appVersion' },
     { title: tr('备注', 'Note'), dataIndex: 'note', ellipsis: true },
     { title: tr('操作', 'Actions'), key: 'actions', width: 110, render: (_, record) =>
-      button(`download:${record.id}`, tr('下载', 'Download'), () => save(() => model.download(record.id)), 'text', commandLabels['backup.cloud.download']) },
+      button(`download:${record.id}`, tr('下载', 'Download'),
+        () => save(() => model.download(record.id), record.appVersion?.startsWith('0.')), 'text', commandLabels['backup.cloud.download']) },
   ];
   const cloudFailure = model.historyFailure;
   const legacyConfig = model.fields.configFormat === 'legacy-sqlite';

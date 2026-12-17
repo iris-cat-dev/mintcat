@@ -5,6 +5,7 @@ mod composition;
 mod application;
 mod sources;
 mod storage;
+mod supporter;
 pub mod legacy_cache;
 
 use std::{
@@ -55,6 +56,8 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use uuid::Uuid;
 
+const MINTCAT_API_ORIGIN: &str = "https://api.mintcat.work";
+
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[error(transparent)]
@@ -99,6 +102,7 @@ struct DaemonState {
     artifacts: ArtifactStore,
     network_broker: NetworkBroker,
     credential_vault: CredentialVault,
+    supporter_lock: tokio::sync::Mutex<()>,
     interactions: InteractionClient,
     interaction_host: InteractionHost,
     local_source: mintcat_source_local::LocalSource,
@@ -236,8 +240,8 @@ impl BoundDaemon {
         let install = InstallCoordinator::new(service, jobs.clone(), catalog, layout.clone(), LOCAL_OWNER_SCOPE, updates.clone());
         let features = Arc::new(agent_proxy::FeatureRuntime::new(&layout, artifacts.clone(), jobs.clone(), network_broker.clone())
             .map_err(|error| DaemonError::Composition(format!("{}: {}", error.code, error.message_key)))?);
-        let (backup_cloud, backup_cloud_credential) = match configuration.as_ref().map(|configuration| configuration.cloud(network_broker.clone())).transpose() {
-            Ok(cloud) => cloud.flatten().map(|(transport, credential)| (Some(transport), credential)).unwrap_or_default(),
+        let (backup_cloud, backup_cloud_credential) = match composition::RuntimeConfiguration::cloud(configuration.as_ref(), network_broker.clone()) {
+            Ok((transport, credential)) => (Some(transport), credential),
             Err(error) => {
                 configuration_error = Some(error);
                 (None, None)
@@ -246,6 +250,7 @@ impl BoundDaemon {
         let state = Arc::new(DaemonState {
             layout, generation_id, supervisor, jobs, library, library_authorization,
             downloads, transfers, artifacts, network_broker, credential_vault,
+            supporter_lock: tokio::sync::Mutex::new(()),
             interactions, interaction_host, sources: RwLock::new(None),
             local_source,
             source_generations: RwLock::new(BTreeMap::new()),
