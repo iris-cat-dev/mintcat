@@ -2,7 +2,7 @@ import type * as React from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import type { MenuProps } from 'antd';
 import type { DownloadOverlay, GroupSummary, ModConflictItem, ModSummary, SourceSearchItem } from '@mintcat/sdk-ts';
-import { createDiagnosticExportControl, formatInstallProgressDetail, getSearchShortcutLabel, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, publicWebUrl, safeDiagnosticText, tr, UiErrorAction, UiErrorDetails, UiErrorNotice } from '@mintcat/sdk-ui';
+import { createDiagnosticExportControl, formatInstallProgressDetail, formatReinstallReason, getSearchShortcutLabel, getSharedRuntime, getUiLanguage, navigateUi, openExternalUrl, pickLocalPath, presentUiError, publicWebUrl, safeDiagnosticText, tr, UiErrorAction, UiErrorDetails, UiErrorNotice } from '@mintcat/sdk-ui';
 import type { DiagnosticIncident, UiErrorPresentation } from '@mintcat/sdk-ui';
 import {
   deploymentStatus,
@@ -1579,12 +1579,16 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
   const deployDetail = progress && [formatInstallProgressDetail(progress),
     transferred && transferTotal ? `${transferred} / ${transferTotal}` : transferred].filter(Boolean).join(' · ');
   const missingMod = items.find(mod => mod.enabled && mod.mod.sourceId === 'local' && mod.localMissing);
+  const deployed = state.receipts?.deployedProfile;
+  const reason = needsApply && deployed?.profileId === state.profileId && deployed?.variantId === state.variantId
+    ? deployed?.reinstallReason : undefined;
   const profileStatus = state.loading ? tr('正在加载', 'Loading') : state.pending ? tr('正在保存', 'Saving')
     : state.checkingUpdates ? tr('正在检查更新', 'Checking for updates') : state.checkingConflicts ? tr('正在检测冲突', 'Checking for conflicts')
     : state.content?.recoveryRequired ? tr('配置需要恢复', 'Profile needs recovery')
     : missingInstallation ? tr('未关联游戏目录', 'No game folder linked')
     : activeDeployment ? tr('另一配置正在安装或卸载', 'Deploying another profile')
     : state.content?.busyOperationId ? tr('下载任务正在修改配置', 'Download in progress')
+    : reason ? formatReinstallReason(reason)
     : needsApply ? tr('有尚未安装的更改', 'Changes not installed') : isApplied ? tr('已安装', 'Installed')
     : !state.profileId ? tr('等待选择配置', 'Select a profile') : tr('安装状态未知', 'Unknown installation status');
   const statusNode = h('span', { className: 'library-profile-status' },

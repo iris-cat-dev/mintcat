@@ -10,7 +10,7 @@ use std::{
 };
 
 use mintcat_runtime_artifacts::ArtifactStore;
-use mintcat_runtime_ipc::{connect_or_start_desktop, IpcClient};
+use mintcat_runtime_ipc::{DesktopSession, IpcClient};
 use mintcat_runtime_kernel::{
     migrate_data_directory, migrate_internal_layout, RuntimeEnvironment, RuntimePaths,
 };
@@ -32,19 +32,6 @@ pub async fn request_running_daemon(
 ) -> Result<JsonRpcResponse, String> {
     let paths = RuntimePaths::new(data_dir).map_err(|error| error.to_string())?;
     let mut client = IpcClient::connect(&paths)
-        .await
-        .map_err(|error| error.to_string())?;
-    request(&mut client, method, json!({}), None).await
-}
-
-
-pub async fn request_daemon_on_demand(
-    data_dir: impl Into<PathBuf>,
-    daemon_bin: &Path,
-    method: &str,
-) -> Result<JsonRpcResponse, String> {
-    let paths = RuntimePaths::new(data_dir).map_err(|error| error.to_string())?;
-    let mut client = connect_or_start_desktop(&paths, daemon_bin, desktop_runtime_environment())
         .await
         .map_err(|error| error.to_string())?;
     request(&mut client, method, json!({}), None).await
@@ -93,13 +80,16 @@ async fn daemon_status(data_dir: String) -> Result<JsonRpcResponse, String> {
 }
 
 #[tauri::command]
-async fn daemon_doctor(data_dir: String) -> Result<JsonRpcResponse, String> {
-    let daemon_bin = sibling_daemon_executable()?;
-    request_daemon_on_demand(data_dir, &daemon_bin, "system.doctor").await
+async fn daemon_doctor(
+    session: tauri::State<'_, DesktopSession>,
+    data_dir: String,
+) -> Result<JsonRpcResponse, String> {
+    daemon_call(session, data_dir, "system.doctor".into(), json!({}), None).await
 }
 
 #[tauri::command]
 async fn daemon_call(
+    session: tauri::State<'_, DesktopSession>,
     data_dir: String,
     method: String,
     params: Value,
@@ -107,7 +97,7 @@ async fn daemon_call(
 ) -> Result<JsonRpcResponse, String> {
     let daemon_bin = sibling_daemon_executable()?;
     let paths = RuntimePaths::new(data_dir).map_err(|error| error.to_string())?;
-    let mut client = connect_or_start_desktop(&paths, &daemon_bin, desktop_runtime_environment())
+    let mut client = session.connect_or_start(&paths, &daemon_bin, desktop_runtime_environment())
         .await
         .map_err(|error| error.to_string())?;
     request(&mut client, &method, params, idempotency_key).await
@@ -914,7 +904,7 @@ fn data_directories(data_dir: String) -> Result<Value, String> {
     let (cache_dir, cache_is_default) =
         ArtifactStore::cache_directory_for_layout(&layout).map_err(|error| error.to_string())?;
     Ok(json!({
-        "cacheDir": (!mintcat_runtime_kernel::is_system_volume(&cache_dir)).then_some(cache_dir),
+        "cacheDir": cache_dir,
         "cacheIsDefault": cache_is_default,
         "configDir": layout.config_dir,
     }))
@@ -1151,7 +1141,9 @@ pub fn run() {
         println!("{}", json!({"embeddedUi":true,"entry":"index.html"}));
         return;
     }
-    let builder = tauri::Builder::default().manage(supporter_link::SupporterLink::default());
+    let builder = tauri::Builder::default()
+        .manage(supporter_link::SupporterLink::default())
+        .manage(DesktopSession::default());
     #[cfg(any(windows, target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
         if !supporter_link::receive(app, args.iter().skip(1)) {
@@ -1175,8 +1167,11 @@ pub fn run() {
             ) {
                 if let Ok(paths) = RuntimePaths::new(data_dir) {
                     let environment = desktop_runtime_environment();
+                    let handle = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = connect_or_start_desktop(&paths, &daemon_bin, environment).await;
+                        // A failed prewarm is reported by the first on-demand request if still unavailable.
+                        let _ = handle.state::<DesktopSession>()
+                            .connect_or_start(&paths, &daemon_bin, environment).await;
                     });
                 }
             }
@@ -1479,8 +1474,6 @@ mod tests {
         let dirs = super::data_directories(resolved_release.to_string_lossy().into_owned()).unwrap();
         assert_eq!(dirs["configDir"], base.join("config").to_string_lossy().as_ref());
         assert_eq!(dirs["cacheIsDefault"], true);
-        if !mintcat_runtime_kernel::is_system_volume(&base.join("cache")) {
-            assert_eq!(dirs["cacheDir"], base.join("cache").to_string_lossy().as_ref());
-        }
+        assert_eq!(dirs["cacheDir"], base.join("cache").to_string_lossy().as_ref());
     }
 }

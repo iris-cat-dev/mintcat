@@ -3,6 +3,7 @@ import {
   foldInstallJobProgressEvent,
   formatInstallJobProgress,
   formatInstallProgressDetail,
+  formatReinstallReason,
   getLastUiSelection,
   getSharedRuntime,
   getUiLanguage,
@@ -103,6 +104,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   let descriptors: GameUiDescriptor[] = [], profiles: ProfileSummary[] = [], mods: ModSummary[] = [];
   let installations: InstallationSummary[] = [];
   let installedReceipt: InstallReceiptSummary | null | undefined;
+  let reinstallNotice: string | undefined;
   let receiptFailure: UiErrorPresentation | undefined;
   let detectionFailure: UiErrorPresentation | undefined;
   let detectedInputs: Record<string, DetectedInstallInput> = {};
@@ -175,12 +177,15 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
   const loadReceipts = async (): Promise<void> => {
     const currentInstallation = installationId;
     installedReceipt = undefined;
+    reinstallNotice = undefined;
     receiptFailure = undefined;
     if (!currentInstallation) return;
     try {
       const result = await context.call('install.receipts', { installationId: currentInstallation });
       if (!active() || installationId !== currentInstallation) return;
       installedReceipt = result.items[0] ?? null;
+      const reason = result.deployedProfile?.reinstallReason;
+      reinstallNotice = reason && formatReinstallReason(reason);
     } catch (cause) {
       if (active() && installationId === currentInstallation) {
         receiptFailure = presentUiError(cause, 'host', { operation: tr('读取安装记录', 'Load installation records') });
@@ -711,7 +716,7 @@ export async function mountInstall(root: HTMLElement, context: UiContext): Promi
           align: 'center', justify: 'space-between', wrap: true, gap: 8,
         },
         h(Antd.Space, { size: 8 },
-          h(Antd.Tag, { color: 'success' }, tr('已安装', 'Installed')),
+          h(Antd.Tag, { color: reinstallNotice ? 'warning' : 'success' }, reinstallNotice ?? tr('已安装', 'Installed')),
           h('span', null, formatReceiptFiles(receipt))),
         h(Antd.Button, {
           size: 'small',

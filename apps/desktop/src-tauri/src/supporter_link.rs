@@ -150,6 +150,7 @@ pub(super) async fn supporter_link_confirm(
         .map_err(|_| CLIPBOARD_ERROR)?;
     link.confirm(&text, Instant::now())?;
     super::daemon_call(
+        window.state(),
         data_dir,
         "supporter.signIn".into(),
         json!({"secret": text.trim()}),

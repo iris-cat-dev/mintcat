@@ -50,7 +50,7 @@ export const mountStorageSettings: PageMount = (root, context) => {
   const { storageBack, storageVolume } = document.documentElement.dataset;
   const windows = document.documentElement.dataset.windowPlatform === 'windows';
   const chooseLocation = windows
-    ? tr('请选择可写入的文件夹，不能选 C 盘或系统盘。', 'Choose a writable folder outside C: and the Windows system drive.')
+    ? tr('建议选择空间充足的非系统盘。只有 C 盘时，也可以选择 C 盘上的可写文件夹。', 'Prefer a drive with plenty of space outside the system drive. If you only have C:, you can use a writable folder there.')
     : tr('请选择有足够空间且可写入的文件夹。', 'Choose a writable folder with enough space.');
   let disposed = false;
   const active = () => !context.signal.aborted && !disposed;

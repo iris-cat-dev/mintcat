@@ -113,19 +113,15 @@ pub struct InputSnapshotLimits {
 pub struct DirectorySnapshotEntry {
     pub relative_path: String,
     pub size: u64,
+    pub modified: SystemTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectorySnapshot {
     pub entries: Vec<DirectorySnapshotEntry>,
     pub total_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InputFingerprint {
-    relative_path: String,
-    size: u64,
-    modified_ns: u128,
+    /// Verified content hashes in entry order, only for a captured snapshot.
+    pub digests: Option<Vec<[u8; 32]>>,
 }
 
 impl AuthorizedDirectory {
@@ -140,6 +136,12 @@ impl AuthorizedDirectory {
 
     pub fn path(&self) -> &Path {
         &self.root
+    }
+
+    /// Enumerate within the same bounds as a snapshot, without copying any input.
+    pub fn inventory(&self, limits: InputSnapshotLimits) -> Result<DirectorySnapshot, BrokerError> {
+        let entries = collect_directory_fingerprints(&self.root, limits)?;
+        Ok(directory_snapshot(entries, None))
     }
 
     pub fn snapshot_to(
@@ -855,7 +857,7 @@ fn snapshot_directory_inner(
     limits: InputSnapshotLimits,
 ) -> Result<DirectorySnapshot, BrokerError> {
     let first = collect_directory_fingerprints(root, limits)?;
-    let mut copied_digests = BTreeMap::new();
+    let mut copied_digests = Vec::with_capacity(first.len());
     for fingerprint in &first {
         let relative = checked_snapshot_relative(&fingerprint.relative_path)?;
         let source = root.join(&relative);
@@ -864,35 +866,34 @@ fn snapshot_directory_inner(
             fs::create_dir_all(parent)?;
         }
         let digest = copy_snapshot_file(&source, &target, fingerprint.size, limits.max_file_bytes)?;
-        copied_digests.insert(fingerprint.relative_path.clone(), digest);
+        copied_digests.push(digest);
     }
     let second = collect_directory_fingerprints(root, limits)?;
     if first != second {
         return Err(BrokerError::InputChanged);
     }
-    for fingerprint in &second {
+    for (fingerprint, copied) in second.iter().zip(&copied_digests) {
         let relative = checked_snapshot_relative(&fingerprint.relative_path)?;
         let digest = hash_regular_file(&root.join(relative), limits.max_file_bytes)?;
-        if copied_digests.get(&fingerprint.relative_path) != Some(&digest) {
+        if digest != *copied {
             return Err(BrokerError::InputChanged);
         }
     }
-    Ok(DirectorySnapshot {
-        entries: first
-            .iter()
-            .map(|fingerprint| DirectorySnapshotEntry {
-                relative_path: fingerprint.relative_path.clone(),
-                size: fingerprint.size,
-            })
-            .collect(),
-        total_bytes: first.iter().map(|fingerprint| fingerprint.size).sum(),
-    })
+    Ok(directory_snapshot(first, Some(copied_digests)))
+}
+
+fn directory_snapshot(files: Vec<DirectorySnapshotEntry>, digests: Option<Vec<[u8; 32]>>) -> DirectorySnapshot {
+    DirectorySnapshot {
+        total_bytes: files.iter().map(|file| file.size).sum(),
+        entries: files,
+        digests,
+    }
 }
 
 fn collect_directory_fingerprints(
     root: &Path,
     limits: InputSnapshotLimits,
-) -> Result<Vec<InputFingerprint>, BrokerError> {
+) -> Result<Vec<DirectorySnapshotEntry>, BrokerError> {
     let mut fingerprints = Vec::new();
     let mut case_paths = BTreeMap::new();
     let mut entry_count = 0_u64;
@@ -920,7 +921,7 @@ fn collect_directory_level(
     entry_count: &mut u64,
     total_bytes: &mut u64,
     case_paths: &mut BTreeMap<String, String>,
-    fingerprints: &mut Vec<InputFingerprint>,
+    fingerprints: &mut Vec<DirectorySnapshotEntry>,
 ) -> Result<(), BrokerError> {
     if depth > limits.max_depth {
         return Err(BrokerError::InputLimitExceeded(
@@ -984,10 +985,10 @@ fn collect_directory_level(
             if *total_bytes > limits.max_total_bytes {
                 return Err(BrokerError::InputLimitExceeded("total bytes".to_owned()));
             }
-            fingerprints.push(InputFingerprint {
+            fingerprints.push(DirectorySnapshotEntry {
                 relative_path,
                 size: metadata.len(),
-                modified_ns: modified_ns(&metadata),
+                modified: metadata.modified()?,
             });
         } else {
             return Err(BrokerError::InteractionMismatch(
@@ -1099,14 +1100,6 @@ fn hash_regular_file(path: &Path, max_file_bytes: u64) -> Result<[u8; 32], Broke
         hasher.update(&buffer[..count]);
     }
     Ok(hasher.finalize().into())
-}
-
-fn modified_ns(metadata: &fs::Metadata) -> u128 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_nanos())
 }
 
 fn ensure_browser_action_kind(kind: &str) -> Result<(), BrokerError> {

@@ -68,6 +68,7 @@ rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"
 futures-util = "0.3"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 libc = "0.2"
+notify = "=8.2.0"
 parking_lot = "0.12"
 semver = "1"
 serde = { version = "1", features = ["derive"] }

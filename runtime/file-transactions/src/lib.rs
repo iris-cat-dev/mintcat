@@ -511,16 +511,21 @@ impl FileTransactionManager {
                     return Err(FileTransactionError::DuplicateTarget(file.relative_path));
                 }
                 let newest = previous.newest;
-                if before_digest.as_ref() != Some(&newest.installed_digest)
+                // Only an explicitly planned Absent target can have no before digest.
+                // Repair it from staging; never overwrite a surviving external edit.
+                if before_digest.is_none() {
+                    false
+                } else if before_digest.as_ref() != Some(&newest.installed_digest)
                     || original_mode != newest.installed_mode
                 {
                     return Err(FileTransactionError::TargetMismatch {
                         path: file.relative_path,
                         reason: "managed file changed outside MintCat".to_owned(),
                     });
+                } else {
+                    newest.owner == file.owner && newest.installed_digest == descriptor.digest
+                        && newest.requested_mode == file.install_mode
                 }
-                newest.owner == file.owner && newest.installed_digest == descriptor.digest
-                    && newest.requested_mode == file.install_mode
             } else {
                 false
             };

@@ -165,6 +165,18 @@ impl InstallPlanStore {
         Ok(())
     }
 
+    /// Avoid decoding the whole receipt chain and build plan on each library poll.
+    pub fn active_receipt_id(&self, installation_id: &str) -> Result<Option<String>, InstallError> {
+        let connection = self.database.connection()?;
+        Ok(connection.query_row(
+            "SELECT receipt_id FROM install_receipts
+             WHERE installation_id = ?1 AND state = 'active'
+             ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+            [installation_id],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
     pub fn plan_for_receipt(
         &self,
         receipt_id: &str,

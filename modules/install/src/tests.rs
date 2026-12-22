@@ -655,7 +655,7 @@ impl GameFixture {
         let jobs = mintcat_runtime_jobs::JobStore::open(database.clone(), "generation:test", 64).unwrap();
         let (interactions, _) = mintcat_runtime_broker::open_interaction_broker(database.clone(), jobs).unwrap();
         let local = mintcat_source_local::LocalSource::new(
-            store.clone(), interactions, Default::default(),
+            store.clone(), interactions, Default::default(), database.clone(),
         ).unwrap();
         let service = InstallService::open(
             database.clone(),
@@ -721,6 +721,12 @@ impl GameFixture {
 
     fn request(&self, index: usize) -> BuildRequest {
         self.requests[index].clone()
+    }
+
+    fn receipts(&self, watch: bool) -> mintcat_sdk::InstallReceiptsResult {
+        self.service.receipt_summary(&mintcat_sdk::InstallReceiptsParams {
+            installation_id: "installation:0".into(), watch: Some(watch),
+        }).unwrap()
     }
 
     fn plan(&self, index: usize) -> ImmutableInstallPlan {
@@ -807,6 +813,53 @@ fn read_pack_entry(mut reader: impl std::io::Read + std::io::Seek, path: &str) -
 }
 
 #[test]
+fn receipt_tracks_saved_game_options_not_the_number_of_saves() {
+    let fixture = GameFixture::new(FixtureGame::Drg, 1);
+    let plan = fixture.plan(0);
+    fixture.service.apply(&plan.plan_id, &plan.plan_hash, &GameFixture::approval(&plan),
+        &FileCancellation::default()).unwrap();
+    let auth = LibraryAuthorization::new(OWNER, [mintcat_library_service::METADATA_WRITE_PERMISSION]);
+    let save = |revision, compression: &str| {
+        fixture.library.update_settings(&auth, &format!("save-{revision}"), &mintcat_sdk::SettingsUpdateParams {
+            scope: mintcat_sdk::SettingsScope::Value(serde_json::json!({"kind":"game","gameId":DRG_GAME_ID})),
+            section: "game".into(),
+            values: serde_json::json!({"compression":compression, "ue4ssEnabled":false}),
+            expected_revision: revision,
+        }, None).unwrap();
+    };
+    let reason = || fixture.receipts(false).deployed_profile.unwrap().reinstall_reason;
+    assert_eq!(reason(), None);
+    save(0, "zlib");
+    assert_eq!(reason(), Some(mintcat_sdk::ReinstallReason::SettingsChanged));
+    save(1, "none");
+    assert_eq!(reason(), None);
+}
+
+#[test]
+fn deleting_a_deployed_pak_requires_installation_until_repaired() {
+    let fixture = GameFixture::new(FixtureGame::RogueCore, 1);
+    let install = || {
+        let plan = fixture.plan(0);
+        fixture.service.apply(&plan.plan_id, &plan.plan_hash, &GameFixture::approval(&plan),
+            &FileCancellation::default()).unwrap();
+    };
+    install();
+    let first = fixture.receipts(true);
+    assert_eq!(first.deployed_profile.unwrap().reinstall_reason, None);
+    let target = fixture.root.join(&fixture.output_path);
+    let expected = fs::read(&target).unwrap();
+    fs::remove_file(&target).unwrap();
+    // Launch verification must bypass the watcher's quiet period.
+    assert_eq!(fixture.receipts(false).deployed_profile.unwrap().reinstall_reason,
+        Some(mintcat_sdk::ReinstallReason::DeployedFileMissing));
+    install();
+    assert_eq!(fs::read(target).unwrap(), expected);
+    let repaired = fixture.receipts(true);
+    assert_ne!(first.items[0].receipt_id, repaired.items[0].receipt_id);
+    assert_eq!(repaired.deployed_profile.unwrap().reinstall_reason, None);
+}
+
+#[test]
 fn rebuilding_local_pak_reads_current_bytes_but_approved_plan_keeps_its_snapshot() {
     let game = FixtureGame::Drg;
     let fixture = GameFixture::new(game, 1);
@@ -833,8 +886,24 @@ fn rebuilding_local_pak_reads_current_bytes_but_approved_plan_keeps_its_snapshot
     assert_eq!(read_pack_entry(fs::File::open(fixture.root.join(&fixture.output_path)).unwrap(), path), b"two");
     assert_eq!(pack_entry(), b"six");
 
-    fs::remove_file(source).unwrap();
+    let reason = || fixture.receipts(false).deployed_profile.unwrap().reinstall_reason;
+    assert_eq!(fixture.receipts(true).deployed_profile.unwrap().reinstall_reason,
+        Some(mintcat_sdk::ReinstallReason::LocalSourceChanged));
+    let install = || {
+        let plan = fixture.service.plan_install(PlanInstallRequest {
+            build: build.clone(), expires_in_ms: 60_000,
+        }, &cancel, &|_, _| {}).unwrap();
+        fixture.service.apply(&plan.plan_id, &plan.plan_hash, &GameFixture::approval(&plan), &cancel).unwrap();
+    };
+    install();
+    assert_eq!(fixture.receipts(true).deployed_profile.unwrap().reinstall_reason, None);
+    fs::remove_file(&source).unwrap();
+    assert_eq!(reason(), Some(mintcat_sdk::ReinstallReason::LocalSourceMissing));
     assert_eq!(pack_entry(), b"one");
+    install();
+    assert_eq!(reason(), None);
+    replace(b"new");
+    assert_eq!(reason(), Some(mintcat_sdk::ReinstallReason::LocalSourceChanged));
 }
 
 #[test]
@@ -1214,7 +1283,7 @@ fn drg_pack_install_and_uninstall_run_without_a_gui_and_report_first_wins() {
 
     let plan = fixture.plan(0);
     assert!(plan.required_approvals.contains("native-code-execution"));
-    let summary = || fixture.service.receipt_summary("installation:0").unwrap();
+    let summary = || fixture.receipts(false);
     assert!(summary().items.is_empty()); // Packing and planning did not deploy anything.
     let applied = fixture
         .service
@@ -1563,7 +1632,7 @@ fn cancellation_profile_change_target_change_and_build_failure_preserve_old_inst
         Err(InstallError::ProfileChanged { .. })
     ));
     assert_eq!(fs::read(&target).unwrap(), b"old-before-cancel");
-    assert!(fixture.service.receipt_summary("installation:0").unwrap().deployed_profile.is_none());
+    assert!(fixture.receipts(false).deployed_profile.is_none());
 
     let target_fixture = GameFixture::new(FixtureGame::RogueCore, 1);
     let target = target_fixture.root.join(&target_fixture.output_path);

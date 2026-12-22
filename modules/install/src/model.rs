@@ -170,6 +170,9 @@ pub struct ImmutableInstallPlan {
     /// Library snapshot before live sources were re-read or an audio shortcut was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) library_profile_digest: Option<String>,
+    /// Enabled imports that used the cached copy because the authorized path was absent.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) missing_local_sources: BTreeSet<String>,
     pub input_metadata: Vec<ContentInputMetadata>,
     pub module_closure: ModuleClosure,
     pub settings: GameSettingsSnapshot,

@@ -127,6 +127,7 @@ fn verify_lock_free(lock_path: &Path) -> Result<(), RuntimePathError> {
 
 fn verify_data_dir_idle(root: &Path) -> Result<(), RuntimePathError> {
     for relative in [
+        "runtime/launch.lock",
         "runtime/daemon.lock",
         "state/maintenance.lock",
         "state/mintcat.library/writer.lock",
@@ -170,7 +171,7 @@ fn read_validated_marker(root: &Path) -> Result<Option<RuntimeMarker>, RuntimePa
 fn is_transient_lock_name(name: &std::ffi::OsStr) -> bool {
     matches!(
         name.to_str(),
-        Some("daemon.lock" | "maintenance.lock" | "writer.lock" | MIGRATION_LOCK_FILE)
+        Some("launch.lock" | "daemon.lock" | "maintenance.lock" | "writer.lock" | MIGRATION_LOCK_FILE)
     )
 }
 

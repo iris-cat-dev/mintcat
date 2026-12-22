@@ -25,10 +25,12 @@ use mintcat_runtime_file_transactions::{
 };
 use mintcat_runtime_kernel::KernelDatabase;
 use mintcat_source_local::LocalSource;
+use mintcat_sdk::{InstallReceiptsParams, InstallReceiptsResult};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
+    deployment::{Deployment, Monitors},
     profile::{capture_profile, profile_digest, verify_profile_snapshot},
     store::{InstallPlanStore, StoredPlanState},
     validation::{valid_digest, validate_build_product, verify_artifacts},
@@ -51,11 +53,13 @@ pub struct InstallService {
     plans: InstallPlanStore,
     adapters: GameAdapterRegistry,
     local_source: LocalSource,
+    monitors: Monitors,
 }
 
 struct ExecutedBuild {
     profile: ProfileBuildSnapshot,
     library_profile_digest: Option<String>,
+    missing_local_sources: BTreeSet<String>,
     _input_grants: Vec<ArtifactGrant>,
     product: AdapterBuildProduct,
     summary: BuildSummary,
@@ -121,6 +125,7 @@ impl InstallService {
             plans,
             adapters,
             local_source,
+            monitors: Monitors::default(),
         })
     }
 
@@ -238,6 +243,7 @@ impl InstallService {
             variant_id: request.build.variant_id,
             profile: executed.profile,
             library_profile_digest: executed.library_profile_digest,
+            missing_local_sources: executed.missing_local_sources,
             input_metadata: request.build.input_metadata,
             module_closure: request.build.module_closure,
             settings: request.build.settings,
@@ -437,6 +443,7 @@ impl InstallService {
         let report = self.transactions.uninstall_chain(
             &receipt_ids, &process_guard, cancellation, &prior_discards,
         )?;
+        self.monitors.remove(&request.installation_id);
         Ok(uninstall_result(request, report))
     }
 
@@ -511,36 +518,47 @@ impl InstallService {
         Ok(stored.plan)
     }
 
+    pub(crate) fn has_active_receipt(&self, installation_id: &str) -> Result<bool, InstallError> {
+        Ok(self.plans.active_receipt_id(installation_id)?.is_some())
+    }
+
     pub fn receipt_summary(
         &self,
-        installation_id: &str,
-    ) -> Result<mintcat_sdk::InstallReceiptsResult, InstallError> {
+        request: &InstallReceiptsParams,
+    ) -> Result<InstallReceiptsResult, InstallError> {
+        let installation_id = &request.installation_id;
+        let Some(head_id) = self.plans.active_receipt_id(installation_id)? else {
+            self.monitors.remove(installation_id);
+            return Ok(InstallReceiptsResult {
+                installation_id: installation_id.clone(), items: vec![], deployed_profile: None,
+            });
+        };
+        let watch = request.watch.unwrap_or(false);
+        let slot = self.monitors.slot(installation_id);
+        let mut cached = slot.lock();
+        if let Some(active) = cached.as_mut().filter(|active| active.receipt_id() == head_id) {
+            active.refresh(&self.library, &self.authorization, &self.local_source, !watch)?;
+            return Ok(active.summary.clone());
+        }
+        *cached = None;
         let receipts = self.transactions.active_receipts_for_installation(installation_id)?;
         // Only the head of the active chain describes the current deployment.
         // A plan that has not committed has no linked receipt.
-        let deployed_profile = match receipts.first().filter(|r| r.owner_scope == self.authorization.owner_scope()) {
-            Some(head) => self.plans.plan_for_receipt(&head.receipt_id)?.map(|plan| {
-                mintcat_sdk::DeployedProfile {
-                    profile_id: plan.profile.profile_id,
-                    profile_incarnation_id: plan.profile.profile_incarnation_id,
-                    content_revision: plan.profile.content_revision,
-                    installation_incarnation_id: plan.profile.installation_incarnation_id,
-                    variant_id: plan.variant_id,
-                }
-            }),
+        let plan = match receipts.first().filter(|r| r.owner_scope == self.authorization.owner_scope()) {
+            Some(head) => self.plans.plan_for_receipt(&head.receipt_id)?,
             None => None,
         };
-        let items = receipts.into_iter().map(|receipt| mintcat_sdk::InstallReceiptSummary {
-            receipt_id: receipt.receipt_id,
-            installation_id: receipt.installation_id,
-            profile_revision: receipt.profile_revision,
-            plan_hash: receipt.plan_hash,
-            file_count: receipt.files.len() as u64,
-            committed_at_ms: receipt.committed_at_ms.max(0) as u64,
-        }).collect();
-        Ok(mintcat_sdk::InstallReceiptsResult {
-            installation_id: installation_id.to_owned(), items, deployed_profile,
-        })
+        let mut deployment = Deployment::load(
+            installation_id, receipts, plan, &self.library, &self.authorization, watch,
+        )?;
+        deployment.refresh(&self.library, &self.authorization, &self.local_source, true)?;
+        if watch && deployment.summary.deployed_profile.is_some() {
+            let result = deployment.summary.clone();
+            *cached = Some(deployment);
+            Ok(result)
+        } else {
+            Ok(deployment.summary)
+        }
     }
 
     pub fn recovery_build_request(&self, plan_id: &str) -> Result<BuildRequest, InstallError> {
@@ -696,7 +714,12 @@ impl InstallService {
         let installation = adapter.validate_installation(root, &request.variant_id)?;
         validate_installation_identity(&profile, &installation, &request.variant_id)?;
         report(GameBuildProgress::Prepare, &[]);
-        let (library_profile_digest, grants) = self.resolve_build_inputs(&mut profile, cancellation)?;
+        let mut missing_local_sources = BTreeSet::new();
+        let (library_profile_digest, grants) =
+            self.resolve_build_inputs(&mut profile, cancellation, &mut missing_local_sources)?;
+        if let Err(error) = self.local_source.flush_fingerprints() {
+            eprintln!("Could not persist local source fingerprints: {error}");
+        }
         let product = adapter
             .build(AdapterBuildRequest {
                 purpose,
@@ -747,6 +770,7 @@ impl InstallService {
         Ok(ExecutedBuild {
             profile,
             library_profile_digest,
+            missing_local_sources,
             _input_grants: grants,
             product,
             summary,
@@ -757,6 +781,7 @@ impl InstallService {
         &self,
         profile: &mut ProfileBuildSnapshot,
         cancellation: &FileCancellation,
+        missing_local_sources: &mut BTreeSet<String>,
     ) -> Result<(Option<String>, Vec<ArtifactGrant>), InstallError> {
         let mut sources = self.library.local_sources(
             &self.authorization, &profile.profile_id, profile.content_revision,
@@ -769,13 +794,17 @@ impl InstallService {
             }
             if let Some(path) = sources.remove(&input.profile_mod_id) {
                 let directory = input.input.format == GameInputFormat::DirectorySnapshot;
-                if let Some(artifact) = self.local_source.resnapshot(path, directory, &input.input.artifact.digest)
+                match self.local_source.resnapshot(path, directory, &input.input.artifact.digest)
                     .map_err(|error| mod_input_error(input, error))?
                 {
-                    input.input.artifact = artifact;
-                    // The hint described the original bytes, not this new snapshot.
-                    input.input.audio_only_hint = false;
-                    changed = true;
+                    None => { missing_local_sources.insert(input.profile_mod_id.clone()); }
+                    Some(artifact) if artifact.digest != input.input.artifact.digest => {
+                        input.input.artifact = artifact;
+                        // The hint described the original bytes, not this new snapshot.
+                        input.input.audio_only_hint = false;
+                        changed = true;
+                    }
+                    Some(_) => {}
                 }
             }
             let grant = self.artifacts.grant_blob(&input.input.artifact)
@@ -1079,6 +1108,8 @@ fn install_plan_hash(plan: &ImmutableInstallPlan) -> Result<String, InstallError
         profile: &'a ProfileBuildSnapshot,
         #[serde(skip_serializing_if = "Option::is_none")]
         library_profile_digest: Option<&'a str>,
+        #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+        missing_local_sources: &'a BTreeSet<String>,
         input_metadata: &'a [crate::ContentInputMetadata],
         module_closure: &'a ModuleClosure,
         settings: &'a mintcat_game_api::GameSettingsSnapshot,
@@ -1097,6 +1128,7 @@ fn install_plan_hash(plan: &ImmutableInstallPlan) -> Result<String, InstallError
         variant_id: &plan.variant_id,
         profile: &plan.profile,
         library_profile_digest: plan.library_profile_digest.as_deref(),
+        missing_local_sources: &plan.missing_local_sources,
         input_metadata: &plan.input_metadata,
         module_closure: &plan.module_closure,
         settings: &plan.settings,

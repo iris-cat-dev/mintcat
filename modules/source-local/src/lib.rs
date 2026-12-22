@@ -3,6 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use mintcat_runtime_artifacts::{digest_reader, ArtifactError, ArtifactStore};
@@ -10,13 +11,19 @@ use mintcat_runtime_broker::{
     interaction_binding, AuthorizedDirectory, AuthorizedFile, BrokerError, DirectorySelectionRequest, DirectorySnapshot,
     FileSelectionRequest, InputSnapshotLimits, InteractionClient, InteractionContext,
 };
+use mintcat_runtime_kernel::{KernelDatabase, KernelDatabaseError};
 use mintcat_sdk::{
     ActionRequired, ArtifactRef, ModRef, DIRECTORY_SNAPSHOT_MAGIC, DIRECTORY_SNAPSHOT_MEDIA_TYPE,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 use zip::ZipArchive;
+
+mod fingerprints;
+pub use fingerprints::ChangedPaths;
+use fingerprints::{directory_stamps, file_stamp, path_key, Fingerprint, Fingerprints};
 
 pub const SOURCE_ID: &str = "local";
 const ALLOWED_FILE_EXTENSIONS: &[&str] = &["pak", "zip", "js", "dll", "exe", "so", "dylib"];
@@ -93,6 +100,10 @@ pub enum LocalSourceError {
     Broker(#[from] BrokerError),
     #[error(transparent)]
     Artifact(#[from] ArtifactError),
+    #[error(transparent)]
+    Kernel(#[from] KernelDatabaseError),
+    #[error(transparent)]
+    Database(#[from] rusqlite::Error),
     #[error("local input changed while its immutable snapshot was created")]
     InputChanged,
     #[error("local input I/O failed: {0}")]
@@ -112,6 +123,10 @@ pub struct LocalSource {
     artifacts: ArtifactStore,
     interactions: InteractionClient,
     limits: LocalImportLimits,
+    // Advisory only. Packaging always opens and verifies the actual bytes.
+    observed: Arc<Fingerprints>,
+    #[cfg(test)]
+    comparison_opens: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LocalSource {
@@ -119,13 +134,22 @@ impl LocalSource {
         artifacts: ArtifactStore,
         interactions: InteractionClient,
         limits: LocalImportLimits,
+        database: KernelDatabase,
     ) -> Result<Self, LocalSourceError> {
         validate_limits(limits)?;
         Ok(Self {
             artifacts,
             interactions,
             limits,
+            observed: Arc::new(Fingerprints::open(database)?),
+            #[cfg(test)]
+            comparison_opens: Arc::default(),
         })
+    }
+
+    /// Persist all observations from a check or build in one transaction.
+    pub fn flush_fingerprints(&self) -> Result<(), LocalSourceError> {
+        self.observed.flush()
     }
 
     pub fn request_file_input(
@@ -179,7 +203,7 @@ impl LocalSource {
     }
 
     /// Snapshot a previously authorized source without changing its original import.
-    /// Return no replacement when the source is missing or still has the imported bytes.
+    /// Only a missing source falls back to the imported copy.
     pub fn resnapshot(
         &self,
         path: PathBuf,
@@ -187,7 +211,10 @@ impl LocalSource {
         imported_digest: &str,
     ) -> Result<Option<ArtifactRef>, LocalSourceError> {
         match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.observed.forget(path_key(&path));
+                return Ok(None);
+            }
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
@@ -196,17 +223,96 @@ impl LocalSource {
         } else {
             let (kind, artifact) = self.snapshot_file(AuthorizedFile::reopen(path)?, true)?;
             if artifact.digest == imported_digest {
-                return Ok(None);
+                return Ok(Some(artifact));
             }
             self.inspect_file(kind, &artifact)?;
             artifact
         };
-        Ok((artifact.digest != imported_digest).then_some(artifact))
+        Ok(Some(artifact))
+    }
+
+    /// Check against the last install without publishing artifacts. Only a missing
+    /// original yields `None`. An event invalidates even a matching metadata stamp.
+    pub fn matches_snapshot(
+        &self, path: &Path, directory: bool, expected: &ArtifactRef, changes: Option<&ChangedPaths>,
+    ) -> Result<Option<bool>, LocalSourceError> {
+        let key = path_key(path);
+        let result = self.compare_snapshot(key, path, directory, expected, changes);
+        if !matches!(result, Ok(Some(_))) {
+            self.observed.forget(key);
+        }
+        result
+    }
+
+    fn compare_snapshot(
+        &self, key: [u8; 32], path: &Path, directory: bool, expected: &ArtifactRef, changes: Option<&ChangedPaths>,
+    ) -> Result<Option<bool>, LocalSourceError> {
+        let metadata = match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let (stamp, listing) = if directory {
+            let listing = AuthorizedDirectory::reopen(path.to_owned())?.inventory(self.snapshot_limits())?;
+            let (stamp, layout) = directory_stamps(&listing);
+            (stamp, Some((listing, layout)))
+        } else {
+            if !metadata.is_file() || metadata.len() != expected.size || metadata.len() > self.limits.max_input_bytes {
+                self.observed.forget(key);
+                return Ok(Some(false));
+            }
+            (file_stamp(metadata.len(), metadata.modified()?), None)
+        };
+        if let Some(previous) = self.observed.get(&key) {
+            if changes.is_none() {
+                if let Some(matches) = previous.matches(stamp, &expected.digest) {
+                    return Ok(Some(matches));
+                }
+            }
+            if let Some((listing, layout)) = &listing {
+                if previous.digest == expected.digest {
+                    let matches = previous.compare_members(listing, *layout, changes, |relative, size| {
+                        let file = self.open_for_comparison(path.join(checked_bundle_path(relative)?))?;
+                        let mut hash = Sha256::new();
+                        if io::copy(&mut file.take(size.saturating_add(1)), &mut hash)? != size {
+                            return Err(LocalSourceError::InputChanged);
+                        }
+                        Ok(hash.finalize().into())
+                    })?;
+                    if let Some(matches) = matches {
+                        self.observed.update_directory(key, previous, listing, stamp, matches);
+                        return Ok(Some(matches));
+                    }
+                }
+            }
+        }
+        // No verified member list for this digest (e.g. a pre-cache install).
+        // Reconstruct the exact wire digest rather than combining file hashes.
+        let digest = if let Some((listing, _)) = listing {
+            let mut hash = Sha256::new();
+            stream_directory_bundle(&listing, &mut hash, |relative| self.open_for_comparison(path.join(relative)))?;
+            format!("sha256:{:x}", hash.finalize())
+        } else {
+            let file = self.open_for_comparison(path.to_owned())?;
+            let (digest, size) = digest_reader(&mut file.take(expected.size.saturating_add(1)))?;
+            if size != expected.size {
+                return Err(LocalSourceError::InputChanged);
+            }
+            digest
+        };
+        let matches = digest == expected.digest;
+        self.observed.record(key, Fingerprint::exact(stamp, digest));
+        Ok(Some(matches))
+    }
+
+    fn open_for_comparison(&self, path: PathBuf) -> Result<File, LocalSourceError> {
+        #[cfg(test)]
+        self.comparison_opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(AuthorizedFile::reopen(path)?.into_file())
     }
 
     fn snapshot_file(
         &self,
-        selected: AuthorizedFile,
+        mut selected: AuthorizedFile,
         reuse_cached: bool,
     ) -> Result<(LocalInputKind, ArtifactRef), LocalSourceError> {
         if selected.size() > self.limits.max_input_bytes {
@@ -217,7 +323,7 @@ impl LocalSource {
         let input_kind = classify_root_file(selected.file_name())?;
         let media_type = media_type(input_kind).to_owned();
         let selected_size = selected.size();
-        let mut file = selected.into_file();
+        let file = selected.file_mut();
         let modified = file.metadata()?.modified()?;
         let limit = self.limits.max_input_bytes.saturating_add(1);
         let check = |file: &File, size| {
@@ -230,14 +336,22 @@ impl LocalSource {
             }
             Ok(())
         };
+        let remember = |path: &Path, artifact: &ArtifactRef| {
+            self.observed.record(path_key(path), Fingerprint::exact(
+                file_stamp(artifact.size, modified), artifact.digest.clone(),
+            ));
+        };
         let observed = if reuse_cached {
-            let (digest, size) = digest_reader(&mut Read::by_ref(&mut file).take(limit))?;
-            check(&file, size)?;
+            let (digest, size) = digest_reader(&mut Read::by_ref(file).take(limit))?;
+            check(file, size)?;
             let existing = ArtifactRef { digest, size, verified: true, media_type: Some(media_type.clone()) };
             match self.artifacts.grant_blob(&existing) {
-                Ok(_) => return Ok((input_kind, existing)),
+                Ok(_) => {
+                    remember(selected.path(), &existing);
+                    return Ok((input_kind, existing));
+                }
                 Err(ArtifactError::NotFound(_)) => {
-                    file.rewind()?;
+                    selected.file_mut().rewind()?;
                     Some(existing)
                 }
                 Err(error) => return Err(error.into()),
@@ -245,13 +359,15 @@ impl LocalSource {
         } else {
             None
         };
-        let artifact = self.artifacts.publish_blob_reader(&mut Read::by_ref(&mut file).take(limit), Some(media_type))?;
-        check(&file, artifact.size)?;
+        let file = selected.file_mut();
+        let artifact = self.artifacts.publish_blob_reader(&mut Read::by_ref(file).take(limit), Some(media_type))?;
+        check(file, artifact.size)?;
         if let Some(observed) = observed {
             if observed.digest != artifact.digest || observed.size != artifact.size {
                 return Err(LocalSourceError::InputChanged);
             }
         }
+        remember(selected.path(), &artifact);
         Ok((input_kind, artifact))
     }
 
@@ -296,6 +412,15 @@ impl LocalSource {
         ))
     }
 
+    fn snapshot_limits(&self) -> InputSnapshotLimits {
+        InputSnapshotLimits {
+            max_entries: self.limits.max_entries,
+            max_file_bytes: self.limits.max_entry_bytes,
+            max_total_bytes: self.limits.max_expanded_bytes,
+            max_depth: self.limits.max_path_depth,
+        }
+    }
+
     fn snapshot_directory(
         &self,
         selected: AuthorizedDirectory,
@@ -306,15 +431,7 @@ impl LocalSource {
         fs::create_dir(&workspace)?;
         let result = (|| {
             let snapshot_root = workspace.join("snapshot");
-            let snapshot = selected.snapshot_to(
-                &snapshot_root,
-                InputSnapshotLimits {
-                    max_entries: self.limits.max_entries,
-                    max_file_bytes: self.limits.max_entry_bytes,
-                    max_total_bytes: self.limits.max_expanded_bytes,
-                    max_depth: self.limits.max_path_depth,
-                },
-            )?;
+            let snapshot = selected.snapshot_to(&snapshot_root, self.snapshot_limits())?;
             let inspection = inspect_directory(&snapshot)?;
             if inspection.content_kinds.is_empty() {
                 return Err(LocalSourceError::Unsupported(
@@ -326,6 +443,9 @@ impl LocalSource {
             let artifact = self
                 .artifacts
                 .publish_staged_blob_file(&bundle, Some(DIRECTORY_SNAPSHOT_MEDIA_TYPE.to_owned()))?;
+            self.observed.record(
+                path_key(selected.path()), Fingerprint::captured(&snapshot, artifact.digest.clone()),
+            );
             Ok((inspection, artifact))
         })();
         let cleanup = fs::remove_dir_all(&workspace);
@@ -666,6 +786,16 @@ fn write_directory_bundle(
         .write(true)
         .create_new(true)
         .open(destination)?;
+    stream_directory_bundle(snapshot, &mut output, |path| Ok(File::open(root.join(path))?))?;
+    output.sync_all()?;
+    Ok(())
+}
+
+fn stream_directory_bundle(
+    snapshot: &DirectorySnapshot,
+    output: &mut impl Write,
+    open: impl Fn(&Path) -> Result<File, LocalSourceError>,
+) -> Result<(), LocalSourceError> {
     output.write_all(DIRECTORY_SNAPSHOT_MAGIC)?;
     output.write_all(
         &u64::try_from(snapshot.entries.len())
@@ -682,8 +812,8 @@ fn write_directory_bundle(
         )?;
         output.write_all(path_bytes)?;
         output.write_all(&entry.size.to_be_bytes())?;
-        let mut input = File::open(root.join(path))?;
-        let copied = io::copy(&mut Read::by_ref(&mut input).take(entry.size), &mut output)?;
+        let mut input = open(path)?;
+        let copied = io::copy(&mut Read::by_ref(&mut input).take(entry.size), output)?;
         if copied != entry.size {
             return Err(LocalSourceError::InvalidArchive(
                 "directory snapshot file changed after capture".to_owned(),
@@ -696,11 +826,10 @@ fn write_directory_bundle(
             ));
         }
     }
-    output.sync_all()?;
     Ok(())
 }
 
-fn checked_bundle_path(value: &str) -> Result<PathBuf, LocalSourceError> {
+fn checked_bundle_path(value: &str) -> Result<&Path, LocalSourceError> {
     let path = Path::new(value);
     if value.is_empty()
         || path
@@ -711,7 +840,7 @@ fn checked_bundle_path(value: &str) -> Result<PathBuf, LocalSourceError> {
             "directory snapshot entry is not relative".to_owned(),
         ));
     }
-    Ok(path.to_path_buf())
+    Ok(path)
 }
 
 fn build_import(

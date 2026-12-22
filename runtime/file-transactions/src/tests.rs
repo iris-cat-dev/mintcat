@@ -187,6 +187,21 @@ fn original_is_retained_when_uninstall_preserves_an_external_change() {
 }
 
 #[test]
+fn repairing_a_deleted_managed_file_keeps_the_original_for_uninstall() {
+    let fixture = Fixture::new();
+    let target = fixture.root.join("data");
+    fs::write(&target, b"original").unwrap();
+    let first = fixture.install_files(&[("data", b"mod")]);
+    fs::remove_file(&target).unwrap();
+    let repair = fixture.install_files(&[("data", b"mod")]);
+    assert_eq!(fs::read(&target).unwrap(), b"mod");
+    fixture.manager.uninstall_chain(
+        &[repair.receipt_id, first.receipt_id], &stopped, &FileCancellation::default(), &Default::default(),
+    ).unwrap();
+    assert_eq!(fs::read(target).unwrap(), b"original");
+}
+
+#[test]
 fn cleanup_failure_does_not_reverse_a_committed_install() {
     let fixture = Fixture::new();
     let first = fixture.install_files(&[("data", b"first")]);

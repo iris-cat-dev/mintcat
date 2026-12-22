@@ -1,9 +1,9 @@
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     future::Future,
     io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -11,7 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
+use fs2::FileExt;
+use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimeLayout, RuntimePaths};
 #[cfg(unix)]
 use mintcat_sdk::JsonRpcRequest;
 use mintcat_sdk::{
@@ -31,10 +32,8 @@ use tokio::{
 use uuid::Uuid;
 
 #[cfg(unix)]
-use fs2::FileExt;
-#[cfg(unix)]
 use std::{
-    fs::{self, File},
+    fs,
     os::unix::fs::{FileTypeExt, PermissionsExt},
 };
 #[cfg(unix)]
@@ -45,6 +44,7 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+const DESKTOP_LEASE_HELLO: &str = "desktop-lease";
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -105,7 +105,7 @@ pub struct IpcServer {
     endpoint: PathBuf,
     generation_id: String,
     expected_user_id: String,
-    _instance_lock: InstanceLock,
+    instance_lock: InstanceLock,
     idle_exit: Option<IdleExit>,
 }
 
@@ -115,9 +115,10 @@ pub struct IpcClient {
     pub generation_id: String,
 }
 
-#[cfg(unix)]
-struct InstanceLock {
-    _file: File,
+/// The listener can disappear before the daemon finishes releasing its stores.
+#[derive(Clone)]
+pub struct InstanceLock {
+    _file: Arc<File>,
 }
 
 struct ActiveRequest {
@@ -223,7 +224,7 @@ impl IpcServer {
             endpoint: layout.endpoint,
             generation_id: Uuid::new_v4().to_string(),
             expected_user_id: current_user_id(),
-            _instance_lock: instance_lock,
+            instance_lock,
             idle_exit: None,
         })
     }
@@ -326,29 +327,48 @@ impl Drop for IpcServer {
     }
 }
 
-#[cfg(unix)]
+fn try_lock(path: &Path) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 impl InstanceLock {
     fn acquire(path: &Path) -> Result<Self, IpcError> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?;
+        let mut file = try_lock(path)?.ok_or_else(|| IpcError::InstanceRunning(path.to_owned()))?;
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        FileExt::try_lock_exclusive(&file)
-            .map_err(|_| IpcError::InstanceRunning(path.to_path_buf()))?;
         file.set_len(0)?;
         use std::io::Write;
         writeln!(file, "{}", std::process::id())?;
         file.sync_all()?;
-        Ok(Self { _file: file })
+        Ok(Self { _file: Arc::new(file) })
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl IpcServer {
+    /// Keep ownership until the last resource protected by this instance is dropped.
+    pub fn instance_lock(&self) -> InstanceLock {
+        self.instance_lock.clone()
     }
 }
 
 #[cfg(unix)]
 impl IpcClient {
     pub async fn connect(paths: &RuntimePaths) -> Result<Self, IpcError> {
+        Self::connect_with_kind(paths, "hello").await
+    }
+
+    async fn connect_with_kind(paths: &RuntimePaths, kind: &str) -> Result<Self, IpcError> {
         let endpoint = paths.layout().endpoint;
         let (address, _alias) = socket_address(&endpoint)?;
         let mut stream = time::timeout(HANDSHAKE_TIMEOUT, UnixStream::connect(&*address))
@@ -356,7 +376,7 @@ impl IpcClient {
             .map_err(|_| IpcError::Deadline)?
             .map_err(|error| IpcError::Unavailable(format!("{}: {error}", endpoint.display())))?;
         let hello = ClientHello {
-            kind: "hello".to_owned(),
+            kind: kind.to_owned(),
             protocol_version: IPC_PROTOCOL_VERSION,
             client_id: Uuid::new_v4().to_string(),
             claimed_user_id: current_user_id(),
@@ -414,13 +434,41 @@ pub async fn connect_or_start(
     connect_or_launch(paths, daemon_bin, environment, false).await
 }
 
-/// Connect to an existing daemon, or start a desktop-managed daemon that can retire when idle.
-pub async fn connect_or_start_desktop(
-    paths: &RuntimePaths,
-    daemon_bin: &Path,
-    environment: RuntimeEnvironment,
-) -> Result<IpcClient, IpcError> {
-    connect_or_launch(paths, daemon_bin, environment, true).await
+/// One authenticated presence connection per desktop host. Business requests use
+/// separate connections so a long-running request never blocks another RPC.
+#[derive(Default)]
+pub struct DesktopSession {
+    lease: tokio::sync::Mutex<Option<IpcClient>>,
+}
+
+impl DesktopSession {
+    pub async fn connect_or_start(
+        &self,
+        paths: &RuntimePaths,
+        daemon_bin: &Path,
+        environment: RuntimeEnvironment,
+    ) -> Result<IpcClient, IpcError> {
+        // Serialize cold start (including prewarm) but not the requests themselves.
+        let mut lease = self.lease.lock().await;
+        let client = connect_or_launch(paths, daemon_bin, environment, true).await?;
+        if lease.as_ref().map(|held| &held.generation_id) != Some(&client.generation_id) {
+            *lease = Some(IpcClient::connect_with_kind(paths, DESKTOP_LEASE_HELLO).await?);
+        }
+        Ok(client)
+    }
+}
+
+// The old listener may close between opening a pipe/socket and reading its hello.
+// Only the handshake is safe to repeat here; an RPC may already have committed.
+fn endpoint_gone(error: &IpcError) -> bool {
+    match error {
+        IpcError::Unavailable(_) | IpcError::Disconnected => true,
+        IpcError::Io(error) => matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
 }
 
 async fn connect_or_launch(
@@ -431,13 +479,51 @@ async fn connect_or_launch(
 ) -> Result<IpcClient, IpcError> {
     match IpcClient::connect(paths).await {
         Ok(client) => return Ok(client),
-        Err(IpcError::Unavailable(_)) => {}
+        Err(error) if endpoint_gone(&error) => {}
         Err(error) => return Err(error),
     }
 
     let layout = paths
         .initialize(environment)
         .map_err(|error| IpcError::Unavailable(error.to_string()))?;
+    // Only one launcher may spawn a child. A retiring daemon stops listening
+    // before its workers and Library writer have released the data directory.
+    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    let launch_path = layout.runtime_dir.join("launch.lock");
+    let instance_path = layout.runtime_dir.join("daemon.lock");
+    let mut starting = None;
+    loop {
+        if starting.is_none() {
+            if let Some(launch) = try_lock(&launch_path)? {
+                if try_lock(&instance_path)?.is_some() {
+                    let child = spawn_daemon(&layout, daemon_bin, environment, exit_when_idle)?;
+                    starting = Some((launch, child));
+                }
+            }
+        }
+        match IpcClient::connect(paths).await {
+            Ok(client) => return Ok(client),
+            Err(error) if endpoint_gone(&error) && Instant::now() < deadline => {
+                if let Some((_, child)) = &mut starting {
+                    if let Some(status) = child.try_wait()? {
+                        return Err(IpcError::Unavailable(format!(
+                            "daemon exited before readiness with {status}"
+                        )));
+                    }
+                }
+                time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn spawn_daemon(
+    layout: &RuntimeLayout,
+    daemon_bin: &Path,
+    environment: RuntimeEnvironment,
+    exit_when_idle: bool,
+) -> io::Result<Child> {
     let daemon_log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -445,7 +531,7 @@ async fn connect_or_launch(
     let mut command = Command::new(daemon_bin);
     command
         .arg("--data-dir")
-        .arg(paths.data_dir())
+        .arg(&layout.data_dir)
         .arg("--environment")
         .arg(environment_name(environment))
         .arg("--json")
@@ -462,23 +548,7 @@ async fn connect_or_launch(
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
     }
-    let mut child = command.spawn()?;
-
-    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
-    loop {
-        match IpcClient::connect(paths).await {
-            Ok(client) => return Ok(client),
-            Err(IpcError::Unavailable(_)) if Instant::now() < deadline => {
-                if let Some(status) = child.try_wait()? {
-                    return Err(IpcError::Unavailable(format!(
-                        "daemon exited before readiness with {status}"
-                    )));
-                }
-                time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    command.spawn()
 }
 
 fn environment_name(environment: RuntimeEnvironment) -> &'static str {
@@ -509,7 +579,8 @@ where
     Fut: Future<Output = Result<Value, Box<AppError>>> + Send + 'static,
 {
     let hello: ClientHello = read_json(&mut stream, HANDSHAKE_TIMEOUT).await?;
-    let rejection = if hello.kind != "hello" {
+    let desktop_lease = hello.kind == DESKTOP_LEASE_HELLO;
+    let rejection = if hello.kind != "hello" && !desktop_lease {
         Some("first frame must be a hello".to_owned())
     } else if hello.protocol_version != IPC_PROTOCOL_VERSION {
         Some(format!(
@@ -541,6 +612,12 @@ where
     )
     .await?;
     if !accepted {
+        return Ok(());
+    }
+    if desktop_lease {
+        // Only a fully authenticated, non-RPC connection may wait indefinitely.
+        // EOF (including host crashes) or any payload ends the lease.
+        stream.read(&mut [0]).await?;
         return Ok(());
     }
 

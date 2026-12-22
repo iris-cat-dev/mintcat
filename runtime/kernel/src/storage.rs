@@ -109,7 +109,7 @@ pub fn physical_volume(path: &Path) -> Option<String> {
     }
 }
 
-/// The Windows desktop must not silently fall back to C: or the Windows volume.
+/// The Windows desktop prefers a cache outside C: and the Windows volume.
 /// Compare actual volume identities as well as drive letters (mounts and junctions).
 pub fn is_system_volume(path: &Path) -> bool {
     #[cfg(windows)]

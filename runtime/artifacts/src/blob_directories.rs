@@ -18,7 +18,7 @@ pub(super) struct BlobDirectories {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     automatic: bool,
     #[serde(skip)]
-    avoid_system_disk: bool,
+    desktop_policy: bool,
 }
 
 impl BlobDirectories {
@@ -39,14 +39,15 @@ impl BlobDirectories {
     }
 
     pub(super) fn requires_cache_workspace(&self) -> bool {
-        self.avoid_system_disk || self.current.is_some()
+        self.desktop_policy || self.current.is_some()
     }
 
     pub(super) fn enable_desktop_policy(&mut self, root: &Path, default: &Path) {
-        self.avoid_system_disk = true;
-        let active = self.active(default);
-        // A missing external volume must not change the user's chosen directory.
-        if active.is_dir() && mintcat_runtime_kernel::is_system_volume(active) {
+        self.desktop_policy = true;
+        // Never move an explicit choice, even when its volume is disconnected.
+        if self.is_default() && (self.automatic && !self.active(default).is_dir()
+            || self.current.is_none() && mintcat_runtime_kernel::is_system_volume(default))
+        {
             if let Err(error) = self.select(root, default, None) {
                 // The daemon must still start so that storage settings and old files work.
                 eprintln!("MintCat cache location needs selection: {error}");
@@ -57,9 +58,11 @@ impl BlobDirectories {
     pub(super) fn writable<'a>(&'a self, default: &'a Path) -> Result<&'a Path, ArtifactError> {
         let path = self.active(default);
         if !usable_directory(path)? {
-            return Err(ArtifactError::InvalidCacheDirectory(path.to_path_buf()));
-        }
-        if self.avoid_system_disk && mintcat_runtime_kernel::is_system_volume(path) {
+            if self.current.is_none() {
+                fs::create_dir_all(default)?;
+                usable_directory(default)?;
+                return Ok(default);
+            }
             return Err(ArtifactError::CacheLocationRequired);
         }
         Ok(path)
@@ -78,44 +81,27 @@ impl BlobDirectories {
         parent: Option<&Path>,
     ) -> Result<PathBuf, ArtifactError> {
         let automatic = parent.is_none();
-        let executable;
-        let parent = if automatic && self.avoid_system_disk && mintcat_runtime_kernel::is_system_volume(default) {
-            executable = std::env::current_exe()?;
-            Some(executable.parent().ok_or(ArtifactError::CacheLocationRequired)?)
+        let preferred = if automatic && self.desktop_policy && mintcat_runtime_kernel::is_system_volume(default) {
+            std::env::current_exe().ok()
+                .and_then(|exe| exe.parent().map(Path::to_owned))
+                .filter(|dir| !mintcat_runtime_kernel::is_system_volume(dir))
         } else {
-            parent
-        };
-        let mut new_directory = None;
-        let next = if let Some(parent) = parent {
-            if !parent.is_absolute() {
-                return Err(ArtifactError::InvalidCacheDirectory(parent.to_path_buf()));
-            }
-            let parent = dunce::canonicalize(parent)?;
-            if self.avoid_system_disk && mintcat_runtime_kernel::is_system_volume(&parent) {
-                return Err(ArtifactError::CacheLocationRequired);
-            }
-            if let Some(path) = self.current.iter().chain(&self.previous).find(|path| {
-                (path.parent() == Some(parent.as_path()) || path.as_path() == parent)
-                    && usable_directory(path).unwrap_or(false)
-            }) {
-                Some(path.clone())
-            } else {
-                let directory = tempfile::Builder::new().prefix("MintCat-cache-").tempdir_in(parent)?;
-                let path = directory.path().to_path_buf();
-                new_directory = Some(directory);
-                Some(path)
-            }
-        } else {
-            fs::create_dir_all(default)?;
-            usable_directory(default)?;
             None
         };
-        // Reusing a previous cache must still prove it is writable.
-        let selected = next.as_deref().unwrap_or(default);
-        if self.avoid_system_disk && mintcat_runtime_kernel::is_system_volume(selected) {
-            return Err(ArtifactError::CacheLocationRequired);
-        }
-        tempfile::NamedTempFile::new_in(selected)?.close()?;
+        let candidate = match parent {
+            Some(parent) => Some(self.prepare_directory(parent)?),
+            // The executable may be under a read-only installation folder.
+            None => preferred.as_deref().and_then(|dir| self.prepare_directory(dir).ok()),
+        };
+        let (next, new_directory) = match candidate {
+            Some((path, directory)) => (Some(path), directory),
+            None => {
+                fs::create_dir_all(default)?;
+                usable_directory(default)?;
+                tempfile::NamedTempFile::new_in(default)?.close()?;
+                (None, None)
+            }
+        };
         let automatic = automatic && next.is_some();
         if next == self.current && self.automatic == automatic {
             return Ok(self.active(default).to_path_buf());
@@ -141,6 +127,23 @@ impl BlobDirectories {
         *self = updated;
         sync_directory(root)?;
         Ok(self.active(default).to_path_buf())
+    }
+
+    fn prepare_directory(&self, parent: &Path) -> Result<(PathBuf, Option<tempfile::TempDir>), ArtifactError> {
+        if !parent.is_absolute() {
+            return Err(ArtifactError::InvalidCacheDirectory(parent.to_path_buf()));
+        }
+        let parent = dunce::canonicalize(parent)?;
+        if let Some(path) = self.current.iter().chain(&self.previous).find(|path| {
+            (path.parent() == Some(parent.as_path()) || path.as_path() == parent)
+                && usable_directory(path).unwrap_or(false)
+        }) {
+            tempfile::NamedTempFile::new_in(path)?.close()?;
+            return Ok((path.clone(), None));
+        }
+        let directory = tempfile::Builder::new().prefix("MintCat-cache-").tempdir_in(parent)?;
+        tempfile::NamedTempFile::new_in(directory.path())?.close()?;
+        Ok((directory.path().to_path_buf(), Some(directory)))
     }
 
     pub(super) fn find_blob(&self, default: &Path, hex: &str) -> Result<PathBuf, ArtifactError> {

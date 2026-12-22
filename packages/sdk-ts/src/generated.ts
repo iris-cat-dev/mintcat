@@ -1466,6 +1466,7 @@ export interface SourcesListSubscribedParams {
 
 export interface InstallReceiptsParams {
   "installationId": Identifier;
+  "watch"?: boolean;
 }
 
 export interface InstallReceiptSummary {
@@ -1477,12 +1478,15 @@ export interface InstallReceiptSummary {
   "committedAtMs": number;
 }
 
+export type ReinstallReason = "settings-changed" | "local-source-changed" | "local-source-missing" | "deployed-file-missing";
+
 export interface DeployedProfile {
   "profileId": Identifier;
   "profileIncarnationId": Identifier;
   "contentRevision": number;
   "installationIncarnationId": Identifier;
   "variantId": Identifier;
+  "reinstallReason"?: ReinstallReason;
 }
 
 export interface InstallReceiptsResult {
@@ -7334,6 +7338,10 @@ export const CORE_SCHEMA: Record<string, unknown> = {
       "properties": {
         "installationId": {
           "$ref": "#/$defs/Identifier"
+        },
+        "watch": {
+          "type": "boolean",
+          "description": "Use debounced filesystem events for repeated status reads. Omit for immediate verification before launch."
         }
       }
     },
@@ -7372,6 +7380,15 @@ export const CORE_SCHEMA: Record<string, unknown> = {
         }
       }
     },
+    "ReinstallReason": {
+      "type": "string",
+      "enum": [
+        "settings-changed",
+        "local-source-changed",
+        "local-source-missing",
+        "deployed-file-missing"
+      ]
+    },
     "DeployedProfile": {
       "type": "object",
       "additionalProperties": false,
@@ -7398,6 +7415,9 @@ export const CORE_SCHEMA: Record<string, unknown> = {
         },
         "variantId": {
           "$ref": "#/$defs/Identifier"
+        },
+        "reinstallReason": {
+          "$ref": "#/$defs/ReinstallReason"
         }
       }
     },

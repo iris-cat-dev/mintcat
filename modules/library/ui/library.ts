@@ -323,7 +323,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
   const expansionReaders = new Set<Map<string, boolean>>();
   let pollPending = false;
   let feedbackTimer: number | undefined;
-  let receiptGeneration = 0, contentGeneration = 0, lastReceiptRead = 0;
+  let receiptGeneration = 0, contentGeneration = 0, lastReceiptRead = 0, readingReceipts = false;
   let searchTimer: number | undefined;
   let loadedModsQuery = '';
   let importJobs = new Set<string>(), importMarkTimer: number | undefined;
@@ -433,24 +433,32 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     context.invalidate(`mods/${profileId}/`);
     for (const key of cache.keys()) if (key.startsWith(`${profileId}\u0000`)) cache.delete(key);
   };
-  const loadReceipts = async (installationId = state.installationId): Promise<void> => {
+  const loadReceipts = async (installationId = state.installationId, verify = false): Promise<boolean> => {
     const generation = ++receiptGeneration, session = epoch;
-    lastReceiptRead = Date.now();
+    readingReceipts = true;
     if (!installationId || !alive()) {
       if (state.receipts) update({ receipts: undefined });
-      return;
+      readingReceipts = false;
+      return false;
     }
     try {
-      const result = await context.call('install.receipts', { installationId });
+      const result = await context.call('install.receipts', verify ? { installationId } : { installationId, watch: true });
       if (alive() && session === epoch && generation === receiptGeneration && installationId === state.installationId) {
         if (!samePollSnapshot(state.receipts, result)) update({ receipts: result });
+        return true;
       }
     } catch (error) {
       if (alive() && session === epoch && generation === receiptGeneration && installationId === state.installationId) {
         if (state.receipts) update({ receipts: undefined });
         throw error;
       }
+    } finally {
+      if (generation === receiptGeneration) {
+        lastReceiptRead = Date.now();
+        readingReceipts = false;
+      }
     }
+    return false;
   };
   const loadMods = async (profileId: string, force = false, silent = false): Promise<void> => {
     if (!profileId || !alive()) return;
@@ -833,9 +841,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     if (pollPending || !alive()) return;
     pollPending = true;
     try {
-      // A different page or CLI can also deploy or uninstall without changing profile content.
-      await Promise.all([pollContent(), pollTasks(),
-        state.installationId && Date.now() - lastReceiptRead >= 5000 ? loadReceipts() : undefined]);
+      // Watch reads consume debounced events, not a filesystem scan. When nothing
+      // is installed only the occasional check for an external deployment is needed.
+      const checkReceipts = !readingReceipts && state.installationId
+        && Date.now() - lastReceiptRead >= (state.receipts?.deployedProfile ? 500 : 5000);
+      await Promise.all([pollContent(), pollTasks(), checkReceipts ? loadReceipts() : undefined]);
     } finally { pollPending = false; }
   };
   const run = context.guard(async (action: () => Promise<void>, operation?: string, mod?: ModSummary) => {
@@ -1551,6 +1561,11 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     },
     async launchGame() {
       if (state.deployments.has(state.gameId)) return;
+      // Bypass debounce. Never launch on a stale or superseded verification.
+      const selection = runtime.selectionEpoch;
+      const verified = await loadReceipts(state.installationId, true);
+      if (!verified || !alive() || selection !== runtime.selectionEpoch || state.deployments.has(state.gameId)
+        || deploymentStatus(state) !== 'applied') return;
       const game = state.games.find(item => item.gameId === state.gameId);
       const variant = game?.variants.find(item => item.variantId === state.variantId) ?? game?.variants[0];
       const storeVariant = isDrgMicrosoftStoreVariant(game?.gameId, variant);

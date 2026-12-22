@@ -1,7 +1,7 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     future::Future,
-    io::{self, Write},
+    io,
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
     sync::{
@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-use fs2::FileExt;
 use mintcat_runtime_kernel::RuntimePaths;
 use mintcat_sdk::{AppError, JsonRpcRequest, JsonRpcResponse, ValidatedRequest};
 use serde_json::Value;
@@ -28,7 +27,7 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    read_json, serve_connection, write_json, ClientHello, IdleExit, IpcError, ServerHello,
+    read_json, serve_connection, write_json, ClientHello, IdleExit, InstanceLock, IpcError, ServerHello,
     ServerReady, HANDSHAKE_TIMEOUT, IPC_PROTOCOL_VERSION, MAX_FRAME_BYTES,
 };
 
@@ -36,17 +35,13 @@ pub struct IpcServer {
     listener: NamedPipeServer,
     pipe_name: String,
     generation_id: String,
-    _instance_lock: InstanceLock,
+    pub(super) instance_lock: InstanceLock,
     idle_exit: Option<IdleExit>,
 }
 
 pub struct IpcClient {
     stream: NamedPipeClient,
     pub generation_id: String,
-}
-
-struct InstanceLock {
-    _file: File,
 }
 
 impl IpcServer {
@@ -60,7 +55,7 @@ impl IpcServer {
             listener,
             pipe_name,
             generation_id: Uuid::new_v4().to_string(),
-            _instance_lock: instance_lock,
+            instance_lock,
             idle_exit: None,
         })
     }
@@ -155,6 +150,10 @@ impl IpcServer {
 
 impl IpcClient {
     pub async fn connect(paths: &RuntimePaths) -> Result<Self, IpcError> {
+        Self::connect_with_kind(paths, "hello").await
+    }
+
+    pub(super) async fn connect_with_kind(paths: &RuntimePaths, kind: &str) -> Result<Self, IpcError> {
         let name = pipe_name(paths.data_dir());
         let mut stream = time::timeout(HANDSHAKE_TIMEOUT, async {
             loop {
@@ -171,7 +170,7 @@ impl IpcClient {
         .map_err(|_| IpcError::Deadline)?
         .map_err(|error| IpcError::Unavailable(format!("{name}: {error}")))?;
         let hello = ClientHello {
-            kind: "hello".to_owned(),
+            kind: kind.to_owned(),
             protocol_version: IPC_PROTOCOL_VERSION,
             client_id: Uuid::new_v4().to_string(),
             claimed_user_id: current_process_id(),
@@ -200,23 +199,6 @@ impl IpcClient {
         let deadline = Duration::from_millis(request.deadline_ms);
         write_json(&mut self.stream, request, deadline).await?;
         read_json(&mut self.stream, deadline).await
-    }
-}
-
-impl InstanceLock {
-    fn acquire(path: &Path) -> Result<Self, IpcError> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?;
-        FileExt::try_lock_exclusive(&file)
-            .map_err(|_| IpcError::InstanceRunning(path.to_path_buf()))?;
-        file.set_len(0)?;
-        writeln!(file, "{}", std::process::id())?;
-        file.sync_all()?;
-        Ok(Self { _file: file })
     }
 }
 

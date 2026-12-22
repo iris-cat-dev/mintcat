@@ -30,7 +30,7 @@ use mintcat_runtime_broker::{
     OsCredentialStore,
 };
 use mintcat_runtime_downloads::{DownloadCatalog, DownloadCoordinator, DownloadCoordinatorError};
-use mintcat_runtime_ipc::{IpcError, IpcServer, ServerReady};
+use mintcat_runtime_ipc::{InstanceLock, IpcError, IpcServer, ServerReady};
 use mintcat_runtime_jobs::{
     request_hash, ConfirmationPolicy, JobError, JobStore, RegisterJob,
 };
@@ -123,6 +123,8 @@ struct DaemonState {
     bootstrap_error: parking_lot::Mutex<Option<String>>,
     backup_startup_blocked: std::sync::atomic::AtomicBool,
     recovered: Vec<mintcat_runtime_jobs::RecoveryRecord>,
+    // Drop last: shutdown drains workers and closes the Library after IPC has stopped.
+    _instance_lock: InstanceLock,
 }
 
 #[derive(Clone)]
@@ -222,7 +224,7 @@ impl BoundDaemon {
         let (interactions, interaction_host) = mintcat_runtime_broker::open_interaction_broker(database.clone(), jobs.clone())?;
         let local_source = mintcat_source_local::LocalSource::new(
             artifacts.clone(), interactions.clone(),
-            mintcat_source_local::LocalImportLimits::default(),
+            mintcat_source_local::LocalImportLimits::default(), database.clone(),
         ).map_err(|error| DaemonError::Composition(error.to_string()))?;
         let updates = match configuration.as_ref().filter(|configuration| configuration.has_game_runtime()).map(|configuration| configuration.updates(&layout, database.clone(), artifacts.clone())).transpose() {
             Ok(updates) => updates,
@@ -262,6 +264,7 @@ impl BoundDaemon {
             backup_running: Mutex::new(std::collections::HashSet::new()),
             backup_cloud, backup_cloud_credential, bootstrap_error: parking_lot::Mutex::new(configuration_error),
             backup_startup_blocked: std::sync::atomic::AtomicBool::new(false), recovered,
+            _instance_lock: server.instance_lock(),
         });
         state.features.bind_state(&state).map_err(|error| DaemonError::Composition(format!("{}: {}", error.code, error.message_key)))?;
         Ok(Self { server, state, workspace_sweep_pending })
@@ -1456,6 +1459,51 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn desktop_session_survives_idle_gaps_and_renews_after_daemon_handoff() {
+        use mintcat_runtime_ipc::DesktopSession;
+        use tokio::{sync::oneshot, time::timeout};
+
+        let sandbox = tempdir().unwrap();
+        let paths = RuntimePaths::new(sandbox.path().join("data")).unwrap();
+        let environment = RuntimeEnvironment::Test;
+        let session = DesktopSession::default();
+        // Both generations run in-process. An unexpected launch must fail the test.
+        let bin = sandbox.path().join("no-external-daemon");
+        let first = BoundDaemon::bind(&paths, environment).unwrap();
+        let retiring = Arc::clone(&first.state);
+        let (stop, stopped) = oneshot::channel();
+        let serving = tokio::spawn(first.run(async { let _ = stopped.await; }));
+        let client = session.connect_or_start(&paths, &bin, environment).await.unwrap();
+        assert_eq!(client.generation_id, retiring.generation_id);
+        drop(client);
+        stop.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+
+        // IPC is gone, but teardown still owns the Library writer.
+        let grace = Duration::from_millis(200);
+        let (client, (generation, mut serving)) = tokio::join!(
+            session.connect_or_start(&paths, &bin, environment),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(retiring);
+                let next = BoundDaemon::bind(&paths, environment).unwrap();
+                let generation = next.ready().generation_id;
+                let serving = tokio::spawn(next.run_with_idle_grace(std::future::pending(), Some(grace)));
+                (generation, serving)
+            }
+        );
+        let client = client.unwrap();
+        assert_eq!(client.generation_id, generation);
+        drop(client);
+        assert!(timeout(grace * 2, &mut serving).await.is_err());
+        let client = session.connect_or_start(&paths, &bin, environment).await.unwrap();
+        assert_eq!(client.generation_id, generation);
+        drop(client);
+        drop(session);
+        timeout(Duration::from_secs(5), serving).await.unwrap().unwrap().unwrap();
+    }
 
     #[test]
     fn idle_exit_waits_for_durable_work_and_approved_actions() {

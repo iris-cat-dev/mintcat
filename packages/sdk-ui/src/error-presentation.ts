@@ -141,11 +141,11 @@ function storageFailure(key: string, reason: string, text: string, details?: Rec
       title: tr('缓存目录已更改', 'Cache folder changed'),
       description: tr('请完全退出 MintCat（包括托盘）并重新打开，再继续打包，避免写入旧位置。', 'Quit MintCat completely, including the system tray, then reopen it before packaging to avoid writing to the old folder.') };
   }
-  const selectFolder = /no writable non-system cache directory|cache_location_required/i.test(text);
+  const selectFolder = /no writable (?:non-system )?cache directory|cache_location_required/i.test(text);
   if (selectFolder) {
     return { ...base, kind: 'cache-directory', action: 'storage',
       title: tr('需要选择缓存目录', 'Choose a cache folder'),
-      description: tr('找不到可写的非系统盘缓存目录。请在存储空间选择非系统盘上有写入权限的文件夹，保存后再继续。', 'No writable cache folder was found outside the system drive. Choose a writable folder on another drive in Storage, save it and continue.') };
+      description: tr('找不到可写的缓存目录。请在存储空间选择有写入权限且空间充足的文件夹，保存后再继续。', 'No writable cache folder was found. In Storage, choose a writable folder with enough space, save it and continue.') };
   }
 
   // Structured reasons win. Only fall back to OS codes and old transaction
@@ -203,7 +203,7 @@ function storageFailure(key: string, reason: string, text: string, details?: Rec
     return { ...base, kind: 'permission-denied', action: cacheWrite ? 'storage' : undefined,
       title: prefix + (readOnly ? tr('目标位置为只读', 'Destination is read-only') : tr('没有文件读写权限', 'File access denied')),
       description: cacheWrite
-        ? tr('检查缓存目录的读写权限，或在存储空间选择非系统盘上可写的文件夹。', 'Check the cache folder permissions, or choose a writable folder outside the system drive in Storage.')
+        ? tr('检查缓存目录的读写权限，或在存储空间选择可写的文件夹。', 'Check the cache folder permissions, or choose a writable folder in Storage.')
         : tr(`请检查${drive ?? ''}目标文件夹的读写权限，或改选当前账户可写的文件夹。`, `Check your account’s read and write access to the destination folder${drive ? ` on ${drive}` : ''}, or choose a writable folder.`) };
   }
   if (cache || key === 'interaction.selection' || key === 'mods.export.path' || /path_not_found|invalid_path|ENOENT|ENOTDIR|ENAMETOOLONG|no such file or directory|cannot find the (?:file|path)|invalid path|path (?:is )?(?:empty|required|invalid)|找不到指定的(?:文件|路径)|路径(?:无效|不合法|不能为空)/i.test(text)
@@ -211,7 +211,7 @@ function storageFailure(key: string, reason: string, text: string, details?: Rec
     return { ...base, kind: cache ? 'cache-directory' : 'invalid-input', action: cache ? 'storage' : undefined,
       title: prefix + tr('路径无效或文件已移动', 'Invalid path or missing file'),
       description: cache
-        ? tr('在存储空间重新选择非系统盘上可写的本地文件夹，确认磁盘已连接。', 'In Storage, choose a writable local folder outside the system drive and check that the drive is connected.')
+        ? tr('在存储空间重新选择可写的本地文件夹，确认磁盘已连接。', 'In Storage, choose a writable local folder and check that the drive is connected.')
         : tr('确认磁盘已连接，用“浏览”重新选择现有文件或目录。本地模组已移动时，请重新导入或暂时禁用。', 'Check that the drive is connected and browse to an existing file or folder. Reimport or disable local mods that have moved.') };
   }
   if (/\bio_error\b|\bEIO\b|input\/output error|I\/O device error/i.test(text)) {

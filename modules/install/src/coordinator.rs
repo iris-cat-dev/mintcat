@@ -415,7 +415,7 @@ impl InstallCoordinator {
                     let mut result = serde_json::to_value(&plan)?;
                     let paths = preserved_ue4ss_mod_entry_points(&plan);
                     if !paths.is_empty()
-                        && self.service.receipt_summary(&plan.profile.installation_id)?.items.is_empty()
+                        && !self.service.has_active_receipt(&plan.profile.installation_id)?
                     {
                         // Advisory job output only: keep the durable plan and its hash unchanged.
                         result.as_object_mut().expect("serialized plan is an object")

@@ -387,13 +387,13 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
             .map_err(|error| Box::new(internal_error(&id, error.to_string())))?
         }
         Command::InstallReceipts(input) => {
-            let installation_id = input.installation_id.clone();
+            let input = input.clone();
             let id2 = id.clone();
             tokio::task::spawn_blocking(move || {
                 let summary = state
                     .install
                     .service()
-                    .receipt_summary(&installation_id)
+                    .receipt_summary(&input)
                     .map_err(|error| Box::new(mintcat_install::install_app_error(&id2, &error)))?;
                 value(&id2, summary)
             })

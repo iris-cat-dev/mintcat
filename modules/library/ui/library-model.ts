@@ -102,7 +102,8 @@ export function deploymentStatus(state: Pick<LibraryState,
     && applied.profileIncarnationId === profile.incarnationId
     && applied.installationIncarnationId === installation.incarnationId
     && applied.variantId === state.variantId
-    && applied.contentRevision === content.contentRevision ? 'applied' : 'changed';
+    && applied.contentRevision === content.contentRevision
+    && !applied.reinstallReason ? 'applied' : 'changed';
 }
 
 export type DeployOperationKind = 'install' | 'uninstall';

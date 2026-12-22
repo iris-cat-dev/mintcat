@@ -296,6 +296,29 @@ mod tests {
     }
 
     #[test]
+    fn desktop_cache_remains_writable_after_cleanup_and_restart() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let open = || {
+            let store = store(sandbox.path());
+            store.blob_directories.write().unwrap()
+                .enable_desktop_policy(&store.root, &store.default_blobs);
+            store
+        };
+        let store = store(sandbox.path());
+        let cache = store.set_blob_directory(Some(sandbox.path())).unwrap();
+        let old = store.publish_blob_reader(&mut &b"old"[..], None).unwrap();
+        let inventory = store.blob_inventory();
+        let volume = &inventory.locations.iter().find(|l| l.directory == cache).unwrap().volume;
+        store.collect_selected_blobs(&inventory, &HashSet::from([old.digest.clone()]),
+            &HashSet::new(), Some(volume)).unwrap();
+        assert!(!cache.join(digest_hex(&old.digest).unwrap()).exists());
+        let reopened = open();
+        assert_eq!(reopened.worker_root(sandbox.path()).unwrap(), cache);
+        let new = reopened.publish_blob_reader(&mut &b"replacement"[..], None).unwrap();
+        assert_eq!(reopened.grant_blob(&new).unwrap().path.parent(), Some(cache.as_path()));
+    }
+
+    #[test]
     fn selected_cleanup_rechecks_the_volume_leases_and_content() {
         let sandbox = tempfile::tempdir().unwrap();
         let store = store(sandbox.path());

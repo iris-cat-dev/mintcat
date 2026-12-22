@@ -5,6 +5,7 @@ import type {
   JobRef,
   JobSnapshot,
   ProfilesContentStateResult,
+  ReinstallReason,
 } from '@mintcat/sdk-ts';
 import type { ReactElement } from 'react';
 import { openConfirmDialog } from './confirm-dialog';
@@ -191,6 +192,15 @@ export function foldInstallJobProgressEvent(previous: JobEvent | undefined, even
     totalUnits: previous.totalUnits,
     details: { ...previous.details, ...event.details },
   };
+}
+
+export function formatReinstallReason(reason: ReinstallReason): string {
+  switch (reason) {
+    case 'deployed-file-missing': return tr('游戏目录缺少模组文件，请重新安装', 'Deployed files missing. Reinstall mods.');
+    case 'local-source-missing': return tr('本地原件缺失，重新安装将使用导入副本', 'Local source missing. Reinstall to use the imported copy.');
+    case 'local-source-changed': return tr('本地模组已变化，请重新安装', 'Local mods changed. Reinstall mods.');
+    case 'settings-changed': return tr('游戏设置已变更，请重新打包安装', 'Game settings changed. Rebuild and reinstall mods.');
+  }
 }
 
 export function formatInstallProgressDetail({ displayName, completedUnits, totalUnits }: InstallFlowProgress): string {

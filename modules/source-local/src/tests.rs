@@ -1,7 +1,8 @@
 use std::{
     fs::{self, File},
     io::Write as _,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::Ordering,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use mintcat_runtime_artifacts::{ArtifactStore, TrustStore};
@@ -15,17 +16,35 @@ use serde_json::json;
 use tempfile::TempDir;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
-use crate::{LocalContentKind, LocalImportLimits, LocalInputKind, LocalSource, LocalSourceError};
+use crate::{ChangedPaths, LocalContentKind, LocalImportLimits, LocalInputKind, LocalSource, LocalSourceError};
 
 struct Fixture {
-    _sandbox: TempDir,
+    database: KernelDatabase,
     local: LocalSource,
     host: InteractionHost,
     jobs: JobStore,
     artifacts: ArtifactStore,
+    _sandbox: TempDir,
 }
 
 impl Fixture {
+    fn restart(self) -> Self {
+        let Self { database, local, host, jobs, artifacts, _sandbox } = self;
+        let limits = local.limits;
+        drop((database, local, host, jobs, artifacts));
+        open_fixture(_sandbox, limits)
+    }
+
+    fn persisted_count(&self) -> usize {
+        self.database.connection().unwrap().query_row(
+            "SELECT COUNT(*) FROM local_source_fingerprints", [], |row| row.get(0),
+        ).unwrap()
+    }
+
+    fn comparison_opens(&self) -> usize {
+        self.local.comparison_opens.load(Ordering::Relaxed)
+    }
+
     fn register(&self, suffix: &str) -> (String, InteractionContext) {
         let registration = self
             .jobs
@@ -94,14 +113,17 @@ impl Fixture {
 }
 
 fn fixture(limits: LocalImportLimits) -> Fixture {
-    let sandbox = tempfile::tempdir().unwrap();
+    open_fixture(tempfile::tempdir().unwrap(), limits)
+}
+
+fn open_fixture(sandbox: TempDir, limits: LocalImportLimits) -> Fixture {
     let layout = RuntimePaths::new(sandbox.path().join("runtime"))
         .unwrap()
         .initialize(RuntimeEnvironment::Test)
         .unwrap();
     let database = KernelDatabase::open(&layout).unwrap();
     let jobs = JobStore::open(database.clone(), "generation-local", 64).unwrap();
-    let (interactions, host) = open_interaction_broker(database, jobs.clone()).unwrap();
+    let (interactions, host) = open_interaction_broker(database.clone(), jobs.clone()).unwrap();
     let artifacts = ArtifactStore::from_layout(
         &layout,
         RuntimeEnvironment::Test,
@@ -114,9 +136,11 @@ fn fixture(limits: LocalImportLimits) -> Fixture {
         artifacts.clone(),
         interactions,
         limits,
+        database.clone(),
     )
     .unwrap();
     Fixture {
+        database,
         _sandbox: sandbox,
         local,
         host,
@@ -154,6 +178,121 @@ fn authorized_file_import_is_immutable_and_content_addressed() {
         .unwrap();
     assert_eq!(fs::read(&grant.descriptor.path).unwrap(), b"same pak bytes");
     assert_eq!(fs::read(&first).unwrap(), b"changed after import");
+}
+
+fn write_at(path: &std::path::Path, bytes: &[u8], modified: SystemTime) {
+    fs::write(path, bytes).unwrap();
+    File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn batched_fingerprints_survive_restart_and_events_override_unchanged_metadata() {
+    let fixture = fixture(LocalImportLimits::default());
+    let file = fixture._sandbox.path().join("Test.pak");
+    let root = fixture._sandbox.path().join("Directory");
+    fs::create_dir(&root).unwrap();
+    let member = root.join("main.js");
+    let time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    write_at(&file, b"abc", time);
+    write_at(&member, b"old", time);
+    let file = fixture.local.import_file(&fixture.authorize_file("file", &file), "drg").unwrap();
+    let directory = fixture.local.import_directory(&fixture.authorize_directory("directory", &root), "drg").unwrap();
+    assert_eq!(fixture.persisted_count(), 0);
+    fixture.local.flush_fingerprints().unwrap();
+    assert_eq!(fixture.persisted_count(), 2);
+
+    let fixture = fixture.restart();
+    let check_file = |event| fixture.local.matches_snapshot(&file.source_path, false, &file.artifact, event).unwrap();
+    let check_dir = |event| fixture.local.matches_snapshot(
+        &directory.source_path, true, &directory.artifact, event,
+    ).unwrap();
+    assert_eq!(check_file(None), Some(true));
+    assert_eq!(check_dir(None), Some(true));
+    assert_eq!(fixture.comparison_opens(), 0);
+
+    write_at(&file.source_path, b"xyz", time);
+    write_at(&member, b"new", time);
+    let mut changes = ChangedPaths::default();
+    changes.insert("main.js".as_ref());
+    assert_eq!(check_file(Some(&changes)), Some(false));
+    assert_eq!(check_dir(Some(&changes)), Some(false));
+    assert_eq!(fixture.comparison_opens(), 2);
+    fixture.local.flush_fingerprints().unwrap();
+    let fixture = fixture.restart();
+    assert_eq!(fixture.local.matches_snapshot(&file.source_path, false, &file.artifact, None).unwrap(), Some(false));
+    assert_eq!(fixture.local.matches_snapshot(&directory.source_path, true, &directory.artifact, None).unwrap(), Some(false));
+    assert_eq!(fixture.comparison_opens(), 0);
+
+    fs::remove_file(&file.source_path).unwrap();
+    assert_eq!(fixture.local.matches_snapshot(&file.source_path, false, &file.artifact, Some(&changes)).unwrap(), None);
+    fixture.local.flush_fingerprints().unwrap();
+    assert_eq!(fixture.persisted_count(), 1);
+    assert_eq!(fs::read(&member).unwrap(), b"new");
+}
+
+#[test]
+fn edited_directory_checks_changed_members_first_and_reuses_verified_siblings() {
+    let fixture = fixture(Default::default());
+    let root = fixture._sandbox.path().join("Directory");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.js"), b"sibling").unwrap();
+    let edited = root.join("b.js");
+    let time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    write_at(&edited, b"old", time);
+    let directory = fixture.local.import_directory(&fixture.authorize_directory("directory", &root), "drg").unwrap();
+    fixture.local.flush_fingerprints().unwrap();
+    let fixture = fixture.restart();
+    let check = |event| fixture.local.matches_snapshot(&directory.source_path, true, &directory.artifact, event).unwrap();
+    write_at(&edited, b"old", time + Duration::from_secs(10));
+    let mut changes = ChangedPaths::default();
+    changes.insert("b.js".as_ref());
+    assert_eq!(check(Some(&changes)), Some(true));
+    assert_eq!(fixture.comparison_opens(), 1);
+    // Even if an editor preserves the timestamp, read just the named member.
+    write_at(&edited, b"new", time + Duration::from_secs(10));
+    assert_eq!(check(Some(&changes)), Some(false));
+    assert_eq!(fixture.comparison_opens(), 2);
+    fs::remove_file(&edited).unwrap();
+    assert_eq!(check(Some(&changes)), Some(false));
+    assert_eq!(fixture.comparison_opens(), 2);
+    write_at(&edited, b"old", time);
+    assert_eq!(check(Some(&changes)), Some(true));
+    assert_eq!(fixture.comparison_opens(), 4);
+}
+
+#[test]
+fn corrupt_hint_falls_back_to_exact_bundle_and_packaging_always_rereads_sources() {
+    let fixture = fixture(Default::default());
+    let root = fixture._sandbox.path().join("Directory");
+    fs::create_dir(&root).unwrap();
+    let member = root.join("main.js");
+    let time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    write_at(&member, b"old", time);
+    let directory = fixture.local.import_directory(&fixture.authorize_directory("directory", &root), "drg").unwrap();
+    fixture.local.flush_fingerprints().unwrap();
+    fixture.database.connection().unwrap().execute(
+        "UPDATE local_source_fingerprints SET members = x'00'", [],
+    ).unwrap();
+    let fixture = fixture.restart();
+    assert_eq!(fixture.local.matches_snapshot(&directory.source_path, true, &directory.artifact, None).unwrap(), Some(true));
+    assert_eq!(fixture.comparison_opens(), 1);
+    write_at(&member, b"new", time);
+    let fresh = fixture.local.resnapshot(
+        directory.source_path.clone(), true, &directory.artifact.digest,
+    ).unwrap().unwrap();
+    assert_ne!(fresh.digest, directory.artifact.digest);
+    assert_eq!(fs::read(&member).unwrap(), b"new");
+
+    let pak = fixture._sandbox.path().join("file.pak");
+    write_at(&pak, b"old", time);
+    let imported = fixture.local.import_file(&fixture.authorize_file("file", &pak), "drg").unwrap();
+    write_at(&pak, b"new", time);
+    let fresh = fixture.local.resnapshot(
+        imported.source_path, false, &imported.artifact.digest,
+    ).unwrap().unwrap();
+    assert_ne!(fresh.digest, imported.artifact.digest);
+    assert_eq!(fs::read(&pak).unwrap(), b"new");
 }
 
 #[test]
@@ -238,7 +377,12 @@ fn directory_snapshots_are_deterministic_classified_and_detached_from_sources() 
     assert_eq!(first_import.risk.native_binary_files, 1);
     assert!(first_import.risk.requires_approval);
 
+    let matches = || fixture.local.matches_snapshot(
+        &first_import.source_path, true, &first_import.artifact, None,
+    ).unwrap();
+    assert_eq!(matches(), Some(true));
     fs::write(first.join("Content/Mods/Test.uasset"), b"new asset").unwrap();
+    assert_eq!(matches(), Some(false));
     let changed_action = fixture.authorize_directory("directory-changed", &first);
     let changed_import = fixture
         .local

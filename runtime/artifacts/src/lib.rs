@@ -67,7 +67,7 @@ pub enum ArtifactError {
     InvalidDigest(String),
     #[error("cache directory must be an accessible absolute directory: {0}")]
     InvalidCacheDirectory(PathBuf),
-    #[error("no writable non-system cache directory; choose a folder in Storage")]
+    #[error("no writable cache directory; choose a folder in Storage")]
     CacheLocationRequired,
     #[error("artifact {0} was not found")]
     NotFound(String),

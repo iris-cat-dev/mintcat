@@ -5124,6 +5124,10 @@
       "properties": {
         "installationId": {
           "$ref": "#/$defs/Identifier"
+        },
+        "watch": {
+          "type": "boolean",
+          "description": "Use debounced filesystem events for repeated status reads. Omit for immediate verification before launch."
         }
       }
     },
@@ -5162,6 +5166,15 @@
         }
       }
     },
+    "ReinstallReason": {
+      "type": "string",
+      "enum": [
+        "settings-changed",
+        "local-source-changed",
+        "local-source-missing",
+        "deployed-file-missing"
+      ]
+    },
     "DeployedProfile": {
       "type": "object",
       "additionalProperties": false,
@@ -5188,6 +5201,9 @@
         },
         "variantId": {
           "$ref": "#/$defs/Identifier"
+        },
+        "reinstallReason": {
+          "$ref": "#/$defs/ReinstallReason"
         }
       }
     },

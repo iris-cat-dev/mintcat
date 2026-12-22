@@ -191,7 +191,6 @@ describe('actionable failure boundaries', () => {
     const permission = presentUiError({ code: 'PERMISSION_DENIED', details: { stage: 'pack', reason: 'permission_denied', message: 'disk full' } });
     expect(permission.kind).toBe('permission-denied');
     expect(permission.action).toBe('storage');
-    expect(presentUiError('CACHE_LOCATION_REQUIRED: settings.cache_directory').description).toContain('非系统盘');
     expect(presentUiError('cache directory changed; restart MintCat before building').description).toContain('完全退出');
   });
   it('distinguishes missing tasks from pending approvals and incomplete recovery', () => {

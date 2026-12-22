@@ -1,4 +1,6 @@
 mod coordinator;
+mod deployment;
+mod file_events;
 mod model;
 mod profile;
 mod service;
