@@ -498,7 +498,7 @@
 .mc-onboarding-task { display: grid; gap: 8px; min-width: 0; }
 .mc-onboarding-form { gap: 12px; }
 .mc-onboarding-field > :is(label, span) { color: var(--mc-text); font-weight: 600; font-size: 12.5px; }
-.mc-onboarding-input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.mc-onboarding-input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; }
 
 .mc-onboarding-field select {
   width: 100%;
@@ -542,6 +542,8 @@
   .mc-onboarding-step { flex-wrap: wrap; }
   .mc-onboarding-step > .mc-onboarding-badge { margin-inline-start: auto; }
   .mc-onboarding-choices { grid-template-columns: minmax(0, 1fr); }
+  .mc-onboarding-input-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mc-onboarding-input-row input { grid-column: 1 / -1; }
   .mc-onboarding-history-item { flex-direction: column; align-items: stretch; }
   .mc-onboarding-history-actions { justify-content: flex-end; }
   .mc-onboarding-detected { flex-wrap: wrap; }

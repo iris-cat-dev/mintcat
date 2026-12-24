@@ -352,8 +352,8 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host',
     kind = 'game-directory';
     title = tr('游戏安装目录无效', 'Invalid game installation folder');
     description = tr(
-      '当前路径不是所选游戏版本的安装目录，或游戏已被移动。请重新选择游戏的安装文件夹，不要选择 .pak 文件或其所在的子文件夹，然后点击「验证并关联」。',
-      'The path does not contain the selected game version, or the game has moved. Choose the game’s installation folder, not a .pak file or its subfolder, then click “Verify and link.”',
+      '未找到所选版本的游戏文件。请核对游戏版本，选择安装目录、Paks 目录或游戏主 .pak 文件（不是模组包），然后点击「验证并关联」。',
+      'Could not find the files for this game variant. Check the variant, choose the installation folder, Paks folder, or main .pak file (not a mod), then click “Verify and link.”',
     );
     const gameId = failure?.details?.gameId;
     if (typeof gameId === 'string' && /^[\w.:-]{1,160}$/.test(gameId)) {

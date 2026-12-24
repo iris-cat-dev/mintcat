@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fs::{self, File, Metadata}, io::ErrorKind, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use mintcat_game_api::{
-    DeployPrecondition, GameBuildPlan, GameBuildProgress, GameDescriptor, LegacyInstallReport,
+    DeployPrecondition, GameBuildPlan, GameBuildProgress, GameDescriptor, GameVariantDescriptor, LegacyInstallReport,
     ValidatedGameInstallation, WorkerGameBuildRequest, WorkerGameBuildResponse,
     WorkerGameDependency, WorkerGameDeployRequest, WorkerGamePreparationResponse, WorkerInputGrant,
     GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION,
@@ -113,21 +113,30 @@ impl WorkerGameAdapter {
 
     pub fn descriptor(&self) -> &GameDescriptor { &self.descriptor }
     pub fn closure(&self) -> &ModuleClosure { &self.closure }
-    /// Hints are supplied by the trusted host, not interpreted as game-specific
-    /// discovery rules. Only the active signed native game inspects them.
+    /// Normalize explicit PAK selections using the signed layout. The native
+    /// game still owns discovery within each root and in Steam.
     pub fn discover_installations(
         &self,
         roots: &[(PathBuf, String)],
         include_steam: bool,
     ) -> Result<Vec<mintcat_game_api::GameInstallationCandidate>, String> {
-        if roots.len() > 32 || roots.iter().any(|(root, variant)| !root.is_absolute()
-            || root.as_os_str().len() > 4096
-            || !self.descriptor.variants.iter().any(|v| v.variant_id == *variant)) {
-            return Err("discovery hints must be at most 32 bounded absolute roots with signed variants".into());
+        const INVALID_HINT: &str = "discovery hints must be at most 32 bounded absolute roots with signed variants";
+        if roots.len() > 32 {
+            return Err(INVALID_HINT.into());
+        }
+        let mut hints = Vec::with_capacity(roots.len());
+        for (path, variant_id) in roots {
+            if !path.is_absolute() || path.as_os_str().len() > 4096 {
+                return Err(INVALID_HINT.into());
+            }
+            let variant = self.descriptor.variants.iter().find(|v| v.variant_id == *variant_id)
+                .ok_or(INVALID_HINT)?;
+            let root = selected_pak_root(path, variant).unwrap_or(path);
+            hints.push(json!({"rootPath":root,"variantId":variant_id}));
         }
         let candidates: Vec<mintcat_game_api::GameInstallationCandidate> = self.invoke(
             "installation.discover",
-            json!({"roots":roots.iter().map(|(root, variant)| json!({"rootPath":root,"variantId":variant})).collect::<Vec<_>>(),"includeSteam":include_steam}),
+            json!({"roots":hints,"includeSteam":include_steam}),
             &[],
         )?;
         if candidates.iter().any(|candidate| candidate.game_id != self.descriptor.game_id
@@ -143,6 +152,9 @@ impl WorkerGameAdapter {
         root: &Path,
         variant_id: &str,
     ) -> Result<ValidatedGameInstallation, InstallError> {
+        let pak_root = self.descriptor.variants.iter().find(|v| v.variant_id == variant_id)
+            .and_then(|variant| selected_pak_root(root, variant));
+        let root = pak_root.unwrap_or(root);
         self.ensure_stopped(root).map_err(|message| InstallError::FileTransaction(
             mintcat_runtime_file_transactions::FileTransactionError::TargetRunning(message)
         ))?;
@@ -150,7 +162,8 @@ impl WorkerGameAdapter {
         let Err(error @ InstallError::InvalidGameDirectory { .. }) = result else {
             return result;
         };
-        if !root.is_absolute() || !root.is_dir() {
+        // A selected PAK identifies one exact installation, not a parent to search.
+        if pak_root.is_some() || !root.is_absolute() || !root.is_dir() {
             return Err(error);
         }
         let Ok(selected_root) = root.canonicalize() else {
@@ -235,6 +248,27 @@ impl WorkerGameAdapter {
         }
         Ok(())
     }
+}
+
+fn selected_pak_root<'a>(selected: &'a Path, variant: &GameVariantDescriptor) -> Option<&'a Path> {
+    if !selected.is_absolute() {
+        return None;
+    }
+    let strip_layout = |relative: &str| {
+        let mut root = selected;
+        for part in Path::new(relative).iter().rev() {
+            let name = root.file_name()?;
+            if name != part && !(cfg!(windows) && name.eq_ignore_ascii_case(part)) {
+                return None;
+            }
+            root = root.parent()?;
+        }
+        Some(root)
+    };
+    strip_layout(&variant.main_pak_relative_path)
+        .filter(|_| selected.symlink_metadata().is_ok_and(|m| m.is_file()))
+        .or_else(|| strip_layout(&variant.paks_relative_path)
+            .filter(|_| selected.symlink_metadata().is_ok_and(|m| m.is_dir())))
 }
 
 fn missing_or_wrong_type(path: &Path, metadata: fn(&Metadata) -> bool) -> bool {
@@ -463,7 +497,30 @@ fn fill_default_game_settings(
 mod tests {
     use serde_json::json;
 
-    use super::fill_default_game_settings;
+    use super::{fill_default_game_settings, selected_pak_root};
+
+    #[test]
+    fn pak_selection_requires_the_selected_variants_full_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let descriptor = mintcat_game_drg::descriptor();
+        let steam = descriptor.variants.iter().find(|v| v.variant_id == "steam").unwrap();
+        let xbox = descriptor.variants.iter().find(|v| v.variant_id == "xbox").unwrap();
+        let paks = root.join(&steam.paks_relative_path);
+        let main = root.join(&steam.main_pak_relative_path);
+        let mods = root.join(&steam.mod_pak_relative_path);
+        let misplaced = root.join(main.file_name().unwrap());
+        std::fs::create_dir_all(&paks).unwrap();
+        for path in [&main, &mods, &misplaced] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+
+        assert_eq!(selected_pak_root(&main, steam), Some(root));
+        assert_eq!(selected_pak_root(&paks, steam), Some(root));
+        assert_eq!(selected_pak_root(&main, xbox), None);
+        assert_eq!(selected_pak_root(&mods, steam), None);
+        assert_eq!(selected_pak_root(&misplaced, steam), None);
+    }
 
     #[test]
     fn unsaved_game_settings_enable_ue4ss_only_when_resource_is_bundled() {

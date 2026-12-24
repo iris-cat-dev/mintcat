@@ -9,7 +9,7 @@ import {
   createBackupController, formatBytes, formatDate, ImportPendingBar, ImportResultCard, isCompletedLegacyImport,
   parsePortableRestoreReport,
 } from '../../../modules/feature-backup/ui';
-import { displayGamePath, librarySession, loadAvailableGames, saveTarget, selectedTarget, type AvailableGame } from '../../../modules/library/ui';
+import { displayGamePath, librarySession, loadAvailableGames, pickGamePath, saveTarget, selectedTarget, type AvailableGame } from '../../../modules/library/ui';
 import { BrandEmblem } from './chrome';
 import { THEME_OPTIONS } from './settings-overview';
 import './onboarding.css';
@@ -390,8 +390,8 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
       }));
       if (control) target.replaceChildren(control);
     }, [error]);
-    const browse = () => { void perform(tr('选择游戏安装目录', 'Choose game folder'), async () => {
-      const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏安装目录', 'Choose a game installation folder') });
+    const browse = (kind: 'directory' | 'file') => { void perform(tr('选择游戏路径', 'Choose game path'), async () => {
+      const picked = await pickGamePath(kind);
       if (picked && active()) setPath(picked);
     }); };
     const register = (rootPath: string, selectedVariant: string) => { void perform(tr('关联游戏目录', 'Link game folder'), async () => {
@@ -447,7 +447,7 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
         error, onClose: () => setError(undefined), hideAction: !!error.gameDirectoryHref || error.action === 'settings',
         actions: h(React.Fragment, null,
           hasVariants && (error.gameDirectoryHref || error.action === 'settings')
-            ? h(Antd.Button, { disabled: busy, onClick: () => { setManualOpen(true); browse(); } }, tr('重新选择目录', 'Choose another folder'))
+            ? h(Antd.Button, { disabled: busy, onClick: () => { setManualOpen(true); browse('directory'); } }, tr('重新选择目录', 'Choose another folder'))
             : h(Antd.Button, { disabled: busy, onClick: () => { void perform(tr('刷新游戏列表', 'Refresh games'), onRegistered); } }, tr('刷新游戏列表', 'Refresh games')),
           h('div', { ref: mountExport })),
       }) : null,
@@ -469,17 +469,18 @@ export function mountOnboarding(root: HTMLElement, backup: UiContext, library: U
           h(Antd.Button, { type: 'primary', className: 'glass-primary-action', disabled: busy,
             onClick: () => register(candidate.rootPath, candidate.variantId) }, candidates.length === 1
             ? tr('关联此目录', 'Link this folder') : tr('关联所选目录', 'Link selected folder')),
-          !ready ? h(Antd.Button, { disabled: busy, 'aria-expanded': showManual, onClick: () => { setManualOpen(true); browse(); } },
-            tr('浏览其他目录', 'Browse other folders')) : null)) : null,
+          !ready && !showManual ? h(Antd.Button, { disabled: busy, onClick: () => setManualOpen(true) },
+            tr('手动选择路径', 'Choose path manually')) : null)) : null,
       showManual ? h('form', { className: 'mc-onboarding-manual-form', onSubmit: (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault(); if (path.trim() && chosenVariant) register(path.trim(), chosenVariant);
       } },
       game.variants.length > 1 ? field(tr('游戏版本', 'Game variant'), h('select', { value: chosenVariant, disabled: busy,
         onChange: (event: ChangeEvent<HTMLSelectElement>) => setVariantId(event.target.value) }, ...game.variants.map(variant => option(variant.variantId, localizeGameVariantName(variant.variantId, variant.displayName))))) : null,
-      h('div', { className: 'mc-onboarding-field' }, h('label', { htmlFor: folderId }, tr('游戏安装目录', 'Game installation folder')),
+      h('div', { className: 'mc-onboarding-field' }, h('label', { htmlFor: folderId }, tr('游戏安装目录、Paks 目录或游戏主 .pak 文件', 'Game installation folder, Paks folder, or main .pak file')),
         h('div', { className: 'mc-onboarding-input-row' }, h(Antd.Input, { id: folderId, value: path, disabled: busy,
-          placeholder: tr('游戏安装目录的绝对路径', 'Absolute path to the game folder'), onChange: (event: ChangeEvent<HTMLInputElement>) => setPath(event.target.value) }),
-        h(Antd.Button, { disabled: busy, onClick: browse, icon: h(Icons.FolderOpenOutlined) }, tr('浏览目录', 'Browse folder')))),
+          placeholder: tr('输入绝对路径', 'Enter an absolute path'), onChange: (event: ChangeEvent<HTMLInputElement>) => setPath(event.target.value) }),
+        h(Antd.Button, { disabled: busy, onClick: () => browse('directory'), icon: h(Icons.FolderOpenOutlined) }, tr('浏览目录', 'Browse folder')),
+        h(Antd.Button, { disabled: busy, onClick: () => browse('file') }, tr('选择主 PAK', 'Choose main PAK')))),
       h('div', { className: 'mc-onboarding-actions' }, h(Antd.Button, { htmlType: 'submit', type: 'primary', className: 'glass-primary-action', disabled: busy || !chosenVariant || !path.trim() }, tr('验证并关联', 'Verify and link')))) : null);
   }
 

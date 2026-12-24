@@ -15,6 +15,12 @@ export function displayGamePath(path: string): string {
   return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
 }
 
+export function pickGamePath(kind: 'directory' | 'file') {
+  return pickLocalPath(kind === 'file'
+    ? { kind, title: tr('选择游戏主 PAK 文件', 'Choose the game’s main PAK file'), extensions: ['pak'] }
+    : { kind, title: tr('选择游戏安装目录或 Paks 目录', 'Choose the game installation or Paks folder') });
+}
+
 export async function mountGameDirectories(
   root: HTMLElement,
   context: UiContext,
@@ -61,6 +67,10 @@ export async function mountGameDirectories(
         if (!context.signal.aborted) setDirectoryError(presentUiError(cause, 'host', { operation }));
       } finally { running.current = false; setBusy(false); }
     });
+    const browse = (kind: 'directory' | 'file') => run(tr('选择游戏路径', 'Choose game path'), async () => {
+      const picked = await pickGamePath(kind);
+      if (picked) setDraftPath(picked, displayGamePath(picked));
+    });
     const discover = run(tr('查找安装目录', 'Find installations'), async () => {
       setDirectoryError(undefined);
       const path = rootPath.trim();
@@ -99,7 +109,7 @@ export async function mountGameDirectories(
       h('div', { className: 'settings-group-head' }, h('div', null,
         h('h3', { className: 'settings-group-title' }, tr('游戏安装目录', 'Game installation folder')),
         h('p', { className: 'settings-group-subtitle' }, game.variants.length
-          ? tr('选择模组管理使用的游戏版本和安装目录，可自动查找或手动指定本地目录。', 'Choose the game variant and installation folder for mod management, or find and link a local folder.')
+          ? tr('选择游戏版本后，可自动查找安装目录，也可手动选择安装目录、Paks 目录或游戏主 .pak 文件。', 'Select a game variant, then find installations or choose the installation folder, Paks folder, or main .pak file.')
           : tr('请先安装或启用此游戏的支持插件，再查找或关联游戏安装目录。', 'Install or enable the game support plugin before finding or linking folders.')))),
       row(tr('游戏版本', 'Game variant'), h('select', { className: 'game-settings-control', value: target.variantId, disabled: busy || !game.variants.length, 'aria-label': tr('游戏版本', 'Game variant'),
         onChange: (e: ChangeEvent<HTMLSelectElement>) => { choose({ variantId: e.target.value }); setCandidates(undefined); setDirectoryError(undefined); } },
@@ -117,12 +127,11 @@ export async function mountGameDirectories(
       game.variants.length ? h('div', { className: 'settings-card-divider' },
         h(Antd.Space, { orientation: 'vertical', style: { width: '100%' } },
           h(Antd.Space.Compact, { style: { width: '100%' } },
-            h(Antd.Input, { value: draft.text, disabled: busy, 'aria-label': tr('游戏安装目录', 'Game installation folder'), placeholder: tr('输入游戏安装目录的绝对路径', 'Absolute path to the game installation folder'),
+            h(Antd.Input, { value: draft.text, disabled: busy, 'aria-label': tr('游戏安装目录', 'Game installation folder'), placeholder: tr('安装目录或游戏主 .pak 文件的绝对路径', 'Absolute path to the game folder or main .pak file'),
               onChange: (e: ChangeEvent<HTMLInputElement>) => setDraftPath(e.target.value) }),
-            h(Antd.Button, { icon: h(Icons.FolderOpenOutlined), disabled: busy, onClick: run(tr('选择游戏安装目录', 'Choose game folder'), async () => {
-              const picked = await pickLocalPath({ kind: 'directory', title: tr('选择游戏安装目录', 'Select a game installation folder') });
-              if (picked) setDraftPath(picked, displayGamePath(picked));
-            }) }, directoryError ? tr('重新选择目录', 'Choose another folder') : tr('浏览目录', 'Browse'))),
+            h(Antd.Button, { icon: h(Icons.FolderOpenOutlined), disabled: busy, onClick: browse('directory') },
+              directoryError ? tr('重新选择目录', 'Choose another folder') : tr('浏览目录', 'Browse folder')),
+            h(Antd.Button, { disabled: busy, onClick: browse('file') }, tr('选择主 PAK', 'Choose main PAK'))),
           directoryError ? h(UiErrorNotice, {
             error: directoryError, hideAction: directoryError.kind === 'game-directory', onClose: () => setDirectoryError(undefined),
           }) : null,

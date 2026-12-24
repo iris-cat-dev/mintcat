@@ -58,6 +58,8 @@ Desktop builds and native installers use `work.mintcat.vnext`. Installed builds 
 
 Without game plugins, builtin Library, Agent and backup remain available. Existing games, Profiles and Mods can still be browsed and edited. Discovery, game-specific import/install and source bindings require the corresponding verified game adapter. Search offers configured sources intersecting that adapter's bindings; a supported but unenrolled game can be browsed before a target Profile is created.
 
+In quick setup or game settings, select the game variant, then choose its installation folder, `Paks` folder, or main `.pak` file and click **Verify and link**. For DRG, use `FSD-WindowsNoEditor.pak` (Steam) or `FSD-WinGDK.pak` (Microsoft Store / Xbox). For Rogue Core, use `RogueCore-Windows.pak`. MintCat verifies and saves the installation root, not the selected file. Mod packages such as `*_Mods.pak` are not game installations.
+
 Agent sessions require an explicit target: `gameId`, `profileId`, `profileRevision`, `contentRevision`, `installationId` and `installationRevision`. All six fields are required; a credential reference is optional. Game, profile and installation identities stay bound to the session. Successful Library reads and mutation receipts for that profile can advance the session's content revision. After a group change that returns no revision, the assistant reads the affected lists before the next write. The Library still rejects stale writes, and the model cannot grant approval.
 
 ```shell
