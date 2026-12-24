@@ -5939,6 +5939,103 @@
       "confirmation": "none"
     },
     {
+      "command": "backup.cloud.delete",
+      "path": [
+        "backup",
+        "cloud",
+        "delete"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "properties": {
+          "backupId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "confirmed": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "required": [
+          "backupId",
+          "confirmed"
+        ],
+        "additionalProperties": false
+      },
+      "resultSchema": "#/$defs/JobRef",
+      "classification": "mutation",
+      "execution": "job",
+      "permission": "backup.write",
+      "idempotency": "required",
+      "confirmation": "policy"
+    },
+    {
+      "command": "backup.cloud.rename",
+      "path": [
+        "backup",
+        "cloud",
+        "rename"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "properties": {
+          "backupId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "backupId",
+          "note"
+        ],
+        "additionalProperties": false
+      },
+      "resultSchema": "#/$defs/JobRef",
+      "classification": "mutation",
+      "execution": "job",
+      "permission": "backup.write",
+      "idempotency": "required",
+      "confirmation": "none"
+    },
+    {
+      "command": "backup.cloud.restore",
+      "path": [
+        "backup",
+        "cloud",
+        "restore"
+      ],
+      "contractVersion": 1,
+      "paramsSchema": {
+        "type": "object",
+        "properties": {
+          "backupId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "backupId"
+        ],
+        "additionalProperties": false
+      },
+      "resultSchema": "#/$defs/JobRef",
+      "classification": "mutation",
+      "execution": "job",
+      "permission": "backup.write",
+      "idempotency": "required",
+      "confirmation": "required"
+    },
+    {
       "command": "library.import-legacy",
       "path": [
         "library",

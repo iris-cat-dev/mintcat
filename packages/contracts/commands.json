@@ -1962,6 +1962,73 @@
       "agentExposed": false
     },
     {
+      "method": "backup.cloud.delete",
+      "contractVersion": 1,
+      "paramsSchema": "#/$defs/BackupCloudDeleteParams",
+      "resultSchema": "#/$defs/JobRef",
+      "classification": "mutation",
+      "execution": "job",
+      "permission": "backup.write",
+      "idempotency": "required",
+      "confirmation": "policy",
+      "errorCodes": [
+        "INVALID_ARGUMENT",
+        "CONFLICT",
+        "RECOVERY_REQUIRED",
+        "INCOMPATIBLE_CONTRACT",
+        "CLOUD_PREREQUISITE",
+        "CLOUD_FAILURE"
+      ],
+      "summary": "Permanently delete one confirmed cloud backup without removing local files.",
+      "cli": ["backup", "cloud", "delete"],
+      "agentExposed": false
+    },
+    {
+      "method": "backup.cloud.rename",
+      "contractVersion": 1,
+      "paramsSchema": "#/$defs/BackupCloudRenameParams",
+      "resultSchema": "#/$defs/JobRef",
+      "classification": "mutation",
+      "execution": "job",
+      "permission": "backup.write",
+      "idempotency": "required",
+      "confirmation": "none",
+      "errorCodes": [
+        "INVALID_ARGUMENT",
+        "CONFLICT",
+        "RECOVERY_REQUIRED",
+        "INCOMPATIBLE_CONTRACT",
+        "CLOUD_PREREQUISITE",
+        "CLOUD_FAILURE"
+      ],
+      "summary": "Change a cloud backup's display note without replacing the archive.",
+      "cli": ["backup", "cloud", "rename"],
+      "agentExposed": false
+    },
+    {
+      "method": "backup.cloud.restore",
+      "contractVersion": 1,
+      "paramsSchema": "#/$defs/BackupCloudRestoreParams",
+      "resultSchema": "#/$defs/JobRef",
+      "classification": "mutation",
+      "execution": "job",
+      "permission": "backup.write",
+      "idempotency": "required",
+      "confirmation": "required",
+      "errorCodes": [
+        "BUSY",
+        "RECOVERY_REQUIRED",
+        "INVALID_ARGUMENT",
+        "CONFLICT",
+        "INCOMPATIBLE_CONTRACT",
+        "CLOUD_PREREQUISITE",
+        "CLOUD_FAILURE"
+      ],
+      "summary": "Download a cloud backup privately and request approval to restore it into an empty library.",
+      "cli": ["backup", "cloud", "restore"],
+      "agentExposed": false
+    },
+    {
       "method": "library.import-legacy",
       "contractVersion": 1,
       "paramsSchema": "#/$defs/LibraryImportLegacyParams",

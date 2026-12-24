@@ -58,6 +58,17 @@
   flex: 1 1 200px;
 }
 .mintcat-backup-controls > .ant-select { min-width: 155px; }
+.mintcat-cloud-name {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.mintcat-cloud-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
 .mintcat-backup-page .ant-btn-primary:not(.ant-btn-dangerous):not(:disabled) {
   color: var(--mc-primary-fg);
   background: var(--mc-primary-bg);

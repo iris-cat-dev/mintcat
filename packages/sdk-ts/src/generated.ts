@@ -1247,6 +1247,20 @@ export interface BackupCloudDownloadParams {
   "targetPath": string;
 }
 
+export interface BackupCloudDeleteParams {
+  "backupId": Identifier;
+  "confirmed": true;
+}
+
+export interface BackupCloudRenameParams {
+  "backupId": Identifier;
+  "note": string;
+}
+
+export interface BackupCloudRestoreParams {
+  "backupId": Identifier;
+}
+
 export interface LibraryImportLegacyParams {
   "sourcePath": string;
   "replaceExisting"?: boolean;
@@ -1524,7 +1538,7 @@ export interface InstallRestoreLegacyCacheResult {
   "restoredCount": number;
 }
 
-export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "drg.workspace" | "drg.pak.info" | "drg.pak.list" | "drg.pak.unpack" | "drg.pak.pack" | "drg.asset.inspect" | "drg.asset.blueprint" | "drg.asset.edit" | "drg.asset.validate" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshLogo" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "supporter.status" | "supporter.signIn" | "supporter.signOut" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
+export type CommandName = "system.status" | "system.doctor" | "system.setCacheDirectory" | "system.storagePreview" | "system.storageCleanup" | "system.migrateCache" | "games.list" | "profiles.list" | "profiles.contentState" | "profiles.create" | "profiles.update" | "profiles.activate" | "profiles.delete" | "profiles.clone" | "groups.list" | "groups.create" | "groups.update" | "groups.move" | "groups.delete" | "mods.list" | "mods.get" | "mods.rename" | "mods.setEnabled" | "mods.setRoomSync" | "mods.setEnabledBatch" | "mods.move" | "mods.moveBatch" | "mods.reorder" | "mods.remove" | "mods.cleanupMissing" | "mods.setVersion" | "jobs.get" | "jobs.watch" | "jobs.cancel" | "actions.get" | "actions.approve" | "actions.reject" | "modules.inspect" | "install.plan" | "install.apply" | "install.uninstall" | "updates.activate" | "sources.list" | "sources.credentials.set" | "sources.credentials.clear" | "sources.search" | "mods.add" | "mods.importLocal" | "settings.get" | "settings.update" | "modules.list" | "mods.pack" | "updates.stage" | "updates.prepare" | "updates.confirm" | "updates.rollback" | "updates.operations" | "updates.channel" | "updates.gc" | "drg.workspace" | "drg.pak.info" | "drg.pak.list" | "drg.pak.unpack" | "drg.pak.pack" | "drg.asset.inspect" | "drg.asset.blueprint" | "drg.asset.edit" | "drg.asset.validate" | "agent.sessions.create" | "agent.sessions.get" | "agent.sessions.send" | "agent.sessions.delete" | "proxy.status" | "proxy.start" | "proxy.stop" | "proxy.privilege" | "backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.list" | "backup.cloud.upload" | "backup.cloud.download" | "backup.cloud.delete" | "backup.cloud.rename" | "backup.cloud.restore" | "library.import-legacy" | "library.config-import" | "games.register" | "games.discover" | "mods.refreshLogo" | "mods.refreshVersions" | "mods.checkUpdates" | "mods.updateBatch" | "mods.checkConflicts" | "mods.exportArtifact" | "sources.resolveUrl" | "sources.listSubscribed" | "install.receipts" | "install.detectInputs" | "install.restoreLegacyCache" | "supporter.status" | "supporter.signIn" | "supporter.signOut" | "agent.credentials.status" | "agent.credentials.set" | "agent.credentials.clear" | "agent.connection.test";
 
 export interface CommandParams {
   "system.status": SystemStatusParams;
@@ -1609,6 +1623,9 @@ export interface CommandParams {
   "backup.cloud.list": BackupCloudListParams;
   "backup.cloud.upload": BackupCloudUploadParams;
   "backup.cloud.download": BackupCloudDownloadParams;
+  "backup.cloud.delete": BackupCloudDeleteParams;
+  "backup.cloud.rename": BackupCloudRenameParams;
+  "backup.cloud.restore": BackupCloudRestoreParams;
   "library.import-legacy": LibraryImportLegacyParams;
   "library.config-import": LibraryConfigImportParams;
   "games.register": GamesRegisterParams;
@@ -1716,6 +1733,9 @@ export interface CommandResult {
   "backup.cloud.list": BackupCloudListResult;
   "backup.cloud.upload": JobRef;
   "backup.cloud.download": JobRef;
+  "backup.cloud.delete": JobRef;
+  "backup.cloud.rename": JobRef;
+  "backup.cloud.restore": JobRef;
   "library.import-legacy": JobRef;
   "library.config-import": JobRef;
   "games.register": GamesRegisterResult;
@@ -6473,6 +6493,52 @@ export const CORE_SCHEMA: Record<string, unknown> = {
       ],
       "additionalProperties": false
     },
+    "BackupCloudDeleteParams": {
+      "type": "object",
+      "properties": {
+        "backupId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "confirmed": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "backupId",
+        "confirmed"
+      ],
+      "additionalProperties": false
+    },
+    "BackupCloudRenameParams": {
+      "type": "object",
+      "properties": {
+        "backupId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "backupId",
+        "note"
+      ],
+      "additionalProperties": false
+    },
+    "BackupCloudRestoreParams": {
+      "type": "object",
+      "properties": {
+        "backupId": {
+          "$ref": "#/$defs/Identifier"
+        }
+      },
+      "required": [
+        "backupId"
+      ],
+      "additionalProperties": false
+    },
     "LibraryImportLegacyParams": {
       "type": "object",
       "properties": {
@@ -9672,6 +9738,85 @@ export const COMMAND_SPECS = [
       "backup",
       "cloud",
       "download"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "backup.cloud.delete",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/BackupCloudDeleteParams",
+    "resultSchema": "#/$defs/JobRef",
+    "classification": "mutation",
+    "execution": "job",
+    "permission": "backup.write",
+    "idempotency": "required",
+    "confirmation": "policy",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "CONFLICT",
+      "RECOVERY_REQUIRED",
+      "INCOMPATIBLE_CONTRACT",
+      "CLOUD_PREREQUISITE",
+      "CLOUD_FAILURE"
+    ],
+    "summary": "Permanently delete one confirmed cloud backup without removing local files.",
+    "cli": [
+      "backup",
+      "cloud",
+      "delete"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "backup.cloud.rename",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/BackupCloudRenameParams",
+    "resultSchema": "#/$defs/JobRef",
+    "classification": "mutation",
+    "execution": "job",
+    "permission": "backup.write",
+    "idempotency": "required",
+    "confirmation": "none",
+    "errorCodes": [
+      "INVALID_ARGUMENT",
+      "CONFLICT",
+      "RECOVERY_REQUIRED",
+      "INCOMPATIBLE_CONTRACT",
+      "CLOUD_PREREQUISITE",
+      "CLOUD_FAILURE"
+    ],
+    "summary": "Change a cloud backup's display note without replacing the archive.",
+    "cli": [
+      "backup",
+      "cloud",
+      "rename"
+    ],
+    "agentExposed": false
+  },
+  {
+    "method": "backup.cloud.restore",
+    "contractVersion": 1,
+    "paramsSchema": "#/$defs/BackupCloudRestoreParams",
+    "resultSchema": "#/$defs/JobRef",
+    "classification": "mutation",
+    "execution": "job",
+    "permission": "backup.write",
+    "idempotency": "required",
+    "confirmation": "required",
+    "errorCodes": [
+      "BUSY",
+      "RECOVERY_REQUIRED",
+      "INVALID_ARGUMENT",
+      "CONFLICT",
+      "INCOMPATIBLE_CONTRACT",
+      "CLOUD_PREREQUISITE",
+      "CLOUD_FAILURE"
+    ],
+    "summary": "Download a cloud backup privately and request approval to restore it into an empty library.",
+    "cli": [
+      "backup",
+      "cloud",
+      "restore"
     ],
     "agentExposed": false
   },

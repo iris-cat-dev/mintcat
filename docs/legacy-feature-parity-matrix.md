@@ -177,7 +177,7 @@
 
 | 编号 | 功能点 | 来源基线 | 旧版本实现细节 | 当前分支现状与对比 | 状态 | 验证依据 |
 | --- | --- | --- | --- | --- | --- | --- |
-| B01 | 云端备份列表、上传、下载与恢复 | `feature_0.6` | 直接上传/下载 `mintcat.sqlite` 并在下次重启时替换数据库 | 默认连接官方 `/v1/backups`，使用已登录的 MintCat 凭据。新版上传逻辑快照，下载后经审批恢复；旧版 SQLite 下载后由旧库导入器审阅，不直接覆盖数据库。未暴露云备份删除命令 | **实现但有差异** | `runtime/daemon/src/composition.rs`、`runtime/daemon/src/backup.rs`、`modules/feature-backup/ui/index.ts` |
+| B01 | 云端备份列表、上传、下载、恢复、删除与重命名 | `feature_0.6` | 上传时可填写备注，支持下载、恢复、删除；重启时替换 `mintcat.sqlite` | 使用已登录的 MintCat 凭据。列表可下载或直接恢复，按实际格式审阅便携快照或旧版 SQLite，不直接覆盖数据库。删除需确认；重命名通过 `PATCH /v1/backups/{id}` 更新旧版备注，不替换文件 | **实现但有差异** | `runtime/daemon/src/backup.rs`、`modules/feature-backup/src/cloud.rs`、`modules/feature-backup/ui/view.ts` |
 | B02 | 旧版配置自动发现与导入（v0.2 / v0.3 / v0.4 JSON & v0.6 SQLite） | `main+dev` | `ConfigManageDialog` 自动扫描本机旧版 MINT 0.2/0.3/0.4 JSON 配置目录，支持勾选导入、打开目录、删除旧配置文件夹 | **实现但有差异**：新版仅支持显式传入路径导入 **v0.6 SQLite 数据库**（`library.import-legacy`）或 **format2 便携归档 / SQLite 快照**（`library.config-import`），通过只读事务保留 WAL 写入与全部映射，需人工审批；**不再自动扫描/导入 v0.2/v0.3/v0.4 的 JSON 配置文件**，也不支持删除旧配置目录 | **实现但有差异** | CLI 实测导入 `fixtures/baseline/legacy/mintcat-v0.6.sqlite` + `modules/feature-backup/ui/view.ts` |
 | B03 | 配置目录查看与一键打开 | `main+dev` | 设置页展示当前配置目录路径并点击「打开」调系统文件管理器 | 仅在「后台状态与恢复（Rescue）」面板显示 `Isolated vNext data` 路径，无「打开文件夹」按钮 | **实现但有差异** | `apps/desktop/src/bootstrap.ts` |
 
@@ -308,4 +308,4 @@
 | **P0（阻断真实可用）** | 1. 缺少签名游戏补丁资源（`drg-patch.zip`/`rogue-core-patch.zip`/`UE4SS.zip`）<br>2. 默认无 `runtime.json` 导致无在线源与无游戏插件<br>3. 无 UI 凭据录入入口（mod.io / ModCat / Nexus / OpenAI / Cloud） | 补齐受签游戏资源包与默认内置源配置；在设置中心增加经 `runtime/broker` 写入 OS Keychain 的凭据管理页面（只展示脱敏状态与 `credentialRef`，不暴露明文） |
 | **P0（行为 Bug）** | CLI `mintcat status` 自动建目录并拉起 Daemon，与文档及桌面端行为不一致 | 在 `apps/cli/src/main.rs` 中将 `system.status` 改为仅使用 `IpcClient::connect`（不调 `connect_or_start`），未运行时直接返回非零状态且不建目录 |
 | **P1（核心体验回归）** | 1. 一键启动游戏<br>2. 粘贴 URL 批量添加 Mod & 剪贴板监控<br>3. 本地导入与游戏路径选择改回系统原生文件选择器 / 拖放<br>4. 在线检查 Mod 更新 & 过期提醒 & 批量更新<br>5. 独立冲突检测入口与安装页自动推断输入格式/收据列表 | 1) 通过受控白名单命令支持已注册游戏启动；<br>2) 暴露 `sources.resolveUrl` / URL 批量添加入口；<br>3) 通过宿主 broker 桥接原生文件/目录选择器完成 `select-file`/`select-directory` Action；<br>4) 新增 `mods.checkUpdates` 命令；<br>5) 安装页自动读取 Library 已记录的 format 与 active receipt 列表，免除手工填 ID |
-| **P2（交互完善）** | 1. 中英文 i18n 切换<br>2. Mod 列表标签/审批/来源组合筛选、按时间/认证排序、复制链接/列表<br>3. 搜索页排序、下载量/订阅数、Nexus 受控 WebView 弹窗<br>4. Agent 自动带入当前选中游戏/配置/安装目标（免手动填 6 个 ID/修订号）<br>5. 云备份删除命令（`backup.cloud.delete`）与 C# Mod（`csmods`）支持评估 | 按需在现有契约体系上补齐命令与前端交互，不回退单写者与审批安全边界 |
+| **P2（交互完善）** | 1. 中英文 i18n 切换<br>2. Mod 列表标签/审批/来源组合筛选、按时间/认证排序、复制链接/列表<br>3. 搜索页排序、下载量/订阅数、Nexus 受控 WebView 弹窗<br>4. Agent 自动带入当前选中游戏/配置/安装目标（免手动填 6 个 ID/修订号）<br>5. C# Mod（`csmods`）支持评估 | 按需在现有契约体系上补齐命令与前端交互，不回退单写者与审批安全边界 |

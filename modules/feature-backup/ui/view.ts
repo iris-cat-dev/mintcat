@@ -4,8 +4,9 @@ import { getSharedRuntime, getUiLanguage, pickLocalPath, pickSavePath, tr, UiErr
 import type { TableColumnsType } from 'antd';
 import type { ReactElement } from 'react';
 
-type BackupMethod = 'backup.export' | 'backup.restore' | 'backup.recover' | 'backup.cloud.upload' | 'backup.cloud.download' | 'library.import-legacy' | 'library.config-import';
-export type TrackedTask = { jobId: string; actionId: string; targetPath: string; method?: BackupMethod; replaceExisting?: true; gone?: true };
+type BackupMethod = 'backup.export' | 'backup.restore' | 'backup.recover' | 'backup.cloud.upload' | 'backup.cloud.download'
+  | 'backup.cloud.restore' | 'backup.cloud.rename' | 'backup.cloud.delete' | 'library.import-legacy' | 'library.config-import';
+export type TrackedTask = { jobId: string; actionId: string; targetPath: string; backupId?: string; method?: BackupMethod; replaceExisting?: true; gone?: true };
 export type PendingRequest = { key: string; method: BackupMethod; params: Record<string, Json>; targetPath: string };
 export type CloudBackupRecord = { id: string; createdAt: string; size: number; checksum?: string; appVersion?: string; note?: string };
 export type TaskView = {
@@ -47,6 +48,9 @@ export interface BackupModel {
   upload(): Promise<void>;
   refresh(): Promise<void>;
   download(backupId: string): Promise<void>;
+  restoreCloud(backupId: string): Promise<void>;
+  renameCloud(backupId: string, note: string): Promise<void>;
+  deleteCloud(record: CloudBackupRecord): Promise<void>;
   recover(): Promise<void>;
   resolvePending(request: PendingRequest): Promise<void>;
   reject(task: TrackedTask, reviewed: ActionRequired): Promise<void>;
@@ -65,7 +69,7 @@ export const legacyReplacementScope = tr(
 export const portableRestoreScope = tr('将便携备份恢复到空模组库。便携备份不包含账号凭据。', 'Restore a portable backup to an empty mod library. Portable backups do not contain account credentials.');
 export function isLegacyImportAction(action: ActionRequired): boolean {
   return action.kind === 'backup-owner-import' && (action.target.method === 'library.import-legacy'
-    || (action.target.method === 'library.config-import' && action.target.ownerId === 'mintcat.library'));
+    || ((action.target.method === 'library.config-import' || action.target.method === 'backup.cloud.restore') && action.target.ownerId === 'mintcat.library'));
 }
 
 export function isLegacyReplacementAction(action: ActionRequired): boolean {
@@ -79,8 +83,9 @@ export function isTerminalJob(snapshot?: JobSnapshot): boolean {
 export function isCompletedLegacyImport(snapshot?: JobSnapshot): boolean {
   if (snapshot?.state !== 'succeeded') return false;
   if (snapshot.command === 'library.import-legacy') return true;
-  // Configuration imports share a command; only SQLite jobs return a legacy import report.
-  return snapshot.command === 'library.config-import' && typeof asRecord(snapshot.result)?.alreadyImported === 'boolean';
+  // Both configuration and cloud restores can contain SQLite or a portable backup.
+  return (snapshot.command === 'library.config-import' || snapshot.command === 'backup.cloud.restore')
+    && typeof asRecord(snapshot.result)?.alreadyImported === 'boolean';
 }
 
 export type LibraryCountSummary = { games: number; profiles: number; mods: number; groups: number };
@@ -129,7 +134,8 @@ export function parseLegacyImportReport(snapshot?: JobSnapshot): LegacyImportSum
 
 export function parsePortableRestoreReport(snapshot?: JobSnapshot): PortableRestoreSummary | undefined {
   if (snapshot?.state !== 'succeeded') return undefined;
-  if (snapshot.command !== 'backup.restore' && (snapshot.command !== 'library.config-import' || isCompletedLegacyImport(snapshot))) return undefined;
+  if (snapshot.command !== 'backup.restore' && snapshot.command !== 'library.config-import' && snapshot.command !== 'backup.cloud.restore') return undefined;
+  if (isCompletedLegacyImport(snapshot)) return undefined;
   const counts = parseCounts(asRecord(snapshot.result)?.counts);
   return snapshot.command === 'backup.restore' || counts ? { counts } : undefined;
 }
@@ -142,6 +148,9 @@ const stateLabels: Record<string, string> = {
 const commandLabels: Record<BackupMethod, string> = {
   'backup.export': tr('导出便携备份', 'Export backup'), 'backup.restore': tr('恢复便携备份', 'Restore backup'), 'backup.recover': tr('维护恢复', 'Maintenance recovery'),
   'backup.cloud.upload': tr('云端上传', 'Cloud upload'), 'backup.cloud.download': tr('云端下载', 'Cloud download'),
+  'backup.cloud.restore': tr('恢复云端备份', 'Restore cloud backup'),
+  'backup.cloud.rename': tr('重命名云端备份', 'Rename cloud backup'),
+  'backup.cloud.delete': tr('删除云端备份', 'Delete cloud backup'),
   'library.import-legacy': tr('旧版模组库导入', 'Legacy mod library import'), 'library.config-import': tr('配置快照导入', 'Configuration snapshot import'),
 };
 const replacementLabel = tr('替换当前模组库', 'Replace current mod library');
@@ -188,7 +197,7 @@ export function formatBytes(value: string | number): string {
   return `${amount.toLocaleString(getUiLanguage(), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${units[unit]}`;
 }
 export function formatDate(value: string | number): string {
-  const date = new Date(value);
+  const date = new Date(typeof value === 'string' && value.startsWith('unix-ms:') ? Number(value.slice('unix-ms:'.length)) : value);
   return Number.isNaN(date.getTime()) ? String(value) || '-' : date.toLocaleString(getUiLanguage());
 }
 
@@ -291,6 +300,8 @@ export function BackupView({ model }: { model: BackupModel }) {
   React.useSyncExternalStore(model.subscribe, model.getRevision, model.getRevision);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [cloudOpen, setCloudOpen] = React.useState(false);
+  const [renaming, setRenaming] = React.useState<CloudBackupRecord>();
+  const [newName, setNewName] = React.useState('');
   const [diagnosing, setDiagnosing] = React.useState(false);
   const cloudSection = React.useRef<HTMLDetailsElement>(null);
 
@@ -359,7 +370,8 @@ export function BackupView({ model }: { model: BackupModel }) {
   const taskRow = (task: TrackedTask) => {
     const view = model.views.get(task.jobId);
     const snapshot = view?.snapshot;
-    const state = snapshot?.state;
+    const declined = snapshot?.state === 'failed' && snapshot.error?.code === 'INTERACTION_REJECTED';
+    const state = declined ? 'cancelled' : snapshot?.state;
     const method = task.method ?? (snapshot?.command as BackupMethod | undefined);
     const title = backupOperation(method, task.replaceExisting);
     const remove = h(Button, { type: 'text', onClick: () => model.removeJob(task.jobId) }, tr('移除记录', 'Remove record'));
@@ -374,17 +386,18 @@ export function BackupView({ model }: { model: BackupModel }) {
     const downloaded = state === 'succeeded' && method === 'backup.cloud.download' && task.targetPath;
     const progress = !view?.unavailable && view?.progress !== undefined && state === 'running' ? ` · ${view.progress}%` : '';
     const recovery = !view?.unavailable && state === 'recovery-required';
-    const uncertainUpload = recovery && method === 'backup.cloud.upload';
-    if (view?.failure) {
-      const failure = uncertainUpload ? {
-        ...view.failure, title: tr('云端上传结果未知', 'Cloud upload outcome unknown'),
-        description: tr('请核对云端快照的时间和备注，不要重复上传。', 'Check cloud snapshot times and notes before uploading again.'),
+    const uncertainCloud = recovery && (method === 'backup.cloud.upload' || method === 'backup.cloud.rename' || method === 'backup.cloud.delete');
+    if (view?.failure && !declined) {
+      const failure = uncertainCloud ? {
+        ...view.failure, title: tr(`${title}结果未知`, `${title}: outcome unknown`),
+        description: tr('请刷新云端列表并核对名称和创建时间，确认结果前不要重复操作。', 'Refresh the cloud list and check names and creation times before repeating this action.'),
       } : view.failure;
       return h('div', { key: task.jobId, className: 'mintcat-backup-task' },
         h(UiErrorNotice, {
-          error: failure, hideAction: uncertainUpload || failure.action === 'cloud',
+          error: failure, hideAction: uncertainCloud || failure.action === 'cloud',
           actions: h(React.Fragment, null,
-            uncertainUpload ? h(Button, { onClick: () => {
+            uncertainCloud ? h(Button, { onClick: () => {
+              model.perform('cloud-refresh', model.refresh, tr('刷新云端备份', 'Refresh cloud backups'));
               cloudSection.current?.focus();
               cloudSection.current?.scrollIntoView({ block: 'start' });
             } }, tr('核对云端快照', 'Check cloud snapshots'))
@@ -406,14 +419,37 @@ export function BackupView({ model }: { model: BackupModel }) {
           done ? remove : null)),
       snapshot && done ? h(ImportResultCard, { snapshot, replacement: task.replaceExisting }) : null);
   };
+  const canRename = !!renaming && !model.busy && !!newName.trim() && newName.trim() !== renaming.note?.trim()
+    && model.records.some(record => record.id === renaming.id && record.note === renaming.note);
+  const saveName = () => {
+    if (!canRename || !renaming) return;
+    model.perform(`rename:${renaming.id}`, () => model.renameCloud(renaming.id, newName), commandLabels['backup.cloud.rename']);
+    setRenaming(undefined);
+  };
   const columns: TableColumnsType<CloudBackupRecord> = [
-    { title: tr('创建时间', 'Created'), dataIndex: 'createdAt', render: (value: string) => formatDate(value) },
-    { title: tr('大小', 'Size'), dataIndex: 'size', render: (value: number) => formatBytes(value) },
-    { title: tr('版本', 'Version'), dataIndex: 'appVersion' },
-    { title: tr('备注', 'Note'), dataIndex: 'note', ellipsis: true },
-    { title: tr('操作', 'Actions'), key: 'actions', width: 110, render: (_, record) =>
-      button(`download:${record.id}`, tr('下载', 'Download'),
-        () => save(() => model.download(record.id), record.appVersion?.startsWith('0.')), 'text', commandLabels['backup.cloud.download']) },
+    { title: tr('名称 / 创建时间', 'Name / Created'), key: 'name', ellipsis: true, render: (_, record) =>
+      h('div', { className: 'mintcat-backup-info' },
+        h('strong', { className: 'mintcat-cloud-name', title: record.note }, record.note || tr('未命名备份', 'Untitled backup')),
+        h('small', null, formatDate(record.createdAt))) },
+    { title: tr('大小', 'Size'), dataIndex: 'size', width: 98, render: (value: number) => formatBytes(value) },
+    { title: tr('版本', 'Version'), dataIndex: 'appVersion', width: 90, ellipsis: true },
+    { title: tr('操作', 'Actions'), key: 'actions', width: getUiLanguage() === 'en-US' ? 330 : 244, render: (_, record) => {
+      const pending = model.tasks.pending.some(request => request.params.backupId === record.id)
+        || model.tasks.jobs.some(task => task.backupId === record.id && !task.gone && !isTerminalJob(model.views.get(task.jobId)?.snapshot)
+          && model.views.get(task.jobId)?.snapshot?.state !== 'recovery-required');
+      const disabled = !!model.busy || model.historyLoading || pending;
+      const action = (kind: 'download' | 'restore' | 'delete', label: string, execute: () => Promise<void>) => {
+        const key = `${kind}:${record.id}`;
+        return h(Button, { size: 'small', type: 'text', danger: kind === 'delete', disabled, loading: model.busy === key,
+          onClick: () => model.perform(key, execute, commandLabels[`backup.cloud.${kind}`]) }, label);
+      };
+      return h('div', { className: 'mintcat-cloud-actions' },
+        action('download', tr('下载', 'Download'), () => save(() => model.download(record.id), record.appVersion?.startsWith('0.'))),
+        action('restore', tr('恢复', 'Restore'), () => model.restoreCloud(record.id)),
+        h(Button, { type: 'text', size: 'small', disabled, loading: model.busy === `rename:${record.id}`,
+          onClick: () => { setNewName(record.note ?? ''); setRenaming(record); } }, tr('重命名', 'Rename')),
+        action('delete', tr('删除', 'Delete'), () => model.deleteCloud(record)));
+    } },
   ];
   const cloudFailure = model.historyFailure;
   const legacyConfig = model.fields.configFormat === 'legacy-sqlite';
@@ -480,7 +516,7 @@ export function BackupView({ model }: { model: BackupModel }) {
       !cloudOpen && cloudFailure?.kind === 'cloud-prerequisite' ? h('span', null, cloudFailure.title) : null),
     cloudOpen ? h('div', { className: 'mintcat-backup-stack' },
       h('div', { className: 'mintcat-backup-controls' },
-        pathInput('note', tr('云备份备注（可选）', 'Cloud backup note (optional)')),
+        pathInput('note', tr('云端备份名称（可选）', 'Cloud backup name (optional)')),
         button('upload', tr('立即备份至云端', 'Back up to cloud'), model.upload),
         button('cloud-refresh', tr('刷新', 'Refresh'), model.refresh, 'text')),
       cloudFailure
@@ -488,8 +524,18 @@ export function BackupView({ model }: { model: BackupModel }) {
           : h(UiErrorNotice, { error: cloudFailure, hideAction: cloudFailure.action === 'cloud', actions: solution(cloudFailure) })
         : h(Table<CloudBackupRecord>, {
           columns, dataSource: model.records, rowKey: 'id', size: 'small', loading: model.historyLoading, pagination: false,
-          scroll: { x: 560 }, locale: { emptyText: tr('暂无云端备份记录', 'No cloud backups yet') },
+          scroll: { x: getUiLanguage() === 'en-US' ? 720 : 620 }, locale: { emptyText: tr('暂无云端备份记录', 'No cloud backups yet') },
         })) : null),
+    renaming ? h(Antd.Modal, {
+      open: true, centered: true, width: 440, rootClassName: 'mc-confirm-dialog',
+      title: commandLabels['backup.cloud.rename'], okText: tr('保存', 'Save'), cancelText: tr('取消', 'Cancel'),
+      okButtonProps: { disabled: !canRename }, onOk: saveName, onCancel: () => setRenaming(undefined),
+    }, h('div', { className: 'mc-confirm-body' },
+      h('p', { className: 'mc-confirm-desc' }, tr('创建时间', 'Created'), ' · ', formatDate(renaming.createdAt)),
+      h(Input, { autoFocus: true, value: newName, 'aria-label': tr('新名称', 'New name'), placeholder: tr('输入新名称', 'Enter a new name'),
+        onChange: event => setNewName(event.target.value),
+        onPressEnter: event => { if (!event.nativeEvent.isComposing) saveName(); },
+      }))) : null,
 
     h('details', { className: 'mintcat-backup-advanced' },
       h('summary', { className: 'mintcat-backup-advanced-label' }, tr('更多恢复选项', 'More recovery options')),

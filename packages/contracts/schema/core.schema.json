@@ -4265,6 +4265,32 @@
       ],
       "additionalProperties": false
     },
+    "BackupCloudDeleteParams": {
+      "type": "object",
+      "properties": {
+        "backupId": { "$ref": "#/$defs/Identifier" },
+        "confirmed": { "type": "boolean", "const": true }
+      },
+      "required": ["backupId", "confirmed"],
+      "additionalProperties": false
+    },
+    "BackupCloudRenameParams": {
+      "type": "object",
+      "properties": {
+        "backupId": { "$ref": "#/$defs/Identifier" },
+        "note": { "type": "string", "minLength": 1 }
+      },
+      "required": ["backupId", "note"],
+      "additionalProperties": false
+    },
+    "BackupCloudRestoreParams": {
+      "type": "object",
+      "properties": {
+        "backupId": { "$ref": "#/$defs/Identifier" }
+      },
+      "required": ["backupId"],
+      "additionalProperties": false
+    },
     "LibraryImportLegacyParams": {
       "type": "object",
       "properties": {

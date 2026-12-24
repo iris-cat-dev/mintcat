@@ -53,11 +53,28 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
         }).map_err(|e| Box::new(super::job_error(request_id, e)))?;
         return Ok(json!(replay.job));
     }
-    if method.starts_with("backup.cloud.") { cloud(&state, request_id)?; }
+    if method == "backup.cloud.delete" && params["confirmed"] != true {
+        return Err(error(request_id, BackupError::Invalid("cloud deletion requires confirmation".into())));
+    }
+    if method == "backup.cloud.rename" && params["note"].as_str().is_none_or(|note| note.trim().is_empty()) {
+        return Err(error(request_id, BackupError::Invalid("backup name required".into())));
+    }
+    // Fetch before taking the maintenance lock. Approval covers these exact bytes,
+    // not a second download or a file selected by the caller.
+    let cloud_bytes = if method == "backup.cloud.restore" {
+        let (cloud, credentials) = cloud(&state, request_id)?;
+        Some(cloud.download(backup_id(&params, request_id)?, &credentials).await.map_err(|e| error(request_id, e))?)
+    } else {
+        if method.starts_with("backup.cloud.") { cloud(&state, request_id)?; }
+        None
+    };
     let approved = requires_approval(method);
     let admitted_codec=codec(&state,request_id)?;
     let operation_id = Uuid::new_v4().to_string();
     let mut target = Target { method: method.into(), params, operation_id, frozen_source: None, source_digest: None, profile_summaries: None, library_digest: None, library_revision:None,owner_epochs:None,module_lock_digest: None,codec_digest:None,lease_id:None };
+    if let Some(bytes) = &cloud_bytes {
+        target.params["format"] = json!(if bytes.starts_with(b"SQLite format 3\0") { "legacy-sqlite" } else { "backup" });
+    }
     // Freeze the explicitly selected input before asking for approval. Approval is never
     // authority over a pathname whose content can change while a human reads the prompt.
     if approved {
@@ -75,17 +92,21 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
         target.library_digest = Some(bound_snapshot.map_err(|e| error(request_id, e))?);
         target.library_revision=Some(state.library.write_epoch().map_err(|e|error(request_id,e.into()))?);
         target.module_lock_digest = Some(module_lock(&state).map_err(|e| error(request_id, e))?);
-        let source = required_path(&target.params, "sourcePath", request_id)?;
         let directory = state.layout.state_dir.join("mintcat.feature-backup").join("inputs");
         fs::create_dir_all(&directory).map_err(|e| file_error(request_id, "restore", Some(&directory), e.into()))?;
         let frozen = directory.join(format!("{}.input", target.operation_id));
         if legacy(&target) {
-            let freeze = if replaces_library(&target) {
-                mintcat_library_service::LibraryStore::snapshot_legacy_database
+            if let Some(bytes) = cloud_bytes {
+                write_new(&frozen, &bytes).map_err(|e| file_error(request_id, "restore", Some(&frozen), e))?;
             } else {
-                mintcat_library_service::LibraryStore::snapshot_legacy_source
-            };
-            freeze(&source, &frozen).map_err(|e| file_error(request_id, "restore", None, e.into()))?;
+                let source = required_path(&target.params, "sourcePath", request_id)?;
+                let freeze = if replaces_library(&target) {
+                    mintcat_library_service::LibraryStore::snapshot_legacy_database
+                } else {
+                    mintcat_library_service::LibraryStore::snapshot_legacy_source
+                };
+                freeze(&source, &frozen).map_err(|e| file_error(request_id, "restore", None, e.into()))?;
+            }
             let (digest, profiles) = match mintcat_library_service::LibraryStore::inspect_legacy_source(&frozen) {
                 Ok(preview) => preview,
                 Err(failure) => {
@@ -96,7 +117,10 @@ pub(super) async fn handle(state: Arc<DaemonState>, method: &str, params: Value,
             target.source_digest = Some(digest);
             target.profile_summaries = Some(profiles);
         } else {
-            let bytes = fs::read(&source).map_err(|e| file_error(request_id, "restore", Some(&source), e.into()))?;
+            let bytes = if let Some(bytes) = cloud_bytes { bytes } else {
+                let source = required_path(&target.params, "sourcePath", request_id)?;
+                fs::read(&source).map_err(|e| file_error(request_id, "restore", Some(&source), e.into()))?
+            };
             let (_,decoded)=codec2.decode(&bytes,&runtime.modules).map_err(|e|error(request_id,e))?;
             state.features.validate(&decoded.owners).map_err(|e|error(request_id,e))?;
             if decoded.owners.keys().ne(state.features.snapshot().map_err(|e|error(request_id,e))?.keys()) {return Err(error(request_id,BackupError::Module("portable owner scope mismatch".into())));}
@@ -245,9 +269,29 @@ async fn execute(state: Arc<DaemonState>, job_id: &str, target: &Target, action:
             state.jobs.begin_commit(job_id).map_err(|e| Box::new(super::job_error(request_id, e)))?;
             json!(cloud.upload(bytes, metadata, &credentials).await.map_err(|e| error(request_id, e))?)
         }
+        "backup.cloud.delete" | "backup.cloud.rename" => {
+            let (cloud, credentials) = cloud(&state, request_id)?;
+            let id = backup_id(&target.params, request_id)?;
+            state.jobs.begin_commit(job_id).map_err(|e| Box::new(super::job_error(request_id, e)))?;
+            let result = if target.method == "backup.cloud.delete" {
+                cloud.delete(id, &credentials).await
+            } else {
+                cloud.rename(id, target.params["note"].as_str().unwrap_or_default(), &credentials).await
+            };
+            match result {
+                Ok(()) => json!({"backupId": id}),
+                Err(rejected @ (BackupError::CloudRejected(_) | BackupError::Invalid(_))) => {
+                    let mut failure = error(request_id, rejected);
+                    failure.job_id = Some(job_id.into());
+                    state.jobs.finish_uncommitted(job_id, Some(*failure)).map_err(|e| Box::new(super::job_error(job_id, e)))?;
+                    return Ok(());
+                }
+                Err(unknown) => return Err(error(request_id, unknown)),
+            }
+        }
         "backup.cloud.download" => {
             let (cloud, credentials) = cloud(&state, request_id)?;
-            let id = target.params.get("backupId").and_then(Value::as_str).ok_or_else(|| error(request_id, BackupError::Invalid("backupId required".into())))?;
+            let id = backup_id(&target.params, request_id)?;
             let path = required_path(&target.params, "targetPath", request_id)?;
             let bytes = cloud.download(id, &credentials).await.map_err(|e| error(request_id, e))?;
             let state2=state.clone(); let job2=job_id.to_owned();
@@ -395,7 +439,7 @@ fn recover(state: &DaemonState, job_id: &str) -> Result<bool, Box<AppError>> {
     let snapshot_digest = digest_json(&snapshot).map_err(|e| error(job_id,e))?;
     let write_epoch = state.library.write_epoch().map_err(|e| error(job_id,e.into()))?;
     let connection = state.jobs.database().connection().map_err(|e| Box::new(super::internal_error(job_id,e.to_string())))?;
-    let mut statement = connection.prepare("SELECT job_id,target_json,checkpoint_json FROM jobs WHERE owner_scope=?1 AND state='recovery-required' AND command IN ('backup.restore','library.import-legacy','library.config-import','backup.export','backup.cloud.download','backup.recover') ORDER BY job_id")
+    let mut statement = connection.prepare("SELECT job_id,target_json,checkpoint_json FROM jobs WHERE owner_scope=?1 AND state='recovery-required' AND command IN ('backup.restore','backup.cloud.restore','library.import-legacy','library.config-import','backup.export','backup.cloud.download','backup.recover') ORDER BY job_id")
         .map_err(|e| Box::new(super::internal_error(job_id,e.to_string())))?;
     let records = statement.query_map([LOCAL_OWNER_SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?)))
         .map_err(|e| Box::new(super::internal_error(job_id,e.to_string())))?
@@ -504,7 +548,7 @@ pub(super) fn startup_recover(state:&DaemonState)->Result<bool,Box<AppError>> {
 pub(super) fn release_terminal_lease(state:&DaemonState,job_id:&str)->Result<(),Box<AppError>> {
     let snapshot=state.jobs.get_job(LOCAL_OWNER_SCOPE,job_id).map_err(|e|Box::new(super::job_error(job_id,e)))?;
     if !matches!(snapshot.state,JobState::Succeeded | JobState::Cancelled | JobState::Failed) {return Ok(());}
-    if !matches!(snapshot.command.as_str(),"backup.export" | "backup.restore" | "backup.recover" | "backup.cloud.upload" | "backup.cloud.download" | "library.import-legacy" | "library.config-import") {return Ok(());}
+    if !requires_approval(&snapshot.command) && !matches!(snapshot.command.as_str(),"backup.export" | "backup.recover" | "backup.cloud.upload" | "backup.cloud.download") {return Ok(());}
     let target:Target=serde_json::from_value(state.jobs.get_job_target(LOCAL_OWNER_SCOPE,job_id).map_err(|e|Box::new(super::job_error(job_id,e)))?).map_err(|e|error(job_id,e.into()))?;
     if let Some(lease)=target.lease_id {
         if let Some(updates)=&state.updates {
@@ -527,6 +571,9 @@ fn binding(state: &DaemonState, target: &Target) -> Result<ActionBinding, Backup
     let source_digest = if legacy(target) { mintcat_library_service::LibraryStore::legacy_source_digest(source)? } else { digest_file(source)? };
     let owner_epochs = import_owner_epochs(state, target)?;
     let mut bound_target = json!({"ownerId":if legacy(target) {"mintcat.library"} else {"mintcat.backup.portable"},"ownerSchemas":{"mintcat.library":5,"mintcat.feature.agent":1,"mintcat.feature.proxy":1},"ownerEpochs":owner_epochs,"dataDirectory":state.layout.state_dir,"method":target.method,"sourceDigest":source_digest,"targetDigest":library_digest});
+    if target.method == "backup.cloud.restore" {
+        bound_target["backupId"] = target.params["backupId"].clone();
+    }
     if replaces_library(target) {
         bound_target["replaceExisting"] = Value::Bool(true);
         bound_target["ownerSchemas"] = json!({"mintcat.library":mintcat_feature_backup::LIBRARY_SCHEMA_VERSION});
@@ -601,6 +648,8 @@ fn inspect(state: &DaemonState, own_job: Option<&str>) -> Result<BackupRuntimeSt
         // Pending human intent has not admitted an owner mutation. Recovery-required
         // maintenance jobs are inspected by their owner marker, never resumed implicitly.
         if phase == "awaiting-approval" { continue; }
+        // Remote-only changes have no local owner state to recover or fence.
+        if matches!(command.as_str(), "backup.cloud.delete" | "backup.cloud.rename") { continue; }
         if command.starts_with("install.") || command == "mods.pack" { blockers.unfinished_install_jobs.push(id.clone()); }
         if !(recovering && (requires_approval(&command) || matches!(command.as_str(),"backup.export" | "backup.cloud.download" | "backup.recover")) && phase == "recovery-required") {
             blockers.active_jobs.push(id);
@@ -706,8 +755,15 @@ fn cloud(state: &DaemonState, request_id: &str) -> Result<(Arc<CloudBackupTransp
 fn prerequisite(request_id: &str, reason: &str) -> Box<AppError> {
     Box::new(AppError { code: "CLOUD_PREREQUISITE".into(), message_key: "backup.cloud.prerequisite".into(), details: json!({"reason":reason}), request_id: request_id.into(), job_id: None, retryable: false, recovery_actions: vec![] })
 }
-fn requires_approval(method: &str) -> bool { matches!(method, "backup.restore" | "library.import-legacy" | "library.config-import") }
-fn legacy(target: &Target) -> bool { target.method == "library.import-legacy" || (target.method == "library.config-import" && target.params["format"] == "legacy-sqlite") }
+fn backup_id<'a>(params: &'a Value, request_id: &str) -> Result<&'a str, Box<AppError>> {
+    params["backupId"].as_str().filter(|id| !id.is_empty())
+        .ok_or_else(|| error(request_id, BackupError::Invalid("backupId required".into())))
+}
+fn requires_approval(method: &str) -> bool { matches!(method, "backup.restore" | "backup.cloud.restore" | "library.import-legacy" | "library.config-import") }
+fn legacy(target: &Target) -> bool {
+    target.method == "library.import-legacy" ||
+        (matches!(target.method.as_str(), "library.config-import" | "backup.cloud.restore") && target.params["format"] == "legacy-sqlite")
+}
 fn replaces_library(target: &Target) -> bool { target.method == "library.import-legacy" && target.params["replaceExisting"] == Value::Bool(true) }
 fn required_path(params: &Value, field: &str, request_id: &str) -> Result<PathBuf, Box<AppError>> {
     let path = params.get(field).and_then(Value::as_str).filter(|path| !path.is_empty()).ok_or_else(|| error(request_id, BackupError::Invalid(format!("{field} required"))))?;
@@ -771,7 +827,8 @@ fn error(request_id: &str, failure: BackupError) -> Box<AppError> {
             | mintcat_library_service::LibraryError::MissingLegacyReference { .. }
             | mintcat_library_service::LibraryError::LegacyIntegrity(_)) => ("INVALID_ARGUMENT", "backup.invalid", false),
         BackupError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ("CONFLICT", "backup.target_exists", false),
-        BackupError::Cloud(_) => ("CLOUD_FAILURE", "backup.cloud.failed", false), _ => ("INTERNAL", "backup.failed", false),
+        BackupError::Cloud(_) | BackupError::CloudRejected(_) => ("CLOUD_FAILURE", "backup.cloud.failed", false),
+        _ => ("INTERNAL", "backup.failed", false),
     };
     Box::new(AppError { code: code.into(), message_key: key.into(), details: json!({"reason":failure.to_string()}), request_id: request_id.into(), job_id: None, retryable, recovery_actions: vec![] })
 }

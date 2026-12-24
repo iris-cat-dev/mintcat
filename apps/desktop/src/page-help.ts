@@ -37,7 +37,11 @@ function pageGuide(route: string, selection: UiSelection | undefined): Guide {
       next: [tr('打开任务中心', 'Open Task Center'), 'downloads'],
     };
     case '/mintcat.feature.backup/backups': return {
-      steps: [tr('换电脑或恢复前先导出当前备份。按文件来源选便携恢复、旧版导入或云端快照。', 'Export your current library first. Restore a portable backup, import older data, or choose a cloud snapshot.'), tr('替换会覆盖当前库。断连时先检查任务结果，不要再次提交。', 'Replacing overwrites the current library. After a disconnect, check the task outcome before submitting again.')],
+      steps: [
+        tr('换电脑或恢复前先导出当前备份。按文件来源选便携恢复、旧版导入或云端快照。', 'Export your current library first. Restore a portable backup, import older data, or choose a cloud snapshot.'),
+        tr('展开「云端快照同步」可下载、恢复、重命名或删除备份。恢复前会列出配置供核对，删除只影响云端副本。', 'Open Cloud snapshot sync to download, restore, rename or delete a backup. Review profiles before restoring. Deletion only affects the cloud copy.'),
+        tr('替换会覆盖当前库。断连时先检查任务结果，不要再次提交。', 'Replacing overwrites the current library. After a disconnect, check the task outcome before submitting again.'),
+      ],
       next: [tr('检查后台与恢复点', 'Check service and recovery points'), 'diagnostics'],
     };
     case '/mintcat.desktop/runtime': return {

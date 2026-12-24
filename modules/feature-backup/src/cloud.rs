@@ -1,5 +1,5 @@
 use std::{collections::BTreeMap, path::Path};
-use mintcat_runtime_broker::{CancellationToken, CredentialBinding, CredentialPlacement, CredentialRef, HttpMethod, NetworkBroker, NetworkRequest, NetworkResponse, Origin};
+use mintcat_runtime_broker::{BrokerError, CancellationToken, CredentialBinding, CredentialPlacement, CredentialRef, HttpMethod, NetworkBroker, NetworkRequest, NetworkResponse, Origin};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
@@ -45,7 +45,12 @@ impl CloudBackupTransport {
         let mut url = self.origin.clone();
         let mut path = url.path_segments_mut().map_err(|_| BackupError::Cloud("invalid endpoint".into()))?;
         path.clear().push("v1").push("backups");
-        if let Some(id) = id { if id.is_empty() { return Err(BackupError::Invalid("backup id empty".into())); } path.push(id); }
+        if let Some(id) = id {
+            if matches!(id.trim(), "" | "." | "..") || id.chars().any(char::is_control) {
+                return Err(BackupError::Invalid("invalid backup id".into()));
+            }
+            path.push(id);
+        }
         if download { path.push("download"); }
         drop(path);
         Ok(url)
@@ -92,10 +97,17 @@ impl CloudBackupTransport {
         atomic_write(target, &bytes, false)?;
         Ok(result)
     }
+    pub async fn rename(&self, id: &str, note: &str, credentials: &dyn CloudCredentialProvider) -> Result<(), BackupError> {
+        let note = note.trim();
+        if note.is_empty() { return Err(BackupError::Invalid("backup name required".into())); }
+        let body = serde_json::to_vec(&serde_json::json!({ "note": note }))?;
+        let response = self.request(HttpMethod::Patch, self.endpoint(Some(id), false)?,
+            BTreeMap::from([("Content-Type".into(), "application/json".into())]), Some(body), Some(credentials)).await?;
+        check_mutation(response)
+    }
     pub async fn delete(&self, id: &str, credentials: &dyn CloudCredentialProvider) -> Result<(), BackupError> {
         let response = self.request(HttpMethod::Delete, self.endpoint(Some(id), false)?, BTreeMap::new(), None, Some(credentials)).await?;
-        checked_bytes(response)?;
-        Ok(())
+        check_mutation(response)
     }
     async fn request(&self, method: HttpMethod, url: Url, headers: BTreeMap<String, String>, body: Option<Vec<u8>>, credentials: Option<&dyn CloudCredentialProvider>) -> Result<NetworkResponse, BackupError> {
         validate_url(&url)?;
@@ -113,7 +125,10 @@ impl CloudBackupTransport {
                 allowed_origins: vec![Origin::from_url(&self.origin).map_err(|_| BackupError::Cloud("invalid credential origin".into()))?],
             });
         }
-        self.network.execute(&request, &CancellationToken::default()).await.map_err(|error| BackupError::Cloud(error.to_string()))
+        self.network.execute(&request, &CancellationToken::default()).await.map_err(|error| match error {
+            BrokerError::Http { status: status @ 400..=499, .. } => BackupError::CloudRejected(status),
+            _ => BackupError::Cloud(error.to_string()),
+        })
     }
 }
 fn validate_url(url: &Url) -> Result<(), BackupError> {
@@ -123,4 +138,14 @@ fn validate_url(url: &Url) -> Result<(), BackupError> {
 fn checked_bytes(response: NetworkResponse) -> Result<Vec<u8>, BackupError> {
     if !(200..300).contains(&response.status) { return Err(BackupError::Cloud(format!("HTTP {}", response.status))); }
     Ok(response.body)
+}
+fn check_mutation(response: NetworkResponse) -> Result<(), BackupError> {
+    if response.status == 204 { return Ok(()); }
+    let body = checked_bytes(response)?;
+    #[derive(Deserialize)]
+    struct Ack { success: bool }
+    if !matches!(serde_json::from_slice::<Ack>(&body), Ok(Ack { success: true })) {
+        return Err(BackupError::Cloud("cloud change was not acknowledged".into()));
+    }
+    Ok(())
 }

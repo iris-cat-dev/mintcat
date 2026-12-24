@@ -1,7 +1,7 @@
 import type { ActionRequired, AppError, JobRef, JobSnapshot } from '@mintcat/sdk-ts';
 import { getSharedRuntime, mountReactView, openConfirmDialog, presentUiError, tr, UserFacingError } from '@mintcat/sdk-ui';
 import type { Disposable, UiContext, UiErrorPresentation } from '@mintcat/sdk-ui';
-import { backupOperation, BackupView, ImportProfileList, isLegacyCloudDownload, isLegacyImportAction, isLegacyReplacementAction, isTerminalJob, legacyReplacementScope, parseLegacyImportReport } from './view';
+import { backupOperation, BackupView, formatDate, ImportProfileList, isLegacyCloudDownload, isLegacyImportAction, isLegacyReplacementAction, isTerminalJob, legacyReplacementScope, parseLegacyImportReport } from './view';
 import type { BackupModel, PendingRequest, TaskView, TrackedTask } from './view';
 
 export type { BackupModel, TrackedTask, TaskView, PendingRequest, LibraryCountSummary, LegacyImportSummary, PortableRestoreSummary } from './view';
@@ -21,12 +21,16 @@ type MutationParams = {
   'backup.recover': Record<string, never>;
   'backup.cloud.upload': { metadata: { createdAt: string; size: number; note?: string } };
   'backup.cloud.download': { backupId: string; targetPath: string };
+  'backup.cloud.delete': { backupId: string; confirmed: true };
+  'backup.cloud.rename': { backupId: string; note: string };
+  'backup.cloud.restore': { backupId: string };
   'library.import-legacy': { sourcePath: string; replaceExisting?: boolean };
   'library.config-import': { sourcePath: string; format: 'backup' | 'legacy-sqlite' };
 };
 const mutationMethods: Record<keyof MutationParams, true> = {
   'backup.export': true, 'backup.restore': true, 'backup.recover': true,
   'backup.cloud.upload': true, 'backup.cloud.download': true,
+  'backup.cloud.delete': true, 'backup.cloud.rename': true, 'backup.cloud.restore': true,
   'library.import-legacy': true, 'library.config-import': true,
 };
 
@@ -127,7 +131,7 @@ export function createBackupController(context: UiContext, options?: { legacyPat
       if (active()) { model.busy = ''; changed(); }
     }
   });
-  const track = (job: JobRef, method: PendingRequest['method'], targetPath = '', replacement = false): void => {
+  const track = (job: JobRef, method: PendingRequest['method'], targetPath = '', replacement = false, backupId?: string): void => {
     if (!active()) return;
     let task = tasks.jobs.find(task => task.jobId === job.jobId);
     if (!task) {
@@ -136,38 +140,42 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     } else if (targetPath) {
       task.targetPath = targetPath;
     }
+    if (backupId) task.backupId = backupId;
     delete task.gone;
     viewFor(task).current = true;
     if (replacement) task.replaceExisting = true;
     syncPolling();
   };
-  const resolve = async (request: PendingRequest): Promise<JobRef | undefined> => {
+  const resolve = async (request: PendingRequest): Promise<void> => {
     const generation = pageGeneration;
     const targetPath = request.targetPath || (typeof request.params.sourcePath === 'string' ? request.params.sourcePath : '');
     const replacement = request.method === 'library.import-legacy' && request.params.replaceExisting === true;
+    const backupId = typeof request.params.backupId === 'string' ? request.params.backupId : undefined;
     model.submitting = request;
     changed();
     try {
       const job = await context.request<JobRef>(request.method, request.params, request.key);
-      if (!active() || generation !== pageGeneration) return undefined;
-      track(job, request.method, targetPath, replacement);
+      if (!active() || generation !== pageGeneration) return;
+      track(job, request.method, targetPath, replacement, backupId);
+      if (request.method === 'library.import-legacy' || request.method === 'backup.restore'
+        || request.method === 'library.config-import' || request.method === 'backup.cloud.restore') {
+        autoConfirmJobs.add(job.jobId);
+      }
       tasks.pending = tasks.pending.filter(item => item.key !== request.key);
       persistTasks();
-      return job;
     } catch (error) {
-      if (!active() || generation !== pageGeneration) return undefined;
+      if (!active() || generation !== pageGeneration) return;
       const failure = appError(error);
       // With no definitive response, only an explicit user action may reuse the original key.
       const issue = presentUiError(error, 'host', { operation: backupOperation(request.method, replacement) });
       if (!failure || (!failure.jobId && issue.kind === 'daemon-unavailable')) {
         submissionFailures.set(request, issue);
-        return undefined;
+        return;
       }
       tasks.pending = tasks.pending.filter(item => item.key !== request.key);
-      if (failure.jobId) track({ jobId: failure.jobId }, request.method, targetPath, replacement);
+      if (failure.jobId) track({ jobId: failure.jobId }, request.method, targetPath, replacement, backupId);
       persistTasks();
       if (!failure.jobId) throw error;
-      return undefined;
     } finally {
       model.submitting = undefined;
       changed();
@@ -180,10 +188,7 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     }
     const request: PendingRequest = { key: crypto.randomUUID(), method, params, targetPath };
     tasks.pending.push(request); persistTasks();
-    const job = await resolve(request);
-    if (job && (method === 'library.import-legacy' || method === 'backup.restore' || method === 'library.config-import')) {
-      autoConfirmJobs.add(job.jobId);
-    }
+    await resolve(request);
     await poll();
   };
   const refresh = async (): Promise<void> => {
@@ -252,13 +257,17 @@ export function createBackupController(context: UiContext, options?: { legacyPat
       }
       const legacy = isLegacyImportAction(action);
       const replacement = isLegacyReplacementAction(action);
+      const cloudId = action.target.method === 'backup.cloud.restore' && typeof action.target.backupId === 'string' ? action.target.backupId : undefined;
+      const cloudRecord = cloudId ? model.records.find(record => record.id === cloudId) : undefined;
       const { confirmed, checked } = await openConfirmDialog({
         title: replacement ? tr('确认替换当前模组库？', 'Replace the current mod library?')
           : legacy ? tr('确认导入旧版数据', 'Import legacy data?') : tr('确认恢复便携备份', 'Restore portable backup?'),
         description: replacement ? legacyReplacementScope : legacy
           ? tr('将以只读方式读取数据库并导入模组与配置，不会修改原文件或覆盖已有配置。', 'MintCat reads this database in read-only mode to import your mods and profiles. The original file will not be changed, and existing profiles will not be overwritten.')
           : tr('将把该便携备份恢复到当前空模组库。便携备份不包含账号凭据。', 'This portable backup will be restored into the current empty mod library. Portable backups do not contain account credentials.'),
-        details: task.targetPath ? [{ label: legacy ? tr('来源文件', 'Source file') : tr('备份文件', 'Backup file'), value: task.targetPath }] : undefined,
+        details: cloudId ? [{ label: tr('云端备份', 'Cloud backup'), value: cloudRecord?.note || cloudId },
+          { label: tr('创建时间', 'Created'), value: cloudRecord ? formatDate(cloudRecord.createdAt) : '' }]
+          : task.targetPath ? [{ label: legacy ? tr('来源文件', 'Source file') : tr('备份文件', 'Backup file'), value: task.targetPath }] : undefined,
         content: getSharedRuntime().React.createElement(ImportProfileList, { source: action.target }),
         checkbox: legacy ? {
           label: tr('同时导入旧版账号凭据', 'Also import legacy account credentials'),
@@ -353,10 +362,15 @@ export function createBackupController(context: UiContext, options?: { legacyPat
           view.failure = cause ? backupFailure(cause, backupOperation(snapshot.command, task.replaceExisting)) : undefined;
           view.error = view.failure ? describeFailure(view.failure) : '';
           if (skipCloud && view.current && refused) setStatus(view.failure, true);
-          if (view.current && !skipCloud && snapshot.state === 'succeeded'
-            && (snapshot.command === 'backup.cloud.upload' || (parseLegacyImportReport(snapshot)?.importedCredentials ?? 0) > 0)) {
-            context.invalidate('cloud-history');
-            void refresh();
+          if (view.current && !skipCloud && snapshot.state === 'succeeded') {
+            const { command, result } = snapshot;
+            if (command === 'backup.cloud.upload' && result && typeof result === 'object' && 'note' in result
+              && fields.note.trim() === result.note) model.updateField('note', '');
+            if (command === 'backup.cloud.upload' || command === 'backup.cloud.delete' || command === 'backup.cloud.rename'
+              || (parseLegacyImportReport(snapshot)?.importedCredentials ?? 0) > 0) {
+              context.invalidate('cloud-history');
+              void refresh();
+            }
           }
           if (snapshot.state === 'awaiting-approval' && previous?.lastSeq !== snapshot.lastSeq) persistTasks();
           changed();
@@ -421,13 +435,28 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     upload: () => submit('backup.cloud.upload', { metadata: { createdAt: new Date().toISOString(), size: 0, ...(fields.note.trim() ? { note: fields.note.trim() } : {}) } }),
     refresh: async () => { if (!skipCloud) { context.invalidate('cloud-history'); await refresh(); } },
     download: backupId => { const targetPath = required('output'); return submit('backup.cloud.download', { backupId, targetPath }, targetPath); },
+    restoreCloud: backupId => submit('backup.cloud.restore', { backupId }),
+    renameCloud: (backupId, note) => submit('backup.cloud.rename', { backupId, note: note.trim() }),
+    deleteCloud: async record => {
+      const generation = pageGeneration;
+      const { confirmed } = await openConfirmDialog({
+        title: tr('删除云端备份？', 'Delete cloud backup?'),
+        description: tr('删除后无法恢复。已下载的文件和本机模组库不会受到影响。', 'This cannot be undone. Downloaded files and your local mod library will not be affected.'),
+        details: [
+          { label: tr('名称', 'Name'), value: record.note || tr('未命名备份', 'Untitled backup') },
+          { label: tr('创建时间', 'Created'), value: formatDate(record.createdAt) },
+          { label: tr('备份编号', 'Backup ID'), value: record.id },
+        ],
+        danger: true, confirmText: tr('永久删除', 'Delete permanently'), signal: context.signal,
+      });
+      if (confirmed && active() && generation === pageGeneration) {
+        await submit('backup.cloud.delete', { backupId: record.id, confirmed: true });
+      }
+    },
     recover: () => submit('backup.recover', {}),
     resolvePending: async request => {
       if (!tasks.pending.includes(request)) return;
-      const job = await resolve(request);
-      if (job && (request.method === 'library.import-legacy' || request.method === 'backup.restore' || request.method === 'library.config-import')) {
-        autoConfirmJobs.add(job.jobId);
-      }
+      await resolve(request);
       await poll();
     },
     reject,
@@ -468,6 +497,7 @@ export function createBackupController(context: UiContext, options?: { legacyPat
     start() {
       if (!active() || subscriptions) return;
       persistFields();
+      if (!skipCloud) context.invalidate('cloud-history');
       subscriptions = [context.onInventoryChanged(async () => {
         if (!active()) return;
         ++pageGeneration;

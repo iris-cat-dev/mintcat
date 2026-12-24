@@ -2,7 +2,7 @@
 
 ### Goals
 - Backup the entire local SQLite database to a cloud service.
-- Allow users to list, download, and restore backups.
+- Allow users to list, download, restore, rename and delete their own backups.
 - Keep the client logic simple and resilient to large files.
 
 ### Non-goals
@@ -62,7 +62,17 @@ Client uploads the file to `uploadUrl` with `headers`, then:
 - Auth: Bearer token
 - Response: `{ success: true }`
 
-### Client Flow (Frontend)
+#### 6) Rename backup
+`PATCH /backups/{id}`
+- Auth: Bearer token
+- Body (JSON): `{ "note": "New name" }`. The name is trimmed and must not be empty.
+- Response: `{ "success": true }`. Only the authenticated user's `Note` changes; ID, creation time and stored bytes are preserved.
+- Errors: 401 without authentication, 404 for missing or other users' backups, 422 for invalid names.
+
+### Modular desktop client
+`backup.cloud.rename` and `backup.cloud.delete` operate on an explicit `backupId`. Deletion requires `confirmed: true`. The desktop refreshes the remote list after a successful change. `backup.cloud.restore` downloads once, freezes the content privately and requires independent approval before importing either a portable archive or a legacy SQLite database into an empty library. It does not use the legacy restart flow below.
+
+### Legacy SQLite client flow
 
 #### Backup
 1. Read local DB file from:

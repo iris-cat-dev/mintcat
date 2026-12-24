@@ -31,6 +31,7 @@ pub enum BackupError {
     #[error("backup maintenance requires explicit recovery")] RecoveryRequired,
     #[error("backup module unavailable or incompatible: {0}")] Module(String),
     #[error("cloud backup failed: {0}")] Cloud(String),
+    #[error("cloud backup request rejected: HTTP {0}")] CloudRejected(u16),
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
