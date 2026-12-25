@@ -621,7 +621,13 @@ impl InteractionHost {
             callback_url,
             idempotency_key,
             "browser-download",
-        )
+        ).map_err(|error| match error {
+            // The grant's unique action_id admits only one of two racing captures.
+            BrokerError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                BrokerError::GrantUnavailable(action_id.to_owned()),
+            other => other,
+        })
     }
 
     pub fn reject_interaction(

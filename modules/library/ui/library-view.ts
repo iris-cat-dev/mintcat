@@ -28,6 +28,7 @@ import {
   overlayProgressPercent,
   parseModUrlLines,
   pendingDownloadRisk,
+  pendingNexusDownload,
   pendingVersionLabel,
   toggleModSelection,
 } from './library-model';
@@ -1365,6 +1366,8 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
     const isDownload = task.job.command === 'library.download.apply';
     const authorizationUrl = isDownload && task.action?.kind === 'browser-download' && task.action.state === 'pending'
       && typeof task.action.target.authorizationUrl === 'string' ? task.action.target.authorizationUrl : undefined;
+    const nexus = pendingNexusDownload(task);
+    const openNexusDownload = actions.openNexusDownload;
     const riskApproval = pendingDownloadRisk(task);
     const riskMod = riskApproval && task.profileId === state.profileId ? items.find(mod => mod.profileModId === riskApproval.target.profileModId) : undefined;
     const riskFile = riskApproval && [riskMod?.displayName ?? target?.displayName, riskApproval.target.displayVersion, riskApproval.target.filename]
@@ -1412,7 +1415,14 @@ export function LibraryView({ subscribe, getSnapshot, actions, page, toolbar, pa
           tr('下载已暂停。仅在信任发布者并了解风险时继续。', 'Download paused. Continue only if you trust the publisher and understand the risk.')),
         h(Antd.Button, { size: 'small', style: { marginTop: 6 }, onClick: () => actions.run(() => actions.approveDownloadRisk(task), tr('确认下载风险', 'Confirm download risk'), riskMod) },
           tr('了解风险，继续下载', 'I understand the risk — continue download'))) : null,
-      authorizationUrl ? h('div', { className: 'library-input-selection' },
+      nexus ? h('div', { className: 'library-input-selection' },
+        h('div', { className: 'library-selection-title' }, openNexusDownload
+          ? tr('在内置窗口登录 Nexus Mods，点击 Slow Download 后将自动继续下载。', 'Sign in to Nexus Mods in the built-in window and click Slow Download to resume automatically.')
+          : tr('请在 MintCat 桌面版中完成 Nexus Mods 下载授权。', 'Use the MintCat desktop app to authorize this Nexus Mods download.')),
+        openNexusDownload ? h(Antd.Button, { size: 'small', icon: icon('DownloadOutlined'),
+          onClick: () => actions.run(() => openNexusDownload(nexus.actionId), tr('打开 Nexus Mods 下载窗口', 'Open Nexus Mods download window')) },
+        tr('重新打开下载窗口', 'Reopen download window')) : null)
+      : authorizationUrl ? h('div', { className: 'library-input-selection' },
         h('div', { className: 'library-selection-title' }, tr('此文件需要先在来源网站完成下载授权。', 'Authorize the download on the source website first.')),
         h(Antd.Button, { size: 'small', icon: icon('ExportOutlined'), onClick: () => actions.run(() => openExternalUrl(authorizationUrl), tr('打开下载授权页面', 'Open download authorization page')) }, tr('打开来源下载页面', 'Open source download page'))) : null,
       task.job.command === 'mods.importLocal' && task.action?.state === 'pending' && ['select-file', 'select-directory'].includes(task.action.kind)

@@ -35,7 +35,8 @@ const sources = {
   nexusmods: {
     apiBase: 'https://api.nexusmods.com/',
     websiteBase: 'https://www.nexusmods.com/',
-    navigationOrigins: ['https://www.nexusmods.com', 'https://nexusmods.com'],
+    navigationOrigins: ['https://www.nexusmods.com', 'https://nexusmods.com',
+      'https://users.nexusmods.com', 'https://challenges.cloudflare.com'],
     downloadOrigins: ['https://cf-files.nexusmods.com', 'https://cf-files.nexus-cdn.com'],
     applicationName: 'MintCat',
     applicationVersion: version,
@@ -45,13 +46,25 @@ const sources = {
 // Migrate only automatic runtime configurations, without replacing custom source settings.
 function migrateCachedRuntime(config) {
   const runtime = JSON.parse(readFileSync(config, 'utf8'));
+  let changed = false;
   if (!Object.hasOwn(runtime, 'sources')) {
     runtime.sources = sources;
-  } else if (runtime.sources?.modio?.apiBase === 'https://api.mod.io/v1/') {
-    runtime.sources.modio.apiBase = sources.modio.apiBase;
+    changed = true;
   } else {
-    return;
+    if (runtime.sources?.modio?.apiBase === 'https://api.mod.io/v1/') {
+      runtime.sources.modio.apiBase = sources.modio.apiBase;
+      changed = true;
+    }
+    const nexus = runtime.sources?.nexusmods;
+    if (nexus?.websiteBase === sources.nexusmods.websiteBase
+      && nexus.navigationOrigins?.length === 2
+      && nexus.navigationOrigins[0] === 'https://www.nexusmods.com'
+      && nexus.navigationOrigins[1] === 'https://nexusmods.com') {
+      nexus.navigationOrigins = sources.nexusmods.navigationOrigins;
+      changed = true;
+    }
   }
+  if (!changed) return;
   const temporary = `${config}.${randomBytes(8).toString('hex')}.tmp`;
   writeFileSync(temporary, JSON.stringify(runtime, null, 2), { flag: 'wx' });
   try {

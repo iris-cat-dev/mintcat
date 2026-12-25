@@ -1,5 +1,6 @@
 mod builtin;
 pub use builtin::register_builtin_sources;
+pub use mintcat_source_nexusmods::validate_nexus_download_callback;
 
 use std::{collections::BTreeMap, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
 use mintcat_feature_backup::{BackupError, MaintenanceGate};

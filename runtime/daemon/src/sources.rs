@@ -631,6 +631,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nexus_browser_download_approves_once_and_resumes_the_frozen_add_job() {
+        use std::time::Duration;
+        use mintcat_sdk::{ActionState, JobSnapshot};
+
+        async fn wait_for(state: &DaemonState, id: &str, expected: JobState) -> JobSnapshot {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let snapshot = state.jobs.get_job(LOCAL_OWNER_SCOPE, id).unwrap();
+                    if snapshot.state == expected { return snapshot; }
+                    match snapshot.state {
+                        JobState::Failed | JobState::RecoveryRequired | JobState::Cancelled | JobState::Succeeded =>
+                            panic!("unexpected {:?}: {:?}", snapshot.state, snapshot.error),
+                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            }).await.unwrap()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, mut exchanges) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut bytes = Vec::new();
+                while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    if stream.read_buf(&mut bytes).await.unwrap() == 0 { break; }
+                }
+                let request = String::from_utf8(bytes).unwrap();
+                let path = request.split_ascii_whitespace().nth(1).unwrap();
+                let (status, body) = match path {
+                    "/v1/games/deeprockgalactic/mods/7.json" =>
+                        ("200 OK", json!({"mod_id":7, "name":"Test mod"}).to_string()),
+                    "/v1/games/deeprockgalactic/mods/7/files.json" =>
+                        ("200 OK", json!({"files":[{
+                            "file_id":10, "name":"Test mod", "version":"1.0", "file_name":"mod.zip",
+                            "category_name":"MAIN", "is_primary":true, "size_in_bytes":5
+                        }]}).to_string()),
+                    "/v1/games/deeprockgalactic/mods/7/files/10/download_link.json" =>
+                        ("403 Forbidden", "{}".into()),
+                    "/v1/games/deeprockgalactic/mods/7/files/10/download_link.json?key=private-nxm&expires=4102444800" => {
+                        sent.send("exchange").unwrap();
+                        ("200 OK", json!([{"URI":format!("http://{address}/mod.zip?token=private-link")}]).to_string())
+                    }
+                    "/mod.zip?token=private-link" => {
+                        sent.send("download").unwrap();
+                        ("200 OK", "bytes".into())
+                    }
+                    _ => ("404 Not Found", "{}".into()),
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(sandbox.path().join("data")).unwrap();
+        let daemon = crate::BoundDaemon::bind(&paths, RuntimeEnvironment::Test).unwrap();
+        let state = &daemon.state;
+        let credential = state.credential_vault.store(SecretValue::new(b"private-api".to_vec()).unwrap()).unwrap();
+        let configuration = serde_json::from_value(json!({"nexusmods":{
+            "apiBase":format!("http://{address}/"), "websiteBase":"https://www.nexusmods.com/",
+            "navigationOrigins":["https://www.nexusmods.com"], "downloadOrigins":[format!("http://{address}")],
+            "applicationName":"MintCat Tests", "applicationVersion":"1", "credentialRef":credential
+        }})).unwrap();
+        let mut game = test_game_descriptor();
+        game.source_bindings = vec![GameSourceBinding {
+            source_id:"nexusmods".into(), remote_game_key:"drg".into(), provider_game_id:"deeprockgalactic".into(),
+        }];
+        state.library.register_game(&state.library_authorization, "register", &mintcat_library_service::GameEnrollmentRequest {
+            signed_descriptor: game.clone(), installation: None,
+        }).unwrap();
+        publish_with_metadata(state, "original".into(), Arc::from([]), vec![game], configuration).unwrap();
+        let request = |method, key, params| application::handle_request(state.clone(), validated(method, key, params), Principal::Human);
+        let profile = request("profiles.create", Some("create"), json!({"gameId":"game:drg","name":"Test"})).await.unwrap();
+        let added = request("mods.add", Some("add"), json!({
+            "profileId":profile["profileId"], "expectedContentRevision":profile["contentRevision"],
+            "reference":{"sourceId":"nexusmods","remoteGameKey":"drg","remoteModId":"7","remoteFileId":"10"}
+        })).await.unwrap();
+        let result = wait_for(state, added["jobId"].as_str().unwrap(), JobState::Succeeded).await.result.unwrap();
+        let job_id = result["downloadJobId"].as_str().unwrap();
+        wait_for(state, job_id, JobState::AwaitingApproval).await;
+        let action = state.jobs.get_job_action(LOCAL_OWNER_SCOPE, job_id).unwrap().unwrap();
+        assert_eq!(action.kind, "browser-download");
+        // The current generation no longer has a Nexus provider.
+        publish_with_metadata(state, "replacement".into(), Arc::from([]), Vec::new(), BTreeMap::new()).unwrap();
+        let approve = |response: Value, revision, key| request("actions.approve", Some(key), json!({
+            "actionId":action.action_id, "expectedRevision":revision, "response":response
+        }));
+        let valid = json!({"callbackUrl":"nxm://deeprockgalactic/mods/7/files/10?key=private-nxm&expires=4102444800"});
+        let assert_private = |value: &str| {
+            for secret in ["nxm://", "private-nxm", "private-api", "private-link"] {
+                assert!(!value.contains(secret));
+            }
+        };
+        for invalid in [
+            json!({"grantId":"forged"}), json!({"approved":true}),
+            json!({"callbackUrl":valid["callbackUrl"],"grantId":"forged"}),
+            json!({"callbackUrl":"nxm://other/mods/7/files/10?key=private-nxm&expires=4102444800"}),
+            json!({"callbackUrl":"nxm://deeprockgalactic/mods/8/files/10?key=private-nxm&expires=4102444800"}),
+            json!({"callbackUrl":"nxm://deeprockgalactic/mods/7/files/11?key=private-nxm&expires=4102444800"}),
+            json!({"callbackUrl":"nxm://deeprockgalactic/mods/7/files/10?key=private-nxm&expires=1"}),
+            json!({"callbackUrl":"https://untrusted.example/mod.zip?token=private-link"}),
+            json!({"callbackUrl":format!("http://{address}/mod.zip?token=private-link")}),
+        ] {
+            let error = approve(invalid, action.revision, "invalid").await.unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert_private(&serde_json::to_string(&error).unwrap());
+        }
+        assert_eq!(approve(valid.clone(), action.revision + 1, "stale").await.unwrap_err().code, "REVISION_CONFLICT");
+        assert_eq!(state.jobs.get_action(LOCAL_OWNER_SCOPE, &action.action_id).unwrap().state, ActionState::Pending);
+
+        let (first, second) = tokio::join!(
+            approve(valid.clone(), action.revision, "accept-a"),
+            approve(valid.clone(), action.revision, "accept-b"),
+        );
+        let (accepted, duplicate) = match (first, second) {
+            (Ok(accepted), Err(duplicate)) | (Err(duplicate), Ok(accepted)) => (accepted, duplicate),
+            _ => panic!("exactly one callback must be admitted"),
+        };
+        assert_eq!(accepted, json!({"jobId":job_id}));
+        assert!(matches!(duplicate.code.as_str(), "REVISION_CONFLICT" | "CONFLICT" | "STALE_PLAN"));
+        assert_private(&serde_json::to_string(&duplicate).unwrap());
+        wait_for(state, job_id, JobState::Succeeded).await;
+        assert_eq!(state.jobs.get_action(LOCAL_OWNER_SCOPE, &action.action_id).unwrap().state, ActionState::Consumed);
+        assert!(approve(valid, action.revision, "replay").await.is_err());
+        assert_eq!(exchanges.try_recv().unwrap(), "exchange");
+        assert_eq!(exchanges.try_recv().unwrap(), "download");
+        assert!(exchanges.try_recv().is_err());
+        let page = request("jobs.watch", None, json!({"jobId":job_id,"afterSeq":0})).await.unwrap();
+        assert_private(&page.to_string());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn approved_legacy_credential_enables_search_and_clear_survives_reload() {
         let tokens = Arc::new(std::sync::Mutex::new(vec!["imported-test-token".into()]));
         let (api_base, server) = spawn_auth_modio_server(tokens).await;

@@ -58,7 +58,7 @@ pub enum DownloadCoordinatorError {
 }
 
 impl DownloadCoordinatorError {
-    fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::Library(LibraryError::StaleOperation | LibraryError::StaleTarget(_)) => "STALE_TARGET",
             Self::Library(LibraryError::StaleFence { .. }) => "STALE_FENCE",

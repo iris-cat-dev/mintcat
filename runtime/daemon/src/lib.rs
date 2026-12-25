@@ -438,7 +438,7 @@ fn spawn_download(
             .await
         {
             eprintln!(
-                "mintcatd download operation {operation_id} failed for job {job_id}: {error}"
+                "mintcatd download operation {operation_id} failed for job {job_id}: {}", error.code()
             );
         }
     });

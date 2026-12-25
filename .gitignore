@@ -2,6 +2,7 @@
 /hook/target
 
 /.idea
+/.env
 /result
 .DS_Store
 Cargo.lock

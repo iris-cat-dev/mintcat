@@ -208,6 +208,7 @@ fn mod_ref(file_id: Option<&str>) -> ModRef {
 
 fn api_file(id: u64, version: &str, category: &str, primary: bool, uploaded: i64) -> Value {
     json!({
+        "id": [id, 123],
         "file_id": id,
         "name": format!("File {id}"),
         "version": version,
@@ -216,7 +217,9 @@ fn api_file(id: u64, version: &str, category: &str, primary: bool, uploaded: i64
         "category_name": category,
         "is_primary": primary,
         "uploaded_timestamp": uploaded,
-        "size": 512
+        "size": 69,
+        "size_kb": 69,
+        "size_in_bytes": 71554
     })
 }
 
@@ -257,7 +260,7 @@ async fn empty_download_scope_allows_read_operations_but_never_authorizes_binary
             (200, json!({
                 "mod_id":7,"name":"Available","summary":"summary","description":"description",
                 "mod_downloads":55,"endorsement_count":4,"version":"2.0","author":"Author",
-                "updated_time":200,"created_time":100,"domain_name":"deeprockgalactic"
+                "updated_timestamp":200,"created_timestamp":100,"domain_name":"deeprockgalactic"
             }))
         }
     }).await;
@@ -384,8 +387,10 @@ async fn detail_urls_and_downloads_preserve_exact_file_identity() {
                     "endorsement_count": 4,
                     "version": "2.0",
                     "author": "Author",
-                    "updated_time": 200,
-                    "created_time": 100,
+                    "created_timestamp": 1704067200,
+                    "created_time": "2024-01-01T00:00:00.000+00:00",
+                    "updated_timestamp": 1704153600,
+                    "updated_time": "2024-01-02T00:00:00.000+00:00",
                     "domain_name": "deeprockgalactic"
                 }),
             )
@@ -421,9 +426,12 @@ async fn detail_urls_and_downloads_preserve_exact_file_identity() {
 
     let detail = fixture
         .provider
-        .get_mod(&game(), &mod_ref(None), &CancellationToken::default())
+        .get_mod(&game(), &parsed, &CancellationToken::default())
         .await
         .unwrap();
+    assert_eq!(detail.mod_ref, parsed);
+    assert_eq!(detail.submitted_at, 1704067200);
+    assert_eq!(detail.updated_at, 1704153600);
     assert_eq!(detail.latest_file.unwrap().remote_file_id, "11");
     let versions = fixture
         .provider
@@ -432,15 +440,16 @@ async fn detail_urls_and_downloads_preserve_exact_file_identity() {
         .unwrap();
     assert_eq!(versions[0].version_id, "file:10");
     assert_eq!(versions[0].review_status, ReviewStatus::Accepted);
-    assert_eq!(versions[0].file_size, 512 * 1024);
+    assert_eq!(versions[0].file_size, 71554);
 
     let descriptor = fixture
         .provider
-        .resolve_download(&game(), &mod_ref(Some("10")), &CancellationToken::default())
+        .resolve_download(&game(), &detail.mod_ref, &CancellationToken::default())
         .await
         .unwrap();
     assert_eq!(descriptor.mod_ref.remote_file_id.as_deref(), Some("10"));
     assert_eq!(descriptor.mod_ref.version_id.as_deref(), Some("file:10"));
+    assert_eq!(descriptor.expected_size, 71554);
     assert_eq!(descriptor.url.path(), "/downloads/old.zip");
     assert_eq!(descriptor.allowed_origins, vec![download_origin]);
     assert!(matches!(
@@ -551,6 +560,18 @@ async fn paid_download_requires_a_constrained_headless_action_then_resumes_once(
         "nxm://deeprockgalactic/mods/7/files/10?key=opaque-key&expires=4102444800&user_id=1",
     )
     .unwrap();
+    assert!(crate::validate_nexus_download_callback(&action, &callback));
+    for wrong in [
+        "nxm://other/mods/7/files/10?key=opaque&expires=4102444800",
+        "nxm://deeprockgalactic/mods/8/files/10?key=opaque&expires=4102444800",
+        "nxm://deeprockgalactic/mods/7/files/11?key=opaque&expires=4102444800",
+        "nxm://deeprockgalactic/mods/7/files/10?key=opaque&expires=1",
+        "nxm://deeprockgalactic/mods/7/files/10?key=one&KEY=two&expires=4102444800",
+        "nxm://deeprockgalactic/mods/7/files/10?key=opaque&expires=4102444800&expires=1",
+        "https://evil.example/download.zip",
+    ] {
+        assert!(!crate::validate_nexus_download_callback(&action, &Url::parse(wrong).unwrap()));
+    }
     assert_eq!(
         fixture
             .host
@@ -621,6 +642,36 @@ async fn paid_download_requires_a_constrained_headless_action_then_resumes_once(
         server.requests.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+}
+
+#[tokio::test]
+async fn manual_download_is_bound_to_the_selected_file_on_the_trusted_cdn() {
+    let server = spawn_server(|request| {
+        if request.contains("/files.json") {
+            let mut files = files_response();
+            files["files"][0]["file_name"] = json!("Old File.zip");
+            (200, files)
+        } else {
+            (403, json!({}))
+        }
+    }).await;
+    let fixture = fixture(&server.origin, vec![Origin::parse("https://cf-files.nexusmods.com").unwrap()], true);
+    let (job, context) = fixture.register_interaction("manual", 60_000);
+    let selected = mod_ref(Some("10"));
+    let cancel = CancellationToken::default();
+    let action = required_action(fixture.provider.resolve_download_or_request_interaction(
+        &job, &context, &game(), &selected, &cancel,
+    ).await.unwrap());
+    let wrong = Url::parse("https://cf-files.nexusmods.com/cdn/123/7/file-11.zip").unwrap();
+    assert!(matches!(fixture.provider.resume_download_from_callback(
+        &action, &game(), &selected, wrong, &cancel,
+    ).await, Err(SourceError::InvalidResponse(_))));
+    let url = Url::parse("https://cf-files.nexusmods.com/cdn/123/7/Old%20File.zip?expires=4102444800").unwrap();
+    assert!(crate::validate_nexus_download_callback(&action, &url));
+    fixture.host.complete_browser_download("owner:test", &action.action_id, action.revision, &url, "manual").unwrap();
+    let descriptor = fixture.provider.resume_download(&action, &game(), &selected, &cancel).await.unwrap();
+    assert_eq!(descriptor.url, url);
+    assert_eq!(descriptor.mod_ref, selected);
 }
 
 #[tokio::test]

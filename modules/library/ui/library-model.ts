@@ -49,6 +49,17 @@ export function pendingDownloadRisk({ job, action }: LibraryTask) {
     ? action : undefined;
 }
 
+export function pendingNexusDownload({ job, action }: Pick<LibraryTask, 'job' | 'action'>) {
+  if (job.command !== 'library.download.apply' || job.state !== 'awaiting-approval'
+    || action?.kind !== 'browser-download' || action.state !== 'pending'
+    || typeof action.target.authorizationUrl !== 'string') return;
+  try {
+    const url = new URL(action.target.authorizationUrl);
+    if (url.protocol === 'https:' && !url.username && !url.password
+      && (url.host === 'www.nexusmods.com' || url.host === 'nexusmods.com')) return action;
+  } catch { /* A malformed source URL cannot identify a Nexus action. */ }
+}
+
 export function mustKeepLibraryTask(job: Pick<JobSnapshot, 'state' | 'error'>): boolean {
   return job.state === 'recovery-required' || job.error?.code === 'RECOVERY_REQUIRED' || job.error?.details?.impact === 'unknown';
 }

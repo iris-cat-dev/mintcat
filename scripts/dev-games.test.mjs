@@ -46,6 +46,23 @@ test('migrates the old mod.io API in a generated config without replacing its ot
   } });
 });
 
+test('adds login and challenge origins only to the generated Nexus navigation policy', async t => {
+  const nexusmods = {
+    websiteBase: 'https://www.nexusmods.com/',
+    navigationOrigins: ['https://www.nexusmods.com', 'https://nexusmods.com'],
+    downloadOrigins: ['https://cf-files.nexusmods.com'],
+  };
+  const config = { ...runtime, sources: { nexusmods } };
+  const { updated } = await cachedRuntime(t, config);
+  const migrated = JSON.parse(updated).sources.nexusmods;
+  assert.ok(migrated.navigationOrigins.includes('https://users.nexusmods.com'));
+  assert.ok(migrated.navigationOrigins.includes('https://challenges.cloudflare.com'));
+  assert.deepEqual(migrated.downloadOrigins, nexusmods.downloadOrigins);
+  nexusmods.navigationOrigins.pop();
+  const custom = await cachedRuntime(t, config);
+  assert.equal(custom.updated, custom.original);
+});
+
 test('leaves a custom mod.io API address in a generated config unchanged', async (t) => {
   const config = { ...runtime, sources: { modio: { apiBase: 'https://custom.example/v1/' } } };
   const { updated } = await cachedRuntime(t, config);

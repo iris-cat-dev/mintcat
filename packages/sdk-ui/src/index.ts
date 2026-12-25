@@ -98,6 +98,7 @@ export class SessionStore {
 export type UiOnlineModJob = { jobId: string; profileId: string; downloadFollowed?: true };
 export interface UiOnlineModJobs {
   list(): UiOnlineModJob[];
+  onTrack(listener: (jobId: string) => void, signal: AbortSignal): void;
   track(jobId: string, profileId: string): void;
   followDownload(parentJobId: string, downloadJobId: string): void;
   dismiss(jobIds: ReadonlySet<string>): void;
@@ -105,11 +106,19 @@ export interface UiOnlineModJobs {
 export function createOnlineModJobs(session: SessionStore): UiOnlineModJobs {
   const key = 'workbench/online-mod-jobs';
   const list = () => session.get<UiOnlineModJob[]>(key, 1, []);
+  const observers = new Set<(jobId: string) => void>();
   return {
     list,
+    onTrack(listener, signal) {
+      if (signal.aborted) return;
+      observers.add(listener);
+      signal.addEventListener('abort', () => observers.delete(listener), { once: true });
+    },
     track(jobId, profileId) {
       const jobs = list();
-      if (!jobs.some(job => job.jobId === jobId)) session.set(key, 1, [...jobs, { jobId, profileId }]);
+      if (jobs.some(job => job.jobId === jobId)) return;
+      session.set(key, 1, [...jobs, { jobId, profileId }]);
+      for (const notify of observers) notify(jobId);
     },
     followDownload(parentJobId, downloadJobId) {
       const jobs = list();
@@ -119,6 +128,7 @@ export function createOnlineModJobs(session: SessionStore): UiOnlineModJobs {
       parent.downloadFollowed = true;
       if (!jobs.some(job => job.jobId === downloadJobId)) jobs.push({ jobId: downloadJobId, profileId: parent.profileId });
       session.set(key, 1, jobs);
+      for (const notify of observers) notify(downloadJobId);
     },
     dismiss(jobIds) {
       const jobs = list();

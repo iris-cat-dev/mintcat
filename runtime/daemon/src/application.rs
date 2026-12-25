@@ -487,11 +487,78 @@ async fn dispatch(state: Arc<DaemonState>, request: ValidatedRequest, principal:
     }
 }
 
+fn approve_browser_download(
+    state: &DaemonState,
+    id: &str,
+    action: ActionRequired,
+    expected_revision: u64,
+    callback: &url::Url,
+    key: &str,
+) -> Result<Value> {
+    use mintcat_runtime_broker::BrokerError;
+    use mintcat_sdk::ActionState;
+
+    let job_failure = |error| Box::new(job_error(id, error));
+    if action.revision != expected_revision {
+        return Err(job_failure(JobError::RevisionConflict {
+            expected: expected_revision, actual: action.revision,
+        }));
+    }
+    if action.state != ActionState::Pending {
+        return Err(failure(id, "CONFLICT", "actions.invalid_state", json!({"state":action.state})));
+    }
+    let now = now_ms().map_err(|error| Box::new(internal_error(id, error.to_string())))?;
+    if action.target["expiresAtMs"].as_i64().is_none_or(|expires| expires <= now) {
+        return Err(job_failure(JobError::ActionExpired));
+    }
+    if !mintcat_source_service::validate_nexus_download_callback(&action, callback) {
+        return Err(failure(id, "INVALID_ARGUMENT", "actions.response_invalid", json!({"reason":"invalid_callback"})));
+    }
+
+    // Resolve the frozen download before issuing a one-time grant. A new provider
+    // configuration must never receive an authorization for an older operation.
+    let job = state.jobs.action_job(LOCAL_OWNER_SCOPE, &action.action_id).map_err(job_failure)?;
+    let snapshot = state.jobs.get_job(LOCAL_OWNER_SCOPE, &job.job_id).map_err(job_failure)?;
+    let target = state.jobs.get_job_target(LOCAL_OWNER_SCOPE, &job.job_id).map_err(job_failure)?;
+    if snapshot.command != "library.download.apply" || snapshot.state != JobState::AwaitingApproval
+        || target["operationId"] != action.operation_id
+        || target["inputsHash"] != action.plan_hash
+        || target["moduleLockDigest"] != action.module_lock_digest
+    {
+        return Err(job_failure(JobError::StalePlan));
+    }
+    let generation = sources::for_job(state, &job.job_id)
+        .map_err(|_| failure(id, "MODULE_UNAVAILABLE", "source.frozen_generation", json!({})))?;
+    state.interaction_host.complete_browser_download(
+        LOCAL_OWNER_SCOPE, &action.action_id, expected_revision, callback, key,
+    ).map_err(|error| match error {
+        BrokerError::Jobs(error) => job_failure(error),
+        BrokerError::InteractionMismatch(_) => failure(id, "INVALID_ARGUMENT", "actions.response_invalid", json!({"reason":"invalid_callback"})),
+        BrokerError::GrantUnavailable(_) => failure(id, "CONFLICT", "actions.invalid_state", json!({"reason":"already_submitted"})),
+        _ => failure(id, "INTERNAL", "jobs.storage_failed", json!({"category":"interaction"})),
+    })?;
+    spawn_download(generation.downloads, job.job_id.clone(), action.operation_id.clone(), Some(action));
+    value(id, job)
+}
+
 async fn action_command(state:Arc<DaemonState>,request:ValidatedRequest)->Result<Value> {
     let id=rpc_id_string(&request.envelope.id);
     if let Command::ActionsApprove(input)=&request.command {
         let action=state.jobs.get_action(LOCAL_OWNER_SCOPE,&input.action_id).map_err(|error|Box::new(job_error(&id,error)))?;
         let key=request.envelope.idempotency_key.as_deref().expect("validated mutation key");
+        if action.kind == "browser-download" {
+            // Never pass a client-supplied grantId (or the callback itself) to generic approval.
+            let callback = input.response.as_object().filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.get("callbackUrl")?.as_str())
+                .and_then(|raw| url::Url::parse(raw).ok())
+                .ok_or_else(|| failure(&id, "INVALID_ARGUMENT", "actions.response_invalid", json!({"required":"callbackUrl"})))?;
+            let revision = input.expected_revision;
+            let key = key.to_owned();
+            let request_id = id.clone();
+            return tokio::task::spawn_blocking(move || {
+                approve_browser_download(&state, &request_id, action, revision, &callback, &key)
+            }).await.map_err(|_| failure(&id, "INTERNAL", "jobs.storage_failed", json!({"category":"interaction"})))?;
+        }
         if matches!(action.kind.as_str(),"select-file"|"select-directory") {
             let path=input.response.get("selectedPath").and_then(Value::as_str).ok_or_else(||failure(&id,"INVALID_ARGUMENT","interaction.selected_path",json!({"required":"selectedPath"})))?;
             let input=input.clone(); let path=PathBuf::from(path); let state2=state.clone(); let key=key.to_owned(); let id2=id.clone();

@@ -192,6 +192,15 @@ impl NexusProvider {
                 "Nexus callback download origin is not trusted".to_owned(),
             ));
         }
+        // A manual Slow Download yields a signed CDN URL, not an nxm file ID.
+        // Bind its decoded final path component to the selected REST file.
+        let filename = callback.path_segments().and_then(|mut path| path.next_back())
+            .and_then(|name| percent_encoding::percent_decode_str(name).decode_utf8().ok());
+        if selected.file_name.is_empty() || filename.as_deref() != Some(selected.file_name.as_str()) {
+            return Err(SourceError::InvalidResponse(
+                "Nexus browser download does not match the selected file".to_owned(),
+            ));
+        }
         Ok(self.download_descriptor(mod_ref, selected, callback, None))
     }
 
@@ -424,7 +433,8 @@ impl NexusProvider {
             headers: BTreeMap::new(),
             credential: None,
             expires_at,
-            expected_size: file_size(&file),
+            // The transfer verifier requires an exact length, not rounded KiB.
+            expected_size: file.size_in_bytes.unwrap_or(0),
             expected_md5: None,
         }
     }
@@ -563,7 +573,7 @@ impl SourceProvider for NexusProvider {
     ) -> Result<SourceMod, SourceError> {
         let detail = self.detail(game, mod_ref, cancellation).await?;
         let files = self.files(game, mod_ref, cancellation).await?;
-        map_detail(self, game, detail, select_default_file(files))
+        map_detail(self, game, mod_ref, detail, select_default_file(files))
     }
 
     async fn list_versions(
@@ -736,15 +746,15 @@ struct ApiMod {
     #[serde(default)]
     uploaded_by: String,
     #[serde(default)]
-    updated_time: i64,
+    updated_timestamp: i64,
     #[serde(default)]
-    created_time: i64,
+    created_timestamp: i64,
     domain_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct ApiFile {
-    #[serde(alias = "id")]
+    // Nexus may also send a composite `id` array alongside the numeric `file_id`.
     file_id: u64,
     #[serde(default)]
     name: String,
@@ -758,6 +768,7 @@ struct ApiFile {
     is_primary: bool,
     #[serde(default)]
     uploaded_timestamp: i64,
+    size_in_bytes: Option<u64>,
     size: Option<u64>,
     size_kb: Option<u64>,
 }
@@ -937,6 +948,41 @@ fn query_value(url: &Url, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Reject mismatched links before consuming a pending one-shot browser action.
+pub fn validate_nexus_download_callback(action: &ActionRequired, callback: &Url) -> bool {
+    if action.kind != "browser-download" || !callback.username().is_empty()
+        || callback.password().is_some() || callback.fragment().is_some()
+    {
+        return false;
+    }
+    let allowed = |field: &str, value: &str| {
+        action.target[field].as_array().is_some_and(|items| items.iter().any(|item| item == value))
+    };
+    if callback.scheme() == "https" {
+        return allowed("callbackOrigins", &callback.origin().ascii_serialization());
+    }
+    if callback.scheme() != "nxm" || callback.port().is_some() || !allowed("callbackSchemes", "nxm") {
+        return false;
+    }
+    let Some(page) = action.target["authorizationUrl"].as_str().and_then(|s| Url::parse(s).ok()) else {
+        return false;
+    };
+    let Ok(origin) = Origin::from_url(&page) else { return false };
+    if !allowed("allowedNavigationOrigins", origin.as_str()) {
+        return false;
+    }
+    let (Ok(Some(target)), Ok(Some(link))) = (
+        parse_nexus_url(&page, Some(&origin)), parse_nexus_url(callback, None),
+    ) else {
+        return false;
+    };
+    let unique = |name: &str| callback.query_pairs().filter(|(k, _)| k.eq_ignore_ascii_case(name)).count() == 1;
+    target.domain == link.domain && target.mod_id == link.mod_id && target.file_id == link.file_id
+        && unique("key") && unique("expires")
+        && link.key.is_some_and(|key| !key.trim().is_empty())
+        && link.expires.is_some_and(|expires| now_seconds().is_ok_and(|now| expires > now))
+}
+
 fn validate_callback_identity(
     callback: &ParsedNexusUrl,
     game: &SourceGameBinding,
@@ -1006,12 +1052,13 @@ fn map_search_mod(
 fn map_detail(
     provider: &NexusProvider,
     game: &SourceGameBinding,
+    mod_ref: &ModRef,
     detail: ApiMod,
     latest: Option<ApiFile>,
 ) -> Result<SourceMod, SourceError> {
     let latest_file = latest.map(map_file).transpose()?;
     Ok(SourceMod {
-        mod_ref: base_mod_ref(game, detail.mod_id),
+        mod_ref: mod_ref.clone(),
         name: detail.name,
         summary: detail.summary,
         description: detail.description,
@@ -1025,8 +1072,8 @@ fn map_detail(
         tags: Vec::new(),
         maturity_flags: 0,
         review_status: ReviewStatus::Accepted,
-        submitted_at: detail.created_time,
-        updated_at: detail.updated_time,
+        submitted_at: detail.created_timestamp,
+        updated_at: detail.updated_timestamp,
         downloads: detail.mod_downloads,
         subscribers: 0,
         rating: detail.endorsement_count as f64,
@@ -1143,12 +1190,8 @@ fn select_default_file(files: Vec<ApiFile>) -> Option<ApiFile> {
 }
 
 fn file_size(file: &ApiFile) -> u64 {
-    let raw = file.size.or(file.size_kb).unwrap_or(0);
-    if raw > 0 && raw < 1024 * 1024 {
-        raw.saturating_mul(1024)
-    } else {
-        raw
-    }
+    file.size_in_bytes
+        .unwrap_or_else(|| file.size_kb.or(file.size).unwrap_or(0).saturating_mul(1024))
 }
 
 fn base_mod_ref(game: &SourceGameBinding, mod_id: u64) -> ModRef {

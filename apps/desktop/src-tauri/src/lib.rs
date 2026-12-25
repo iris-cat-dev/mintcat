@@ -1,4 +1,5 @@
 mod diagnostics;
+mod nexus_download;
 mod store_game;
 mod supporter_link;
 mod window_placement;
@@ -1231,6 +1232,7 @@ pub fn run() {
             rescue_log,
             diagnostics::export_diagnostics,
             open_external_url,
+            nexus_download::open_nexus_download,
             supporter_link::supporter_link_pending,
             supporter_link::supporter_link_discard,
             supporter_link::supporter_link_confirm,

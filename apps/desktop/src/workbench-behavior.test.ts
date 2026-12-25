@@ -441,7 +441,6 @@ describe('bundled workbench pages', () => {
     expect(calls).toHaveBeenCalledWith('/isolated-test', 'profiles.create', {
       gameId, name: 'Default', displayName: '默认配置', active: true,
     }, expect.any(String));
-    expect(calls).toHaveBeenCalledWith('/isolated-test', 'install.receipts', { installationId }, undefined);
     expect(calls.mock.calls.filter(([, method]) => method === 'games.register')).toHaveLength(1);
     expect(labeledButton(root, '打开快速设置向导')).toBeUndefined();
     expect(root.textContent).toContain('当前配置暂无模组');
@@ -608,12 +607,10 @@ describe('bundled workbench pages', () => {
     await React.act(async () => { releaseInventory(); });
     expect(labeledButton(root, '一键安装')?.disabled).toBe(false);
     expect(toolbar.textContent).toContain('pinned');
-    expect(calls.mock.calls.filter(([, method]) => method === 'install.receipts').map(([, , params]) => params)).toContainEqual({ installationId: 'new' });
     await React.act(async () => { await workbench!.navigate('/mintcat.library/game-directories'); });
     expect(select('游戏版本').value).toBe('other');
     await React.act(async () => { const dirs = select('已关联目录'); dirs.value = 'original'; dirs.dispatchEvent(new Event('change', { bubbles: true })); });
     await React.act(async () => { await workbench!.navigate('/mintcat.library/library'); });
-    expect(calls.mock.calls.filter(([, method]) => method === 'install.receipts').at(-1)?.[2]).toEqual({ installationId: 'original' });
     expect(toolbar.textContent).toContain('pinned');
   });
   it('guides imported profiles without a linked game folder to settings before installing', async () => {
@@ -1521,6 +1518,84 @@ describe('bundled workbench pages', () => {
     expect(root.querySelectorAll('.library-task-card')).toHaveLength(1);
     expect(root.querySelector('.library-task-list')?.textContent).not.toContain('job-download-1');
     expect(rescue).not.toHaveBeenCalled();
+  });
+  it.each([true, false])('follows a search add to Nexus authorization after navigation (native: %s)', async native => {
+    const game = { gameId: 'game:drg', gameKey: 'drg', displayName: 'Deep Rock Galactic', installations: [] };
+    const profile = { gameId: game.gameId, profileId: 'p', active: true, name: 'Test', displayName: 'Test', contentRevision: 1 };
+    const binding = { sourceId: 'nexusmods', remoteGameKey: 'deeprockgalactic' };
+    const descriptor = { ...game, variants: [], sourceBindings: [binding] };
+    const pageUrl = 'https://www.nexusmods.com/deeprockgalactic/mods/12?tab=files&file_id=34';
+    let actionId = 'first', revision = 1;
+    const calls = vi.mocked(requestApplication).mockImplementation(async (_dir, method, params) => {
+      switch (method) {
+        case 'modules.list': return { generationId: 'g', modules: [{ moduleId: 'mintcat.game.drg', enabled: true, game: { ...game, descriptor } }] };
+        case 'games.list': return { items: [game] };
+        case 'profiles.list': return { items: [profile] };
+        case 'mods.list':
+        case 'groups.list': return { profileId: 'p', contentRevision: 1, items: [], total: 0 };
+        case 'profiles.contentState': return { profileId: 'p', contentRevision: 1, writable: true, recoveryRequired: false, operations: [] };
+        case 'sources.list': return { sources: [{ sourceId: binding.sourceId, credentialConfigured: true }] };
+        case 'sources.search': return { items: [{ reference: { ...binding, remoteModId: '12' }, displayName: 'Nexus mod' }] };
+        case 'mods.add': return { jobId: 'add' };
+        case 'jobs.watch': {
+          const parent = 'jobId' in params && params.jobId === 'add';
+          const lastSeq = parent ? 1 : revision;
+          const snapshot = parent
+            ? { jobId: 'add', command: 'mods.add', state: 'succeeded', result: { downloadJobId: 'download' } }
+            : { jobId: 'download', command: 'library.download.apply', state: 'awaiting-approval' };
+          return { snapshot: { ...snapshot, lastSeq, ...jobTimes }, nextAfterSeq: lastSeq, retentionStartSeq: 1, resetRequired: false,
+            events: parent || ('afterSeq' in params && params.afterSeq === lastSeq) ? [] : [{ seq: lastSeq, details: { actionId } }] };
+        }
+        case 'actions.get': return { actionId, revision: 1, kind: 'browser-download', state: 'pending',
+          target: { authorizationUrl: actionId === 'other' ? 'https://example.test/file' : pageUrl } };
+        default: throw new Error(`Unexpected request ${method}`);
+      }
+    });
+    const launch = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('isTauri', native);
+    if (native) {
+      mockWindows('main');
+      mockIPC((command, args) => command === 'open_nexus_download' || command === 'open_external_url'
+        ? launch(command, args) : null, { shouldMockEvents: true });
+    }
+    try {
+      history.replaceState(null, '', '#/mintcat.ui.search/search');
+      const { root } = await open();
+      await clickButton(root, '添加');
+      await React.act(async () => {
+        await workbench!.navigate('/mintcat.desktop/settings');
+        await vi.advanceTimersByTimeAsync(2250);
+      });
+      const first = ['open_nexus_download', { dataDir: '/isolated-test', actionId: 'first' }];
+      expect(launch.mock.calls).toEqual(native ? [first] : []);
+      await React.act(async () => { await workbench!.navigate('/mintcat.library/downloads'); });
+      expect(labeledButton(root, '打开来源下载页面')).toBeUndefined();
+      if (!native) {
+        expect(root.textContent).toContain('桌面版中完成 Nexus Mods 下载授权');
+        expect(labeledButton(root, '重新打开下载窗口')).toBeUndefined();
+        return;
+      }
+      expect(root.textContent).toContain('Slow Download');
+      expect(launch.mock.calls).toEqual([first]);
+      await clickButton(root, '重新打开下载窗口');
+      actionId = 'other'; revision++;
+      await React.act(async () => { await vi.advanceTimersByTimeAsync(750); });
+      expect(labeledButton(root, '打开来源下载页面')).toBeDefined();
+      expect(launch.mock.calls).toEqual([first, first]);
+      actionId = 'second'; revision++;
+      launch.mockRejectedValueOnce(new Error('private callback'));
+      await React.act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(root.querySelector('.module-notice')?.textContent).toContain('未能打开 Nexus Mods 下载窗口');
+      expect(root.textContent).not.toContain('private callback');
+      const second = ['open_nexus_download', { dataDir: '/isolated-test', actionId: 'second' }];
+      expect(launch.mock.calls).toEqual([first, first, second]);
+      await clickButton(root, '重新打开下载窗口');
+      expect(launch.mock.calls).toEqual([first, first, second, second]);
+      expect(calls.mock.calls.some(([, method]) => method === 'actions.approve')).toBe(false);
+    } finally {
+      vi.stubGlobal('isTauri', false);
+      if (native) clearMocks();
+    }
   });
   it.each([true, false])('routes native file drops through approval and highlights only a committed insert: %s', async inserted => {
     const paths = ['/fixture/baseline.pak'], profileId = 'profile', gameId = 'game:drg';

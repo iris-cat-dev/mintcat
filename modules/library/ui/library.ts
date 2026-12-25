@@ -37,6 +37,7 @@ import {
   sameDeployTarget,
   modSourceUrl,
   pendingDownloadRisk,
+  pendingNexusDownload,
   shouldRefreshLibrary,
 } from './library-model';
 import type { DeployProgress, DeployTarget, ModSortMode } from './library-model';
@@ -141,6 +142,7 @@ export interface LibraryActions {
   cancelTask(task: LibraryTask): Promise<void>; rejectSelection(task: LibraryTask): Promise<void>;
   cancelInstall(jobId: string): Promise<void>;
   approveDownloadRisk(task: LibraryTask): Promise<void>;
+  openNexusDownload?: (actionId: string) => Promise<void>;
   approveSelection(task: LibraryTask, path: string): Promise<void>;
   dismissTask(jobId: string): void;
   clearCompletedTasks(): void;
@@ -221,8 +223,17 @@ function addedModIdentity(snapshot: JobSnapshot, profileId: string, displayName?
   return { profileModId: result.profileModId, modId: result.modId, displayName: displayName ?? '' };
 }
 
+interface DownloadWatch {
+  track(jobId: string): void;
+  observe(job: JobSnapshot, action?: ActionRequired): void;
+}
+
 interface LibraryRuntime {
-  application: Pick<UiContext, 'call' | 'request' | 'signal'>;
+  application: Pick<UiContext, 'call' | 'request' | 'signal' | 'onlineModJobs'> & {
+    openNexusDownload?: LibraryActions['openNexusDownload'];
+    reportFailure(error: unknown): void;
+  };
+  downloads?: DownloadWatch;
   tracked: Map<string, TrackedTask>;
   deployments: ReadonlyMap<string, ActiveDeployment>;
   unconfirmedInstalls: Set<string>;
@@ -238,9 +249,82 @@ export interface LibraryPages {
   mountDownloads(root: HTMLElement, context: UiContext): Disposable;
 }
 
+type JobCursor = Pick<TrackedTask, 'afterSeq' | 'actionId' | 'lastEvent'>;
+
+async function readTrackedJob(context: Pick<UiContext, 'call'>, jobId: string, cursor: JobCursor, current: () => boolean) {
+  for (;;) {
+    const page = await context.call('jobs.watch', { jobId, afterSeq: cursor.afterSeq, limit: 200 });
+    if (!current()) return;
+    const job = page.snapshot;
+    const watchProgress = ['library.download.apply', 'install.plan', 'mods.pack', 'install.apply'].includes(job.command);
+    for (const event of page.events) {
+      if (typeof event.details?.actionId === 'string') cursor.actionId = event.details.actionId;
+      if (watchProgress) cursor.lastEvent = foldInstallJobProgressEvent(cursor.lastEvent, event);
+    }
+    const previous = cursor.afterSeq;
+    cursor.afterSeq = page.nextAfterSeq;
+    if (cursor.afterSeq < job.lastSeq && cursor.afterSeq > previous) continue;
+    const action = job.state === 'awaiting-approval' && cursor.actionId
+      ? await context.call('actions.get', { actionId: cursor.actionId }) : undefined;
+    return { job, action };
+  }
+}
+
+function missingJob(error: unknown): boolean {
+  return error instanceof MintcatRpcError && error.appError.code === 'NOT_FOUND' && error.appError.messageKey === 'jobs.not_found';
+}
+
+// The mounted Task Center/library normally supplies snapshots. While it is detached,
+// follow only unfinished online jobs, including adds accepted after navigation.
+function watchDownloads(application: LibraryRuntime['application'], detached: () => boolean): DownloadWatch | undefined {
+  const { onlineModJobs, signal, openNexusDownload, reportFailure } = application;
+  if (!openNexusDownload) return;
+  const pending = new Map<string, JobCursor>();
+  const opened = new Set<string>();
+  const track = (jobId: string) => {
+    if (!pending.has(jobId)) pending.set(jobId, { afterSeq: 0 });
+  };
+  onlineModJobs.onTrack(track, signal);
+  for (const job of onlineModJobs.list()) if (!job.downloadFollowed) track(job.jobId);
+  const observe = (job: JobSnapshot, action?: ActionRequired) => {
+    if (TERMINAL_JOB_STATES.has(job.state)) pending.delete(job.jobId);
+    else if (job.command === 'library.download.apply') track(job.jobId);
+    const nexus = pendingNexusDownload({ job, action });
+    if (!nexus || opened.has(nexus.actionId)) return;
+    // A failed or manually closed window is retried only by the Task Center button.
+    opened.add(nexus.actionId);
+    void openNexusDownload(nexus.actionId).catch(reportFailure);
+  };
+  let reading = false;
+  const current = () => !signal.aborted && detached();
+  const timer = window.setInterval(async () => {
+    if (reading || !pending.size || !current()) return;
+    reading = true;
+    try {
+      for (const [jobId, cursor] of pending) {
+        if (!current()) return;
+        try {
+          const result = await readTrackedJob(application, jobId, cursor, current);
+          if (!current() || !result) return;
+          observe(result.job, result.action);
+          const child = onlineAddDownload(result.job).jobId;
+          if (child) onlineModJobs.followDownload(jobId, child);
+        } catch (error) {
+          if (!current()) return;
+          pending.delete(jobId);
+          if (!missingJob(error)) reportFailure(error);
+        }
+      }
+    } finally { reading = false; }
+  }, 750);
+  signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+  return { observe, track };
+}
+
 export function createLibraryPages(application: LibraryRuntime['application']): LibraryPages {
   // Page navigation detaches the view, not the install or its accepted jobs.
   let runtime: LibraryRuntime | undefined;
+  const downloads = watchDownloads(application, () => !runtime?.view);
   const mount = (root: HTMLElement, context: UiContext, page: LibraryPage): Disposable => {
     if (!runtime) {
       const tracked = new Map<string, TrackedTask>();
@@ -253,7 +337,7 @@ export function createLibraryPages(application: LibraryRuntime['application']): 
           });
         }
       }
-      runtime = { application, tracked, deployments, selectionEpoch: 0, unconfirmedInstalls: new Set() };
+      runtime = { application, downloads, tracked, deployments, selectionEpoch: 0, unconfirmedInstalls: new Set() };
     }
     return mountLibraryPage(root, context, page, runtime);
   };
@@ -708,10 +792,9 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     });
   const watchTrackedJob = async (jobId: string, task: TrackedTask, session: number) => {
     try {
-      return await context.call('jobs.watch', { jobId, afterSeq: task.afterSeq, limit: 200 });
+      return await readTrackedJob(context, jobId, task, () => alive() && session === epoch);
     } catch (error) {
-      if (!(error instanceof MintcatRpcError) || error.appError.code !== 'NOT_FOUND'
-        || error.appError.messageKey !== 'jobs.not_found') throw error;
+      if (!missingJob(error)) throw error;
       if (alive() && session === epoch && tracked.get(jobId) === task) {
         // Browser state can outlive the daemon's job database. An old entry must not block later jobs.
         tracked.delete(jobId);
@@ -727,38 +810,23 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     syncOnlineModJobs();
     const session = epoch, tasks: LibraryTask[] = [];
     for (const [jobId, trackedTask] of tracked) {
-      let pageResult = await watchTrackedJob(jobId, trackedTask, session);
-      while (pageResult) {
-        if (!alive() || session !== epoch) return;
-        const watchProgress = ['library.download.apply', 'install.plan', 'mods.pack', 'install.apply'].includes(pageResult.snapshot.command);
-        for (const event of pageResult.events) {
-          if (typeof event.details?.actionId === 'string') trackedTask.actionId = event.details.actionId;
-          if (watchProgress) trackedTask.lastEvent = foldInstallJobProgressEvent(trackedTask.lastEvent, event);
-        }
-        const previous = trackedTask.afterSeq;
-        trackedTask.afterSeq = pageResult.nextAfterSeq;
-        if (pageResult.nextAfterSeq >= pageResult.snapshot.lastSeq || pageResult.nextAfterSeq <= previous) break;
-        pageResult = await watchTrackedJob(jobId, trackedTask, session);
-      }
+      const result = await watchTrackedJob(jobId, trackedTask, session);
       if (!alive() || session !== epoch) return;
-      if (!pageResult) continue;
-      const action = pageResult.snapshot.state === 'awaiting-approval' && trackedTask.actionId
-        ? await context.call('actions.get', { actionId: trackedTask.actionId }) : undefined;
-      if (!alive() || session !== epoch) return;
-      if (tracked.get(jobId) !== trackedTask) continue;
-      const download = onlineAddDownload(pageResult.snapshot);
-      const added = addedModIdentity(pageResult.snapshot, trackedTask.profileId, trackedTask.targetMod?.displayName);
+      if (!result || tracked.get(jobId) !== trackedTask) continue;
+      const { job, action } = result;
+      runtime.downloads?.observe(job, action);
+      const download = onlineAddDownload(job);
+      const added = addedModIdentity(job, trackedTask.profileId, trackedTask.targetMod?.displayName);
       if (added) trackedTask.targetMod = added;
       if (download.jobId) {
         followAddDownload(jobId, download.jobId);
         const child = tracked.get(download.jobId);
         if (child && added) child.targetMod = added;
       }
-      const job = pageResult.snapshot;
       const progress = trackedTask.lastEvent ? deployJobProgress(job, trackedTask.lastEvent) : undefined;
       tasks.push({ profileId: trackedTask.profileId, job, action, downloadErrorCode: download.errorCode, targetMod: trackedTask.targetMod,
         progress, deployTarget: mustKeepLibraryTask(job) ? trackedTask.deployTarget : undefined });
-      const { command, state: jobState } = pageResult.snapshot;
+      const { command, state: jobState } = job;
       const deployTarget = trackedTask.deployTarget;
       const active = deployTarget && state.deployments.get(deployTarget.gameId);
       const watchingApply = command === 'install.apply' && active?.jobId === jobId ? active : undefined;
@@ -776,7 +844,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           if (jobState === 'succeeded' && sameDeployTarget(state, target)) await pollContent();
           if (!alive() || session !== epoch) return;
           const current = sameDeployTarget(state, target);
-          const result = pageResult.snapshot.result;
+          const result = job.result;
           const committed = result !== null && typeof result === 'object' && 'disposition' in result
             && result.disposition === 'committed' && !('cancelRequestedDuringCommit' in result && result.cancelRequestedDuringCommit);
           const applied = current && jobState === 'succeeded' && committed && apply?.selection === runtime.selectionEpoch
@@ -794,7 +862,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
                 ? tr(`已将 ${enabledCount} 个已启用模组写入游戏目录，现在可以启动游戏。`, `${enabledCount} enabled ${enabledCount === 1 ? 'mod has' : 'mods have'} been written to your game folder. Ready to launch.`)
                 : tr('已成功写入游戏目录，现在可以启动游戏。', 'Written to your game folder. Ready to launch.'),
             } : undefined,
-            message: page === 'downloads' && error ? '' : error ?? (jobState === 'succeeded' ? '' : deployJobProgress(pageResult.snapshot).label),
+            message: page === 'downloads' && error ? '' : error ?? (jobState === 'succeeded' ? '' : deployJobProgress(job).label),
           } : undefined);
           if (applied) {
             clearTimeout(feedbackTimer);
@@ -820,7 +888,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         }
         trackedTask.notifyFailure = false;
         if (localImport && jobState === 'succeeded') {
-          const result = pageResult.snapshot.result;
+          const result = job.result;
           if (result && typeof result === 'object' && 'profileModCreated' in result && result.profileModCreated === true
             && 'profileId' in result && result.profileId === state.profileId
             && 'profileModId' in result && typeof result.profileModId === 'string') {
@@ -899,6 +967,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
     }
   };
   const actions: LibraryActions = {
+    openNexusDownload: runtime.application.openNexusDownload,
     run,
     async locateMod(identity, profileId) {
       if (!alive() || state.profileId !== profileId) return;
@@ -1124,6 +1193,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         expectedContentRevision: revision, selection: value === 'auto' ? { kind: 'auto' } : { kind: 'pinned', versionId: value.slice(7) },
         mode: 'prepare-and-apply' }, crypto.randomUUID());
       track(job.jobId, profileId, { notifyFailure: true, targetMod: { displayName: mod.displayName, profileModId: mod.profileModId, modId: mod.modId } });
+      runtime.downloads?.track(job.jobId);
       if (session === epoch && profileId === state.profileId && alive()) await poll();
     },
     async importLocal(inputKind, groupId) {
@@ -1358,6 +1428,7 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
         mode: 'prepare-and-apply',
       }, crypto.randomUUID());
       track(job.jobId, profileId, { notifyFailure: true, targetMod: target && { displayName: target.displayName, profileModId: target.profileModId, modId: target.modId } });
+      runtime.downloads?.track(job.jobId);
       if (session === epoch && profileId === state.profileId && alive()) await poll();
     },
     async checkConflicts() {
@@ -1665,7 +1736,10 @@ function mountLibraryPage(root: HTMLElement, context: UiContext, page: LibraryPa
           contentRevision: revision,
           isSelected,
           onProgress: progress,
-          onTrackDownload: jobId => track(jobId, profileId, { showMessage: isSelected() }),
+          onTrackDownload: jobId => {
+            track(jobId, profileId, { showMessage: isSelected() });
+            runtime.downloads?.track(jobId);
+          },
           onTrackPlan: jobId => track(jobId, profileId, { showMessage: isSelected() }),
           onPlanFinished: jobId => {
             if (tracked.delete(jobId)) persistJobs();

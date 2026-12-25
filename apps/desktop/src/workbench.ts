@@ -1,6 +1,6 @@
 import { COMMAND_SPECS } from '@mintcat/sdk-ts';
 import type { CommandName, CommandParams, CommandResult } from '@mintcat/sdk-ts';
-import { Disposables, QueryCache, SessionStore, createOnlineModJobs, getLastUiSelection, getSharedRuntime, kit, mountGameSettings, mountReactView, openConfirmDialog, presentUiError, publishUiSelection, renderUiError, subscribeUiSelection, tr } from '@mintcat/sdk-ui';
+import { Disposables, QueryCache, SessionStore, UserFacingError, createOnlineModJobs, getLastUiSelection, getSharedRuntime, kit, mountGameSettings, mountReactView, openConfirmDialog, presentUiError, publishUiSelection, renderUiError, subscribeUiSelection, tr } from '@mintcat/sdk-ui';
 import type { Disposable, GameModuleList, PageMount, UiContext, UiNavigationIcon, UiOnlineModJobs } from '@mintcat/sdk-ui';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { createLibraryPages, mountGameDirectories, type LibraryPages } from '../../../modules/library/ui';
@@ -167,7 +167,22 @@ export class Workbench implements Disposable {
   constructor(private root: HTMLElement, private dataDir: string, private rescue: (error: unknown) => void, gamesContainer?: HTMLElement, navigationRoot?: HTMLElement, private toolbarRoot?: HTMLElement, private readonly options: WorkbenchOptions = {}) {
     this.session = new SessionStore(window.localStorage, `mintcat.workbench.session.v1/${encodeURIComponent(dataDir)}`);
     this.onlineModJobs = createOnlineModJobs(this.session);
-    this.builtinPages = createBuiltinPages(createLibraryPages(this.applicationContext(this.libraryController.signal)));
+    this.builtinPages = createBuiltinPages(createLibraryPages({
+      ...this.applicationContext(this.libraryController.signal),
+      onlineModJobs: this.onlineModJobs,
+      openNexusDownload: isTauri() ? async actionId => {
+        try {
+          await invoke('open_nexus_download', { dataDir, actionId });
+          if (this.notice.dataset.source === 'downloads') this.clearNotice();
+        } catch {
+          throw new UserFacingError(tr(
+            '未能打开 Nexus Mods 下载窗口。请在「任务中心」重新打开窗口，或取消下载。',
+            'Could not open the Nexus Mods download window. Reopen it in Task Center or cancel the download.',
+          ), undefined, 'downloads');
+        }
+      } : undefined,
+      reportFailure: error => { if (!this.closed) this.showFailure(error, 'downloads'); },
+    }));
     this.pages = [...this.builtinPages, emptyGameSettingsPage];
     this.route = this.session.get('workbench/route', 1, '');
     this.navigation.ariaLabel = tr('工作台导航', 'Workbench navigation'); this.navigation.className = 'app-sidebar';
@@ -392,8 +407,9 @@ export class Workbench implements Disposable {
     this.notice.replaceChildren(content, dismiss);
     this.noticeTimer = window.setTimeout(() => { this.clearNotice(); }, 5_000);
   }
-  private showFailure(cause: unknown, source?: 'inventory' | 'assistant'): void {
+  private showFailure(cause: unknown, source?: 'inventory' | 'assistant' | 'downloads'): void {
     const operation = source === 'inventory' ? tr('刷新游戏支持插件', 'Refresh game plugins')
+      : source === 'downloads' ? tr('处理下载授权', 'Handle download authorization')
       : source === 'assistant' ? tr('打开助手', 'Open assistant') : this.mounted?.page.title;
     const error = presentUiError(cause, 'host', { operation });
     if (source === 'inventory' && this.inventoryFailureTitle === error.title) return;
