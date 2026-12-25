@@ -6,15 +6,15 @@ use std::{fs, io::{Cursor, ErrorKind, Read}, path::Path, sync::Mutex, time::{Dur
 use anyhow::{ensure, Context, Result};
 use mintcat_game_api::{
     GameBuildPlan, GameBuildProgress, GameDescriptor, WorkerGameBuildRequest,
-    WorkerGameBuildResponse, WorkerGamePreparationResponse, WorkerInputGrant,
-    GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION,
+    WorkerGameBuildResponse, WorkerGamePreparationResponse, WorkerGamePreparationResult, WorkerInputGrant,
+    GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION, MAX_PREPARATION_REPORT_BYTES,
 };
 use mintcat_integrator_core::uasset_utils::asset_registry::{AssetRegistry, Writable};
 use mintcat_runtime_artifacts::{ArtifactGrant, ArtifactStore};
 use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
 use mintcat_runtime_release::{load_trust_root, read_json, sha256, verify_package, VerificationPolicy};
 use mintcat_runtime_supervisor::{Invocation, ModuleSupervisor, SupervisorError};
-use mintcat_sdk::ScopedProviderBinding;
+use mintcat_sdk::{ArtifactRef, ScopedProviderBinding, MAX_WORKER_FRAME_BYTES};
 use mintcat_unreal_pak::{PakBuildTarget, PakBundleWriter};
 use serde_json::{json, Value};
 
@@ -138,6 +138,59 @@ fn pak(path: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(writer.finish()?.into_inner())
 }
 
+/// Two PAKs are sufficient to exceed the control-frame limit without large files.
+async fn exercise_large_preparation(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &str,
+    workspace: &Path, content: &str, base: &ArtifactRef, template: &WorkerGameBuildRequest) -> Result<u64> {
+    const PATHS: usize = 11_000;
+    const WINNER: &str = "profile-mod:11111111-1111-4111-8111-111111111111";
+    const SHADOWED: &str = "profile-mod:22222222-2222-4222-8222-222222222222";
+    let path = |index: usize| format!("{content}/Content/Mods/TEST-ONLY/Shared/ConflictingAsset_{index:06}.bin");
+    let mut request = template.clone();
+    let input = request.plan.ordered_inputs.pop().context("fixture input absent")?;
+    request.inputs.clear();
+    let base_grant = store.grant_blob(base)?;
+    request.base_grant_id = base_grant.descriptor.grant_id.clone();
+    let mut grants = vec![base_grant];
+    for id in [WINNER, SHADOWED] {
+        let mut writer = PakBundleWriter::new(Cursor::new(Vec::new()), &[], &PakBuildTarget::default())?;
+        for index in 0..PATHS {
+            writer.write_file(&path(index), id.as_bytes())?;
+        }
+        let mut pak = writer.finish()?;
+        pak.set_position(0);
+        let artifact = store.publish_blob_reader(&mut pak, Some("application/vnd.unreal.pak".into()))?;
+        let grant = store.grant_blob(&artifact)?;
+        request.plan.ordered_inputs.push(mintcat_game_api::PlannedGameInput {
+            input_id: id.into(), remote_mod_id: id.into(), artifact, ..input.clone()
+        });
+        request.inputs.push(WorkerInputGrant {
+            input_id: id.into(), mod_id: id.into(), grant_id: grant.descriptor.grant_id.clone(),
+        });
+        grants.push(grant);
+    }
+    request.plan.plan_hash = mintcat_game_api::build_plan_hash(&request.plan)?;
+    let bytes = supervisor.invoke_game_build(invocation(scope, "build.prepare", serde_json::to_value(request)?, &grants),
+        None, |value, outputs| {
+            let WorkerGamePreparationResult::Report(report) = serde_json::from_value(value)
+                .map_err(|error| SupervisorError::InvalidOutput(error.to_string()))? else {
+                return Err(SupervisorError::InvalidOutput("large preparation remained inline".into()));
+            };
+            let grant = report.preparation_report;
+            let preparation: WorkerGamePreparationResponse = outputs.read_json(&grant, MAX_PREPARATION_REPORT_BYTES)?;
+            if grant.size <= MAX_WORKER_FRAME_BYTES as u64
+                || preparation.conflicts.len() != PATHS
+                || preparation.conflicts.iter().enumerate().any(|(index, conflict)|
+                    conflict.relative_path != path(index) || conflict.winner_input_id != WINNER
+                    || conflict.shadowed_input_ids != [SHADOWED])
+            {
+                return Err(SupervisorError::InvalidOutput("large preparation lost or changed a conflict".into()));
+            }
+            Ok(grant.size)
+        }).await?;
+    ensure_clean_build_workspace(workspace)?;
+    Ok(bytes)
+}
+
 async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &str,
     digest: &str, signed_descriptor: &Value, proof: &Path, workspace: &Path, variant_id: &str) -> Result<Value> {
     let described = invoke(supervisor, scope, "describe", json!({}), &[]).await?;
@@ -256,6 +309,9 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
             Ok(adopted)
         }).await?;
     ensure_clean_build_workspace(workspace)?;
+    let large_preparation_bytes = exercise_large_preparation(
+        supervisor, store, scope, workspace, content, &base, &pack,
+    ).await?;
     let stages = stages.into_inner()?;
     use GameBuildProgress::*;
     ensure!(stages == [Scan(0), Conflicts, Materialize(0), Game, Merge(0), Write, Verify],
@@ -277,6 +333,7 @@ async fn exercise(supervisor: &ModuleSupervisor, store: &ArtifactStore, scope: &
         "installation":"PASS synthetic layout and immutable artifact fingerprint only",
         "planning":"PASS actual worker build.plan with signed resource digest",
         "preparation":"PASS actual worker build.prepare inspects authorized synthetic PAK input; signed patch context transported",
+        "largePreparationReportBytes": large_preparation_bytes,
         "unauthorizedInput":unauthorized_input, "forgedResourceSignature":forged_signature,
         "unsignedArchivePath":unsigned_archive, "nonInstallableMarkerArchive":marker_rejection,
         "packOnlyProgress":stages, "packOnlyOutput":adopted,

@@ -67,6 +67,9 @@ export function downloadProblem(code: string, reason: string, message: string, s
 }
 
 export function installProblem(reason: string, modName?: string): Explanation {
+  if (reason === 'worker_frame_too_large') return { kind: 'install-failed', retryable: false, action: 'diagnostics',
+    title: tr('游戏插件的单条消息过大', 'Game plugin message too large'),
+    description: tr('游戏插件与后台之间传输的一条消息超过了固定大小限制。可在「诊断与恢复」中查看和导出错误详情。', 'A message between the game plugin and the background service exceeded the fixed size limit. View and export the error details in Diagnostics & recovery.') };
   const mod = (title: string, description: string): Explanation => ({ kind: 'install-mod', title, description, retryable: false });
   if (reason === 'mod_asset_path' || /failed to populate asset registry.*failed to get game path/i.test(reason)) {
     return mod(tr('模组包内的文件路径有误', 'Invalid path inside the mod package'),

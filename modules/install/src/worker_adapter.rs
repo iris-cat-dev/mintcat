@@ -3,8 +3,9 @@ use std::{collections::BTreeMap, fs::{self, File, Metadata}, io::ErrorKind, path
 use mintcat_game_api::{
     DeployPrecondition, GameBuildPlan, GameBuildProgress, GameDescriptor, GameVariantDescriptor, LegacyInstallReport,
     ValidatedGameInstallation, WorkerGameBuildRequest, WorkerGameBuildResponse,
-    WorkerGameDependency, WorkerGameDeployRequest, WorkerGamePreparationResponse, WorkerInputGrant,
+    WorkerGameDependency, WorkerGameDeployRequest, WorkerGamePreparationResult, WorkerInputGrant,
     GAME_ADAPTER_CONTRACT_ID, GAME_ADAPTER_CONTRACT_VERSION,
+    MAX_PREPARATION_REPORT_BYTES,
 };
 use mintcat_loader_ue4ss::{
     DeploymentContentKind, DRG_PAKSYNC_RESOURCE_ID, supports_drg_paksync_receiver,
@@ -211,12 +212,16 @@ impl WorkerGameAdapter {
     }
 
     fn invoke<T: DeserializeOwned>(&self, method: &str, params: Value, grants: &[ArtifactGrant]) -> Result<T, String> {
+        self.invoke_typed(method, params, grants).map_err(|error| error.to_string())
+    }
+
+    fn invoke_typed<T: DeserializeOwned>(&self, method: &str, params: Value, grants: &[ArtifactGrant]) -> Result<T, SupervisorError> {
         let value = self.handle.block_on(self.supervisor.invoke(Invocation {
             scope_id: &self.scope, contract_id: GAME_ADAPTER_CONTRACT_ID,
             contract_version: GAME_ADAPTER_CONTRACT_VERSION, method, params, grants,
             deadline: Duration::from_secs(60 * 30),
-        })).map_err(|error| error.to_string())?;
-        serde_json::from_value(value).map_err(|error| error.to_string())
+        }))?;
+        serde_json::from_value(value).map_err(|error| SupervisorError::InvalidOutput(error.to_string()))
     }
 
     fn patch_package(&self) -> Result<Option<&ModuleLease>, String> {
@@ -370,7 +375,7 @@ impl GameInstallAdapter for WorkerGameAdapter {
         if room_sync_receiver_only {
             plan_params["roomSyncReceiverOnly"] = json!(true);
         }
-        let build_plan: GameBuildPlan = self.invoke("build.plan", plan_params, &[])?;
+        let build_plan: GameBuildPlan = self.invoke_typed("build.plan", plan_params, &[])?;
         let mut grants = Vec::with_capacity(request.input_grants.len() + 1);
         grants.push(base_grant);
         for input in &request.profile.ordered_inputs {
@@ -415,8 +420,12 @@ impl GameInstallAdapter for WorkerGameAdapter {
                 if request.cancellation.is_requested() {
                     return Err(SupervisorError::BuildCancelled);
                 }
-                let preparation: WorkerGamePreparationResponse = serde_json::from_value(value)
-                    .map_err(|error| SupervisorError::InvalidOutput(error.to_string()))?;
+                let preparation = match serde_json::from_value(value)
+                    .map_err(|error| SupervisorError::InvalidOutput(error.to_string()))? {
+                    WorkerGamePreparationResult::Inline(preparation) => preparation,
+                    WorkerGamePreparationResult::Report(report) =>
+                        outputs.read_json(&report.preparation_report, MAX_PREPARATION_REPORT_BYTES)?,
+                };
                 let prepared_grants: BTreeMap<_, _> = preparation.grants.iter()
                     .map(|grant| (grant.digest.as_str(), grant)).collect();
                 for file in preparation.companion_manifests.iter().flat_map(|manifest| &manifest.files) {
@@ -468,7 +477,7 @@ impl GameInstallAdapter for WorkerGameAdapter {
                 };
                 preconditions.insert(target.to_ascii_lowercase(), expected);
             }
-            Some(self.invoke("deploy.plan", serde_json::to_value(WorkerGameDeployRequest {
+            Some(self.invoke_typed("deploy.plan", serde_json::to_value(WorkerGameDeployRequest {
                 build_plan: build_plan.clone(), built_outputs: outputs.clone(),
                 loader_manifests: companion_manifests.clone(), preconditions,
             }).map_err(|error| error.to_string())?, &[])? )

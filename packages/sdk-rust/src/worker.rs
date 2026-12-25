@@ -12,6 +12,7 @@ use crate::{
 
 pub const WORKER_PROTOCOL_VERSION: u64 = 1;
 pub const MAX_WORKER_FRAME_BYTES: usize = 1024 * 1024;
+pub const WORKER_FRAME_TOO_LARGE_CODE: &str = "WORKER_FRAME_TOO_LARGE";
 pub const WORKER_INSTANCE_ID_ENV: &str = "MINTCAT_WORKER_INSTANCE_ID";
 pub const WORKER_MODULE_ID_ENV: &str = "MINTCAT_WORKER_MODULE_ID";
 pub const WORKER_MODULE_VERSION_ENV: &str = "MINTCAT_WORKER_MODULE_VERSION";
@@ -291,7 +292,25 @@ where
                 error: Some(*error),
             },
         };
-        write_worker_message(&mut output, &response).await?;
+        match write_worker_message(&mut output, &response).await {
+            Err(WorkerProtocolError::FrameTooLarge { actual }) => {
+                // The rejected response has not written a prefix or any payload.
+                // Report the request failure without losing the worker connection.
+                let error = worker_app_error(
+                    &response.id,
+                    WORKER_FRAME_TOO_LARGE_CODE,
+                    "worker.frame_too_large",
+                    json!({"actualBytes": actual, "limitBytes": MAX_WORKER_FRAME_BYTES}),
+                );
+                write_worker_message(&mut output, &WorkerResponse {
+                    id: response.id,
+                    ok: false,
+                    result: None,
+                    error: Some(*error),
+                }).await?;
+            }
+            result => result?,
+        }
         if shutdown {
             return Ok(());
         }

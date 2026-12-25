@@ -81,7 +81,7 @@ async fn handle(
                 return game_inputs::prepare(
                     &request, params, &descriptor(),
                     mintcat_loader_ue4ss::Ue4ssSettings::rogue_core(), &engine, &store, &report,
-                ).and_then(|result| serde_json::to_value(result).map_err(Into::into))
+                ).and_then(|result| result.into_worker_value(&store, &staging))
                     .map_err(RogueCoreError::from);
             }
             let builder = RogueCoreBuilder::open_with_engine(

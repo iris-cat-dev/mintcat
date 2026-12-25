@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     future::Future,
-    io::Write,
+    io::{self, Write},
     path::Path,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -50,9 +50,9 @@ use mintcat_runtime_updates::UpdatesCoordinator;
 use mintcat_source_service::SourceApplication;
 use mintcat_sdk::{
     ActionRequired, AppError, ApplicationCommand, DoctorCheck, DoctorCheckStatus, DownloadMode,
-    DownloadOverlay, DownloadOverlayItem, JobState, JsonRpcId, ProfilesContentStateResult,
-    RecoveryAction, SystemDoctorResult, SystemStatusResult, TransferState as ContractTransferState,
-    ValidatedRequest,
+    DownloadOverlay, DownloadOverlayItem, JobSnapshot, JobState, JsonRpcId,
+    ProfilesContentStateResult, RecoveryAction, SystemDoctorResult, SystemStatusResult,
+    TransferState as ContractTransferState, ValidatedRequest,
 };
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -839,16 +839,25 @@ fn handle_core_request(state: &DaemonState, request: ValidatedRequest) -> Result
         }
         ApplicationCommand::JobsGet(params) => job_value(
             &request_id,
-            state.jobs.get_job(LOCAL_OWNER_SCOPE, &params.job_id),
+            state
+                .jobs
+                .get_job(LOCAL_OWNER_SCOPE, &params.job_id)
+                .map(project_job_conflict_report),
         ),
         ApplicationCommand::JobsWatch(params) => job_value(
             &request_id,
-            state.jobs.events_after(
-                LOCAL_OWNER_SCOPE,
-                &params.job_id,
-                params.after_seq,
-                params.limit.unwrap_or(256),
-            ),
+            state
+                .jobs
+                .events_after(
+                    LOCAL_OWNER_SCOPE,
+                    &params.job_id,
+                    params.after_seq,
+                    params.limit.unwrap_or(256),
+                )
+                .map(|mut page| {
+                    page.snapshot = project_job_conflict_report(page.snapshot);
+                    page
+                }),
         ),
         ApplicationCommand::JobsCancel(params) => {
             let idempotency_key = envelope
@@ -1127,6 +1136,47 @@ fn profile_content_state_value(
         operations,
     })
     .map_err(|error| Box::new(internal_error(request_id, error.to_string())))
+}
+
+fn project_job_conflict_report(mut snapshot: JobSnapshot) -> JobSnapshot {
+    // Leave room for the rest of the result, the watch events and the RPC envelope.
+    const MAX_INLINE_CONFLICT_BYTES: usize = mintcat_runtime_ipc::MAX_FRAME_BYTES / 2;
+
+    if !matches!(snapshot.command.as_str(), "install.plan" | "mods.pack") {
+        return snapshot;
+    }
+    let Some(summary) = snapshot
+        .result
+        .as_mut()
+        .and_then(|result| result.get_mut("summary"))
+        .and_then(Value::as_object_mut)
+    else {
+        return snapshot;
+    };
+    let Some(winners) = summary.get("winners").and_then(Value::as_array) else {
+        return snapshot;
+    };
+    // Measure the actual JSON bytes (including escapes), stopping at the budget without copying
+    // the list. Only this response snapshot is changed; the full result remains in the job store.
+    if serde_json::to_writer(InlineConflictBudget(MAX_INLINE_CONFLICT_BYTES), winners).is_err() {
+        let count = winners.len();
+        summary.remove("winners");
+        summary.insert("conflictCount".to_owned(), Value::from(count));
+    }
+    snapshot
+}
+
+struct InlineConflictBudget(usize);
+
+impl Write for InlineConflictBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or(io::ErrorKind::WriteZero)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn job_value<T: serde::Serialize>(
@@ -1459,6 +1509,109 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn job_reads_bound_inline_conflict_reports_without_changing_stored_results() {
+        use mintcat_runtime_ipc::MAX_FRAME_BYTES;
+        use mintcat_runtime_jobs::EventUpdate;
+        use mintcat_sdk::{validate_command_result, JsonRpcResponse};
+
+        let sandbox = tempdir().unwrap();
+        let paths = RuntimePaths::new(sandbox.path().join("data")).unwrap();
+        let daemon = BoundDaemon::bind(&paths, RuntimeEnvironment::Test).unwrap();
+        let jobs = daemon.job_store();
+        for (command, final_state) in [
+            ("install.plan", JobState::AwaitingApproval),
+            ("mods.pack", JobState::Succeeded),
+        ] {
+            for (count, projected) in [(3, false), (10_000, true)] {
+                let mut stored = json!({
+                    "summary": {
+                        "orderedInputIds": ["profile-mod:first", "profile-mod:second"],
+                        "warnings": ["fixture order warning"]
+                    }
+                });
+                if command == "install.plan" {
+                    stored["planId"] = json!("plan:fixture");
+                    stored["planHash"] = json!(format!("sha256:{}", "a".repeat(64)));
+                    stored["actionId"] = json!("action:fixture");
+                    stored["requiredApprovals"] = json!(["native-code-execution"]);
+                    stored["preservedUe4ssModEntryPoints"] = json!(["Mods/Fixture/Scripts/main.lua"]);
+                } else {
+                    stored["outputs"] = json!([{ "targetRelativePath": "Content/Paks/Fixture.pak" }]);
+                    stored["companionManifests"] = json!([]);
+                }
+                let mut expected = stored.clone();
+                stored["summary"]["winners"] = Value::Array(
+                    (0..count)
+                        .map(|index| {
+                            json!({
+                                "relativePath": format!("FSD/Content/Environment/Meshes/Shared/SM_Fixture_{index:05}.uasset"),
+                                "winnerInputId": "profile-mod:first",
+                                "winnerDisplayName": "Environment Remaster",
+                                "shadowedInputIds": ["profile-mod:second"],
+                                "shadowedDisplayNames": ["High Resolution Assets"],
+                                "rule": "first-input-wins"
+                            })
+                        })
+                        .collect(),
+                );
+                if projected {
+                    assert!(serde_json::to_vec(&stored).unwrap().len() > 2 * MAX_FRAME_BYTES);
+                    expected["summary"]["conflictCount"] = json!(count);
+                } else {
+                    expected = stored.clone();
+                }
+
+                let job = jobs
+                    .register_job(RegisterJob {
+                        command: command.to_owned(),
+                        owner_scope: LOCAL_OWNER_SCOPE.to_owned(),
+                        idempotency_key: format!("conflict-fixture:{command}:{count}"),
+                        request_hash: request_hash(&json!({})).unwrap(),
+                        target: json!({}),
+                        confirmation_policy: ConfirmationPolicy::Required,
+                    })
+                    .unwrap();
+                let job_id = job.job.job_id;
+                jobs.append_event(&job_id, EventUpdate::state("prepare", JobState::Preparing))
+                    .unwrap();
+                jobs.append_event(&job_id, EventUpdate::state("build", JobState::Running))
+                    .unwrap();
+                let mut event = EventUpdate::state("verified", final_state.clone());
+                event.result = Some(stored.clone());
+                jobs.append_event(&job_id, event).unwrap();
+
+                for method in ["jobs.get", "jobs.watch"] {
+                    let params = if method == "jobs.get" {
+                        json!({"jobId": job_id})
+                    } else {
+                        json!({"jobId": job_id, "afterSeq": 0})
+                    };
+                    let request = mintcat_sdk::decode_request_value(json!({
+                        "jsonrpc": "2.0", "id": method, "method": method, "contractVersion": 1,
+                        "sessionGeneration": daemon.state.generation_id, "deadlineMs": 5_000,
+                        "params": params
+                    }))
+                    .unwrap();
+                    let wire = handle_core_request(&daemon.state, request).unwrap();
+                    let snapshot = if method == "jobs.get" { &wire } else { &wire["snapshot"] };
+                    assert_eq!(snapshot["result"], expected, "{method}: {command}");
+                    assert_eq!(snapshot["state"], json!(final_state));
+                    validate_command_result(method, 1, &wire).unwrap();
+                    let response = JsonRpcResponse {
+                        jsonrpc: "2.0".to_owned(),
+                        id: JsonRpcId::String(method.to_owned()),
+                        result: Some(wire),
+                        error: None,
+                    };
+                    assert!(serde_json::to_vec(&response).unwrap().len() <= MAX_FRAME_BYTES);
+                }
+                let persisted = jobs.get_job(LOCAL_OWNER_SCOPE, &job_id).unwrap();
+                assert_eq!(persisted.result, Some(stored));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn desktop_session_survives_idle_gaps_and_renews_after_daemon_handoff() {

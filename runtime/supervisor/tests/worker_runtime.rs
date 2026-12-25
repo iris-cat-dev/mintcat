@@ -10,6 +10,7 @@ use mintcat_runtime_supervisor::{
 use mintcat_sdk::{
     ModuleActivation, ModuleComponent, ModuleFile, ModuleManifest, ModuleSignature, ModuleState,
     ProvidedContract, ScopedProviderBinding, SignatureAlgorithm,
+    MAX_WORKER_FRAME_BYTES,
 };
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -82,6 +83,28 @@ async fn executes_real_worker_computation_and_artifact_grants_across_versions() 
     assert!(supervisor.snapshots().iter().any(|instance|
         instance.instance_id == first_instance && instance.lifecycle == InstanceLifecycle::Active
     ));
+
+    let limit = MAX_WORKER_FRAME_BYTES as u64;
+    let outgoing = supervisor.invoke(Invocation {
+        scope_id: "scope-a", contract_id: CONTRACT, contract_version: 1,
+        method: "math.sum", params: json!({"ignored": "x".repeat(MAX_WORKER_FRAME_BYTES)}),
+        grants: &[], deadline: Duration::from_secs(5),
+    }).await.unwrap_err();
+    assert!(matches!(outgoing, SupervisorError::WorkerFrameTooLarge {
+        module_id, method, actual_bytes, limit_bytes,
+    } if module_id == "fixture.worker" && method == "math.sum" && actual_bytes > limit && limit_bytes == limit));
+
+    // This request also proves that rejecting a large local write did not consume
+    // part of the exchange. The worker cannot supply public identity or text.
+    let forged = supervisor.invoke(Invocation {
+        scope_id: "scope-a", contract_id: CONTRACT, contract_version: 1,
+        method: "fixture.frame_error", params: json!({}), grants: &[], deadline: Duration::from_secs(5),
+    }).await.unwrap_err();
+    assert!(!forged.to_string().contains("private"));
+    assert!(matches!(forged, SupervisorError::WorkerFrameTooLarge {
+        module_id, method, actual_bytes, limit_bytes,
+    } if module_id == "fixture.worker" && method == "fixture.frame_error"
+        && actual_bytes == limit + 1 && limit_bytes == limit));
 
     // A completed download must be publishable while both workers hold their workspaces.
     let input_path = cache.join(format!("{}.part", Uuid::new_v4()));
@@ -212,6 +235,15 @@ async fn build_scratch_is_reclaimed_after_error_timeout_and_cancelled_exchange()
         scope_id: "scope", contract_id: CONTRACT, contract_version: 1, method: "build.execute",
         params: json!({"outcome": outcome}), grants: &[], deadline,
     };
+    let oversized = supervisor.invoke_game_build(
+        invoke("oversized", Duration::from_secs(5)), None, |value, _| Ok(value),
+    ).await.unwrap_err();
+    let limit = MAX_WORKER_FRAME_BYTES as u64;
+    assert!(matches!(oversized, SupervisorError::WorkerFrameTooLarge {
+        module_id, method, actual_bytes, limit_bytes,
+    } if module_id == "fixture.worker" && method == "build.execute" && actual_bytes > limit && limit_bytes == limit));
+    assert!(active.is_dir() && !active.join("build").exists());
+
     let app_error = supervisor.invoke_game_build(
         invoke("error", Duration::from_secs(5)), None, |value, _| Ok(value),
     ).await.unwrap_err();

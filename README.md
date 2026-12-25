@@ -406,6 +406,8 @@ For Windows DRG packages, the tool builds `modules/game-drg/wingdk-hook` from it
 
 For mechanism-only verification, `node tools/module-dev/smoke-games.mjs --help` describes isolated TEST-ONLY fixtures using real workers. On macOS it exercises the signed DRG worker against both Steam and WinGDK layouts, including WinGDK discovery through the title folder, pack naming and the save-hook deployment plan. It rejects marker-only archives before deployment. The fixtures are not installable game resources and do not load Windows DLLs.
 
+The worker smoke also checks that both game adapters report all 11,000 overlapping paths from two synthetic PAKs without exceeding the 1 MiB control-frame limit. Large `build.prepare` reports are verified and read from the worker's private workspace before cleanup. `jobs.get` and `jobs.watch` omit over-budget conflict rows from the response and return `summary.conflictCount`; persisted job results and install plans retain the full report.
+
 # Packaging and runtime data
 
 ### Local Windows and macOS builds

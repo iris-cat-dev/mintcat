@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
+    io::{BufReader, Read},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -15,9 +16,11 @@ use mintcat_sdk::{
     read_worker_message, write_worker_message, AppError, ScopedProviderBinding, WorkerHello,
     ArtifactRef, WorkerHostHello, WorkerProtocolError, WorkerRequest, WorkerRequestKind, WorkerResponse,
     WorkerOutbound, WorkerBrokerRequest, ArtifactGrantDescriptor,
+    MAX_WORKER_FRAME_BYTES, WORKER_FRAME_TOO_LARGE_CODE,
     WORKER_INSTANCE_ID_ENV, WORKER_MODULE_DIGEST_ENV, WORKER_MODULE_ID_ENV,
     WORKER_MODULE_VERSION_ENV, WORKER_PROTOCOL_VERSION, WORKER_PROVIDES_ENV, WORKER_WORKSPACE_ENV,
 };
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::{
@@ -50,6 +53,13 @@ pub enum SupervisorError {
     Io(#[from] std::io::Error),
     #[error("worker protocol failed: {0}")]
     Protocol(#[from] WorkerProtocolError),
+    #[error("worker {module_id} method {method} needs a {actual_bytes}-byte frame; maximum is {limit_bytes} bytes")]
+    WorkerFrameTooLarge {
+        module_id: String,
+        method: String,
+        actual_bytes: u64,
+        limit_bytes: u64,
+    },
     #[error("worker handshake exceeded its deadline")]
     HandshakeTimeout,
     #[error("worker request exceeded its deadline")]
@@ -230,8 +240,8 @@ impl Drop for WorkerExchange<'_> {
     }
 }
 
-/// Authenticates and publishes output while the producing workspace is still leased.
-/// Only references in the durable host store can leave the response consumer.
+/// Authenticates output while the producing workspace is still leased. Durable
+/// references must be adopted; transient JSON is consumed without publication.
 pub struct WorkerOutputs<'a> {
     artifacts: &'a ArtifactStore,
     workspace: &'a Path,
@@ -241,6 +251,34 @@ impl WorkerOutputs<'_> {
     pub fn adopt(&self, descriptor: &ArtifactGrantDescriptor) -> Result<ArtifactRef, SupervisorError> {
         let grant = self.artifacts.grant_produced(self.workspace, descriptor)?;
         Ok(self.artifacts.adopt_verified_grant(&grant)?)
+    }
+
+    pub fn read_json<T: DeserializeOwned>(
+        &self,
+        descriptor: &ArtifactGrantDescriptor,
+        max_bytes: u64,
+    ) -> Result<T, SupervisorError> {
+        if descriptor.size > max_bytes {
+            return Err(SupervisorError::InvalidOutput(format!(
+                "worker JSON output is {} bytes; maximum is {max_bytes} bytes",
+                descriptor.size,
+            )));
+        }
+        let grant = self.artifacts.grant_produced(self.workspace, descriptor)?;
+        let file = grant.open_read()?;
+        if file.metadata()?.len() != descriptor.size {
+            return Err(SupervisorError::InvalidOutput("worker JSON output size changed".into()));
+        }
+        let mut reader = BufReader::new(file.take(descriptor.size));
+        let value = serde_json::from_reader(&mut reader).map_err(|error| {
+            SupervisorError::InvalidOutput(format!(
+                "worker JSON output is invalid at line {}, column {}", error.line(), error.column(),
+            ))
+        })?;
+        if reader.get_ref().limit() != 0 {
+            return Err(SupervisorError::InvalidOutput("worker JSON output was truncated".into()));
+        }
+        Ok(value)
     }
 }
 
@@ -626,7 +664,7 @@ impl ModuleSupervisor {
             let mut exchange = WorkerExchange {
                 connection: &mut connection, lifecycle: &instance.lifecycle, complete: false,
             };
-            let result = call_worker(&instance.instance_id, exchange.connection, &request, WORKER_HEALTH_TIMEOUT).await
+            let result = call_worker(&instance.instance_id, &instance.module_id, exchange.connection, &request, WORKER_HEALTH_TIMEOUT).await
                 .and_then(|value| require_healthy(&instance.instance_id, value));
             exchange.complete = result.is_ok();
             drop(exchange);
@@ -747,7 +785,8 @@ impl ModuleSupervisor {
                 read_worker_message::<_, WorkerHello>(&mut connection.output),
             )
             .await
-            .map_err(|_| SupervisorError::HandshakeTimeout)??;
+            .map_err(|_| SupervisorError::HandshakeTimeout)?
+            .map_err(|error| invocation_frame_error(error, &module.manifest.id, "handshake"))?;
             let mismatch = handshake_mismatch(
                 &hello, &instance_id, &module.manifest.id, &module.manifest.version,
                 &module.digest, &module.manifest.provides,
@@ -761,7 +800,8 @@ impl ModuleSupervisor {
                     error: mismatch.clone(),
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| invocation_frame_error(error, &module.manifest.id, "handshake"))?;
             if let Some(message) = mismatch {
                 return Err(SupervisorError::HandshakeMismatch { instance_id: instance_id.clone(), message });
             }
@@ -774,7 +814,7 @@ impl ModuleSupervisor {
                 params: json!({}),
                 grants: Vec::new(),
             };
-            let response = call_worker(&instance_id, &mut connection, &health, WORKER_HEALTH_TIMEOUT).await?;
+            let response = call_worker(&instance_id, &module.manifest.id, &mut connection, &health, WORKER_HEALTH_TIMEOUT).await?;
             require_healthy(&instance_id, response)
         }.await;
         if let Err(error) = ready {
@@ -848,14 +888,16 @@ impl WorkerInstance {
         let mut exchange = WorkerExchange {
             connection: &mut connection, lifecycle: &self.lifecycle, complete: false,
         };
-        let response = match call_worker_broker(&self.instance_id, exchange.connection, &request, deadline, broker).await {
-            Err(error) if !matches!(error, SupervisorError::WorkerApplication { .. }) => {
+        let response = match call_worker_broker(
+            &self.instance_id, &self.module_id, exchange.connection, &request, deadline, broker,
+        ).await {
+            Err(error) => {
                 drop(exchange);
                 drop(workspace_guard);
                 let _ = connection.process.wait().await;
                 return Err(error);
             }
-            response => response,
+            Ok(response) => response,
         };
         let result = response.and_then(|value| consume(value, &WorkerOutputs { artifacts, workspace: workspace.path() }));
         let cleanup = if clean_build { workspace.clean_game_build() } else { Ok(()) };
@@ -907,7 +949,7 @@ impl WorkerInstance {
             connection: &mut connection, lifecycle: &self.lifecycle, complete: false,
         };
         let result = call_worker(
-            &self.instance_id, exchange.connection, &request, WORKER_HEALTH_TIMEOUT,
+            &self.instance_id, &self.module_id, exchange.connection, &request, WORKER_HEALTH_TIMEOUT,
         ).await;
         exchange.complete = result.is_ok();
         drop(exchange);
@@ -927,35 +969,67 @@ impl WorkerInstance {
 
 async fn call_worker(
     instance_id: &str,
+    module_id: &str,
     connection: &mut WorkerConnection,
     request: &WorkerRequest,
     deadline: Duration,
 ) -> Result<Value, SupervisorError> {
-    call_worker_broker(instance_id, connection, request, deadline, None).await
+    call_worker_broker(instance_id, module_id, connection, request, deadline, None).await?
 }
 
+fn frame_too_large(module_id: &str, method: &str, actual_bytes: u64) -> SupervisorError {
+    SupervisorError::WorkerFrameTooLarge {
+        module_id: module_id.to_owned(),
+        method: method.to_owned(),
+        actual_bytes,
+        limit_bytes: MAX_WORKER_FRAME_BYTES as u64,
+    }
+}
+
+fn invocation_frame_error(error: WorkerProtocolError, module_id: &str, method: &str) -> SupervisorError {
+    match error {
+        WorkerProtocolError::FrameTooLarge { actual } => frame_too_large(module_id, method, actual as u64),
+        error => error.into(),
+    }
+}
+
+// The inner result is for a synchronized pipe (including application failures).
+// An outer error may have interrupted a frame, so the caller retires the worker.
 async fn call_worker_broker(
     instance_id: &str,
+    module_id: &str,
     connection: &mut WorkerConnection,
     request: &WorkerRequest,
     deadline: Duration,
     broker: Option<&BrokerContext<'_>>,
-) -> Result<Value, SupervisorError> {
+) -> Result<Result<Value, SupervisorError>, SupervisorError> {
     if let Some(status) = connection.process.status() {
         return Err(SupervisorError::WorkerExited {
             instance_id: instance_id.to_owned(),
             status: format!(" with status {status}"),
         });
     }
+    let method = request.method.as_deref().unwrap_or(match request.kind {
+        WorkerRequestKind::Health => "health",
+        WorkerRequestKind::Invoke => "invoke",
+        WorkerRequestKind::Shutdown => "shutdown",
+    });
+    let protocol_error = |error| invocation_frame_error(error, module_id, method);
     let response = time::timeout(deadline, async {
-        write_worker_message(&mut connection.input, request).await?;
+        match write_worker_message(&mut connection.input, request).await {
+            Ok(()) => {}
+            // No part of the invocation was sent, so the next request is safe.
+            Err(WorkerProtocolError::FrameTooLarge { actual }) =>
+                return Ok(Err(frame_too_large(module_id, method, actual as u64))),
+            Err(error) => return Err(protocol_error(error)),
+        }
         let mut allowed: HashMap<String, ArtifactGrantDescriptor> = broker.map(|context| {
             context.original.iter().map(|grant| (grant.descriptor.grant_id.clone(), grant.descriptor.clone())).collect()
         }).unwrap_or_default();
         let mut produced_leases = Vec::new();
         loop {
-            match read_worker_message::<_, WorkerOutbound>(&mut connection.output).await? {
-                WorkerOutbound::Response(response) => break Ok::<_, SupervisorError>(response),
+            match read_worker_message::<_, WorkerOutbound>(&mut connection.output).await.map_err(&protocol_error)? {
+                WorkerOutbound::Response(response) => break Ok(Ok(response)),
                 WorkerOutbound::Broker { broker: callback } => {
                     let id = callback.id.clone();
                     let outcome = match broker {
@@ -984,11 +1058,15 @@ async fn call_worker_broker(
                             error: Some(*mintcat_sdk::worker_app_error(id, "BROKER_REJECTED", "worker.broker.rejected", json!({"message": error.to_string()}))),
                         },
                     };
-                    write_worker_message(&mut connection.input, &response).await?;
+                    write_worker_message(&mut connection.input, &response).await.map_err(&protocol_error)?;
                 }
             }
         }
     }).await.map_err(|_| SupervisorError::RequestTimeout)??;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => return Ok(Err(error)),
+    };
     if response.id != request.id {
         return Err(SupervisorError::ResponseMismatch {
             expected: request.id.clone(),
@@ -996,23 +1074,31 @@ async fn call_worker_broker(
         });
     }
     if response.ok {
-        response
+        return response
             .result
             .ok_or_else(|| SupervisorError::HandshakeMismatch {
                 instance_id: instance_id.to_owned(),
                 message: "successful response omitted result".to_owned(),
             })
-    } else {
-        let AppError {
-            code, message_key, details, ..
-        } = response
-            .error
-            .ok_or_else(|| SupervisorError::HandshakeMismatch {
-                instance_id: instance_id.to_owned(),
-                message: "failed response omitted error".to_owned(),
-            })?;
-        Err(SupervisorError::WorkerApplication { code, message_key, details })
+            .map(Ok);
     }
+    let AppError { code, message_key, details, .. } = response.error
+        .ok_or_else(|| SupervisorError::HandshakeMismatch {
+            instance_id: instance_id.to_owned(),
+            message: "failed response omitted error".to_owned(),
+        })?;
+    if code == WORKER_FRAME_TOO_LARGE_CODE {
+        // Only the byte count is accepted from the worker. Identity and the
+        // method come from the invocation, and the limit must match the protocol.
+        let limit = MAX_WORKER_FRAME_BYTES as u64;
+        let actual = details["actualBytes"].as_u64().filter(|&actual| actual > limit);
+        return match actual {
+            Some(actual) if details["limitBytes"].as_u64() == Some(limit) =>
+                Ok(Err(frame_too_large(module_id, method, actual))),
+            _ => Err(SupervisorError::InvalidOutput("worker returned an invalid frame-size error".into())),
+        };
+    }
+    Ok(Err(SupervisorError::WorkerApplication { code, message_key, details }))
 }
 
 async fn dispatch_host_callback(
@@ -1149,6 +1235,54 @@ mod tests {
     use mintcat_sdk::{ProvidedContract, WorkerHello, WORKER_PROTOCOL_VERSION};
 
     use super::{format_worker_application_error, handshake_mismatch, version_matches};
+
+    #[test]
+    fn transient_json_is_bounded_verified_and_not_published() {
+        use mintcat_runtime_artifacts::TrustStore;
+        use mintcat_runtime_kernel::{RuntimeEnvironment, RuntimePaths};
+        use mintcat_sdk::ArtifactGrantAccess;
+        use sha2::{Digest, Sha256};
+        use super::{fs, ArtifactError, ArtifactGrantDescriptor, ArtifactRef, ArtifactStore, SupervisorError, WorkerOutputs};
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let layout = RuntimePaths::new(sandbox.path().join("state"))
+            .unwrap().initialize(RuntimeEnvironment::Test).unwrap();
+        let artifacts = ArtifactStore::from_layout(&layout, RuntimeEnvironment::Test, "test", "1", TrustStore::default()).unwrap();
+        artifacts.set_blob_directory(Some(sandbox.path())).unwrap();
+        let workspace = sandbox.path().join("worker");
+        fs::create_dir(&workspace).unwrap();
+        let workspace = fs::canonicalize(workspace).unwrap();
+        let outputs = WorkerOutputs { artifacts: &artifacts, workspace: &workspace };
+        let bytes = b"[1, 2, 3]\n";
+        let path = workspace.join("report.json");
+        let descriptor = ArtifactGrantDescriptor {
+            grant_id: "report".into(),
+            path: path.to_string_lossy().into_owned(),
+            size: bytes.len() as u64,
+            digest: format!("sha256:{:x}", Sha256::digest(bytes)),
+            access: ArtifactGrantAccess::Read,
+        };
+        // A missing file must yield the cap error, not a file access error.
+        assert!(matches!(outputs.read_json::<Vec<u32>>(&descriptor, descriptor.size - 1),
+            Err(SupervisorError::InvalidOutput(message)) if message.contains("maximum")));
+        fs::write(&path, bytes).unwrap();
+        let parsed: Vec<u32> = outputs.read_json(&descriptor, descriptor.size).unwrap();
+        assert_eq!(parsed, [1, 2, 3]);
+        assert!(matches!(artifacts.grant_blob(&ArtifactRef {
+            digest: descriptor.digest.clone(), size: descriptor.size, verified: true, media_type: None,
+        }), Err(ArtifactError::NotFound(_))));
+
+        let outside = fs::canonicalize(sandbox.path()).unwrap().join("outside.json");
+        fs::write(&outside, bytes).unwrap();
+        let outside_descriptor = ArtifactGrantDescriptor {
+            path: outside.to_string_lossy().into_owned(), ..descriptor.clone()
+        };
+        assert!(matches!(outputs.read_json::<Vec<u32>>(&outside_descriptor, descriptor.size),
+            Err(SupervisorError::Artifact(ArtifactError::InvalidFile { .. }))));
+        fs::write(&path, b"[4, 5, 6]\n").unwrap();
+        assert!(matches!(outputs.read_json::<Vec<u32>>(&descriptor, descriptor.size),
+            Err(SupervisorError::Artifact(ArtifactError::InvalidFile { .. }))));
+    }
 
     #[test]
     fn contract_version_ranges_are_explicit() {

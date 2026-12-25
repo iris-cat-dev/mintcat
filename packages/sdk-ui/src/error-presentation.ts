@@ -284,11 +284,12 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host',
   const diagnosticCode = failure && knownErrorCode(code) ? code : !options.sensitive && code ? identifier(code) : undefined;
   const reason = typeof failure?.details?.reason === 'string' ? failure.details.reason : '';
   const details = failure?.details;
+  const oversizedWorkerFrame = code === 'INSTALL_FAILED' && reason === 'worker_frame_too_large';
   const legacyMod = code === 'INSTALL_FAILED' && /Mod install failed: ([^\r\n]+?): Failed to process pak for mod: \1: /.exec(reason);
   const name = cleanLabel((legacyMod && legacyMod[1]) || options.modName || '');
   const failedMod = options.sensitive ? undefined : failedModFromDetails(details) ?? (name ? { displayName: name } : undefined);
   const key = failure?.messageKey ?? native?.[2] ?? '';
-  const message = typeof failure?.details?.message === 'string' ? failure.details.message
+  const message = oversizedWorkerFrame ? '' : typeof details?.message === 'string' ? details.message
     : (failure && (isUserFacingError(cause) || payload(ordinary))) || ordinary === key ? '' : ordinary;
   const operation = operationLabel(details, code, key, options.operation);
   const download = downloadProblem(code, reason, message, details?.httpStatus);
@@ -311,6 +312,8 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host',
     description = safeMessage;
     action = cause.action;
     retryable = false;
+  } else if (oversizedWorkerFrame) {
+    ({ kind, title, description, retryable, action } = installProblem(reason));
   } else if (key === 'jobs.not_found') {
     kind = 'job-not-found';
     title = tr('后台找不到此任务', 'Task not found');
@@ -607,7 +610,16 @@ export function presentUiError(cause: unknown, context: UiErrorContext = 'host',
   if (technical && !native && technical !== safeReason) {
     diagnostics.push(tr(`技术说明：${technical}`, `Technical message: ${technical}`));
   }
-  if (!options.sensitive) {
+  if (!options.sensitive && oversizedWorkerFrame) {
+    const moduleId = safeId(details?.moduleId);
+    const method = safeId(details?.method);
+    if (moduleId) diagnostics.push(`moduleId: ${moduleId}`);
+    if (method) diagnostics.push(`method: ${method}`);
+    for (const field of ['actualBytes', 'limitBytes'] as const) {
+      const bytes = details?.[field];
+      if (typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes > 0) diagnostics.push(`${field}: ${bytes}`);
+    }
+  } else if (!options.sensitive) {
     for (const field of ['httpStatus', 'expectedBytes', 'actualBytes'] as const) {
       if (Number.isSafeInteger(details?.[field])) diagnostics.push(`${field}: ${details?.[field]}`);
     }

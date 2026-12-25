@@ -135,6 +135,27 @@ describe('human error presentation boundaries', () => {
     expect(error.gameDirectoryHref).toBeUndefined();
     expect(error.diagnostics.join('\n')).toContain(assetPath);
   });
+  it('explains oversized game worker messages and only shows safe diagnostics outside sensitive mode', () => {
+    const failure = { code: 'INSTALL_FAILED', messageKey: 'install.operation.failed',
+      details: { reason: 'worker_frame_too_large', operation: 'install', impact: 'game_unchanged',
+        moduleId: 'game.drg', method: 'build.prepare', actualBytes: 2_463_900, limitBytes: 1_048_576,
+        message: 'untrusted worker text' } };
+    const error = presentUiError(failure);
+    expect(error).toMatchObject({ kind: 'install-failed', action: 'diagnostics', retryable: false });
+    expect(error.title).toContain('消息过大');
+    expect(error.impact).toContain('没有写入游戏目录');
+    expect(error.diagnostics).toEqual(expect.arrayContaining([
+      'moduleId: game.drg', 'method: build.prepare', 'actualBytes: 2463900', 'limitBytes: 1048576',
+    ]));
+    expect(JSON.stringify(error)).not.toContain('untrusted worker text');
+    const sensitive = presentUiError(failure, 'host', { sensitive: true });
+    expect(sensitive.title).toBe(error.title);
+    expect(sensitive.diagnostics.join('\n')).not.toMatch(/game\.drg|build\.prepare|2463900|1048576/);
+    const unsafe = presentUiError({ ...failure, details: {
+      ...failure.details, moduleId: '/private/path', method: 'https://secret.example', actualBytes: -1,
+    } });
+    expect(unsafe.diagnostics.join('\n')).not.toMatch(/private|secret|actualBytes/);
+  });
 });
 
 describe('actionable failure boundaries', () => {

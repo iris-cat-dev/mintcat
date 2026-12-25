@@ -812,6 +812,7 @@ fn failure_reason(error: &InstallError, operation: Option<&str>) -> &'static str
     }
     match error {
         InstallError::ModInput { .. } => "mod_input_invalid",
+        InstallError::Build(AdapterBuildError::WorkerFrameTooLarge { .. }) => "worker_frame_too_large",
         InstallError::AdapterUnavailable(_) => "module_unavailable",
         InstallError::InvalidGameDirectory { .. } => "invalid_game_directory",
         InstallError::ProfileChanged { .. } => "revision_conflict",
@@ -844,6 +845,14 @@ fn operation_error(job_id: &str, error: &InstallError, operation: Option<&str>) 
     };
     let mut details = serde_json::Map::new();
     details.insert("reason".to_owned(), failure_reason(error, operation).into());
+    if let InstallError::Build(AdapterBuildError::WorkerFrameTooLarge {
+        module_id, method, actual_bytes, limit_bytes,
+    }) = error {
+        details.insert("moduleId".into(), module_id.clone().into());
+        details.insert("method".into(), method.clone().into());
+        details.insert("actualBytes".into(), (*actual_bytes).into());
+        details.insert("limitBytes".into(), (*limit_bytes).into());
+    }
     let message_key = if let InstallError::InvalidGameDirectory { game_id, .. } = error {
         details.insert("gameId".to_owned(), Value::String(game_id.clone()));
         "game.installation.invalid_directory"
@@ -863,6 +872,21 @@ fn operation_error(job_id: &str, error: &InstallError, operation: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_worker_frames_keep_install_diagnostics_and_no_write_impact() {
+        let error = AdapterBuildError::from(mintcat_runtime_supervisor::SupervisorError::WorkerFrameTooLarge {
+            module_id: "game.example".into(), method: "build.prepare".into(),
+            actual_bytes: 2_463_900, limit_bytes: 1_048_576,
+        });
+        let failure = job_error("job", &error.into(), job_context("install.plan"));
+        assert_eq!(failure.code, "INSTALL_FAILED");
+        assert_eq!(failure.details, json!({
+            "reason": "worker_frame_too_large", "operation": "install", "impact": "game_unchanged",
+            "moduleId": "game.example", "method": "build.prepare",
+            "actualBytes": 2_463_900, "limitBytes": 1_048_576,
+        }));
+    }
 
     #[test]
     fn job_operation_survives_storage_stage_and_only_read_only_steps_claim_no_writes() {

@@ -2,6 +2,7 @@ use anyhow::Result;
 use mintcat_sdk::{
     run_worker_with_broker, worker_app_error, ArtifactGrantAccess, WorkerIdentity, WorkerRequest,
     WorkerBroker, WorkerBrokerRequest, ArtifactGrantDescriptor, WORKER_WORKSPACE_ENV,
+    MAX_WORKER_FRAME_BYTES, WORKER_FRAME_TOO_LARGE_CODE,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -75,6 +76,13 @@ async fn handle(request: WorkerRequest, broker: WorkerBroker) -> Result<Value, B
             Ok(json!({ "sum": sum }))
         }
         "artifact.sha256" => hash_granted_artifact(&request).await,
+        "fixture.frame_error" => Err(worker_app_error(
+            &request.id, WORKER_FRAME_TOO_LARGE_CODE, "private worker text",
+            json!({
+                "actualBytes": MAX_WORKER_FRAME_BYTES + 1, "limitBytes": MAX_WORKER_FRAME_BYTES,
+                "moduleId": "untrusted.module", "method": "untrusted.method", "path": "/private/file",
+            }),
+        )),
         "build.execute" => {
             // Leave scratch behind before exercising a failed or interrupted exchange.
             let root = std::path::PathBuf::from(std::env::var_os(WORKER_WORKSPACE_ENV).unwrap());
@@ -84,6 +92,7 @@ async fn handle(request: WorkerRequest, broker: WorkerBroker) -> Result<Value, B
             match request.params["outcome"].as_str() {
                 Some("wait") => std::future::pending().await,
                 Some("crash") => std::process::exit(42),
+                Some("oversized") => Ok(Value::String("x".repeat(MAX_WORKER_FRAME_BYTES))),
                 _ => Err(worker_app_error(&request.id, "BUILD_FAILED", "fixture.build.failed", json!({}))),
             }
         }

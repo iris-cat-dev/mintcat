@@ -49,6 +49,13 @@ pub enum AdapterBuildError {
     Target { path: std::path::PathBuf, source: std::io::Error },
     #[error("worker build failed: {0}")]
     Worker(serde_json::Value),
+    #[error("worker {module_id} method {method} needs a {actual_bytes}-byte frame; maximum is {limit_bytes} bytes")]
+    WorkerFrameTooLarge {
+        module_id: String,
+        method: String,
+        actual_bytes: u64,
+        limit_bytes: u64,
+    },
 }
 
 impl From<String> for AdapterBuildError {
@@ -59,6 +66,8 @@ impl From<mintcat_runtime_supervisor::SupervisorError> for AdapterBuildError {
     fn from(error: mintcat_runtime_supervisor::SupervisorError) -> Self {
         use mintcat_runtime_supervisor::SupervisorError;
         match error {
+            SupervisorError::WorkerFrameTooLarge { module_id, method, actual_bytes, limit_bytes } =>
+                Self::WorkerFrameTooLarge { module_id, method, actual_bytes, limit_bytes },
             SupervisorError::CacheDirectoryChanged => Self::Worker(
                 serde_json::json!({"stage":"pack","reason":"cache_directory_changed"})
             ),

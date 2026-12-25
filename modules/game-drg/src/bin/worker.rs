@@ -79,7 +79,7 @@ async fn handle(
             let report = |progress| broker.blocking_report_progress(progress);
             if request.method.as_deref() == Some("build.prepare") {
                 let result = mintcat_game_drg::worker_execution::prepare(&request, params, &engine, &store, &report)?;
-                return serde_json::to_value(result).map_err(DrgError::from);
+                return result.into_worker_value(&store, &staging).map_err(DrgError::from);
             }
             let builder = DrgBuilder::open_with_engine(
                 store.clone(), staging, DrgBuildLimits::default(), engine,
