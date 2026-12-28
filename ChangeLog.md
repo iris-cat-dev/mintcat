@@ -6,12 +6,14 @@
 - 「设置 → 缓存清理」先扫描再确认。可单独勾选有本机下载记录、已不再使用的在线 Mod 旧包。启动时不再批量删除 `.part`。
 - 「选择游戏」可分别查找 Steam 和 Xbox / PC Game Pass 版《深岩银河》。取消不更改路径；切换版本后重新判断是否需要安装 Mod。
 - 修复 Windows GNU 打包对 `cargo-xwin` 的误依赖，并对齐 Tauri 和深链接插件版本。`pnpm package --local` 可生成不带更新签名的测试安装包。
+- 移除独立的 Steam 加速器。网络代理和 MintCat 反代设置不变。曾启用加速的用户请在升级前用旧版停止加速、恢复 hosts，并按需卸载旧版安装的根证书。新版不会修改这些系统设置。
 - Install from the selected game, profile, order and pinned files. A changed selection stops installation before uninstall. Profiles can keep different versions of one mod.
 - List toggles and bulk removals are atomic. Each import commits independently. Expand failed items for details or retry just the failed downloads.
 - Retry failed startup without accepting a broken frontend update. This release requires the full desktop update for profile-specific files and transactional imports.
 - Preview cache cleanup in Settings. Unused online archives with local download receipts are opt-in. Startup no longer purges `.part` files.
 - Find Steam and Xbox / PC Game Pass installations of DRG separately. Cancel keeps the old path. Installation checks now distinguish game locations.
 - Windows GNU builds now use Cargo with MinGW and matching Tauri and deep-link versions. Use `pnpm package --local` for a test installer without an updater signature.
+- Removed the standalone Steam accelerator. Network proxy and MintCat relay settings are unchanged. If you used the accelerator, stop it in the old version to restore hosts before upgrading, and remove its root certificate if no longer needed. This version does not modify those system settings.
 
 ## 0.5.5
 

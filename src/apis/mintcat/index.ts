@@ -15,7 +15,6 @@ export {
 } from './releaseChannel';
 export {
     checkUpdatesBatch,
-    fetchUpdateManifest,
     getDownloadUrl,
     getMintcatUpdateManifestUrl,
     getReleaseDownloadUrl,

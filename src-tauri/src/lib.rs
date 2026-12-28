@@ -9,7 +9,6 @@ mod library_db;
 mod library_import;
 pub mod network;
 mod profile_tree;
-pub mod proxy;
 pub mod steam;
 mod store_game;
 

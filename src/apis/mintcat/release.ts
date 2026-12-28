@@ -154,7 +154,7 @@ async function requestUpdateManifest(manifestUrl: string): Promise<UpdateCheckMa
 /**
  * 获取更新清单（带缓存）。`forceRefresh` 为 true 时丢弃该 URL 的缓存并重新请求。
  */
-export async function fetchUpdateManifest(baseUrl?: string, forceRefresh = false): Promise<UpdateCheckManifestItem[]> {
+async function fetchUpdateManifest(baseUrl?: string, forceRefresh = false): Promise<UpdateCheckManifestItem[]> {
     const manifestUrl = resolveManifestUrl(baseUrl);
     if (forceRefresh) {
         updateManifestCache.delete(manifestUrl);
