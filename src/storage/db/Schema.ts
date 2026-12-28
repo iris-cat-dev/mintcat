@@ -196,6 +196,7 @@ export const profileMods = sqliteTable("profile_mods", {
     parentFolderId: integer("parent_folder_id").references(() => profileFolders.id), // 关联父文件夹
     sortOrder: integer("sort_order").notNull().default(0), // 排序顺序
     isEnabled: integer("is_enabled", { mode: "boolean" }).notNull().default(true), // 在该配置中是否启用
+    syncToRoom: integer("sync_to_room", { mode: "boolean" }).notNull().default(false),
     usedVersion: text("used_version").notNull().default(""), // 使用的版本
     createdAt: integer("created_at", { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
     updatedAt: integer("updated_at", { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),

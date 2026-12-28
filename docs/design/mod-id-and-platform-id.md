@@ -475,8 +475,8 @@ getModSource(0)        // "local"  - 本地模组
                     ▼
 ┌────────────────────────────────────────────────────────────┐
 │ 6. 通知 UI 更新                                             │
-│    AppViewModel.refreshModList()                           │
-│    → HomeViewModel 重新加载模组列表                         │
+│    ModUpdateService.publish(mod)                           │
+│    → ModListStore.updateMod(mod) 按成员 ID 通知订阅行        │
 │    → UI 显示更新标记                                        │
 └────────────────────────────────────────────────────────────┘
 ```

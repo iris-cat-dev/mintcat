@@ -5,7 +5,6 @@
  */
 
 import type { UserData } from '@/storage/dao/UserDAO';
-import type { CompleteModData } from '@/storage/dao/ModDAO';
 import type { GameData } from '@/storage/dao/GameDAO';
 import type { TaskData, TaskTypeInfo } from 'tauri-plugin-task-queue';
 
@@ -60,16 +59,8 @@ export interface EventPayloads {
     addModType: string;
   };
 
-  /** 添加模组对话框确认 */
-  'add-mod-dialog-ok': {
-    addModType: string;
-    groupId: number;
-    list: string[];
-    modInfoList?: any[];
-  };
-
-  /** 添加模组对话框关闭 */
-  'add-mod-dialog-close': void;
+  /** 添加模组窗口已完成初始化，可以接收预填内容 */
+  'add-mod-dialog-ready': void;
 
   /** 选择游戏对话框打开 */
   'select-game-dialog-open': void;
@@ -136,38 +127,6 @@ export interface EventPayloads {
   // ========================================
 
   /**
-   * Mod 树形视图更新
-   *
-   * 重要改进：消除动态事件名！
-   * BEFORE: emit("mod-treeview-update" + modId, data)
-   * AFTER:  emit("mod-treeview-update", { modId, data })
-   *
-   * 监听器使用过滤器只处理特定 modId 的更新
-   */
-  'mod-treeview-update': {
-    modId: number;
-    data: CompleteModData;
-  };
-
-  /**
-   * Mod 启用状态变更
-   * 用于在 Switch 点击后立即通知标题组件更新样式
-   */
-  'mod-enabled-change': {
-    modId: number;
-    enabled: boolean;
-  };
-
-  /**
-   * 批量 Mod 启用状态变更
-   * 用于批量启用/禁用后一次性通知所有相关 Switch 和标题组件
-   */
-  'mod-batch-enabled-change': {
-    modIds: number[];
-    enabled: boolean;
-  };
-
-  /**
    * Mod 冲突状态更新
    * 用于在冲突检测完成后通知单个 mod 更新显示
    */
@@ -195,14 +154,11 @@ export interface EventPayloads {
   /** Mod 列表变更（添加/导入），用于通知 HomePage 刷新树视图和计数 */
   'mods-added': void;
 
-  /** 批量下载完成，用于清除进度缓存并刷新树，避免遗留 "0.00%" 标签 */
-  'batch-download-complete': { modIds: number[] };
-
   /** 安装成功 (payload 为 mod pak timestamp) */
   'install-success': number;
 
-  /** 安装错误（字符串或 backend key 对象 { key, name }） */
-  'install-error': string | { key: string; name?: string };
+  /** 原生安装器的错误描述，或包含模组名称和原因的翻译参数。 */
+  'install-error': string | { key: string; name: string; reason: string };
 
   // ========================================
   // 任务队列事件
@@ -285,7 +241,7 @@ export type EventName = keyof EventPayloads;
  *
  * @example
  * type ErrorPayload = EventPayload<'app-error'>;  // string
- * type ModUpdatePayload = EventPayload<'mod-treeview-update'>;  // { modId: number; data: CompleteModData }
+ * type Conflict = EventPayload<'mod-conflict-update'>;  // { modId: number; hasConflict: boolean }
  */
 export type EventPayload<E extends EventName> = EventPayloads[E];
 

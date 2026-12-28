@@ -4,10 +4,8 @@ import {UserDAO} from "@/storage/dao/UserDAO.ts";
 import {ProfileDAO} from "@/storage/dao/ProfileDAO.ts";
 import {ModDAO} from "@/storage/dao/ModDAO.ts";
 import {OAuthDAO} from "@/storage/dao/OAuthDAO.ts";
-import {DatabaseInitializer} from "@/storage/db/DatabaseInitializer.ts";
+import {initDb} from "@/storage/db/Client.ts";
 import { IoC } from "@/core/IoC.ts";
-import {message} from "antd";
-import {t} from "i18next";
 
 /**
  * 存储层 API
@@ -55,13 +53,7 @@ export class StorageAPI {
         return storage.mods;
     }
 
-    public async initDB() {
-        const dbInitialized = await DatabaseInitializer.initializeDatabase();
-        if (!dbInitialized) {
-            message.error(t("Database initialization failed"));
-            return;
-        }
+    public async initDB(): Promise<void> {
+        await initDb();
     }
-
-
 }

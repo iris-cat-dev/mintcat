@@ -64,7 +64,8 @@ export const initialSearchState: SearchState = {
 export class SearchViewModel {
     private state: SearchState;
     private listeners: Set<(state: SearchState) => void> = new Set();
-    private abortController: AbortController | null = null;
+    // 搜索源不一定支持取消；每次重新搜索都使旧分页、图片和翻译结果失效。
+    private generation = 0;
     private imageLoadingQueue: Map<string, Promise<string | undefined>> = new Map();
 
     constructor() {
@@ -95,34 +96,18 @@ export class SearchViewModel {
         return undefined;
     }
 
-    /**
-     * 根据当前游戏得到可用搜索源：DRG 支持 mod.io(2475) + ModCat(drg)，RC 仅支持 ModCat(drgrc)
-     */
-    private async getAvailableSourcesForCurrentGame(): Promise<SearchSource[]> {
-        const registry = SearchProviderRegistry.getInstance();
-        const allSources = registry.getSources();
-        const gameDAO = await StorageAPI.getGames();
-        const activeGame = await gameDAO.getActiveGame();
-        const gameName = activeGame?.name?.toLowerCase();
-
-        if (gameName === 'rc') {
-            return allSources.filter((s) => s === SearchSource.MODCAT);
-        }
-        if (gameName === 'drg') {
-            return allSources.filter((s) => s === SearchSource.MODIO || s === SearchSource.MODCAT);
-        }
-        return allSources;
-    }
-
-    /**
-     * 刷新可用的搜索源（按当前游戏过滤：DRG=mod.io+ModCat，RC=仅 ModCat）
-     */
-    public async refreshAvailableSources(): Promise<void> {
-        const newSources = await this.getAvailableSourcesForCurrentGame();
+    /** 在首页请求所属的搜索轮次内筛选来源，避免异步初始化覆盖稍后的查询。 */
+    private refreshAvailableSources(modcatGameId: string | undefined): void {
+        const sources = SearchProviderRegistry.getInstance().getSources();
+        const newSources = modcatGameId === 'drgrc'
+            ? sources.filter(source => source === SearchSource.MODCAT)
+            : modcatGameId === 'drg'
+                ? sources.filter(source => source === SearchSource.MODIO || source === SearchSource.MODCAT)
+                : sources;
         if (newSources.length === 0) return;
 
         const prev = this.state.availableSources;
-        const changed = JSON.stringify(newSources) !== JSON.stringify(prev);
+        const changed = newSources.length !== prev.length || newSources.some((source, index) => source !== prev[index]);
         let currentSource = this.state.currentSource;
         if (!newSources.includes(currentSource)) {
             currentSource = newSources[0];
@@ -182,69 +167,47 @@ export class SearchViewModel {
     public async switchSource(source: SearchSource): Promise<void> {
         if (source === this.state.currentSource) return;
 
-        this.cancelCurrentRequest();
-        this.setState({
-            currentSource: source,
-            items: [],
-            page: 0,
-            hasMore: false,
-            error: null,
-        });
-
-        // 如果有查询词，自动重新搜索
-        if (this.state.query) {
-            await this.search(this.state.query);
-        } else {
-            await this.loadInitial();
-        }
+        await this.fetchPage(0, {currentSource: source});
     }
 
     /**
      * 执行搜索
      */
     public async search(query: string): Promise<void> {
-        this.cancelCurrentRequest();
-        this.abortController = new AbortController();
+        await this.fetchPage(0, {query});
+    }
 
-        this.setState({
-            loading: true,
-            query,
-            page: 0,
-            items: [],
-            error: null,
-        });
+    private async fetchPage(page: number, changes?: Partial<SearchState>): Promise<void> {
+        const generation = page === 0 ? ++this.generation : this.generation;
+        this.setState(page === 0
+            ? {...changes, page, items: [], hasMore: false, loading: true, error: null}
+            : {loading: true, error: null});
 
         try {
+            const modcatGameId = await this.getModcatGameIdForCurrentGame();
+            if (generation !== this.generation) return;
+            if (page === 0) this.refreshAvailableSources(modcatGameId);
             const provider = this.getCurrentProvider();
             if (!provider) {
                 throw new Error('No search provider available');
             }
 
-            const modcatGameId = await this.getModcatGameIdForCurrentGame();
-            const params: SearchParams = {
-                query,
-                page: 0,
-                pageSize: this.state.pageSize,
-                modcatGameId,
-                sortBy: this.state.sortBy,
-                sortOrder: this.state.sortOrder,
-            };
-
+            const {query, pageSize, sortBy, sortOrder} = this.state;
+            const params: SearchParams = {query, page, pageSize, modcatGameId, sortBy, sortOrder};
             const result = await provider.search(params);
-
-            // 检查请求是否被取消
-            if (this.abortController?.signal.aborted) return;
+            if (generation !== this.generation) return;
 
             this.setState({
-                items: result.items,
+                items: page === 0 ? result.items : [...this.state.items, ...result.items],
+                page,
                 hasMore: result.hasMore,
                 loading: false,
             });
 
             // 异步加载图片缓存
-            this.loadImagesAsync(result.items);
+            void this.loadImagesAsync(result.items, generation);
         } catch (error) {
-            if (this.abortController?.signal.aborted) return;
+            if (generation !== this.generation) return;
 
             this.setState({
                 loading: false,
@@ -265,43 +228,7 @@ export class SearchViewModel {
      */
     public async loadMore(): Promise<void> {
         if (this.state.loading || !this.state.hasMore) return;
-
-        const nextPage = this.state.page + 1;
-        this.setState({loading: true});
-
-        try {
-            const provider = this.getCurrentProvider();
-            if (!provider) {
-                throw new Error('No search provider available');
-            }
-
-            const modcatGameId = await this.getModcatGameIdForCurrentGame();
-            const params: SearchParams = {
-                query: this.state.query,
-                page: nextPage,
-                pageSize: this.state.pageSize,
-                modcatGameId,
-                sortBy: this.state.sortBy,
-                sortOrder: this.state.sortOrder,
-            };
-
-            const result = await provider.search(params);
-
-            this.setState({
-                items: [...this.state.items, ...result.items],
-                page: nextPage,
-                hasMore: result.hasMore,
-                loading: false,
-            });
-
-            // 异步加载图片缓存
-            this.loadImagesAsync(result.items);
-        } catch (error) {
-            this.setState({
-                loading: false,
-                error: String(error),
-            });
-        }
+        await this.fetchPage(this.state.page + 1);
     }
 
     /**
@@ -317,44 +244,25 @@ export class SearchViewModel {
     public async setSort(sortBy: SearchSortBy, sortOrder: SearchSortOrder): Promise<void> {
         if (this.state.sortBy === sortBy && this.state.sortOrder === sortOrder) return;
 
-        this.cancelCurrentRequest();
-        this.setState({ sortBy, sortOrder, items: [], page: 0, hasMore: false, error: null });
-
-        if (this.state.query) {
-            await this.search(this.state.query);
-        } else {
-            await this.loadInitial();
-        }
+        await this.fetchPage(0, {sortBy, sortOrder});
     }
 
     /**
      * 重置搜索
      */
     public async reset(): Promise<void> {
-        this.cancelCurrentRequest();
-        this.setState({
+        await this.fetchPage(0, {
             ...initialSearchState,
             currentSource: this.state.currentSource,
             availableSources: this.state.availableSources,
         });
-        await this.loadInitial();
-    }
-
-    /**
-     * 取消当前请求
-     */
-    private cancelCurrentRequest(): void {
-        if (this.abortController) {
-            this.abortController.abort();
-            this.abortController = null;
-        }
     }
 
     /**
      * 异步加载并缓存图片
      * 使用批量处理提高性能
      */
-    private async loadImagesAsync(items: SearchResultItem[]): Promise<void> {
+    private async loadImagesAsync(items: SearchResultItem[], generation: number): Promise<void> {
         // 使用并发控制，同时只加载有限数量的图片
         const concurrencyLimit = 5;
         const queue = [...items];
@@ -367,11 +275,13 @@ export class SearchViewModel {
                 // 缓存缩略图
                 if (item.thumbnailUrl && !item.cachedThumbnailUrl) {
                     cachedThumbnail = await this.cacheImageWithQueue(item.thumbnailUrl);
+                    if (generation !== this.generation) return;
                 }
 
                 // 缓存头像
                 if (item.author.avatarUrl && !item.author.cachedAvatarUrl) {
                     cachedAvatar = await this.cacheImageWithQueue(item.author.avatarUrl);
+                    if (generation !== this.generation) return;
                 }
 
                 // 如果有更新，创建新的 item 对象以触发 memo 更新
@@ -401,7 +311,7 @@ export class SearchViewModel {
         const workers = Array(concurrencyLimit)
             .fill(null)
             .map(async () => {
-                while (queue.length > 0) {
+                while (generation === this.generation && queue.length > 0) {
                     const item = queue.shift();
                     if (item) {
                         await processItem(item);
@@ -441,6 +351,7 @@ export class SearchViewModel {
         const itemIndex = this.state.items.findIndex((i) => i.id === itemId);
         if (itemIndex === -1) return;
         const item = this.state.items[itemIndex];
+        const generation = this.generation;
 
         try {
             const [nameTrans, summaryTrans] = await Promise.all([
@@ -448,7 +359,8 @@ export class SearchViewModel {
                 TranslateApi.translate(item.summary),
             ]);
 
-            const updatedItem = {...item, nameTrans, summaryTrans};
+            if (generation !== this.generation) return;
+            const updatedItem = {...this.state.items[itemIndex], nameTrans, summaryTrans};
             const newItems = [...this.state.items];
             newItems[itemIndex] = updatedItem;
             this.setState({items: newItems});
@@ -483,7 +395,7 @@ export class SearchViewModel {
      * 清理资源
      */
     public dispose(): void {
-        this.cancelCurrentRequest();
+        ++this.generation;
         this.listeners.clear();
         this.imageLoadingQueue.clear();
     }

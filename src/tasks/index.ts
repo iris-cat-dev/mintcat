@@ -1,22 +1,35 @@
-import { initTaskRegistry, discoverTasks, taskQueueAPI } from 'tauri-plugin-task-queue';
+import { t } from 'i18next';
+import { discoverTasks, initTaskRegistry, taskQueueAPI, TaskPriority } from 'tauri-plugin-task-queue';
 
-/**
- * Initialize the task system for this project
- *
- * Discovers and registers all tasks in the tasks directory.
- */
-export async function initializeTaskSystem(): Promise<void> {
+let initialization: Promise<void> | undefined;
 
-    // Initialize registry with TaskQueueAPI
-    await initTaskRegistry();
+export function initializeTaskSystem(): Promise<void> {
+    return initialization ??= registerTasks().catch(error => {
+        initialization = undefined;
+        throw error;
+    });
+}
 
-    // Discover tasks in this project
-    await discoverTasks(() => import.meta.glob('./**/*Task.ts'));
+async function registerTasks(): Promise<void> {
+    // @Task 通过定时器注册；先收集任务，再统一等待处理器绑定，避免启动任务抢跑。
+    const modules = import.meta.glob('./**/*Task.ts');
+    await discoverTasks(() => modules);
+    const registry = await initTaskRegistry();
+    // discoverTasks 只记录导入错误。每个 *Task.ts 应注册一个任务。
+    if (registry.getTypes().length < Object.keys(modules).length) {
+        throw new Error(t('error.taskModuleLoadFailed'));
+    }
+    await registry.registerAll();
 
-    // Setup task_start event listener to handle frontend task execution
     await taskQueueAPI.onTaskStart((task) => {
         console.log('[TaskSystem] Task started:', task.id, task.type);
     });
+}
 
-    console.log('[TaskSystem] Task start listener registered');
+export async function submitStartupUpdateCheckTask(): Promise<void> {
+    await taskQueueAPI.addTask({
+        taskType: 'startup_update_check',
+        params: {},
+        priority: TaskPriority.Low,
+    });
 }

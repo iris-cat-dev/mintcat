@@ -1,5 +1,5 @@
 import { ITask, ITaskContext, Task } from 'tauri-plugin-task-queue';
-import { ProfileViewModel } from '@/dialogs/ProfileEditDialog/ProfileViewModel';
+import { ProfileService } from '@/services/ProfileService';
 import { IoC } from '@/core/IoC.ts';
 import { StorageAPI } from '@/storage';
 import { TimeUtils } from '@/utils/TimeUtils';
@@ -9,7 +9,8 @@ import type { ModcatModVersionEntity } from '@/apis/modcat/types';
 import { ModSourceType } from '@/models/mod/types';
 import { t } from 'i18next';
 import { ensureInternalAssets } from '@/services/InternalAssetService';
-import { emitEvent } from '@/events';
+import {ModUpdateService} from '@/services/ModUpdateService';
+import type {CompleteModData, ModStatusData} from '@/storage/dao/ModDAO';
 import { isUe4ssEnabled } from '@/utils/Ue4ssSetting';
 
 /** 将秒级时间戳格式化为 ModCat API Since 参数格式 "YYYY-MM-DD HH:mm:ss" */
@@ -61,20 +62,13 @@ export class CheckModUpdateTask implements ITask {
         await context.setStep(t('Load mod list'), 2, TOTAL_STEPS);
         await context.setMessage(t("Mod Update Check Start"));
 
-        const profileVM = await IoC.get(ProfileViewModel);
-        const lastUpdate = await profileVM.getActiveProfileLastUpdate();
-        const updateTime = lastUpdate || (TimeUtils.nowSeconds() - 60 * 60 * 24 * 30);
-
         const modsApi = await StorageAPI.getMods();
         const profilesApi = await StorageAPI.getProfiles();
-        const emitModTreeUpdate = async (modId: number) => {
-            const updatedMod = await modsApi.getCompleteModData(modId);
-            if (updatedMod) {
-                await emitEvent("mod-treeview-update", {
-                    modId: updatedMod.modId!,
-                    data: updatedMod
-                });
-            }
+        const updateStatus = async (mod: CompleteModData, changes: Omit<ModStatusData, 'modId'>) => {
+            const status = {...changes, modId: mod.modId!};
+            if (!await modsApi.upsertModStatus(status)) throw new Error(t('mod.writeFailed'));
+            mod.status = {...mod.status, ...status};
+            ModUpdateService.publish({...mod});
         };
         
         // 只获取当前活跃 profile 下的 mod，而不是全部 mod
@@ -84,6 +78,8 @@ export class CheckModUpdateTask implements ITask {
             await context.updateProgress(100);
             return;
         }
+        const profiles = await IoC.get(ProfileService);
+        const updateTime = profiles.getLastUpdate(activeProfile.id) || (TimeUtils.nowSeconds() - 60 * 60 * 24 * 30);
         
         const profileModList = await profilesApi.getProfileMods(activeProfile.id);
         const modIds = profileModList.map(pm => pm.modId!).filter(id => id != null);
@@ -117,51 +113,20 @@ export class CheckModUpdateTask implements ITask {
 
             if (!hasModioAuth) {
                 await context.setMessage(t('modio.skipUpdateCheckNoOAuth'));
-            } else if (typeof ModioApi?.getEvents !== 'function') {
-                await context.setMessage(t('modio.skipUpdateCheckServiceUnavailable'));
             } else {
-                try {
-                    const modIdList = modioMods.map(m => m.platformId);
-                    await context.setMessage(`${t('Checking Modio mods...')} (${modIdList.length} ${t('mods')})`);
-
-                    const events = await ModioApi.getEvents(updateTime, modIdList.join(",")) ?? [];
-
-                    for (const event of events) {
-                    if (context.checkCancelled()) {
-                        throw new Error('Task cancelled');
+                const byPlatformId = new Map(modioMods.map(mod => [mod.platformId, mod]));
+                await context.setMessage(`${t('Checking Modio mods...')} (${byPlatformId.size} ${t('mods')})`);
+                const events = await ModioApi.getEvents(updateTime, Array.from(byPlatformId.keys()).join(','));
+                for (const event of events) {
+                    if (context.checkCancelled()) throw new Error('Task cancelled');
+                    const mod = byPlatformId.get(event.mod_id);
+                    if (!mod) continue;
+                    const onlineUpdateDate = TimeUtils.fromModio(event.date_added);
+                    if (event.event_type === 'MODFILE_CHANGED') {
+                        await updateStatus(mod, {onlineUpdateDate});
+                    } else if (event.event_type === 'MOD_UNAVAILABLE' || event.event_type === 'MOD_DELETED') {
+                        await updateStatus(mod, {isOnlineAvailable: false, onlineUpdateDate, lastUpdateDate: onlineUpdateDate});
                     }
-
-                    switch (event.event_type) {
-                        case "MODFILE_CHANGED": {
-                            const mod = modioMods.find(m => m.platformId === event.mod_id);
-                            if (mod) {
-                                await modsApi.upsertModStatus({
-                                    modId: mod.modId!,
-                                    onlineUpdateDate: TimeUtils.fromModio(event.date_added),
-                                });
-                                await emitModTreeUpdate(mod.modId!);
-                            }
-                            break;
-                        }
-                        case "MOD_UNAVAILABLE":
-                        case "MOD_DELETED": {
-                            const mod = modioMods.find(m => m.platformId === event.mod_id);
-                            if (mod) {
-                                await modsApi.upsertModStatus({
-                                    modId: mod.modId!,
-                                    isOnlineAvailable: false,
-                                    lastUpdateDate: TimeUtils.fromModio(event.date_added),
-                                    onlineUpdateDate: TimeUtils.fromModio(event.date_added)
-                                });
-                                await emitModTreeUpdate(mod.modId!);
-                            }
-                            break;
-                        }
-                    }
-                }
-                } catch (e) {
-                    console.warn('[CheckModUpdateTask] Modio update check failed:', e);
-                    await context.setMessage(t('modio.skipUpdateCheckFailed'));
                 }
             }
         }
@@ -205,20 +170,8 @@ export class CheckModUpdateTask implements ITask {
                         ? new Date(latestVersion.UpdatedAt).getTime()
                         : TimeUtils.now();
                     const currentLastUpdate = mod.status?.lastUpdateDate || 0;
-                    if (onlineUpdateDate > currentLastUpdate) {
-                        await modsApi.upsertModStatus({
-                            modId: mod.modId!,
-                            onlineUpdateDate: onlineUpdateDate,
-                            isOnlineAvailable: true
-                        });
-                        await emitModTreeUpdate(mod.modId!);
-                    } else {
-                        await modsApi.upsertModStatus({
-                            modId: mod.modId!,
-                            isOnlineAvailable: true
-                        });
-                        await emitModTreeUpdate(mod.modId!);
-                    }
+                    await updateStatus(mod, onlineUpdateDate > currentLastUpdate
+                        ? {onlineUpdateDate, isOnlineAvailable: true} : {isOnlineAvailable: true});
                 }
                 // 若批量结果中无该 mod 的新版本，不修改状态（表示自 Since 以来无新版本）
             }
@@ -226,7 +179,7 @@ export class CheckModUpdateTask implements ITask {
 
         // Step 5: Complete
         await context.setStep(t('Complete'), 5, TOTAL_STEPS);
-        await profileVM.setActiveProfileLastUpdate(TimeUtils.nowSeconds());
+        profiles.setLastUpdate(activeProfile.id, TimeUtils.nowSeconds());
 
         await context.setMessage(t("Mod Update Check Finish"));
         await context.updateProgress(100);

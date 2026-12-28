@@ -1,5 +1,5 @@
 import {invoke} from '@tauri-apps/api/core';
-import {listenEvent} from "@/events";
+import {listenEvent, type EventPayload, type UnlistenFn} from "@/events";
 import {NetworkApi} from "@/apis/NetworkApi.ts";
 import { IoC } from "@/core/IoC";
 import { RequestLogger, type NetworkResolvedRoute } from "@/services/network";
@@ -7,20 +7,10 @@ import { RequestLogger, type NetworkResolvedRoute } from "@/services/network";
 export type DownloadProgressCallBack = (downloaded: number, total: number, speed: number, eta: number) => void
 export type DownloadStatusCallBack = (status: string, error?: string, filePath?: string) => void
 
-type DownloadProgress = {
-    downloadId: string,
-    downloadedBytes: number,
-    totalBytes: number,
-    speedBytesPerSec: number,
-    etaSecs: number
-}
+type DownloadStatus = EventPayload<'download-status'>;
 
-type DownloadStatus = {
-    downloadId: string,
-    status: string,
-    error?: string,
-    filePath?: string
-}
+// Only failures of an attempted transfer can benefit from a proxy fallback.
+class DownloadRouteError extends Error {}
 
 type DownloadResult = {
     downloadId: string,
@@ -51,10 +41,7 @@ export class DownloadApi {
         }
     }
 
-    /**
-     * Single download attempt: register event listeners BEFORE invoking the
-     * backend so that fast completions / failures are never missed.
-     */
+    /** Rust can emit the terminal status before download_file returns its ID. */
     private static async downloadFileOnce(
         urlToTry: string,
         filePath: string,
@@ -62,67 +49,96 @@ export class DownloadApi {
         progressCallback?: DownloadProgressCallBack,
         statusCallback?: DownloadStatusCallBack
     ): Promise<string> {
-        let downloadId: string | null = null;
-        let settled = false;
-        let unlistenProgress: (() => void) | null = null;
-        let unlistenStatus: (() => void) | null = null;
+        let downloadId: string | undefined;
+        let earlyStatuses: Map<string, DownloadStatus> | undefined;
+        let closed = false;
+        let timer: ReturnType<typeof setTimeout>;
+        const unlisteners: UnlistenFn[] = [];
 
-        const cleanup = () => {
-            if (unlistenProgress) { unlistenProgress(); unlistenProgress = null; }
-            if (unlistenStatus) { unlistenStatus(); unlistenStatus = null; }
+        // A registration may finish after the other one failed or the attempt timed out.
+        const track = (unlisten: UnlistenFn) => {
+            if (closed) unlisten();
+            else unlisteners.push(unlisten);
+        };
+        const cancelTimedOut = (id: string) => {
+            // The backend may already have removed a completed task.
+            void DownloadApi.cancelDownload(id).catch(() => {});
         };
 
-        return new Promise<string>(async (resolve, reject) => {
-            const settle = (fn: () => void) => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timer);
-                cleanup();
-                fn();
-            };
-
-            const timeoutMs = ((options?.timeoutSecs) || 900) * 1000 + 30_000;
-            const timer = setTimeout(() => {
-                settle(() => reject(new Error('Download timed out (no status event received)')));
-            }, timeoutMs);
-
-            // Step 1: Register BOTH listeners before starting the download
-            [unlistenProgress, unlistenStatus] = await Promise.all([
-                listenEvent('download-progress', (payload: DownloadProgress) => {
-                    if (payload.downloadId === downloadId && progressCallback) {
-                        progressCallback(
-                            payload.downloadedBytes,
-                            payload.totalBytes,
-                            payload.speedBytesPerSec,
-                            payload.etaSecs
-                        );
+        try {
+            return await new Promise<string>((resolve, reject) => {
+                const onStatus = (payload: DownloadStatus) => {
+                    if (closed) return;
+                    const {status, error, filePath: path} = payload;
+                    const terminal = status === 'completed' || status === 'failed' || status === 'cancelled';
+                    if (earlyStatuses) {
+                        if (terminal && !earlyStatuses.has(payload.downloadId)) {
+                            earlyStatuses.set(payload.downloadId, payload);
+                        }
+                        return;
                     }
-                }),
-                listenEvent('download-status', (payload: DownloadStatus) => {
                     if (payload.downloadId !== downloadId) return;
-                    if (statusCallback) statusCallback(payload.status, payload.error, payload.filePath);
-                    if (payload.status === 'completed') {
-                        settle(() => resolve(downloadId!));
-                    } else if (payload.status === 'failed') {
-                        settle(() => reject(new Error(payload.error || 'Download failed')));
-                    } else if (payload.status === 'cancelled') {
-                        settle(() => reject(new Error('Download cancelled')));
-                    }
-                }),
-            ]);
 
-            // Step 2: NOW invoke the backend — listeners are already active
-            try {
-                const result = await invoke<DownloadResult>('download_file', {
-                    url: urlToTry,
-                    filePath,
-                    options,
-                });
-                downloadId = result.downloadId;
-            } catch (invokeErr) {
-                settle(() => reject(invokeErr instanceof Error ? invokeErr : new Error(String(invokeErr))));
-            }
-        });
+                    // Settle before notifying callers: a throwing callback cannot lose the result.
+                    if (terminal) {
+                        closed = true;
+                        if (status === 'completed') resolve(payload.downloadId);
+                        else if (status === 'failed') reject(new DownloadRouteError(error || 'Download failed'));
+                        else reject(new Error('Download cancelled'));
+                    }
+                    statusCallback?.(status, error, path);
+                };
+
+                const timeoutMs = (options?.timeoutSecs || 900) * 1000 + 30_000;
+                timer = setTimeout(() => {
+                    closed = true;
+                    reject(new DownloadRouteError('Download timed out (no status event received)'));
+                    if (downloadId) cancelTimedOut(downloadId);
+                }, timeoutMs);
+
+                const start = async () => {
+                    await Promise.all([
+                        listenEvent('download-progress', payload => {
+                            if (closed || payload.downloadId !== downloadId) return;
+                            progressCallback?.(
+                                payload.downloadedBytes,
+                                payload.totalBytes,
+                                payload.speedBytesPerSec,
+                                payload.etaSecs
+                            );
+                        }).then(track),
+                        listenEvent('download-status', onStatus).then(track),
+                    ]);
+                    if (closed) return;
+
+                    // Buffer only during this invoke. Concurrent attempts share the event channel.
+                    earlyStatuses = new Map();
+                    try {
+                        const result = await invoke<DownloadResult>('download_file', {
+                            url: urlToTry,
+                            filePath,
+                            options,
+                        });
+                        downloadId = result.downloadId;
+                    } catch (error) {
+                        throw new DownloadRouteError(error instanceof Error ? error.message : String(error));
+                    }
+                    if (closed) {
+                        cancelTimedOut(downloadId);
+                        return;
+                    }
+                    const early = earlyStatuses.get(downloadId);
+                    earlyStatuses = undefined;
+                    if (early) onStatus(early);
+                };
+                start().catch(reject);
+            });
+        } finally {
+            closed = true;
+            earlyStatuses = undefined;
+            clearTimeout(timer);
+            for (const unlisten of unlisteners) unlisten();
+        }
     }
 
     /**
@@ -180,6 +196,8 @@ export class DownloadApi {
                 });
                 return result;
             } catch (error) {
+                const routeFailure = error instanceof DownloadRouteError;
+                const final = !routeFailure || i >= routes.length - 1;
                 if (firstErr === undefined) {
                     firstErr = error;
                 }
@@ -191,12 +209,11 @@ export class DownloadApi {
                     route,
                     durationMs: Date.now() - startedAt,
                     error,
-                    final: i >= routes.length - 1,
+                    final,
                     headers: opts?.headers,
                 });
-                if (i >= routes.length - 1) {
-                    throw firstErr;
-                }
+                if (!routeFailure) throw error;
+                if (final) throw firstErr;
             }
         }
 

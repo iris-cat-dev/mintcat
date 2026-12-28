@@ -3,7 +3,6 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { IoC } from '@/core/IoC.ts';
 import { StorageAPI } from '@/storage';
 import { AppViewModel } from '@/AppViewModel';
-import { CloudBackupApi } from '@/apis/mintcat';
 import {
     getMintcatApiOriginLanguageFallback,
     getMintcatOriginByPresetId,
@@ -18,10 +17,9 @@ import {
     probeOrigin,
     refreshAutoMintcatApiRoutingInBackground,
 } from '@/apis/mintcat/routing';
-import { CacheApi } from '@/apis/CacheApi';
-import { closeDb } from '@/storage/db/Client';
+import { resetDb } from '@/storage/db/Client';
 import { setMintcatProxyModeResolved } from '@/services/network';
-import { taskQueueAPI, TaskPriority } from 'tauri-plugin-task-queue';
+import { initializeTaskSystem } from '@/tasks';
 
 /**
  * Application initialization phases
@@ -29,8 +27,8 @@ import { taskQueueAPI, TaskPriority } from 'tauri-plugin-task-queue';
 export enum InitPhase {
     NotStarted = 'not_started',
     Database = 'database',
-    Migration = 'migration',
     CoreViewModel = 'core_viewmodel',
+    TaskSystem = 'task_system',
     Complete = 'complete',
     Failed = 'failed'
 }
@@ -52,51 +50,19 @@ export enum InitPhase {
  */
 export class AppInitializer {
     private static currentPhase: InitPhase = InitPhase.NotStarted;
-    private static error: Error | null = null;
+    private static initialization?: Promise<void>;
 
-    /**
-     * Initialize application core (database + AppViewModel)
-     * Safe to call multiple times - returns existing initialization
-     *
-     * @throws Error if initialization fails
-     *
-     * @example
-     * ```typescript
-     * try {
-     *     await AppInitializer.initializeCore();
-     *     console.log('App is ready');
-     * } catch (error) {
-     *     console.error('Initialization failed:', error);
-     * }
-     * ```
-     */
-    static async initializeCore(): Promise<void> {
-        if (this.currentPhase === InitPhase.Complete) {
-            return;
-        }
+    /** 同一窗口共享进行中的初始化；失败后允许下一次显式调用重试。 */
+    static initializeCore(): Promise<void> {
+        return this.initialization ??= this.run();
+    }
 
-        if (this.currentPhase === InitPhase.Failed) {
-            throw this.error || new Error('App initialization failed');
-        }
-
+    private static async run(): Promise<void> {
         try {
-            const restored = await CloudBackupApi.applyPendingRestore();
-            if (restored) {
-                console.log('[AppInitializer] Applied pending cloud restore');
-            }
             // Phase 1: Database
             this.currentPhase = InitPhase.Database;
             console.log('[AppInitializer] Initializing database...');
             await IoC.get(StorageAPI);
-
-            // Phase 2: Data Migration
-            this.currentPhase = InitPhase.Migration;
-            console.log('[AppInitializer] Running data migrations...');
-            //await MigrationBase.autoMigrate();
-
-            // 一次性修复：清除历史数据中被错误写入的 usedVersion
-            // usedVersion 应只在用户手动切换版本时才写入，但旧逻辑在添加 mod 时错误地写入了当前版本
-            await this.fixUsedVersionData();
 
             // 应用网络代理设置（使后端下载等请求可走 Clash 等代理）
             await this.applyNetworkProxy();
@@ -104,57 +70,28 @@ export class AppInitializer {
 
             await this.initApiServerRouting();
 
-            // Clean up orphaned .part files from interrupted downloads
-            CacheApi.cleanOrphanedPartFiles().catch(e =>
-                console.warn('[AppInitializer] .part cleanup failed:', e)
-            );
-
-            // Phase 3: Core ViewModel
+            // Phase 2: Core ViewModel
             this.currentPhase = InitPhase.CoreViewModel;
             console.log('[AppInitializer] Initializing AppViewModel...');
             await IoC.get(AppViewModel);
 
-            // Complete
+            if (getCurrentWindow().label === 'main') {
+                this.currentPhase = InitPhase.TaskSystem;
+                await initializeTaskSystem();
+            }
+
             this.currentPhase = InitPhase.Complete;
             console.log('[AppInitializer] Core initialization complete');
-            if (this.isMainWindow()) {
-                this.submitStartupUpdateCheckTask();
-            }
         } catch (error) {
+            // IoC 自动移除失败的实例；只需释放数据库客户端缓存的失败 Promise。
+            if (!IoC.isReady(StorageAPI)) resetDb();
             this.currentPhase = InitPhase.Failed;
-            this.error = error instanceof Error ? error : new Error(String(error));
+            this.initialization = undefined;
             console.error('[AppInitializer] Initialization failed:', error);
-            throw this.error;
+            if (error instanceof Error) throw error;
+            const message = error && typeof error === 'object' && 'message' in error ? error.message : error;
+            throw new Error(String(message));
         }
-    }
-
-    /**
-     * 应用启动后提交一次更新检测任务，任务内拉取统一更新清单并写入内存缓存。
-     */
-    private static submitStartupUpdateCheckTask(): void {
-        taskQueueAPI.addTask({
-            taskType: 'startup_update_check',
-            params: {},
-            priority: TaskPriority.Low,
-        }).catch((error) => {
-            console.warn('[AppInitializer] Failed to submit startup update check task:', error);
-        });
-    }
-
-    private static isMainWindow(): boolean {
-        return getCurrentWindow().label === 'main';
-    }
-
-    /**
-     * Reset state so that initializeCore() can be retried after a failure.
-     * Closes DB connection to release file handle, then clears IoC so that
-     * StorageAPI and AppViewModel are re-created on next init.
-     */
-    static resetForRetry(): void {
-        this.currentPhase = InitPhase.NotStarted;
-        this.error = null;
-        void closeDb();
-        IoC.clear();
     }
 
     /**
@@ -188,31 +125,6 @@ export class AppInitializer {
      */
     static isCoreReady(): boolean {
         return this.currentPhase === InitPhase.Complete;
-    }
-
-    /**
-     * 一次性修复 usedVersion 数据
-     * 旧逻辑在添加 mod 时错误地将 currentVersion 写入了 usedVersion，
-     * 导致所有 mod 都被视为"版本锁定"状态。
-     * 通过 settings 表的标记确保只执行一次。
-     */
-    private static async fixUsedVersionData(): Promise<void> {
-        try {
-            const settings = await StorageAPI.getSettings();
-            const flag = await settings.getValue('fix_used_version_v1');
-            if (flag === 'done') {
-                return;
-            }
-
-            console.log('[AppInitializer] Fixing usedVersion data...');
-            const profiles = await StorageAPI.getProfiles();
-            const cleared = await profiles.clearAllUsedVersions();
-            console.log(`[AppInitializer] Cleared ${cleared} incorrect usedVersion entries`);
-
-            await settings.setValue('fix_used_version_v1', 'done');
-        } catch (error) {
-            console.error('[AppInitializer] Failed to fix usedVersion data:', error);
-        }
     }
 
     /**

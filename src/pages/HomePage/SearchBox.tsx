@@ -2,7 +2,6 @@ import React from "react";
 import {Select, SelectProps} from "antd";
 import {SearchOutlined} from "@ant-design/icons";
 import {useTranslation} from "react-i18next";
-import {TreeViewConverter} from "@/pages/HomePage/TreeViewConverter.ts";
 
 type FilterOptionGroup = NonNullable<SelectProps["options"]>;
 
@@ -56,7 +55,7 @@ const filterValueLabelKeyMap = defaultFilterOptionDefinitions.reduce<Record<stri
 );
 
 interface SearchBoxProps {
-    onUpdateTreeView: () => void;
+    onFilter: (values: string[]) => void;
 }
 
 function getFilterLabel(value: string, t: (key: string) => unknown): string {
@@ -91,13 +90,11 @@ function getCustomOptionsFromFilterList(
         .map((value) => ({value, label: getFilterLabel(value, t)}));
 }
 
-export const SearchBox = ({ onUpdateTreeView }: SearchBoxProps) => {
+export const SearchBox = ({ onFilter }: SearchBoxProps) => {
     const { t } = useTranslation();
     const [searchKeyword, setSearchKeyword] = React.useState("");
-    const [searchValue, setSearchValue] = React.useState<string[] | undefined>(() => {
-        const list = TreeViewConverter.filterList;
-        return list?.length ? list : undefined;
-    });
+    const [searchValue, setSearchValue] = React.useState<string[]>();
+    const filters = React.useRef<string[]>([]);
 
     const defaultFilterOptions = React.useMemo<FilterOptionGroup>(() => {
         return buildDefaultFilterOptions(t);
@@ -114,20 +111,20 @@ export const SearchBox = ({ onUpdateTreeView }: SearchBoxProps) => {
 
     const onSearch = (newValue: string) => {
         setSearchKeyword(newValue);
-        TreeViewConverter.filterList = newValue ? [newValue] : [];
-        onUpdateTreeView();
+        filters.current = newValue ? [newValue] : [];
+        onFilter(filters.current);
     }
 
     const onSearchSelectChange = (value: string[]) => {
         const nextValue = value.length ? value : undefined;
-        TreeViewConverter.filterList = nextValue ?? [];
+        filters.current = nextValue ?? [];
         setSearchKeyword("");
         setSearchValue(nextValue);
-        onUpdateTreeView();
+        onFilter(filters.current);
     }
 
     const onBlur = () => {
-        const filterList = TreeViewConverter.filterList;
+        const filterList = filters.current;
         setSearchKeyword("");
         setSearchValue(filterList?.length ? filterList : undefined);
     }

@@ -1,5 +1,5 @@
 import {games} from '@/storage/db/Schema';
-import {eq, and, desc, asc} from 'drizzle-orm';
+import {eq, asc, sql} from 'drizzle-orm';
 import {getDb} from "@/storage/db/Client.ts";
 
 /**
@@ -141,16 +141,15 @@ export class GameDAO {
         }
     }
 
-    /**
-     * 设置游戏激活状态
-     */
-    public async setGameActive(id: number, isActive: boolean): Promise<boolean> {
-        try {
-            return await this.updateGame(id, {isActive});
-        } catch (error) {
-            console.error(`设置游戏激活状态失败 [ID: ${id}]:`, error);
-            return false;
-        }
+    // 切换平台时，路径和激活状态一起生效；失败时不能发出成功事件。
+    public async setGameActive(id: number, installPath?: string): Promise<void> {
+        const db = await getDb();
+        await db.update(games).set({
+            isActive: sql`${games.id} = ${id}`,
+            installPath: installPath === undefined ? undefined :
+                sql`CASE WHEN ${games.id} = ${id} THEN ${installPath} ELSE ${games.installPath} END`,
+            updatedAt: new Date(),
+        }).where(sql`EXISTS (SELECT 1 FROM games WHERE id = ${id})`);
     }
 
     /**

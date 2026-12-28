@@ -45,8 +45,12 @@ export class ClipboardApi {
         }
     }
 
-    public static async setClipboardWatcher(callback: (text: string) => void) {
+    public static async setClipboardWatcher(callback: (text: string) => void, enabled = true) {
         this.watcherCallback = callback;
+        if (!enabled) {
+            this.stopClipboardWatcher();
+            return;
+        }
 
         if (this.isHook) {
             return;
@@ -54,13 +58,14 @@ export class ClipboardApi {
         this.isHook = true;
 
         this.lastClipboardText = await this.safeReadText();
+        if (!this.isHook) return;
         this.intervalId = setInterval(async () => {
             if (this.isWriting) return;
             const text = await this.safeReadText();
-            if (this.isWriting) return;
-            if (text && text !== this.lastClipboardText) {
+            if (!this.isHook || this.isWriting) return;
+            if (text !== this.lastClipboardText) {
                 this.lastClipboardText = text;
-                callback(text);
+                if (text) callback(text);
             }
         }, 1000);
     }

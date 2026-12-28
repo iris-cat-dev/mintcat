@@ -216,8 +216,7 @@ export class EventDebugger {
       'config-manage-dialog-open',
       'title-bar-load-avatar',
       'add-mod-dialog-init-data',
-      'add-mod-dialog-ok',
-      'add-mod-dialog-close',
+      'add-mod-dialog-ready',
       'login-dialog-open',
 
       // 下载事件
@@ -225,7 +224,7 @@ export class EventDebugger {
       'download-api-status',
 
       // Mod 更新事件
-      'mod-treeview-update',
+      'mod-conflict-update',
 
       // 安装事件
       'install-success',

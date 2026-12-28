@@ -4,20 +4,29 @@
 # Introduction
 MintCat is a Deep Rock Galactic mod loader and integration tool. It is built with Rust and Tauri, and the frontend is built with React and Typescript.
 
-
 # Features
-## 1. Mod Management:
-- Add mods from mod.io
-- Add mods from local files
-- Update mods
-- Mod rename
 
-2. mod.io Search, Download, Update
+- Drop `.pak` files, `.zip` archives or unpacked Mod directories directly onto the 0.5.5-style list. A group or Mod row targets that group; blank space targets the first group. Keep the original files in place. Repeated drops skip existing members.
+- Paste links, import subscriptions, or search mod.io. [Update multiple mods](docs/design/mod-update-download-flow.md) with up to three simultaneous file transfers in the main window.
+- Select a historical version to pin its file to this profile. Select the latest version to unlock it. If the exact file cannot be found, installation stops instead of silently using a different release. Expand **Technical details** for the underlying error. Retrying failed downloads does not automatically install or launch the game.
+- [Move a mod](docs/design/tree-drag-and-drop.md) without recreating it or saving a filtered list over the full profile. [Installation order](docs/design/mod-installation-order.md) follows the full profile.
+- In **Select Game**, find DRG on Steam or **Xbox / PC Game Pass** (Microsoft Store on Windows). If discovery fails, browse to `FSD/Content/Paks/FSD-WinGDK.pak` for Xbox or `FSD/Content/Paks/FSD-WindowsNoEditor.pak` for Steam. Confirm to switch installations. Room sync is Steam-only; Xbox consoles are not supported.
+- In **MintCat Settings → Cache cleanup**, preview file counts and sizes before removing anything. Unused online mod archives are opt-in. Local files, pinned versions, resumable downloads and ZIPs without a matching download receipt are kept.
+- Create and manage cloud backups. Restore or import through a preview showing profiles, enabled counts and missing files.
+
+## Moving an existing library
+
+Install the **full desktop update** for this migration. The frontend uses a new native import command and a local `profile_mod_files` table. Portable backups preserve the version selection, not a machine-specific cache path.
+
+Close MintCat before copying a library. Keep the original SQLite database and any adjacent `-wal` and `-shm` files together. When upgrading an existing 0.5.5 database, MintCat checks it first and saves a `mintcat.pre-migration-*.sqlite` snapshot beside it before changing the schema. **Keep that file private:** unlike a portable backup, it can include account credentials. An empty or damaged existing database is not reset automatically.
+
+In configuration management, select a 0.5/0.6 `mintcat.sqlite`, a 1.0 `library.sqlite`, or a portable v2 JSON backup (library schemas 4–10). Check the preview before confirming: restore **replaces** profiles and mods across games, not accounts, application settings or game installations. Cancel to leave the library untouched. Portable backups do not include installed files; reselect missing local files and download online mods as needed.
 
 
 # Architecture
 1. Frontend: React + Typescript + Vite + AntDesign
-2. Backend: Rust + Tauri 
+2. Backend: Rust + Tauri. The desktop app uses SQLite transactions directly; it does not require the 1.0 CLI, Agent or plugin host.
+3. [Frontend architecture and state ownership](docs/design/architecture-layers.md) · [Startup and retry](docs/design/application-startup-flow.md)
 
 
 ## Tauri 2.0
@@ -38,6 +47,10 @@ https://docs.mod.io/restapiref/#getting-started
 pnpm install 
 pnpm tauri dev
 ```
+
+Build the matching ABI 2 integrator before packaging the Windows desktop app: `pnpm package:integrator-runtime x86_64-pc-windows-msvc`. The build embeds the WinGDK hook. An ABI 1 runtime cannot handle the store layout or room selections.
+
+For Steam room sync, set `MINTCAT_PAKSYNC_DLL` and `MINTCAT_PAKSYNC_HELPER` to absolute paths to the reviewed PakSync `main.dll` and `paksync-room.exe`, and set `MINTCAT_PAKSYNC_SHA256` and `MINTCAT_PAKSYNC_HELPER_SHA256` to their respective SHA-256 digests **before building the integrator**. Leave all four unset for a build without room sync. A partial configuration or mismatched digest fails the build.
 
 # Publish
 

@@ -10,7 +10,7 @@
  *
  * // 发射事件
  * await emitEvent('app-error', '发生错误');
- * await emitEvent('mod-treeview-update', { modId: 123, data: modData });
+ * await emitEvent('mod-conflict-update', { modId: 123, hasConflict: true });
  *
  * // React 组件中使用 hooks
  * function MyComponent() {

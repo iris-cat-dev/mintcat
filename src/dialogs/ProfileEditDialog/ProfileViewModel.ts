@@ -1,7 +1,5 @@
 import {message} from "antd";
 import {t} from "i18next";
-import {ProfileTreeItem} from "@/storage/db/Schema.ts";
-import type {ProfileData} from "@/storage/dao/ProfileDAO.ts";
 import { ProfileService } from "@/services/ProfileService";
 import { IoC } from "@/core/IoC";
 
@@ -28,17 +26,6 @@ export class ProfileViewModel {
         return this._profileService;
     }
 
-    /**
-     * 兼容旧代码的 profileService getter
-     * @deprecated 请使用 getProfileService() 异步方法
-     */
-    public get profileService(): ProfileService {
-        if (!this._profileService) {
-            throw new Error("ProfileService not initialized. Use getProfileService() instead.");
-        }
-        return this._profileService;
-    }
-
     // ====================================
     // DB-backed profile accessors
     // Delegated to ProfileService
@@ -47,56 +34,6 @@ export class ProfileViewModel {
     public async getProfileList(): Promise<string[]> {
         const profileService = await this.getProfileService();
         return await profileService.getProfileList();
-    }
-
-    public async getActiveProfileName(): Promise<string> {
-        const profileService = await this.getProfileService();
-        return await profileService.getActiveProfileName();
-    }
-
-    public async getActiveProfileTreeRoot(): Promise<ProfileTreeItem> {
-        const profileService = await this.getProfileService();
-        return await profileService.getActiveProfileTreeRoot();
-    }
-
-    public async getActiveProfileData(): Promise<ProfileData> {
-        const profileService = await this.getProfileService();
-        return await profileService.getActiveProfileData();
-    }
-
-    public async setActiveProfile(profileName: string): Promise<void> {
-        const profileService = await this.getProfileService();
-        await profileService.setActiveProfile(profileName);
-    }
-
-    public async getActiveProfileLastUpdate(): Promise<number> {
-        const profileService = await this.getProfileService();
-        return await profileService.getActiveProfileLastUpdate();
-    }
-
-    public async setActiveProfileLastUpdate(timestamp: number): Promise<void> {
-        const profileService = await this.getProfileService();
-        await profileService.setActiveProfileLastUpdate(timestamp);
-    }
-
-    public async getActiveProfileInstallHash(): Promise<string> {
-        const profileService = await this.getProfileService();
-        return await profileService.getActiveProfileInstallHash();
-    }
-
-    public async setActiveProfileInstallHash(hash: string): Promise<void> {
-        const profileService = await this.getProfileService();
-        await profileService.setActiveProfileInstallHash(hash);
-    }
-
-    public async getActiveGameInstalledHash(): Promise<string> {
-        const profileService = await this.getProfileService();
-        return await profileService.getActiveGameInstalledHash();
-    }
-
-    public async setActiveGameInstalledHash(hash: string): Promise<void> {
-        const profileService = await this.getProfileService();
-        await profileService.setActiveGameInstalledHash(hash);
     }
 
     // ====================================
@@ -114,11 +51,12 @@ export class ProfileViewModel {
             return;
         }
 
+        const {gameId, userId} = await profileService.getActiveProfileData();
         await profileService.createProfile({
             name,
             displayName: name,
-            gameId: 1,
-            userId: 1,
+            gameId,
+            userId,
             isActive: isFirstProfile
         });
 
@@ -186,44 +124,12 @@ export class ProfileViewModel {
             return;
         }
 
-        const newProfile = await profileService.createProfile({
-            name: newName,
-            displayName: newName,
-            gameId: sourceProfile.gameId,
-            userId: sourceProfile.userId,
-            isActive: false
-        }, false);
-
-        if (!newProfile || !newProfile.id) {
-            message.error(t("error.createProfile"));
-            return;
+        try {
+            await profileService.getTreeService().copyProfile(sourceProfile.id, newName);
+        } catch (error) {
+            console.error('[ProfileViewModel] Failed to copy profile:', error);
+            message.error(t("Copy Failed"));
         }
-
-        const treeService = profileService.getTreeService();
-        await treeService.duplicateProfileTree(sourceProfile.id, newProfile.id);
-
     }
 
-    // ====================================
-    // Profile Tree Data Persistence
-    // Delegated to ProfileTreeService
-    // ====================================
-
-    /**
-     * Save ProfileTree to database
-     */
-    public async saveProfileTreeToDatabase(root: ProfileTreeItem): Promise<void> {
-        const profileService = await this.getProfileService();
-        const profileData = await profileService.getActiveProfileData();
-        const treeService = profileService.getTreeService();
-        await treeService.saveProfileTree(root, profileData.id!);
-    }
-
-    /**
-     * Load profiles from database
-     */
-    public async loadProfilesFromDatabase(): Promise<void> {
-        const profileService = await this.getProfileService();
-        await profileService.loadProfilesFromDatabase();
-    }
 }

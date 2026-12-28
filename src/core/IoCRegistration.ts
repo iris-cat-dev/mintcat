@@ -1,7 +1,5 @@
 import { IoC } from '@/core/IoC.ts';
 import { AppViewModel } from '@/AppViewModel';
-import { TreeViewModel } from '@/pages/HomePage/TreeViewModel';
-import { HomeViewModel } from '@/pages/HomePage/HomeViewModel';
 import { ProfileViewModel } from '@/dialogs/ProfileEditDialog/ProfileViewModel';
 import { ProfileService } from '@/services/ProfileService';
 import {
@@ -13,21 +11,7 @@ import {
 import { StorageAPI } from '@/storage';
 import { EventDebugger } from '@/events/EventDebugger';
 
-/**
- * Register services to DI container
- *
- * This function should be called early in the application lifecycle,
- * before any ViewModels are accessed.
- *
- * @example
- * ```typescript
- * // In App.tsx
- * React.useEffect(() => {
- *     registerIoC();
- *     AppInitializer.initializeCore();
- * }, []);
- * ```
- */
+/** Register once per WebView in main.tsx, before rendering either route. */
 export function registerIoC(): void {
     IoC.register(
         StorageAPI,
@@ -79,18 +63,6 @@ export function registerIoC(): void {
 
     // UI ViewModels - per-window instances
     // Note: These are registered but not initialized until accessed
-    IoC.register(
-        TreeViewModel,
-        async () => new TreeViewModel(),
-        async (vm) => await vm.initialize()
-    );
-
-    IoC.register(
-        HomeViewModel,
-        async () => new HomeViewModel(),
-        async (vm) => await vm.initialize()
-    );
-
     IoC.register(
         ProfileViewModel,
         async () => new ProfileViewModel()

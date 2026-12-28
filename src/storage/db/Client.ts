@@ -1,76 +1,46 @@
-import {drizzle} from "drizzle-orm/sqlite-proxy";
+import {invoke} from "@tauri-apps/api/core";
 import Database from "@tauri-apps/plugin-sql";
-import {path} from "@tauri-apps/api";
-import {configDir} from "@tauri-apps/api/path";
+import {drizzle} from "drizzle-orm/sqlite-proxy";
 
+let dbInitPromise: Promise<Database> | undefined;
 
-let dbInstance: Awaited<ReturnType<typeof Database.load>> | undefined;
-let dbInitPromise: Promise<Awaited<ReturnType<typeof Database.load>>> | null = null;
-
-/**
- * 关闭数据库连接并清空单例，便于恢复流程或重试前释放文件句柄。
- * 下次 getDb() 会重新打开。
- */
-export async function closeDb(): Promise<void> {
-    if (dbInstance) {
-        try {
-            await dbInstance.close();
-        } finally {
-            dbInstance = undefined;
-            dbInitPromise = null;
-        }
-    } else {
-        dbInitPromise = null;
+async function openDb(): Promise<Database> {
+    const path = await invoke<string>("prepare_library");
+    try {
+        // SQLx decodes percent escapes and interprets '?' as the start of URL parameters.
+        const url = `sqlite:${path.replace(/%/g, "%25").replace(/\?/g, "%3F")}`;
+        const db = await Database.load(url, {autoCreate: false});
+        // WAL persists on disk. SQLx enables foreign keys and a 5s timeout per connection;
+        // bundled SQLite defaults to FULL. A one-off SET on a pooled connection is not enough.
+        const ready = await db.select<{pins: number}[]>(`
+            SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='profile_mod_files') AS pins
+            FROM pragma_journal_mode, pragma_synchronous, pragma_foreign_keys, pragma_busy_timeout
+            WHERE journal_mode = 'wal' AND synchronous = 2 AND foreign_keys = 1 AND timeout >= 5000`);
+        if (!ready.length) throw new Error("SQLite 连接的日志、同步、外键或等待设置不符合要求");
+        if (!ready[0].pins) throw new Error('当前客户端不支持按配置锁定文件，请更新完整客户端。');
+        return db;
+    } catch (error) {
+        throw new Error(`无法连接数据库 ${path}。请先退出 MintCat 并备份数据库及其日志文件。原因：${String(error)}`);
     }
 }
 
-export async function initDb() {
-    // If instance exists, return it immediately
-    if (dbInstance) {
-        return dbInstance;
-    }
+export function initDb(): Promise<Database> {
+    return dbInitPromise ??= openDb();
+}
 
-    // If initialization is in progress, wait for it
-    if (dbInitPromise) {
-        return dbInitPromise;
-    }
-
-    // Start initialization
-    dbInitPromise = (async () => {
-        try {
-            const configPath = await path.join(await configDir(), 'com.mint.cat', 'mintcat.sqlite');
-            dbInstance = await Database.load(`sqlite:${configPath}`);
-            return dbInstance;
-        } finally {
-            // Clear the promise after initialization completes (success or failure)
-            dbInitPromise = null;
-        }
-    })();
-
-    return dbInitPromise;
+export function resetDb(): void {
+    // The pool belongs to the whole app. Closing it here would disconnect the other window.
+    dbInitPromise = undefined;
 }
 
 export async function getDb() {
     const db = await initDb();
-
-    // 定义 proxy 回调：Drizzle 调用时会传入 SQL、参数和方法
-    const callback = async (
-        sql: string,
-        params: any[],
-        method: "run" | "all" | "values" | "get",
-    ) => {
-        //console.trace(sql, params, method);
-
+    return drizzle(async (sql, params, method) => {
         if (method === "run") {
             await db.execute(sql, params);
             return {rows: []};
         }
-
-        const rows = (await db.select(sql, params)) as any[];
-        //console.trace(rows);
-
-        return {rows: rows.map((row) => Object.values(row))};
-    };
-
-    return drizzle(callback);
+        const rows = await db.select<Record<string, unknown>[]>(sql, params);
+        return {rows: rows.map(row => Object.values(row))};
+    });
 }

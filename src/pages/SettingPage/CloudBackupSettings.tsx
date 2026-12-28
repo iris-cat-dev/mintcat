@@ -1,36 +1,22 @@
 import { t } from "i18next";
 import React from "react";
-import { Button, Card, Divider, Flex, Input, message, Space, Table, Tag, Typography } from "antd";
+import { Button, Card, Divider, Flex, Input, message, Modal, Space, Table, Tag, Typography } from "antd";
 import {
     CloudUploadOutlined,
     DeleteOutlined,
     DownloadOutlined,
+    EditOutlined,
     ReloadOutlined,
     RollbackOutlined,
 } from "@ant-design/icons";
-import { save } from "@tauri-apps/plugin-dialog";
+import { remove } from "@tauri-apps/plugin-fs";
 
 import { CloudBackupApi, type CloudBackupRecord } from "@/apis/mintcat";
 import { MessageBox } from "@/components/MessageBox";
+import { confirmLibraryImport } from "@/components/LibraryImport";
+import {formatBytes} from "@/utils/formatBytes";
 
 const { Text } = Typography;
-
-function formatBytes(bytes?: number): string {
-    if (bytes === undefined || Number.isNaN(bytes)) {
-        return "-";
-    }
-    if (bytes < 1024) {
-        return `${bytes} B`;
-    }
-    const units = ["KB", "MB", "GB", "TB"];
-    let value = bytes / 1024;
-    let unitIndex = 0;
-    while (value >= 1024 && unitIndex < units.length - 1) {
-        value /= 1024;
-        unitIndex += 1;
-    }
-    return `${value.toFixed(2)} ${units[unitIndex]}`;
-}
 
 function formatDate(value?: string): string {
     if (!value) {
@@ -41,12 +27,6 @@ function formatDate(value?: string): string {
         return value;
     }
     return date.toLocaleString();
-}
-
-function buildDefaultFileName(createdAt?: string): string {
-    const stamp = createdAt ? new Date(createdAt).toISOString() : new Date().toISOString();
-    const safeStamp = stamp.replace(/[:.]/g, "-");
-    return `mintcat-backup-${safeStamp}.sqlite`;
 }
 
 function formatError(error: unknown): string {
@@ -64,6 +44,10 @@ export function CloudBackupSettings() {
     const [downloadId, setDownloadId] = React.useState<string | null>(null);
     const [restoreId, setRestoreId] = React.useState<string | null>(null);
     const [deleteId, setDeleteId] = React.useState<string | null>(null);
+    const [renameTarget, setRenameTarget] = React.useState<CloudBackupRecord | null>(null);
+    const [renameValue, setRenameValue] = React.useState("");
+    const [renaming, setRenaming] = React.useState(false);
+    const busy = loading || backingUp || renaming || !!(downloadId || restoreId || deleteId);
 
     const loadBackups = async () => {
         setLoading(true);
@@ -71,7 +55,7 @@ export function CloudBackupSettings() {
             const list = await CloudBackupApi.listBackups();
             setBackups(list);
         } catch (error) {
-            console.error("[CloudBackup] Failed to load backups:", error);
+            setBackups([]);
             message.error(`${t("Backup List Failed")}: ${formatError(error)}`);
         } finally {
             setLoading(false);
@@ -90,7 +74,6 @@ export function CloudBackupSettings() {
             setNote("");
             await loadBackups();
         } catch (error) {
-            console.error("[CloudBackup] Backup failed:", error);
             message.error(`${t("Backup Failed")}: ${formatError(error)}`);
         } finally {
             setBackingUp(false);
@@ -98,21 +81,12 @@ export function CloudBackupSettings() {
     };
 
     const onDownload = async (item: CloudBackupRecord) => {
-        const target = await save({
-            defaultPath: buildDefaultFileName(item.createdAt),
-            filters: [
-                { name: "SQLite", extensions: ["sqlite"] },
-            ],
-        });
-        if (!target) {
-            return;
-        }
         setDownloadId(item.id);
         try {
-            await CloudBackupApi.downloadBackupToPath(item.id, target);
-            message.success(t("Backup Downloaded"));
+            if (await CloudBackupApi.downloadBackup(item)) {
+                message.success(t("Backup Downloaded"));
+            }
         } catch (error) {
-            console.error("[CloudBackup] Download failed:", error);
             message.error(`${t("Backup Download Failed")}: ${formatError(error)}`);
         } finally {
             setDownloadId(null);
@@ -120,40 +94,57 @@ export function CloudBackupSettings() {
     };
 
     const onRestore = async (item: CloudBackupRecord) => {
-        const confirmed = await MessageBox.confirm({
-            title: t("Restore"),
-            content: t("dialog.restoreAfterRestart"),
-        });
-        if (!confirmed) {
-            return;
-        }
         setRestoreId(item.id);
+        let path: string | undefined;
         try {
-            await CloudBackupApi.prepareRestore(item.id);
-            message.success(t("Backup Restore Prepared"));
+            path = await CloudBackupApi.stageRestore(item);
+            if (await confirmLibraryImport(path)) {
+                message.success(t("Backup Restored"));
+            }
         } catch (error) {
-            console.error("[CloudBackup] Restore failed:", error);
             message.error(`${t("Backup Restore Failed")}: ${formatError(error)}`);
         } finally {
+            if (path) {
+                try {
+                    await remove(path);
+                } catch {
+                    message.warning(t("cloudBackup.error.cleanup_failed"));
+                }
+            }
             setRestoreId(null);
+        }
+    };
+
+    const onRename = async () => {
+        if (!renameTarget || !renameValue.trim() || busy) return;
+        setRenaming(true);
+        try {
+            await CloudBackupApi.renameBackup(renameTarget.id, renameValue);
+            setRenameTarget(null);
+            message.success(t("Backup Renamed"));
+            await loadBackups();
+        } catch (error) {
+            message.error(`${t("Backup Rename Failed")}: ${formatError(error)}`);
+        } finally {
+            setRenaming(false);
         }
     };
 
     const onDelete = async (item: CloudBackupRecord) => {
         const confirmed = await MessageBox.confirm({
             title: t("Delete"),
-            content: t("Delete Backup Confirm"),
+            content: `${t("Delete Backup Confirm")} ${item.note || formatDate(item.createdAt)}`,
+            okButtonProps: { danger: true },
         });
         if (!confirmed) {
             return;
         }
         setDeleteId(item.id);
         try {
-            await CloudBackupApi.deleteBackup(item.id);
+            await CloudBackupApi.deleteBackup(item.id, confirmed);
             message.success(t("Backup Deleted"));
             await loadBackups();
         } catch (error) {
-            console.error("[CloudBackup] Delete failed:", error);
             message.error(`${t("Backup Delete Failed")}: ${formatError(error)}`);
         } finally {
             setDeleteId(null);
@@ -162,9 +153,11 @@ export function CloudBackupSettings() {
 
     return (
         <Card title={t("Cloud Backup")} style={{ marginBottom: "10px" }}>
+            <Typography.Paragraph type="secondary">{t("cloudBackup.scope")}</Typography.Paragraph>
             <Space.Compact style={{ width: "100%", marginBottom: 16 }}>
                 <Input
                     value={note}
+                    disabled={busy}
                     onChange={(event) => setNote(event.target.value)}
                     placeholder={t("backup.optionalNote")}
                     style={{ flex: 1 }}
@@ -173,6 +166,7 @@ export function CloudBackupSettings() {
                     type="primary"
                     icon={<CloudUploadOutlined />}
                     loading={backingUp}
+                    disabled={busy}
                     onClick={onBackupNow}
                 >
                     {t("Backup Now")}
@@ -180,6 +174,7 @@ export function CloudBackupSettings() {
                 <Button
                     icon={<ReloadOutlined />}
                     loading={loading}
+                    disabled={busy}
                     onClick={loadBackups}
                 >
                     {t("Refresh")}
@@ -193,6 +188,7 @@ export function CloudBackupSettings() {
                     dataSource={backups}
                     rowKey="id"
                     size="small"
+                    scroll={{ x: 820 }}
                     pagination={false}
                     locale={{ emptyText: t("No backups yet") }}
                     columns={[
@@ -227,14 +223,27 @@ export function CloudBackupSettings() {
                         {
                             title: t("Actions"),
                             key: "actions",
-                            width: 200,
+                            width: 335,
                             render: (_: unknown, item: CloudBackupRecord) => (
                                 <Space size={0}>
                                     <Button
                                         type="text"
                                         size="small"
+                                        icon={<EditOutlined />}
+                                        disabled={busy}
+                                        onClick={() => {
+                                            setRenameTarget(item);
+                                            setRenameValue(item.note ?? "");
+                                        }}
+                                    >
+                                        {t("Rename")}
+                                    </Button>
+                                    <Button
+                                        type="text"
+                                        size="small"
                                         icon={<DownloadOutlined />}
                                         loading={downloadId === item.id}
+                                        disabled={busy}
                                         onClick={() => onDownload(item)}
                                     >
                                         {t("Download")}
@@ -244,6 +253,7 @@ export function CloudBackupSettings() {
                                         size="small"
                                         icon={<RollbackOutlined />}
                                         loading={restoreId === item.id}
+                                        disabled={busy}
                                         onClick={() => onRestore(item)}
                                     >
                                         {t("Restore")}
@@ -254,6 +264,7 @@ export function CloudBackupSettings() {
                                         danger
                                         icon={<DeleteOutlined />}
                                         loading={deleteId === item.id}
+                                        disabled={busy}
                                         onClick={() => onDelete(item)}
                                     >
                                         {t("Delete")}
@@ -264,6 +275,26 @@ export function CloudBackupSettings() {
                     ]}
                 />
             </Flex>
+            <Modal
+                title={t("Rename")}
+                open={!!renameTarget}
+                onOk={onRename}
+                onCancel={() => setRenameTarget(null)}
+                confirmLoading={renaming}
+                okButtonProps={{ disabled: !renameValue.trim() }}
+                cancelButtonProps={{ disabled: renaming }}
+                closable={!renaming}
+                keyboard={!renaming}
+                maskClosable={!renaming}
+            >
+                <Input
+                    value={renameValue}
+                    disabled={renaming}
+                    placeholder={t("Backup Note")}
+                    onChange={event => setRenameValue(event.target.value)}
+                    onPressEnter={onRename}
+                />
+            </Modal>
         </Card>
     );
 }

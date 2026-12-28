@@ -1,4 +1,5 @@
-/target
+target/
+.env
 /hook/target
 
 # WebView2 固定版运行时（build-fixed-webview2 解压产物，体积大）

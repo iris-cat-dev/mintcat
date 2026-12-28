@@ -57,24 +57,17 @@ export function SearchPage() {
         translateItem,
         restoreItem,
         getSearchPlaceholder,
-        refreshAvailableSources,
     } = useSearchViewModel();
 
     const [searchValue, setSearchValue] = useState('');
     const [containerHeight, setContainerHeight] = useState(window.innerHeight - 81);
     const containerRef = useRef<HTMLDivElement>(null);
 
-    // 初始化搜索提供者，并按当前游戏刷新可用源后再做首次加载（避免 RC 时仍用 mod.io）
+    // 初始加载在同一次请求内按当前游戏筛选可用搜索源。
     useEffect(() => {
         initializeSearchProviders();
-        let cancelled = false;
-        Promise.resolve(refreshAvailableSources()).then(() => {
-            if (!cancelled) loadInitial();
-        });
-        return () => {
-            cancelled = true;
-        };
-    }, [refreshAvailableSources, loadInitial]);
+        void loadInitial();
+    }, [loadInitial]);
 
     // 监听窗口大小变化
     useEffect(() => {

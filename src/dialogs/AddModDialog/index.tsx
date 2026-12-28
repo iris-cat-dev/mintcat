@@ -1,15 +1,18 @@
 import React from 'react';
 import {t} from "i18next";
-import {Button, Flex, Form, message, Select, Tabs} from 'antd';
-import {emitEvent, emitVoidEvent, listenEvent, type UnlistenFn} from "@/events";
+import {Button, Flex, Form, List, message, Select, Spin, Tabs, Tag, Typography} from 'antd';
+import {getCurrentWindow} from "@tauri-apps/api/window";
+import {emitVoidEvent, listenEvent, type UnlistenFn} from "@/events";
 import {LocalTab} from "@/dialogs/AddModDialog/LocalTab.tsx";
 import {OnlineTab} from "@/dialogs/AddModDialog/OnlineTab.tsx";
 import {SubscribedTab} from "@/dialogs/AddModDialog/SubscribedTab.tsx";
 import {BasePage} from "@/pages/IBasePage.ts";
 import {autoBind} from "@/utils/ReactUtils.ts";
 import {DialogProfileService} from "@/services/DialogProfileService.ts";
-import {AppInitializer} from "@/core/AppInitializer";
-import {registerIoC} from "@/core/IoCRegistration.ts";
+import StatusBar from "@/components/StatusBar.tsx";
+import type {ModInfo} from "@/apis/modio/ModInfo.ts";
+import type {ProfileFolderData} from "@/storage/dao/ProfileDAO";
+import {homeService, type ModImportInput, type ModImportResult} from "@/services/HomeService.ts";
 
 export enum AddModType {
     ONLINE = "online",
@@ -17,227 +20,148 @@ export enum AddModType {
     SUBSCRIBED = "subscribed"
 }
 
+export function summarizeImport(items: ModImportResult[]) {
+    const counts = {added: 0, exists: 0, failed: 0};
+    for (const item of items) counts[item.status]++;
+    const level = counts.failed === items.length ? "error" : items.some(item => item.reason) ? "warning" : "success";
+    return {summary: t("modImport.summary", counts), level} as const;
+}
+
 const LAST_SELECTED_GROUP_KEY = 'add-mod-dialog-last-group-id';
 
 interface AddModDialogStates {
-    addModType?: string;
-    groupOptions?: any[];
+    addModType: string;
+    folders: ProfileFolderData[];
     groupId?: number;
-    loading?: boolean;
-    text?: string;
+    loading: boolean;
+    text: string;
+    report?: {summary: string; items: ModImportResult[]};
 }
 
-export interface AddModDialogResult {
-    addModType?: string;
-    groupId?: number;
-    list?: string[];
-    modInfoList?: any[];
-}
-
-export class AddModDialog extends BasePage<any, AddModDialogStates> {
-    private dialogProfileService = new DialogProfileService();
-
-    private readonly onlineFormRef: any = React.createRef();
-    private readonly localFormRef: any = React.createRef();
-    private readonly subscribedFormRef: any = React.createRef();
+export class AddModDialog extends BasePage<unknown, AddModDialogStates> {
+    private readonly dialogProfileService = new DialogProfileService();
+    private readonly onlineFormRef = React.createRef<{submit: () => string[]}>();
+    private readonly localFormRef = React.createRef<{submit: () => string[]}>();
+    private readonly subscribedFormRef = React.createRef<{submit: () => ModInfo[]}>();
     private unlistenInitData?: UnlistenFn;
+    private unlistenClose?: UnlistenFn;
 
-    public constructor(props: any) {
-        super(props);
+    state: AddModDialogStates = {addModType: AddModType.LOCAL, folders: [], loading: false, text: ""};
 
-        this.state = {
-            addModType: AddModType.LOCAL,
-            groupId: 0,
-            groupOptions: [],
+    private selectedInput(): ModImportInput {
+        switch (this.state.addModType) {
+            case AddModType.ONLINE:
+                return {kind: "online", items: this.onlineFormRef.current?.submit() ?? []};
+            case AddModType.SUBSCRIBED:
+                return {kind: "subscribed", items: this.subscribedFormRef.current?.submit() ?? []};
+            default:
+                return {kind: "local", items: this.localFormRef.current?.submit() ?? []};
         }
     }
 
-
     @autoBind
     private async handleOk() {
-        let list: string[] = [];
-        let modInfoList: any[] | undefined;
-
-        switch (this.state.addModType) {
-            case AddModType.ONLINE: {
-                list = this.onlineFormRef.current?.submit();
-                break;
-            }
-            case AddModType.LOCAL: {
-                list = this.localFormRef.current?.submit();
-                break;
-            }
-            case AddModType.SUBSCRIBED: {
-                const selected = this.subscribedFormRef.current?.submit() ?? [];
-                modInfoList = selected;
-                list = selected.map((m: any) => m.profile_url);
-                break;
-            }
-            default:
-                break;
-        }
-
-        if (list.length === 0 && (!modInfoList || modInfoList.length === 0)) {
+        if (this.state.loading) return;
+        const input = this.selectedInput();
+        if (!input.items.length) {
             message.warning(t("Please input mod"));
             return;
         }
 
-        await emitEvent('add-mod-dialog-ok', {
-            groupId: this.state.groupId!,
-            addModType: this.state.addModType!,
-            list: list,
-            modInfoList: modInfoList,
-        });
+        this.setState({loading: true});
+        try {
+            // 主窗口可能已切换配置。确认分组仍属于当前配置后，整批固定用同一目标。
+            const folders = await this.dialogProfileService.getActiveProfileFolders();
+            const group = folders.find(folder => folder.id === this.state.groupId);
+            if (!group?.id) {
+                this.setState({folders, groupId: this.resolveGroupId(0, folders)});
+                message.warning(t("modImport.groupChanged"));
+                return;
+            }
+            const items = await homeService.importMods(input, {profileId: group.profileId, folderId: group.id});
+            const {summary, level} = summarizeImport(items);
+            this.setState({report: {summary, items}});
+            await StatusBar.log(summary, level);
+            await emitVoidEvent("mods-added");
+        } catch (error) {
+            console.error("[AddModDialog] Import failed", error);
+            message.error(t("Add Mod Error"));
+        } finally {
+            this.setState({loading: false});
+        }
     }
 
-    @autoBind
-    private async handleCancel() {
-        await emitVoidEvent('add-mod-dialog-close');
-    }
-
-    /**
-     * 解析 groupId：优先使用传入的 groupId（如果在文件夹列表中存在），
-     * 否则使用缓存的上次选择，最后回退到第一个文件夹
-     */
-    private resolveGroupId(groupId: number | undefined, folders: any[]): number {
-        // 1. 如果传入了有效的 groupId 且在当前文件夹列表中存在，直接使用
-        if (groupId && folders?.some(f => f.id === groupId)) {
-            return groupId;
-        }
-
-        // 2. 尝试使用缓存的上次选择
-        const cachedId = parseInt(localStorage.getItem(LAST_SELECTED_GROUP_KEY) || '0');
-        if (cachedId && folders?.some(f => f.id === cachedId)) {
-            return cachedId;
-        }
-
-        // 3. 回退到第一个文件夹
-        if (folders && folders.length > 0) {
-            return folders[0].id;
-        }
-
-        return 0;
-    }
-
-    @autoBind
-    private handleTabChange(key: string) {
-        this.setState({
-            addModType: key
-        });
+    private resolveGroupId(groupId: number, folders: ProfileFolderData[]): number | undefined {
+        if (folders.some(folder => folder.id === groupId)) return groupId;
+        const cached = Number(localStorage.getItem(LAST_SELECTED_GROUP_KEY));
+        return folders.find(folder => folder.id === cached)?.id ?? folders[0]?.id;
     }
 
     @autoBind
     private onSelectGroupChange(value: number) {
-        this.setState({
-            groupId: value
-        });
-        // 缓存用户选择的文件夹
+        this.setState({groupId: value});
         localStorage.setItem(LAST_SELECTED_GROUP_KEY, String(value));
     }
 
-    @autoBind
-    private async loadGroupOptions() {
-        const profileFolderList = await this.dialogProfileService.getActiveProfileFolders();
-
-        this.setState({
-            groupOptions: profileFolderList.map((item) => {
-                return {
-                    label: item.name,
-                    value: item.id,
-                }
-            }),
-        });
-
-        // Return the folder list for immediate use (since setState is async)
-        return profileFolderList;
-    }
-
-    private getInitDataFromUrl() {
-        try {
-            const queryIndex = window.location.hash.indexOf('?');
-            if (queryIndex < 0) return null;
-
-            const params = new URLSearchParams(window.location.hash.slice(queryIndex + 1));
-            const init = params.get('init');
-            return init ? JSON.parse(init) : null;
-        } catch (error) {
-            console.warn('[AddModDialog] Failed to parse init data from URL:', error);
-            return null;
-        }
-    }
-
-    private getInitDataFromStorage() {
-        try {
-            const initDataStr = localStorage.getItem('add-mod-dialog-init-data');
-            return initDataStr ? JSON.parse(initDataStr) : null;
-        } catch (error) {
-            console.warn('[AddModDialog] Failed to parse init data from storage:', error);
-            return null;
-        }
-    }
-
     async componentDidMount(): Promise<void> {
-        // Ensure core is initialized (multi-window support)
-        // Register ViewModels if not already registered
-        registerIoC();
-
-        if (!AppInitializer.isCoreReady()) {
-            console.log('[AddModDialog] Core not ready, initializing...');
-            await AppInitializer.initializeCore();
-        }
-
         this.hookWindowResized();
-
-        // Load group options and get the folder list immediately
-        const groupFolders = await this.loadGroupOptions();
-
-        // Load dialog data
-        const initData = this.getInitDataFromUrl()
-            ?? this.getInitDataFromStorage()
-            ?? {addModType: AddModType.LOCAL, groupId: 0, text: ""};
-
-        // Resolve groupId: use provided groupId > cached last selection > first folder
-        const resolvedGroupId = this.resolveGroupId(initData.groupId, groupFolders);
-
-        this.setState({
-            addModType: initData.addModType,
-            groupId: resolvedGroupId,
-            text: initData.text,
+        this.unlistenClose = await getCurrentWindow().onCloseRequested(event => {
+            if (this.state.loading) event.preventDefault();
         });
-
-        // ✅ Listen for dialog data updates (when window is reused)
-        this.unlistenInitData = await listenEvent("add-mod-dialog-init-data", async (payload) => {
-            console.log("AddModDialog init event", payload);
-            // Reload group options to ensure they're up-to-date
-            const groupFolders = await this.loadGroupOptions();
-
-            const resolvedGroupId = this.resolveGroupId(payload.groupId, groupFolders);
-
+        this.unlistenInitData = await listenEvent("add-mod-dialog-init-data", async payload => {
+            if (this.state.loading) return;
+            const folders = await this.dialogProfileService.getActiveProfileFolders();
             this.setState({
+                folders,
+                groupId: this.resolveGroupId(payload.groupId, folders),
                 addModType: payload.addModType,
-                groupId: resolvedGroupId,
-                text: payload.text
+                text: payload.text,
+                report: undefined,
             });
         });
+        await emitVoidEvent("add-mod-dialog-ready");
     }
 
     componentWillUnmount(): void {
-        // ✅ 清理监听器
-        if (this.unlistenInitData) {
-            this.unlistenInitData();
-        }
+        this.unlistenInitData?.();
+        this.unlistenClose?.();
     }
 
     render() {
+        const {report, loading, folders, groupId} = this.state;
+        const close = () => getCurrentWindow().close();
+        if (report) {
+            const colors = {added: "success", exists: "default", failed: "error"};
+            return (
+                <Flex vertical gap="middle" className="add-mod-dialog">
+                    <Typography.Text strong role="status">{report.summary}</Typography.Text>
+                    <List size="small" dataSource={report.items} style={{maxHeight: "calc(100vh - 160px)", overflow: "auto"}}
+                          renderItem={item => (
+                              <List.Item>
+                                  <div style={{overflowWrap: "anywhere"}}>
+                                      <Tag color={colors[item.status]}>{t(`modImport.${item.status}`)}</Tag>
+                                      {item.input}
+                                      {item.reason && <div><Typography.Text type={item.status === "failed" ? "danger" : "warning"}>
+                                          {t(item.reason)}
+                                      </Typography.Text></div>}
+                                      {item.detail && <details>
+                                          <summary>{t('operation.details')}</summary>
+                                          <pre style={{whiteSpace: "pre-wrap"}}>{item.detail}</pre>
+                                      </details>}
+                                  </div>
+                              </List.Item>
+                          )}
+                    />
+                    <Button type="primary" onClick={close} disabled={loading}>{t("Confirm")}</Button>
+                </Flex>
+            );
+        }
         return (
-            <div className="add-mod-dialog"
-                 style={{
-                     height: window.innerHeight - 40
-                 }}>
-                <Tabs activeKey={this.state.addModType}
-                      onChange={this.handleTabChange}
-                      items={
-                          [
+            <div className="add-mod-dialog" style={{height: "100vh", overflow: "auto", boxSizing: "border-box"}}>
+                <Spin spinning={loading} tip={t("Processing")}>
+                    <Tabs activeKey={this.state.addModType}
+                          onChange={addModType => this.setState({addModType})}
+                          items={[
                               {
                                   key: AddModType.LOCAL,
                                   label: t("Local"),
@@ -246,48 +170,31 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
                               {
                                   key: AddModType.ONLINE,
                                   label: t("Online"),
-                                  children: <OnlineTab ref={this.onlineFormRef}
-                                                       text={this.state.text}/>,
+                                  children: <OnlineTab ref={this.onlineFormRef} text={this.state.text}/>,
                               },
                               {
                                   key: AddModType.SUBSCRIBED,
                                   label: t("mod.io Subscribed"),
                                   children: <SubscribedTab ref={this.subscribedFormRef}/>,
                               }
-                          ]
-                      }>
-                </Tabs>
-                <Form layout="vertical">
-                    <Form.Item name="groupId"
-                               label={t("Group")}
-                               rules={[{required: true}]}>
-                        <Flex>
-                            <Select value={this.state.groupId}
-                                    options={this.state.groupOptions}
+                          ]}
+                    />
+                    <Form layout="vertical">
+                        <Form.Item label={t("Group")} required>
+                            <Select value={groupId}
+                                    options={folders.map(folder => ({label: folder.name, value: folder.id}))}
                                     onChange={this.onSelectGroupChange}
+                                    placeholder={t("modImport.selectGroup")}
                             />
-                        </Flex>
-                    </Form.Item>
-                </Form>
-                <Flex gap={"large"}
-                      style={{
-                          alignItems: "center",
-                          alignContent: "center",
-                          justifyContent: "center",
-                      }}
-                >
-                    <Button type={"primary"}
-                            style={{width: 100}}
-                            onClick={this.handleOk}
-                    >
-                        OK
-                    </Button>
-                    <Button style={{width: 100}}
-                            onClick={this.handleCancel}
-                    >
-                        Cancel
-                    </Button>
-                </Flex>
+                        </Form.Item>
+                    </Form>
+                    <Flex gap="large" justify="center">
+                        <Button type="primary" style={{width: 100}} loading={loading} disabled={!groupId} onClick={this.handleOk}>
+                            {t("Confirm")}
+                        </Button>
+                        <Button style={{width: 100}} disabled={loading} onClick={close}>{t("Cancel")}</Button>
+                    </Flex>
+                </Spin>
             </div>
         );
     }

@@ -114,8 +114,8 @@ export const MintCatApiPaths = {
     },
     cloudBackup: {
         list: '/v1/backups',
-        byId: (backupId: string) => `/v1/backups/${backupId}`,
-        download: (backupId: string) => `/v1/backups/${backupId}/download`,
+        byId: (backupId: string) => `/v1/backups/${encodeURIComponent(backupId)}`,
+        download: (backupId: string) => `/v1/backups/${encodeURIComponent(backupId)}/download`,
     },
     releases: {
         checkUpdate: '/releases/check-update',

@@ -61,6 +61,10 @@ impl DownloadManager {
         downloads.remove(download_id);
     }
 
+    pub async fn is_idle(&self) -> bool {
+        self.active_downloads.lock().await.is_empty()
+    }
+
     pub async fn get_download(&self, download_id: &str) -> Option<Arc<DownloadTask>> {
         let downloads = self.active_downloads.lock().await;
         downloads.get(download_id).cloned()

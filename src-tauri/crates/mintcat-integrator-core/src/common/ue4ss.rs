@@ -1,3 +1,4 @@
+use crate::common::managed_dll;
 use crate::common::zip::{extract_zip_to_directory, is_valid_zip_file};
 use crate::ReadSeek;
 use anyhow::{Context, Result};
@@ -5,6 +6,8 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zip::read::ZipArchive;
+
+pub(super) const LOADER_MARKER: &str = ".mintcat-ue4ss";
 
 fn sanitize_dir_name(input: &str) -> String {
     let mut s: String = input
@@ -82,7 +85,7 @@ pub fn install_ue4ss(install_path: &PathBuf, ue4ss_zip_path: Option<&Path>) -> R
 
     log::info!("Installing UE4SS: extracting zip to {:?}", install_path);
 
-    extract_zip_to_directory(zip_path_str, install_path_str)
+    extract_zip_to_directory(zip_path_str, install_path_str, true)
         .map_err(|e| anyhow::anyhow!("Failed to extract UE4SSL zip to game directory: {}", e))?;
 
     let mods_path = install_path.join("ue4ss").join("mods");
@@ -266,6 +269,35 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn uninstall_preserves_other_loader_plugins_and_replaced_dlls() -> anyhow::Result<()> {
+        use std::io::Write;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("WinGDK");
+        let archive = temp.path().join("UE4SSL.zip");
+        let mut zip = ZipWriter::new(fs::File::create(&archive)?);
+        for path in ["dwmapi.dll", "ue4ss/UE4SS.dll", "ue4ss/UE4SS-settings.ini"] {
+            zip.start_file(path, SimpleFileOptions::default())?;
+            zip.write_all(b"loader")?;
+        }
+        zip.finish()?;
+        super::install_ue4ss(&dir, Some(&archive))?;
+        let local = dir.join("ue4ss/mods/Local");
+        fs::create_dir_all(&local)?;
+        fs::write(local.join("main.dll"), b"local")?;
+        fs::write(local.join("enabled.txt"), [])?;
+        fs::write(dir.join("dwmapi.dll"), b"replacement")?;
+        super::uninstall_ue4ss(&dir)?;
+        assert_eq!(fs::read(dir.join("dwmapi.dll"))?, b"replacement");
+        assert!(!dir.join("ue4ss/UE4SS.dll").exists());
+        assert!(!dir.join("ue4ss/UE4SS-settings.ini").exists());
+        assert_eq!(fs::read(local.join("main.dll"))?, b"local");
+        assert!(local.join("enabled.txt").exists());
+        Ok(())
+    }
+
+    #[test]
     fn ensure_ue4ss_config_directory_creates_config_dir() {
         let temp_dir = tempfile::tempdir().unwrap();
 
@@ -386,7 +418,7 @@ pub fn install_ue4ss_js_mod(install_path: &PathBuf, zip_path: &Path) -> Result<(
         zip_path,
         mods_dir
     );
-    extract_zip_to_directory(zip_path_str, mods_dir_str)
+    extract_zip_to_directory(zip_path_str, mods_dir_str, false)
         .map_err(|e| anyhow::anyhow!("Failed to extract JS mod zip to ue4ss/mods: {}", e))?;
     Ok(())
 }
@@ -437,6 +469,7 @@ pub fn install_ue4ss_js_mod_from_zip_targeted(
         } else {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
+                fs::write(parent.join(LOADER_MARKER), [])?;
             }
             let mut content = Vec::new();
             entry.read_to_end(&mut content)?;
@@ -483,6 +516,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     if !dst.exists() {
         fs::create_dir_all(dst)?;
     }
+    fs::write(dst.join(LOADER_MARKER), [])?;
     for entry in
         fs::read_dir(src).with_context(|| format!("Failed to read directory: {:?}", src))?
     {
@@ -520,44 +554,45 @@ pub fn install_ue4ss_mod(
         .read_to_end(&mut content)
         .context("Failed to read mod data")?;
 
-    let temp_path = dll_path.with_extension("dll.tmp");
-    {
-        let mut file =
-            fs::File::create(&temp_path).context("Failed to create temp file for mod")?;
-        file.write_all(&content)
-            .context("Failed to write mod content")?;
-        file.flush().context("Failed to flush mod file")?;
-    }
+    managed_dll::install(&dll_path, &content)
+}
 
-    if dll_path.exists() {
-        let _ = fs::remove_file(&dll_path);
+// UE4SS can coexist with local plugins. Only clear directories populated by
+// our archive/scripts, and only remove a DLL when its receipt still matches.
+fn cleanup_loader_directory(dir: &Path) -> Result<()> {
+    if !dir.is_dir() || dir.is_symlink() {
+        return Ok(());
     }
-    fs::rename(&temp_path, &dll_path).context("Failed to rename mod file")?;
-
+    let marker = dir.join(LOADER_MARKER);
+    let managed = marker.is_file();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            cleanup_loader_directory(&path)?;
+        } else if kind.is_file() && path != marker {
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")) {
+                managed_dll::uninstall(&path)?;
+            } else if managed && !entry.file_name().to_string_lossy().ends_with(".mintcat.sha256") {
+                fs::remove_file(&path)?;
+            }
+        }
+    }
+    if managed {
+        fs::remove_file(marker)?;
+    }
+    if fs::read_dir(dir)?.next().is_none() {
+        fs::remove_dir(dir)?;
+    }
     Ok(())
 }
 
 pub fn uninstall_ue4ss(install_path: &PathBuf) -> Result<()> {
-    let ue4ss_path = install_path.join("ue4ss");
-    if ue4ss_path.exists() {
-        fs::remove_dir_all(&ue4ss_path).context("Failed to remove ue4ss directory")?;
+    for dll in ["UE4SS.dll", "dwmapi.dll"] {
+        managed_dll::uninstall(&install_path.join(dll))?;
     }
 
-    //try to delete other ue4ss file
-    let ue4ss_dll = install_path.join("UE4SS.dll");
-    if ue4ss_dll.exists() {
-        fs::remove_file(&ue4ss_dll).context("Failed to remove UE4SS.dll")?;
-    }
-
-    let proxy_dll = install_path.join("dwmapi.dll");
-    if proxy_dll.exists() {
-        fs::remove_file(&proxy_dll).context("Failed to remove dwmapi.dll")?;
-    }
-
-    let ue4ss_mods = install_path.join("mods");
-    if ue4ss_mods.exists() {
-        fs::remove_dir_all(&ue4ss_mods).context("Failed to remove mods directory")?;
-    }
-
-    Ok(())
+    cleanup_loader_directory(&install_path.join("ue4ss"))?;
+    cleanup_loader_directory(&install_path.join("mods"))
 }

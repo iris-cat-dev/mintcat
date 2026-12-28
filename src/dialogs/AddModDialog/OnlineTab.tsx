@@ -1,55 +1,26 @@
 import React, {useState, useEffect} from "react";
-import {Flex, Form} from "antd";
+import {Form} from "antd";
 import {t} from "i18next";
 import TextArea from "antd/es/input/TextArea";
+import {splitModLinks} from "@/utils/ModLinks";
 
-export const OnlineTab = React.forwardRef(({text}: any, ref) => {
+export const OnlineTab = React.forwardRef<{submit: () => string[]}, {text: string}>(({text}, ref) => {
+    const [url, setUrl] = useState(text);
 
-    const [url, setUrl] = useState<string>(text);
-
-    // 当 text prop 变化时更新 url state
-    useEffect(() => {
-        if (text !== undefined) {
-            setUrl(text);
-        }
-    }, [text]);
+    useEffect(() => setUrl(text), [text]);
 
     React.useImperativeHandle(ref, () => ({
-        submit: () => {
-            const result: string[] = [];
-            if (!url) {
-                return result;
-            }
-
-            const mods = url.trim();
-            const list = mods.split("\n");
-            for (const item of list) {
-                const trimmedItem = item.trim();
-                if (trimmedItem && result.indexOf(trimmedItem) === -1) {
-                    result.push(trimmedItem);
-                }
-            }
-            return result;
-        }
+        submit: () => splitModLinks(url),
     }));
-
-    const onTextChange = (e) => {
-        setUrl(e.target.value);
-    }
 
     return (
         <Form layout="vertical">
-            <Form.Item name="modLinks"
-                       label={t("Mod Links")}
-                       rules={[{required: true}]}
-            >
-                <Flex>
-                    <TextArea value={url}
-                              onChange={onTextChange}
-                              placeholder="https://mod.io/g/drg/m/xxx&#10;https://modcat.top/#/modDetail?ModId=xxx"
-                              rows={6}
-                    />
-                </Flex>
+            <Form.Item label={t("Mod Links")} required extra={t("modImport.linkHint")}>
+                <TextArea value={url}
+                          onChange={e => setUrl(e.target.value)}
+                          placeholder="https://mod.io/g/drg/m/xxx&#10;https://modcat.top/#/modDetail?ModId=xxx"
+                          rows={8}
+                />
             </Form.Item>
         </Form>
     )

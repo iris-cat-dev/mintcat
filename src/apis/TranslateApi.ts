@@ -1,5 +1,5 @@
 import { t } from "i18next";
-import StatusBar from "@/components/StatusBar";
+import {operationStatus} from "@/services/OperationStatus";
 import { NetworkApi } from "./NetworkApi";
 
 export class TranslateApi {
@@ -15,7 +15,7 @@ export class TranslateApi {
             }
             return translateText;
         } catch (_) {
-            await StatusBar.error(t("Translation failed"));
+            await operationStatus(t("Translation failed"), 'error');
             return text;
         }
     }

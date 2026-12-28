@@ -1,3 +1,18 @@
+## 未发布 / Unreleased
+
+- 安装按点击时的游戏路径、配置、成员顺序和锁定文件执行。选择发生变化会在卸载前停止。不同配置可使用同一个 Mod 的不同版本。
+- 列表开关、批量删除和拖放导入遇到写入错误不再留下部分修改。导入逐项提交，失败项可展开查看详情；重新下载只处理失败项。
+- 初始化失败可重试，主窗口就绪后才确认热更新。新增本机锁定文件记录和导入命令，本次须更新完整客户端。
+- 「设置 → 缓存清理」先扫描再确认。可单独勾选有本机下载记录、已不再使用的在线 Mod 旧包。启动时不再批量删除 `.part`。
+- 「选择游戏」可分别查找 Steam 和 Xbox / PC Game Pass 版《深岩银河》。取消不更改路径；切换版本后重新判断是否需要安装 Mod。
+- Install from the selected game, profile, order and pinned files. A changed selection stops installation before uninstall. Profiles can keep different versions of one mod.
+- List toggles and bulk removals are atomic. Each import commits independently. Expand failed items for details or retry just the failed downloads.
+- Retry failed startup without accepting a broken frontend update. This release requires the full desktop update for profile-specific files and transactional imports.
+- Preview cache cleanup in Settings. Unused online archives with local download receipts are opt-in. Startup no longer purges `.part` files.
+- Find Steam and Xbox / PC Game Pass installations of DRG separately. Cancel keeps the old path. Installation checks now distinguish game locations.
+
+## 0.5.5
+
 **Full Changelog**: https://github.com/iris-cat-dev/mintcat/compare/v0.5.3...v0.5.5
 
 下载地址 / Download：https://github.com/iris-cat-dev/mintcat/releases

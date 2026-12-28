@@ -1,4 +1,5 @@
 pub mod devtools;
+mod library;
 
 use crate::{download, frontend, integrator, network, proxy, steam};
 use tauri::{Emitter, Manager, WebviewWindowBuilder, WindowEvent};
@@ -135,20 +136,36 @@ pub fn run() {
         //                 .tcp("127.0.0.1".parse().unwrap(), 9999),
         //         ))
         .invoke_handler(tauri::generate_handler![
+            crate::library_db::prepare_library,
+            library::append_profile_mod,
+            library::move_profile_node,
+            library::sort_profile_tree,
+            library::delete_profile_group,
+            library::copy_profile,
+            library::commit_mod_download,
+            library::clean_cache,
+            library::import_library,
             integrator::commands::install_mods,
+            integrator::runtime::room_sync_resource,
             integrator::commands::uninstall_mods,
             integrator::commands::check_installed,
             integrator::commands::find_game_pak,
             integrator::commands::check_foreign_paks_in_paks_dir,
             integrator::commands::is_valid_unpacked_mod,
+            integrator::commands::install_manifest_stats,
             integrator::commands::check_mod_conflicts,
             integrator::commands::validate_zip_file,
             steam::launch_steam_game,
+            crate::store_game::launch_drg_microsoft_store,
             steam::check_steam_game,
             download::download_file,
             download::cancel_download,
             network::set_network_proxy,
             network::fetch_update_manifest,
+            crate::cloud_backup::export_cloud_snapshot,
+            crate::cloud_backup::fetch_signed_cloud_snapshot,
+            crate::cloud_backup::stage_cloud_snapshot,
+            crate::cloud_backup::save_cloud_snapshot,
             frontend::update::install_frontend_update_from_manifest,
             frontend::update::activate_frontend_update,
             frontend::update::get_frontend_entry_path,

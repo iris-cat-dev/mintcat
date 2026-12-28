@@ -33,6 +33,7 @@ export interface EnsureInternalAssetsOptions {
     /** 'drg' 下载 DRG.zip，'rc' 下载 RC.zip；includeUe4ss=true 时额外下载 UE4SSL.zip */
     game?: InternalAssetGame;
     includeUe4ss?: boolean;
+    receiverOnly?: boolean;
 }
 
 export interface InternalAssetPaths {
@@ -180,6 +181,7 @@ export async function ensureInternalAssets(
     const checkCancelled = opts.checkCancelled ?? (() => false);
     const game: InternalAssetGame = opts.game ?? 'drg';
     const includeUe4ss = opts.includeUe4ss ?? true;
+    const receiverOnly = opts.receiverOnly === true;
 
     const settings = await StorageAPI.getSettings();
     const channel = await settings.getReleaseChannel();
@@ -217,7 +219,7 @@ export async function ensureInternalAssets(
         : true;
     const secondZipPath = game === 'rc' ? rcZipPath : drgZipPath;
     const secondManifestKey: keyof AssetManifest = game === 'rc' ? 'rc' : 'drg';
-    const secondValid = forceRedownload ? false : await validateAndCleanZip(secondZipPath, cacheDir, secondManifestKey, manifest);
+    const secondValid = receiverOnly || (!forceRedownload && await validateAndCleanZip(secondZipPath, cacheDir, secondManifestKey, manifest));
 
     // 缓存文件缺失时与 manifest 同步
     if (includeUe4ss && !forceRedownload && !ue4ssValid && manifest.ue4ssl !== '0') {
@@ -240,7 +242,7 @@ export async function ensureInternalAssets(
             ...(includeUe4ss
                 ? [{ currentVersion: ue4sslVersionForCheck, appType: 'ue4ssl', platform: PLATFORM, channel }]
                 : []),
-            { currentVersion: secondVersionForCheck, appType: secondAppType, platform: PLATFORM, channel },
+            ...(receiverOnly ? [] : [{ currentVersion: secondVersionForCheck, appType: secondAppType, platform: PLATFORM, channel }]),
         ];
         results = await checkUpdatesBatch(updateChecks);
     } catch (error) {
@@ -255,10 +257,10 @@ export async function ensureInternalAssets(
         (forceRedownload ||
             !ue4ssValid ||
             (ue4sslResult?.hasUpdate && ue4sslResult.latestVersion != null && ue4sslResult.md5 != null));
-    const needSecond =
+    const needSecond = !receiverOnly && (
         forceRedownload ||
         !secondValid ||
-        (secondResult.hasUpdate && secondResult.latestVersion != null && secondResult.md5 != null);
+        (secondResult.hasUpdate && secondResult.latestVersion != null && secondResult.md5 != null));
 
     const downloadQueue: Array<{
         result: { latestVersion?: string; md5?: string; downloadUrl?: string };
@@ -325,12 +327,13 @@ export async function ensureInternalAssets(
 
     // 最终校验：确认文件存在且为有效 ZIP
     const ue4ssOk = !includeUe4ss || (await exists(ue4ssZipPath) && await IntegrateApi.validateZipFile(ue4ssZipPath));
-    const secondOk = await exists(secondZipPath) && await IntegrateApi.validateZipFile(secondZipPath);
+    const secondOk = receiverOnly || (await exists(secondZipPath) && await IntegrateApi.validateZipFile(secondZipPath));
     if (!ue4ssOk || !secondOk) {
         const missing = [(!ue4ssOk && ASSET_UE4SSL), (!secondOk && (game === 'rc' ? ASSET_RC : ASSET_DRG))].filter(Boolean);
         throw new Error(t('internalAssets.missingAfterCheck', { files: missing.join(', ') }));
     }
 
+    if (receiverOnly) return { ue4ssZipPath };
     if (game === 'rc') {
         return { ue4ssZipPath: includeUe4ss ? ue4ssZipPath : undefined, rcZipPath };
     }
@@ -477,6 +480,7 @@ async function downloadAndValidateZip(
 export async function getInternalAssetPaths(
     game: InternalAssetGame = 'drg',
     includeUe4ss = true,
+    receiverOnly = false,
 ): Promise<InternalAssetPaths | null> {
     const settings = await StorageAPI.getSettings();
     const channel = await settings.getReleaseChannel();
@@ -489,6 +493,7 @@ export async function getInternalAssetPaths(
     const drgZipPath = joinPath(cacheDir, ASSET_DRG);
     const rcZipPath = joinPath(cacheDir, ASSET_RC);
     const hasUe4ss = !includeUe4ss || (await exists(ue4ssZipPath));
+    if (receiverOnly) return hasUe4ss ? { ue4ssZipPath } : null;
     if (game === 'rc') {
         if (hasUe4ss && (await exists(rcZipPath))) {
             return { ue4ssZipPath: includeUe4ss ? ue4ssZipPath : undefined, rcZipPath };

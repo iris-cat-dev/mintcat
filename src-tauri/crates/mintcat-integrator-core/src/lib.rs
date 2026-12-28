@@ -6,6 +6,7 @@ pub mod drg;
 pub mod drgrc;
 pub mod installer;
 pub mod progress;
+pub mod room_sync;
 pub mod uasset_utils;
 pub mod validation;
 pub use common::audio_pak::{

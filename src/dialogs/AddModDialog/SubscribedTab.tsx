@@ -1,5 +1,5 @@
 import React, {useEffect, useState} from "react";
-import {Button, Checkbox, List, message, Spin} from "antd";
+import {Button, Checkbox, List, Spin} from "antd";
 import {t} from "i18next";
 import {ModioApi} from "@/apis/modio";
 import type {ModInfo} from "@/apis/modio/ModInfo.ts";
@@ -7,7 +7,7 @@ import {ReloadOutlined} from "@ant-design/icons";
 
 const PAGE_SIZE = 100;
 
-export const SubscribedTab = React.forwardRef((_: any, ref) => {
+export const SubscribedTab = React.forwardRef<{submit: () => ModInfo[]}>((_, ref) => {
     const [loading, setLoading] = useState(false);
     const [mods, setMods] = useState<ModInfo[]>([]);
     const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());

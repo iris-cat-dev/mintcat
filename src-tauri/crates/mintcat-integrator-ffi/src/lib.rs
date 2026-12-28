@@ -5,7 +5,7 @@ use std::ptr;
 use anyhow::{Context, Result};
 use mintcat_integrator_api::{
     CheckForeignPaksRequest, CheckInstalledRequest, CheckModConflictsRequest, FindGamePakRequest,
-    InstallEvent, InstallProgress, InstallRequest, PathRequest, UninstallModsRequest,
+    InstallEvent, InstallProgress, InstallRequest, PathRequest, UninstallModsRequest, ABI_VERSION,
 };
 use mintcat_integrator_core::{
     check_foreign_paks_by_game_path, check_installed_by_game_path, check_mod_conflicts_from_json,
@@ -14,8 +14,6 @@ use mintcat_integrator_core::{
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-
-const ABI_VERSION: u32 = 1;
 
 type MintCatProgressCallback =
     unsafe extern "C" fn(event_json: *const c_char, user_data: *mut c_void);
@@ -45,6 +43,17 @@ impl InstallProgress for FfiProgress {
 #[no_mangle]
 pub extern "C" fn mintcat_integrator_abi_version() -> u32 {
     ABI_VERSION
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mintcat_integrator_room_sync_resource(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    command_entry(request_json, response_json, error_message, |_: ()| {
+        Ok(mintcat_integrator_core::room_sync::resource_id())
+    })
 }
 
 #[no_mangle]

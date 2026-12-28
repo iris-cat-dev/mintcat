@@ -39,8 +39,8 @@ Integrator Core
 ## 当前安装链路
 
 ```text
-IntegrateApi.installMods()
-  → taskQueueAPI.addTask('mod_install')
+installCurrentProfile()
+  → InstallService.submitInstall() → runTask({taskType: 'mod_install', ...})
   → ModInstallTask
   → invoke('install_mods')
   → integrator::drg::install_mods

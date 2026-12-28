@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
+// ABI 1 runtimes ignore room selections and assume the Steam layout.
+pub const ABI_VERSION: u32 = 2;
+
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModInfo {
     pub modio_id: Option<u32>,
@@ -11,6 +14,10 @@ pub struct ModInfo {
     pub is_unpacked: bool,
     #[serde(default)]
     pub is_audio_only: bool,
+    #[serde(default)]
+    pub sync_to_room: bool,
+    #[serde(default)]
+    pub room_display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

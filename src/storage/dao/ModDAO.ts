@@ -236,11 +236,9 @@ export class ModDAO {
 
             updateData.updatedAt = new Date();
 
-            await db.update(mods)
-                .set(updateData)
-                .where(eq(mods.modId, modId));
-
-            return true;
+            const changed = await db.update(mods).set(updateData)
+                .where(eq(mods.modId, modId)).returning({id: mods.modId});
+            return changed.length === 1;
         } catch (error) {
             console.error(`更新模组失败 [ID: ${modId}]:`, error);
             return false;
@@ -290,26 +288,9 @@ export class ModDAO {
     public async upsertModVersion(versionData: ModVersionData): Promise<boolean> {
         try {
             const db = await getDb();
-            const existing = await this.getModVersion(versionData.modId);
-
-            if (existing) {
-                // 更新
-                await db.update(modVersions)
-                    .set({
-                        currentVersion: versionData.currentVersion || "-",
-                        availableVersions: versionData.availableVersions || [],
-                        updatedAt: new Date(),
-                    })
-                    .where(eq(modVersions.modId, versionData.modId));
-            } else {
-                // 创建
-                await db.insert(modVersions).values({
-                    modId: versionData.modId,
-                    currentVersion: versionData.currentVersion || "-",
-                    availableVersions: versionData.availableVersions || [],
-                });
-            }
-
+            const {modId, currentVersion = "-", availableVersions = []} = versionData;
+            await db.insert(modVersions).values({modId, currentVersion, availableVersions})
+                .onConflictDoUpdate({target: modVersions.modId, set: {currentVersion, availableVersions, updatedAt: new Date()}});
             return true;
         } catch (error) {
             console.error(`创建或更新模组版本信息失败 [ID: ${versionData.modId}]:`, error);
@@ -343,33 +324,10 @@ export class ModDAO {
     public async upsertModDownload(downloadData: ModDownloadData): Promise<boolean> {
         try {
             const db = await getDb();
-            const existing = await this.getModDownload(downloadData.modId);
-
-            if (existing) {
-                // 更新
-                const updateData: any = {};
-                if (downloadData.downloadUrl !== undefined) updateData.downloadUrl = downloadData.downloadUrl;
-                if (downloadData.cachePath !== undefined) updateData.cachePath = downloadData.cachePath;
-                if (downloadData.fileSize !== undefined) updateData.fileSize = downloadData.fileSize;
-                if (downloadData.downloadProgress !== undefined) updateData.downloadProgress = downloadData.downloadProgress;
-                if (downloadData.downloadStatus !== undefined) updateData.downloadStatus = downloadData.downloadStatus;
-                updateData.updatedAt = new Date();
-
-                await db.update(modDownloads)
-                    .set(updateData)
-                    .where(eq(modDownloads.modId, downloadData.modId));
-            } else {
-                // 创建
-                await db.insert(modDownloads).values({
-                    modId: downloadData.modId,
-                    downloadUrl: downloadData.downloadUrl || "",
-                    cachePath: downloadData.cachePath || "",
-                    fileSize: downloadData.fileSize || 0,
-                    downloadProgress: downloadData.downloadProgress || 100,
-                    downloadStatus: downloadData.downloadStatus || "completed",
-                });
-            }
-
+            const {modId, downloadUrl, cachePath, fileSize, downloadProgress, downloadStatus} = downloadData;
+            const fields = {downloadUrl, cachePath, fileSize, downloadProgress, downloadStatus};
+            await db.insert(modDownloads).values({modId, ...fields})
+                .onConflictDoUpdate({target: modDownloads.modId, set: {...fields, updatedAt: new Date()}});
             return true;
         } catch (error) {
             console.error(`创建或更新模组下载信息失败 [ID: ${downloadData.modId}]:`, error);
@@ -451,31 +409,10 @@ export class ModDAO {
     public async upsertModStatus(statusData: ModStatusData): Promise<boolean> {
         try {
             const db = await getDb();
-            const existing = await this.getModStatus(statusData.modId);
-
-            if (existing) {
-                // 更新
-                const updateData: any = {};
-                if (statusData.lastUpdateDate !== undefined) updateData.lastUpdateDate = statusData.lastUpdateDate;
-                if (statusData.onlineUpdateDate !== undefined) updateData.onlineUpdateDate = statusData.onlineUpdateDate;
-                if (statusData.isOnlineAvailable !== undefined) updateData.isOnlineAvailable = statusData.isOnlineAvailable;
-                if (statusData.isLocalNotFound !== undefined) updateData.isLocalNotFound = statusData.isLocalNotFound;
-                updateData.updatedAt = new Date();
-
-                await db.update(modStatus)
-                    .set(updateData)
-                    .where(eq(modStatus.modId, statusData.modId));
-            } else {
-                // 创建
-                await db.insert(modStatus).values({
-                    modId: statusData.modId,
-                    lastUpdateDate: statusData.lastUpdateDate || 0,
-                    onlineUpdateDate: statusData.onlineUpdateDate || 0,
-                    isOnlineAvailable: statusData.isOnlineAvailable ?? true,
-                    isLocalNotFound: statusData.isLocalNotFound ?? false,
-                });
-            }
-
+            const {modId, lastUpdateDate, onlineUpdateDate, isOnlineAvailable, isLocalNotFound} = statusData;
+            const fields = {lastUpdateDate, onlineUpdateDate, isOnlineAvailable, isLocalNotFound};
+            await db.insert(modStatus).values({modId, ...fields})
+                .onConflictDoUpdate({target: modStatus.modId, set: {...fields, updatedAt: new Date()}});
             return true;
         } catch (error) {
             console.error(`创建或更新模组状态信息失败 [ID: ${statusData.modId}]:`, error);
@@ -517,78 +454,27 @@ export class ModDAO {
 
     /**
      * 批量获取完整的模组信息（优化版本）
-     * 使用单次查询 + 内存关联，避免 N+1 查询问题
+     * 批量查询 + 内存关联。调用方按配置的成员顺序组装，不能使用 SQL 返回顺序。
      */
     public async getBatchCompleteModDataOptimized(modIds: number[]): Promise<CompleteModData[]> {
         if (modIds.length === 0) return [];
 
-        try {
-            const db = await getDb();
-
-            // 并行执行 4 个批量查询，而不是 N×4 次单独查询
-            const [modsData, versionsData, downloadsData, statusData] = await Promise.all([
-                db.select().from(mods).where(inArray(mods.modId, modIds)),
-                db.select().from(modVersions).where(inArray(modVersions.modId, modIds)),
-                db.select().from(modDownloads).where(inArray(modDownloads.modId, modIds)),
-                db.select().from(modStatus).where(inArray(modStatus.modId, modIds))
-            ]);
-
-            // 创建查找映射表
-            const versionMap = new Map(versionsData.map(v => [v.modId, this.mapToModVersionData(v)]));
-            const downloadMap = new Map(downloadsData.map(d => [d.modId, this.mapToModDownloadData(d)]));
-            const statusMap = new Map(statusData.map(s => [s.modId, this.mapToModStatusData(s)]));
-
-            // 组装完整的模组数据
-            return modsData.map(mod => {
-                const modData = this.mapToModData(mod);
-                return {
-                    ...modData,
-                    version: versionMap.get(mod.modId) || undefined,
-                    download: downloadMap.get(mod.modId) || undefined,
-                    status: statusMap.get(mod.modId) || undefined
-                };
-            });
-        } catch (error) {
-            console.error('批量获取完整模组信息失败:', error);
-            return [];
-        }
-    }
-
-    /**
-     * 获取所有模组的完整信息（优化版本）
-     * 一次性获取所有数据，避免多次查询
-     */
-    public async getAllCompleteModData(): Promise<CompleteModData[]> {
-        try {
-            const db = await getDb();
-
-            // 并行执行 4 个查询获取所有数据
-            const [modsData, versionsData, downloadsData, statusData] = await Promise.all([
-                db.select().from(mods).orderBy(desc(mods.createdAt)),
-                db.select().from(modVersions),
-                db.select().from(modDownloads),
-                db.select().from(modStatus)
-            ]);
-
-            // 创建查找映射表
-            const versionMap = new Map(versionsData.map(v => [v.modId, this.mapToModVersionData(v)]));
-            const downloadMap = new Map(downloadsData.map(d => [d.modId, this.mapToModDownloadData(d)]));
-            const statusMap = new Map(statusData.map(s => [s.modId, this.mapToModStatusData(s)]));
-
-            // 组装完整的模组数据
-            return modsData.map(mod => {
-                const modData = this.mapToModData(mod);
-                return {
-                    ...modData,
-                    version: versionMap.get(mod.modId) || undefined,
-                    download: downloadMap.get(mod.modId) || undefined,
-                    status: statusMap.get(mod.modId) || undefined
-                };
-            });
-        } catch (error) {
-            console.error('获取所有完整模组信息失败:', error);
-            return [];
-        }
+        const db = await getDb();
+        const [modsData, versionsData, downloadsData, statusData] = await Promise.all([
+            db.select().from(mods).where(inArray(mods.modId, modIds)),
+            db.select().from(modVersions).where(inArray(modVersions.modId, modIds)),
+            db.select().from(modDownloads).where(inArray(modDownloads.modId, modIds)),
+            db.select().from(modStatus).where(inArray(modStatus.modId, modIds))
+        ]);
+        const versionMap = new Map(versionsData.map(v => [v.modId, this.mapToModVersionData(v)]));
+        const downloadMap = new Map(downloadsData.map(d => [d.modId, this.mapToModDownloadData(d)]));
+        const statusMap = new Map(statusData.map(s => [s.modId, this.mapToModStatusData(s)]));
+        return modsData.map(mod => ({
+            ...this.mapToModData(mod),
+            version: versionMap.get(mod.modId),
+            download: downloadMap.get(mod.modId),
+            status: statusMap.get(mod.modId)
+        }));
     }
 
     /**

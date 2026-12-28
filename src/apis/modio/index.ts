@@ -11,6 +11,7 @@ import {IntegrateApi} from "@/apis/IntegrateApi.ts";
 import {ModFile, ModInfo, Tags} from "@/apis/modio/ModInfo.ts";
 import {TimeUtils} from "@/utils/TimeUtils.ts";
 import {AuthResolver} from "@/services/network";
+import {parseModLink} from "@/utils/ModLinks";
 
 //const MODIO_API_URL = "https://api.mod.io/v1";
 const MODIO_GAME_ID = 2475;
@@ -55,21 +56,13 @@ export class ModioApi {
         }
     }
 
-    public static parseModLinks(link: string) {
-        let regex = new RegExp('^https://mod\.io/g/drg/m/([^/#]+)');
-        let match = link.match(regex);
-        if (match !== null) {
-            return match[1];
-        }
-    }
-
     public static async getModInfoByLink(url: string): Promise<ModInfo> {
-        const nameId = ModioApi.parseModLinks(url);
-        if (nameId === undefined) {
+        const link = parseModLink(url.trim());
+        if (link?.source !== "modio") {
             message.error(`${t("Invalid Mod Link")}: ${url}`);
             return;
         }
-        const modData = await ModioApi.getModInfoByName(nameId);
+        const modData = await ModioApi.getModInfoByName(link.id);
         if (modData === undefined) {
             message.error(`${t("Mod Not Existed")}: ${url}`);
             return;
@@ -155,27 +148,7 @@ export class ModioApi {
         nameIds: string[],
         batchSize: number = 20
     ): Promise<ModInfo[]> {
-        try {
-            const normalized = nameIds.filter(Boolean);
-            if (normalized.length === 0) {
-                return [];
-            }
-
-            const results: ModInfo[] = [];
-
-            // 分批处理，避免 URL 过长和 API 限制
-            for (let i = 0; i < normalized.length; i += batchSize) {
-                const batch = normalized.slice(i, i + batchSize);
-                const path = `/games/${MODIO_GAME_ID}/mods?name_id-in=${encodeURIComponent(batch.join(","))}`;
-                const data = await ModioApi.getRequest(path);
-                results.push(...(data.data as ModInfo[]));
-            }
-
-            return results;
-        } catch (e) {
-            message.error(`${t("Fetch Mod Info Error")}: ${e}`);
-            throw e;
-        }
+        return ModioApi.lookupMods("name_id-in", nameIds.filter(Boolean), batchSize);
     }
 
     /**
@@ -187,26 +160,17 @@ export class ModioApi {
         modIds: number[],
         batchSize: number = 20
     ): Promise<ModInfo[]> {
-        try {
-            if (modIds.length === 0) {
-                return [];
-            }
+        return ModioApi.lookupMods("id-in", modIds, batchSize);
+    }
 
-            const results: ModInfo[] = [];
-
-            // 分批处理，避免 URL 过长和 API 限制
-            for (let i = 0; i < modIds.length; i += batchSize) {
-                const batch = modIds.slice(i, i + batchSize);
-                const path = `/games/${MODIO_GAME_ID}/mods?id-in=${batch.join(",")}`;
-                const data = await ModioApi.getRequest(path);
-                results.push(...(data.data as ModInfo[]));
-            }
-
-            return results;
-        } catch (e) {
-            message.error(`${t("Fetch Mod Info Error")}: ${e}`);
-            throw e;
+    private static async lookupMods(field: "id-in" | "name_id-in", ids: string[] | number[], batchSize: number) {
+        const results: ModInfo[] = [];
+        for (let i = 0; i < ids.length; i += batchSize) {
+            const values = encodeURIComponent(ids.slice(i, i + batchSize).join(","));
+            const data = await ModioApi.getRequest(`/games/${MODIO_GAME_ID}/mods?${field}=${values}`);
+            results.push(...(data.data as ModInfo[]));
         }
+        return results;
     }
 
     /**
@@ -318,12 +282,11 @@ export class ModioApi {
     }
 
     public static async getModFiles(modId: number) {
-        try {
-            const path = `/games/${MODIO_GAME_ID}/mods/${modId}/files`;
-            const data = await ModioApi.getRequest(path);
-            return data.data as ModFile[];
-        } catch (e) {
-            message.error(`${t("Fetch Events Error")}: ${e}`);
+        const files: ModFile[] = [];
+        for (;;) {
+            const data = await ModioApi.getRequest(`/games/${MODIO_GAME_ID}/mods/${modId}/files?_limit=100&_offset=${files.length}`);
+            files.push(...data.data);
+            if (!data.data.length || !(files.length < data.result_total)) return files;
         }
     }
 
@@ -331,15 +294,20 @@ export class ModioApi {
      * 下载 mod 文件。先用数据库中的下载地址尝试，失败（如链接过期）后再拉取最新 binary_url 重试一次。
      */
     public static async downloadModFile(modInfo: CompleteModData,
-                                        onProgress?: (loaded: number, total: number) => void) {
-        const fileName = modInfo.nameId;
+                                        onProgress?: (loaded: number, total: number) => void,
+                                        pinnedFileId?: string) {
+        const fileName = pinnedFileId ? `modio-${modInfo.nameId}-${pinnedFileId}` : modInfo.nameId;
         const version = modInfo.version?.currentVersion || "-";
         let fileSize = modInfo.download?.fileSize || 0;
         let downloadUrl = modInfo.download?.downloadUrl || "";
 
         // 数据库没有链接时必须先拉取一次
         if (!downloadUrl) {
+            if (pinnedFileId) throw new Error(t("mod.noDownloadableVersion"));
             const freshInfo = await ModioApi.getModInfoByName(modInfo.nameId);
+            if (version !== "-" && (freshInfo?.modfile?.version || freshInfo?.modfile?.filename) !== version) {
+                throw new Error(t("download.targetChanged"));
+            }
             if (freshInfo?.modfile?.download?.binary_url) {
                 downloadUrl = freshInfo.modfile.download.binary_url;
                 if (freshInfo.modfile.filesize) fileSize = freshInfo.modfile.filesize;
@@ -351,7 +319,7 @@ export class ModioApi {
         if (await CacheApi.checkCacheFile(fileName, version, fileSize)) {
             const cachePath = await CacheApi.getModCachePath(fileName, version);
             onProgress?.(fileSize, fileSize);
-            return { ...modInfo, download: { ...modInfo.download!, cachePath, downloadProgress: 100 } };
+            return {cachePath, downloaded: false};
         }
 
         const cachePath = await CacheApi.getModCachePath(fileName, version);
@@ -367,10 +335,12 @@ export class ModioApi {
         try {
             await doDownload(downloadUrl);
         } catch (firstError) {
+            if (pinnedFileId) throw firstError;
             // 先用数据库地址试一次，失败后再获取最新链接重试（mod.io binary_url 会过期）
             const freshInfo = await ModioApi.getModInfoByName(modInfo.nameId);
             const freshUrl = freshInfo?.modfile?.download?.binary_url;
-            if (freshUrl) {
+            const freshVersion = freshInfo?.modfile?.version || freshInfo?.modfile?.filename || "-";
+            if (freshUrl && freshVersion === version) {
                 if (freshInfo.modfile.filesize) fileSize = freshInfo.modfile.filesize;
                 await doDownload(freshUrl);
             } else {
@@ -386,7 +356,7 @@ export class ModioApi {
         }
 
         onProgress?.(fileSize, fileSize);
-        return { ...modInfo, download: { ...modInfo.download!, cachePath, downloadProgress: 100 } };
+        return {cachePath, downloaded: true};
     }
 
 }

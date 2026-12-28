@@ -3,12 +3,14 @@ use crate::integrator::runtime::{
     check_foreign_paks_with_runtime, check_installed_with_runtime,
     check_mod_conflicts_with_runtime, find_game_pak_with_runtime, install_mods_with_runtime,
     is_valid_unpacked_mod_with_runtime, uninstall_mods_with_runtime,
-    validate_zip_file_with_runtime,
+    unpacked_mod_checker, validate_zip_file_with_runtime,
 };
 use mintcat_integrator_api::{
     text, InstallEvent, InstallProgress, InstallRequest, ModConflict, ModInfo,
 };
-use tauri::AppHandle;
+use std::path::PathBuf;
+use tauri::{fs::Scope, utils::config::FsScope, AppHandle, Webview};
+use tauri_plugin_fs::{FsExt, SafeFilePath};
 
 #[tauri::command]
 pub fn install_mods(
@@ -65,9 +67,24 @@ pub fn check_installed(
     check_installed_with_runtime(&app, game_path, install_time).map_err(|e| format!("{:#}", e))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Store {
+    Steam,
+    MicrosoftStore,
+}
+
 #[tauri::command]
-pub fn find_game_pak(app: AppHandle, game_name: Option<String>) -> String {
-    find_game_pak_with_runtime(&app, game_name).unwrap_or_default()
+pub async fn find_game_pak(app: AppHandle, game_name: String, store: Store) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || match store {
+        Store::Steam => find_game_pak_with_runtime(&app, Some(game_name))
+            .map_err(|e| format!("{e:#}")),
+        #[cfg(windows)]
+        Store::MicrosoftStore if game_name == "drg" => crate::store_game::find_drg_pak(),
+        Store::MicrosoftStore => Err("Xbox PC discovery requires DRG on Windows".into()),
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Check for foreign .pak files in game Paks directory (not game nor MintCat-generated).
@@ -85,6 +102,110 @@ pub fn check_foreign_paks_in_paks_dir(
 #[tauri::command]
 pub fn is_valid_unpacked_mod(app: AppHandle, path: String) -> bool {
     is_valid_unpacked_mod_with_runtime(&app, path).unwrap_or(false)
+}
+
+// The plugin's dynamic fs_scope alone does not include the window's command permissions.
+fn manifest_scope(webview: &Webview, command: &str) -> Option<Scope> {
+    #[derive(Debug, serde::Deserialize)]
+    struct Entry {
+        path: PathBuf,
+    }
+
+    let permissions = webview.resolve_command_scope::<Entry>("fs", command).ok()??;
+    let global = permissions.global_scope();
+    let local = permissions.command_scope();
+    Scope::new(
+        webview,
+        &FsScope::Scope {
+            allow: global
+                .allows()
+                .iter()
+                .chain(local.allows())
+                .map(|e| e.path.clone())
+                .collect(),
+            deny: global
+                .denies()
+                .iter()
+                .chain(local.denies())
+                .map(|e| e.path.clone())
+                .collect(),
+            require_literal_leading_dot: None,
+        },
+    )
+    .ok()
+}
+
+/// One ordered scan off the UI thread. Only the mod prefix needs directory detection.
+#[tauri::command]
+pub async fn install_manifest_stats(
+    app: AppHandle,
+    webview: Webview,
+    paths: Vec<String>,
+    mod_count: usize,
+) -> Result<Vec<(u64, u64, bool)>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dynamic = webview.fs_scope();
+        let Some(stat) = manifest_scope(&webview, "stat") else {
+            return vec![(0, 0, false); paths.len()];
+        };
+        let exists = manifest_scope(&webview, "exists");
+        let dynamic_deny = dynamic.forbidden_patterns();
+        let stat_deny = stat.forbidden_patterns();
+        let exists_deny = exists.as_ref().map(Scope::forbidden_patterns).unwrap_or_default();
+        // In the shipped capabilities these scopes match; avoid resolving each path twice.
+        let same_scope = exists.as_ref().is_some_and(|scope| {
+            exists_deny == stat_deny && scope.allowed_patterns() == stat.allowed_patterns()
+        });
+        let checker = std::cell::OnceCell::new();
+        let inspect = |(index, input): (usize, String)| {
+            if input.is_empty() {
+                return None;
+            }
+            let path = input.parse::<SafeFilePath>().ok()?.into_path().ok()?;
+            let real = path.canonicalize().ok()?;
+            // A deny on either the supplied name or its target overrides dynamic grants.
+            let allowed = |scope: &Scope| scope.is_allowed(&real) || dynamic.is_allowed(&real);
+            if dynamic_deny
+                .iter()
+                .chain(&stat_deny)
+                .any(|p| p.matches_path(&path) || p.matches_path(&real))
+                || !allowed(&stat)
+            {
+                return None;
+            }
+            let meta = real.metadata().ok()?;
+            let unpacked = index < mod_count
+                && meta.is_dir()
+                && checker
+                    .get_or_init(|| unpacked_mod_checker(&app).ok())
+                    .as_ref()
+                    .and_then(|check| check(input).ok())
+                    .unwrap_or(false);
+            if !same_scope
+                && (!exists.as_ref().is_some_and(allowed)
+                    || exists_deny.iter().any(|p| p.matches_path(&path) || p.matches_path(&real)))
+            {
+                return Some((0, 0, unpacked));
+            }
+            // Match plugin-fs stat's millisecond conversion, including pre-epoch times.
+            let mtime = meta
+                .modified()
+                .map(|time| {
+                    time.duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_else(|err| err.duration())
+                        .as_millis() as u64
+                })
+                .unwrap_or_default();
+            Some((meta.len(), mtime, unpacked))
+        };
+        paths
+            .into_iter()
+            .enumerate()
+            .map(|item| inspect(item).unwrap_or_default())
+            .collect()
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 /// Check for file conflicts between mods

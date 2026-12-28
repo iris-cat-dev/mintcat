@@ -137,56 +137,11 @@ export class ModcatApi {
         }
     }
 
-    // ==================== 链接解析 API ====================
-
-    /**
-     * 解析 ModCat 链接，提取 modId
-     * 支持格式: 
-     * - https://modcat.top/#/modDetail?ModId=xxx-xxx-xxx
-     * - https://modcat.top/#/modDetail?ModId=xxx-xxx-xxx&other=params
-     */
-    public static parseModLinks(link: string): string | undefined {
-        if (!link) return undefined;
-        
-        const trimmedLink = link.trim();
-        
-        // 匹配 modcat.top 链接，从 URL 中提取 ModId 参数
-        // 支持 ModId 在任意位置
-        if (trimmedLink.includes('modcat.top') && trimmedLink.includes('ModId=')) {
-            const modIdMatch = trimmedLink.match(/ModId=([a-zA-Z0-9-]+)/);
-            if (modIdMatch) {
-                return modIdMatch[1];
-            }
-        }
-        
-        return undefined;
-    }
-
-    /**
-     * 检查链接是否为 ModCat 链接
-     */
-    public static isModcatLink(link: string): boolean {
-        if (!link) return false;
-        const trimmedLink = link.trim();
-        return trimmedLink.includes('modcat.top') && trimmedLink.includes('ModId=');
-    }
-
     /**
      * 生成 ModCat mod 链接
      */
     public static getModUrl(modId: string): string {
         return `https://modcat.top/#/modDetail?ModId=${modId}`;
-    }
-
-    /**
-     * 通过链接获取 Mod 信息
-     */
-    public static async getModInfoByLink(url: string): Promise<ModcatModEntity | null> {
-        const modId = ModcatApi.parseModLinks(url);
-        if (!modId) {
-            return null;
-        }
-        return await ModcatApi.getModDetail(modId);
     }
 
     // ==================== 用户相关 API ====================
@@ -397,35 +352,26 @@ export class ModcatApi {
      * 下载 Mod 文件
      */
     public static async downloadModFile(
-        mod: ModcatModEntity,
+        mod: CompleteModData,
         onProgress?: ModcatDownloadProgressCallback
-    ): Promise<ModcatModEntity & { cachePath?: string }> {
-        // 获取最新版本 - 放宽过滤条件，只要有 FilesId 就可以下载
-        const latestVersion = mod.ModVersionEntities
-            ?.filter(v => v.FilesId) // 只要有文件 ID 就可以
-            .sort((a, b) => {
-                const dateA = new Date(a.CreatedAt || 0).getTime();
-                const dateB = new Date(b.CreatedAt || 0).getTime();
-                return dateB - dateA;
-            })[0];
-        
-        if (!latestVersion?.FilesId) {
-            throw new Error(t("mod.noDownloadableVersion") || "mod.noDownloadableVersion");
-        }
-        
-        const fileName = mod.Name || mod.ModId || "unknown";
-        const version = latestVersion.VersionNumber || "latest";
-        const fileSize = parseInt(latestVersion.Files?.Size || "0", 10);
+    ) {
+        // 只用所选的文件 ID 重建可信下载地址；不要在并发下载时再次查询并切到最新版。
+        const url = mod.download?.downloadUrl;
+        const fileId = url && new URL(url).searchParams.get("FileId");
+        if (!fileId) throw new Error(t("mod.noDownloadableVersion"));
+        const fileName = `modcat-${mod.nameId}-${fileId}`;
+        const version = mod.version?.currentVersion || "-";
+        const fileSize = mod.download?.fileSize || 0;
         
         // 检查缓存
         if (await CacheApi.checkCacheFile(fileName, version, fileSize)) {
             const cachePath = await CacheApi.getModCachePath(fileName, version);
             onProgress?.(fileSize, fileSize);
-            return { ...mod, cachePath };
+            return {cachePath, downloaded: false};
         }
         
         // 下载文件
-        const downloadUrl = ModcatApi.getDownloadUrl(latestVersion.FilesId);
+        const downloadUrl = ModcatApi.getDownloadUrl(fileId);
         const cachePath = await CacheApi.getModCachePath(fileName, version);
         
         // 获取认证token；同时带上 Origin/Referer 以通过服务端跨域校验
@@ -452,11 +398,11 @@ export class ModcatApi {
         if (!await IntegrateApi.validateZipFile(cachePath)) {
             const { remove } = await import('@tauri-apps/plugin-fs');
             try { await remove(cachePath); } catch (_) { /* best effort */ }
-            throw new Error(`${t("Downloaded file is corrupted")}: ${mod.Name || mod.ModId}`);
+            throw new Error(`${t("Downloaded file is corrupted")}: ${mod.displayName}`);
         }
         
         onProgress?.(fileSize, fileSize);
-        return { ...mod, cachePath };
+        return {cachePath, downloaded: true};
     }
 
     /**

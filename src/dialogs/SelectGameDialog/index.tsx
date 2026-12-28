@@ -1,12 +1,12 @@
 import {useState, useEffect, useImperativeHandle, forwardRef} from 'react';
 import {t} from "i18next";
 import {Button, Flex, message, Typography, Modal, Tag, Input, Tooltip, theme} from 'antd';
-import {FolderOpenOutlined, AimOutlined, RocketOutlined, CheckCircleFilled} from "@ant-design/icons";
+import {FolderOpenOutlined, RocketOutlined, CheckCircleFilled} from "@ant-design/icons";
 import {useEventListener, emitEvent, emitVoidEvent} from "@/events";
 import {open} from "@tauri-apps/plugin-dialog";
 
 import {GameData} from "@/storage/dao/GameDAO.ts";
-import {IntegrateApi} from "@/apis/IntegrateApi.ts";
+import {drgStoreForPak, type DrgStore, IntegrateApi} from "@/apis/IntegrateApi.ts";
 import {DialogGameService} from "@/services/DialogGameService.ts";
 
 const {Text} = Typography;
@@ -27,6 +27,8 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
     const [selectedGameId, setSelectedGameId] = useState<number | undefined>();
     const [loading, setLoading] = useState<boolean>(true);
     const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
+    const [finding, setFinding] = useState<{gameId: number; store: DrgStore}>();
+    const [pendingPaths, setPendingPaths] = useState<Record<number, string>>({});
     const dialogGameService = new DialogGameService();
 
 
@@ -40,6 +42,7 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
             const defaultSelectedId = activeGame?.id || (gamesList.length > 0 ? gamesList[0].id : undefined);
 
             setGames(gamesList);
+            setPendingPaths({});
             setSelectedGameId(defaultSelectedId);
         } catch (error) {
             console.error('获取游戏列表失败:', error);
@@ -62,14 +65,14 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
         }
 
         try {
-            await dialogGameService.setGameActive(selectedGameId);
+            const installPath = pendingPaths[selectedGameId] ?? selectedGame.installPath;
+            await dialogGameService.setGameActive(selectedGameId, pendingPaths[selectedGameId]);
 
             // 发送激活游戏变更事件
-            const updatedGame = { ...selectedGame, isActive: true };
+            const updatedGame = { ...selectedGame, installPath, isActive: true };
             await emitEvent('active-game-change', updatedGame);
 
-            // 重新加载列表以确保状态最新
-            await loadGames();
+            setPendingPaths({});
             setIsModalOpen(false);
             emitVoidEvent("select-game-dialog-closed");
         } catch (error) {
@@ -79,6 +82,7 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
     };
 
     const handleCancel = () => {
+        setPendingPaths({});
         setIsModalOpen(false);
         emitVoidEvent("select-game-dialog-closed");
     };
@@ -93,9 +97,14 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
         setSelectedGameId(gameId);
     };
 
+    const choosePath = (gameId: number, path: string) => {
+        setSelectedGameId(gameId);
+        setPendingPaths(paths => ({...paths, [gameId]: path}));
+    };
+
     const onGamePathClick = async (gameId: number) => {
         const game = games.find(g => g.id === gameId);
-        const currentPath = game?.installPath || "";
+        const currentPath = pendingPaths[gameId] ?? game?.installPath ?? "";
         const isRc = game?.name?.toLowerCase() === 'rc';
 
         const result = await open({
@@ -108,32 +117,34 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
         });
 
         if (result) {
-            const validDrg = result.endsWith("FSD-WindowsNoEditor.pak") || result.endsWith("FSD-WinGDK.pak");
+            const validDrg = drgStoreForPak(result) && /(?:^|[\\/])FSD[\\/]Content[\\/]Paks[\\/][^\\/]+$/i.test(result);
             const validRc = result.endsWith("RogueCore-Windows.pak");
             if ((isRc && validRc) || (!isRc && validDrg)) {
-                await dialogGameService.updateGameInstallPath(gameId, result);
-                await loadGames();
+                choosePath(gameId, result);
             } else {
                 message.error(isRc ? t("game.pleaseSelectRoguePak") : t("game.pleaseSelectFsdPak"));
             }
         }
     };
 
-    const onFindGamePathClick = async (gameId: number) => {
-        const game = games.find(g => g.id === gameId);
-        const gameName = game?.name ?? undefined;
-        const path = await IntegrateApi.findGamePak(gameName);
-        if (path) {
-            await dialogGameService.updateGameInstallPath(gameId, path);
-            await loadGames();
-        } else {
-            message.error(gameName === 'rc' ? t("game.roguePakNotFound") : t("game.fsdPakNotFound"));
+    const onFindGamePathClick = async (game: GameData, store: DrgStore) => {
+        const gameName = game.name.toLowerCase();
+        const notFound = gameName === "rc" ? "game.roguePakNotFound"
+            : store === "steam" ? "game.steamPakNotFound" : "game.xboxPakNotFound";
+        setFinding({gameId: game.id!, store});
+        try {
+            const path = await IntegrateApi.findGamePak(gameName, store);
+            if (!path || (gameName === "drg" && drgStoreForPak(path) !== store)) {
+                message.error(t(notFound));
+                return;
+            }
+            choosePath(game.id!, path);
+        } catch (error) {
+            message.error(`${t(notFound)} (${error})`);
+        } finally {
+            setFinding(undefined);
         }
     };
-
-    useEffect(() => {
-        loadGames().then();
-    }, []);
 
     // 每次打开弹窗时重新拉取游戏列表（含 installPath），避免配置迁移等操作后路径未刷新
     useEffect(() => {
@@ -148,7 +159,9 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
 
     const renderGameItem = (game: GameData) => {
         const isSelected = selectedGameId === game.id;
-        const currentPath = game.installPath || "";
+        const currentPath = pendingPaths[game.id!] ?? game.installPath ?? "";
+        const isDrg = game.name.toLowerCase() === "drg";
+        const store = drgStoreForPak(currentPath);
 
         return (
             <div
@@ -176,6 +189,7 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
                                 <Text strong className="select-game-name">{game.displayName}</Text>
                                 <Flex gap="small" align="center">
                                     <Text type="secondary" className="select-game-id">ID: {game.name}</Text>
+                                    {store && <Tag>{store === 'steam' ? 'Steam' : 'Xbox / PC Game Pass'}</Tag>}
                                     {game.isActive && (
                                         <Tag color="success" className="select-game-active-tag">
                                             {t("Active")}
@@ -188,11 +202,26 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
 
 <div className={isSelected ? 'select-game-path-selected' : 'select-game-path'} onClick={e => e.stopPropagation()}>
                         <Flex vertical gap="small">
-                            <Text type="secondary" className="select-game-path-label">{t("Install Path")}</Text>
+                            <Flex align="center" justify="space-between" wrap>
+                                <Text type="secondary" className="select-game-path-label">{t("Install Path")}</Text>
+                                <Flex align="center" gap={4}>
+                                    <Text type="secondary" className="select-game-path-label">{t("Auto Find")}</Text>
+                                    <Button type="link" size="small" disabled={!!finding}
+                                            loading={finding?.gameId === game.id && finding?.store === 'steam'}
+                                            onClick={() => onFindGamePathClick(game, 'steam')}>Steam</Button>
+                                    {isDrg && (
+                                        <Button type="link" size="small" disabled={!!finding}
+                                                loading={finding?.store === 'microsoft-store'}
+                                                onClick={() => onFindGamePathClick(game, 'microsoft-store')}>
+                                            Xbox / PC Game Pass
+                                        </Button>
+                                    )}
+                                </Flex>
+                            </Flex>
                             <Flex gap="small">
                                 <Input
                                     value={currentPath}
-                                    placeholder={t("Select game executable path")}
+                                    placeholder={t(game.name === 'rc' ? 'game.pleaseSelectRoguePak' : 'game.pleaseSelectFsdPak')}
                                     readOnly
                                     className="select-game-path-input"
                                     prefix={<FolderOpenOutlined className="select-game-path-input-icon"/>}
@@ -200,13 +229,9 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
                                 <Tooltip title={t("Browse")}>
                                     <Button
                                         icon={<FolderOpenOutlined/>}
+                                        aria-label={t("Browse")}
+                                        disabled={!!finding}
                                         onClick={() => onGamePathClick(game.id!)}
-                                    />
-                                </Tooltip>
-                                <Tooltip title={t("Auto Find")}>
-                                    <Button
-                                        icon={<AimOutlined/>}
-                                        onClick={() => onFindGamePathClick(game.id!)}
                                     />
                                 </Tooltip>
                             </Flex>
@@ -222,6 +247,9 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
             title={t("Select Game")}
             open={isModalOpen}
             zIndex={1200}
+            closable={!finding}
+            keyboard={!finding}
+            mask={{closable: !finding}}
             onOk={handleOk}
             onCancel={handleCancel}
             width={520}
@@ -237,14 +265,14 @@ export const SelectGameDialog = forwardRef<SelectGameDialogRef>((props, ref) => 
                 },
             }}
             footer={[
-                <Button key="cancel" onClick={handleCancel} >
+                <Button key="cancel" onClick={handleCancel} disabled={!!finding}>
                     {t("Cancel")}
                 </Button>,
                 <Button
                     key="ok"
                     type="primary"
                     onClick={handleOk}
-                    disabled={!selectedGameId}
+                    disabled={!selectedGameId || loading || !!finding}
                 >
                     {t("Confirm")}
                 </Button>

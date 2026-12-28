@@ -80,6 +80,7 @@ pub struct RcPakIntegrator {
     installation: RcInstallation,
     asset_registry: AssetRegistry,
     bundle: ModBundleWriter<BufWriter<fs::File>>,
+    pending_pak: tempfile::TempPath,
     added_paths: HashSet<String>,
     init_space_rig_assets: HashSet<String>,
     init_cave_assets: HashSet<String>,
@@ -137,24 +138,17 @@ impl RcPakIntegrator {
             }
         };
 
-        let mod_pak_path = installation.paks_path().join(installation.mod_pak_name());
-        let bundle = ModBundleWriter::new(
-            BufWriter::new(
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&mod_pak_path)
-                    .with_context(|| format!("Failed to create mod pak: {:?}", mod_pak_path))?,
-            ),
-            &file_list,
-        )
-        .context("Failed to initialize mod bundle writer")?;
+        let (file, pending_pak) = tempfile::NamedTempFile::new_in(installation.paks_path())
+            .context("Failed to create temporary Rogue Core mod pak")?
+            .into_parts();
+        let bundle = ModBundleWriter::new(BufWriter::new(file), &file_list)
+            .context("Failed to initialize mod bundle writer")?;
 
         Ok(Self {
             installation,
             asset_registry,
             bundle,
+            pending_pak,
             added_paths: HashSet::new(),
             init_space_rig_assets: HashSet::new(),
             init_cave_assets: HashSet::new(),
@@ -235,9 +229,10 @@ impl RcPakIntegrator {
 
             if let Err(e) = self.process_mod(mod_info, ue4ss_enabled) {
                 progress.emit(InstallEvent::Error(json_value(
-                    json!({ "key": "backend.install.mod_failed", "name": mod_info.name }),
+                    json!({ "key": "backend.install.mod_failed", "name": mod_info.name,
+                            "reason": e.root_cause().to_string() }),
                 )))?;
-                return Err(e);
+                return Err(e.context(format!("Mod install failed: {}", mod_info.name)));
             }
             progress.emit(InstallEvent::StatusLog(json_value(
                 json!({ "key": "backend.install.process_mod_success", "name": mod_info.name }),
@@ -267,14 +262,12 @@ impl RcPakIntegrator {
             //self.write_ue4ss_mods_config()?;
         }
         self.bundle.finish().context("Failed to finalize mod pak")?;
+        let mod_pak_path = self.installation.paks_path().join(self.installation.mod_pak_name());
+        self.pending_pak.persist(&mod_pak_path).context("Failed to publish Rogue Core mod pak")?;
 
         progress.emit(InstallEvent::StatusLog(text("backend.install.success")))?;
         progress.emit(InstallEvent::Percent(100.0))?;
 
-        let mod_pak_path = self
-            .installation
-            .paks_path()
-            .join(self.installation.mod_pak_name());
         let metadata =
             fs::metadata(&mod_pak_path).context("Failed to get mod pak metadata after install")?;
         let mod_pak_timestamp = metadata

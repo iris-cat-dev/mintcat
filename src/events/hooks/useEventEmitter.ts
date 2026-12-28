@@ -30,12 +30,12 @@ import type { EventName, EventPayload, VoidEventName } from '../EventRegistry';
  *
  * @example
  * // 复杂 payload
- * function ModUpdater({ modId, modData }) {
- *   const emitModUpdate = useEventEmitter('mod-treeview-update');
+ * function ModUpdater({ modId, hasConflict }) {
+ *   const emitModUpdate = useEventEmitter('mod-conflict-update');
  *
  *   useEffect(() => {
- *     emitModUpdate({ modId, data: modData });
- *   }, [modId, modData, emitModUpdate]);
+ *     emitModUpdate({ modId, hasConflict });
+ *   }, [modId, hasConflict, emitModUpdate]);
  * }
  */
 export function useEventEmitter<E extends EventName>(event: E) {
@@ -91,10 +91,10 @@ export function useVoidEventEmitter<E extends VoidEventName>(event: E) {
  *
  * @example
  * function MyComponent() {
- *   const [emitUpdate, isLoading] = useEventEmitterWithLoading('mod-treeview-update');
+ *   const [emitUpdate, isLoading] = useEventEmitterWithLoading('mod-conflict-update');
  *
  *   const handleUpdate = async () => {
- *     await emitUpdate({ modId: 123, data: modData });
+ *     await emitUpdate({ modId: 123, hasConflict: true });
  *     // isLoading 会自动在 emit 期间设置为 true
  *   };
  *

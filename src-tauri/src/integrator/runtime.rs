@@ -7,12 +7,11 @@ use anyhow::{Context, Result};
 use libloading::Library;
 use mintcat_integrator_api::{
     CheckForeignPaksRequest, CheckInstalledRequest, CheckModConflictsRequest, FindGamePakRequest,
-    InstallEvent, InstallProgress, InstallRequest, PathRequest, UninstallModsRequest,
+    InstallEvent, InstallProgress, InstallRequest, PathRequest, UninstallModsRequest, ABI_VERSION,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tauri::{path::BaseDirectory, AppHandle, Manager};
 
-const ABI_VERSION: u32 = 1;
 const BUNDLED_RUNTIME_VERSION: &str = "bundled";
 const PUBLIC_KEY: &str = "";
 
@@ -80,6 +79,12 @@ pub fn install_mods_with_runtime(
     unsafe { install_with_library(&path, progress, &request) }
 }
 
+#[tauri::command]
+pub fn room_sync_resource(app: AppHandle) -> Option<String> {
+    // Older integrator libraries do not export this optional capability.
+    call_runtime_command(&app, b"mintcat_integrator_room_sync_resource", &()).unwrap_or(None)
+}
+
 pub fn uninstall_mods_with_runtime(
     app: &AppHandle,
     game_path: String,
@@ -126,12 +131,20 @@ pub fn check_foreign_paks_with_runtime(app: &AppHandle, game_path: String) -> Re
     )
 }
 
+/// Keep the active runtime loaded only for the lifetime of a directory scan.
+pub(super) fn unpacked_mod_checker(app: &AppHandle) -> Result<impl Fn(String) -> Result<bool>> {
+    let library = load_runtime_library(app)?;
+    Ok(move |path| unsafe {
+        call_library_command(
+            &library,
+            b"mintcat_integrator_is_valid_unpacked_mod",
+            &PathRequest { path },
+        )
+    })
+}
+
 pub fn is_valid_unpacked_mod_with_runtime(app: &AppHandle, path: String) -> Result<bool> {
-    call_runtime_command(
-        app,
-        b"mintcat_integrator_is_valid_unpacked_mod",
-        &PathRequest { path },
-    )
+    unpacked_mod_checker(app)?(path)
 }
 
 pub fn check_mod_conflicts_with_runtime(
@@ -232,12 +245,22 @@ where
     TRequest: Serialize,
     TResponse: DeserializeOwned,
 {
+    let library = load_runtime_library(app)?;
+    unsafe { call_library_command(&library, symbol, request) }
+}
+
+fn load_runtime_library(app: &AppHandle) -> Result<Library> {
     let path = active_runtime_path(app)?;
-    unsafe { call_library_command(&path, symbol, request) }
+    unsafe {
+        let library = Library::new(&path)
+            .with_context(|| format!("failed to load integrator runtime: {:?}", path))?;
+        validate_library_abi(&library)?;
+        Ok(library)
+    }
 }
 
 unsafe fn call_library_command<TRequest, TResponse>(
-    path: &Path,
+    library: &Library,
     symbol: &[u8],
     request: &TRequest,
 ) -> Result<TResponse>
@@ -245,9 +268,6 @@ where
     TRequest: Serialize,
     TResponse: DeserializeOwned,
 {
-    let library = Library::new(path)
-        .with_context(|| format!("failed to load integrator runtime: {:?}", path))?;
-    validate_library_abi(&library)?;
     let command = *library
         .get::<CommandFn>(symbol)
         .with_context(|| format!("missing {}", String::from_utf8_lossy(symbol)))?;
@@ -432,7 +452,7 @@ fn dev_runtime_candidates() -> Vec<PathBuf> {
 fn root(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
-        .map(|path| path.join("plugins"))
+        .map(|path| path.join("plugins").join(format!("abi-{ABI_VERSION}")))
         .map_err(|e| e.to_string())
 }
 

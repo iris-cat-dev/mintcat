@@ -1,364 +1,42 @@
-# 树节点拖拽系统设计文档
-
-## 概述
-
-本文档描述了 MintCat 应用中 Mod 树视图的拖拽排序功能的技术架构和数据流程。
-
-## 核心组件
-
-### 1. UI 层组件
-
-| 组件 | 文件路径 | 职责 |
-|------|----------|------|
-| TreeView | `src/pages/HomePage/TreeView.tsx` | Ant Design Tree 组件封装，处理拖拽事件 |
-| DragAndDropTree | `src/pages/HomePage/DragAndDropTree.ts` | 拖拽逻辑处理，更新树形数据结构 |
-| TreeViewConverter | `src/pages/HomePage/TreeViewConverter.ts` | 数据格式转换器 |
-
-### 2. 数据层组件
-
-| 组件 | 文件路径 | 职责 |
-|------|----------|------|
-| ProfileTreeItem | `src/models/profile/ProfileTreeItem.ts` | 树节点数据模型 |
-| ProfileTreeService | `src/services/ProfileTreeService.ts` | 树数据的加载和保存 |
-| ProfileDAO | `src/storage/dao/ProfileDAO.ts` | 数据库访问层 |
-
-## 数据模型
-
-### ProfileTreeItem
-
-```typescript
-class ProfileTreeItem {
-    id: number;           // 节点 ID（mod ID 或 folder ID）
-    type: ProfileTreeType; // 节点类型：ITEM（mod）或 FOLDER
-    name: string;         // 节点名称（仅文件夹有值）
-    children: ProfileTreeItem[]; // 子节点列表
-    enabled: boolean;     // 是否启用（仅 mod 有效）
-    usedVersion: string;  // 使用的版本（仅 mod 有效）
-}
-```
-
-### AntD TreeView 数据格式
-
-```typescript
-interface TreeDataNode {
-    key: string;          // 节点唯一标识，格式：'mod-{id}' 或 'folder-{id}'
-    title: string;        // 显示标题
-    isLeaf: boolean;      // 是否为叶子节点
-    children?: TreeDataNode[]; // 子节点
-    // ... 其他 mod 相关属性
-}
-```
-
-### 数据库表结构
-
-#### profile_folders 表
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| id | INTEGER | 主键 |
-| profile_id | INTEGER | 所属配置 ID |
-| parent_folder_id | INTEGER | 父文件夹 ID |
-| name | TEXT | 文件夹名称 |
-| folder_type | TEXT | 文件夹类型：'default' 或 'custom' |
-| sort_order | INTEGER | 排序顺序 |
-
-#### profile_mods 表
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| id | INTEGER | 主键 |
-| profile_id | INTEGER | 所属配置 ID |
-| mod_id | INTEGER | Mod ID |
-| parent_folder_id | INTEGER | 所属文件夹 ID |
-| sort_order | INTEGER | 排序顺序 |
-| is_enabled | BOOLEAN | 是否启用 |
-| used_version | TEXT | 使用的版本 |
-
-## 拖拽流程
-
-### 完整流程图
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                              用户拖拽 Mod 节点                                │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  1. TreeView.onDrop()                                                        │
-│     - 接收 Ant Design Tree 的拖拽事件                                         │
-│     - 获取当前 treeData                                                       │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  2. dragAndDrop()                                                            │
-│     - 解析拖拽信息（dragKey, dropKey, dropPosition）                          │
-│     - 从原位置移除拖拽节点                                                     │
-│     - 插入到目标位置                                                          │
-│     - 返回更新后的 treeData                                                   │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  3. TreeViewConverter.convertFrom()                                          │
-│     - 将 AntD TreeView 格式转换为 ProfileTreeItem                             │
-│     - 保留节点的 enabled 和 usedVersion 属性                                  │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  4. ProfileViewModel.saveProfileTreeToDatabase()                             │
-│     - 调用 ProfileTreeService.saveProfileTree()                              │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  5. ProfileTreeService.saveProfileTree()                                     │
-│     - 删除所有自定义文件夹（保留默认文件夹）                                    │
-│     - 删除所有 mod 关联                                                       │
-│     - 重新创建文件夹和 mod 关联，按顺序分配 sortOrder                          │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  6. HomePage.updateTreeView()                                                │
-│     - 重新加载树数据                                                          │
-│     - 保持展开状态（通过文件夹名称映射）                                        │
-│     - 更新 UI                                                                │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
-
-## 详细实现
-
-### 1. 拖拽事件处理 (TreeView.onDrop)
-
-```typescript
-// src/pages/HomePage/TreeView.tsx
-private async onDrop(info: any) {
-    // 1. 获取当前树数据
-    const treeData = this.props.treeData || [];
-
-    // 2. 执行拖拽逻辑
-    const dragTreeData = dragAndDrop(info, treeData);
-
-    // 3. 转换为 ProfileTreeItem
-    const converter = new TreeViewConverter(modList);
-    const profileTreeItem = converter.convertFrom(dragTreeData);
-
-    // 4. 保存到数据库
-    await profileVM.saveProfileTreeToDatabase(profileTreeItem);
-
-    // 5. 刷新视图
-    await this.props.onUpdateTreeView();
-}
-```
-
-### 2. 拖拽逻辑 (dragAndDrop)
-
-```typescript
-// src/pages/HomePage/DragAndDropTree.ts
-export function dragAndDrop(nodeInfo: any, treeData: TreeDataNode[]) {
-    const dropKey = nodeInfo.node.key;
-    const dragKey = nodeInfo.dragNode.key;
-    const dropPosition = /* 计算相对位置 */;
-
-    // 阻止拖拽默认文件夹
-    if (isDefaultFolder(dragKey)) {
-        return treeData;
-    }
-
-    // 从原位置移除
-    let dragObj: TreeDataNode;
-    loop(data, dragKey, (item, index, arr) => {
-        arr.splice(index, 1);
-        dragObj = item;
-    });
-
-    // 插入到目标位置
-    if (!nodeInfo.dropToGap && nodeInfo.node.isLeaf === false) {
-        // 拖入文件夹内部
-        loop(data, dropKey, (item) => {
-            item.children.unshift(dragObj);
-        });
-    } else {
-        // 拖到节点间隙
-        loop(data, dropKey, (item, index, arr) => {
-            if (dropPosition === -1) {
-                arr.splice(index, 0, dragObj);
-            } else {
-                arr.splice(index + 1, 0, dragObj);
-            }
-        });
-    }
-
-    return data;
-}
-```
-
-### 3. 数据格式转换 (TreeViewConverter)
-
-#### ProfileTreeItem → AntD TreeView
-
-```typescript
-// src/pages/HomePage/TreeViewConverter.ts
-public convertToFromRoot(root: ProfileTreeItem): TreeProps['treeData'] {
-    // 遍历 ProfileTreeItem.children
-    // 为每个节点生成 key: 'mod-{id}' 或 'folder-{id}'
-    // 递归处理子节点
-}
-```
-
-#### AntD TreeView → ProfileTreeItem
-
-```typescript
-public convertFrom(treeData: any): ProfileTreeItem {
-    // 遍历 treeData
-    // 从 key 中提取 ID
-    // 保留 enabled 和 usedVersion 属性
-    // 递归处理子节点
-}
-```
-
-### 4. 保存到数据库 (ProfileTreeService.saveProfileTree)
-
-```typescript
-// src/services/ProfileTreeService.ts
-public async saveProfileTree(root: ProfileTreeItem, profileId: number) {
-    // 1. 获取默认文件夹 ID（mod.io, 本地）
-    const modioFolderId = await profileDAO.getProfileFolderIdByType(profileId, 'modio');
-    const localFolderId = await profileDAO.getProfileFolderIdByType(profileId, 'local');
-
-    // 2. 删除所有自定义文件夹
-    await profileDAO.deleteCustomFolders(profileId);
-
-    // 3. 删除所有 mod 关联
-    await profileDAO.deleteAllProfileMods(profileId);
-
-    // 4. 重新创建文件夹和 mod 关联
-    for (let i = 0; i < root.children.length; i++) {
-        const item = root.children[i];
-        if (item.type === ProfileTreeType.FOLDER) {
-            if (isDefaultFolder(item)) {
-                // 保存默认文件夹内容
-                await this.saveDefaultFolderItems(item, profileDAO, profileId, folderId);
-            } else {
-                // 创建自定义文件夹
-                const folder = await profileDAO.createFolder({
-                    profileId,
-                    name: item.name,
-                    sortOrder: i
-                });
-                // 递归保存子项
-                await this.saveProfileTreeItems(item.children, profileDAO, profileId, folder.id, 0);
-            }
-        }
-    }
-}
-```
-
-### 5. 从数据库加载 (ProfileTreeService.loadProfileTreeRoot)
-
-```typescript
-// src/services/ProfileTreeService.ts
-public async loadProfileTreeRoot(profileData: ProfileData): Promise<ProfileTreeItem> {
-    // 1. 获取树数据
-    const treeData = await profiles.getProfileTree(profileData.id);
-
-    // 2. 构建树结构
-    for (const folder of treeData.folders) {
-        await this.addFolderToTree(root, folder, allMods, allModData);
-    }
-
-    return root;
-}
-```
-
-## 展开状态保持
-
-### 问题
-
-当保存树数据时，自定义文件夹会被删除并重新创建，导致文件夹 ID 变化。
-例如：`folder-1` 变为 `folder-8`，但 `expandedKeys` 仍然是 `['folder-1']`。
-
-### 解决方案
-
-在 `HomePage.updateTreeView()` 中：
-
-1. **保存前**：记录展开文件夹的**名称**（而非 ID）
-2. **加载后**：根据名称重新映射到新的文件夹 ID
-
-```typescript
-// src/pages/HomePage/index.tsx
-async updateTreeView() {
-    // 1. 保存展开的文件夹名称
-    const expandedFolderNames = this.getExpandedFolderNames();
-
-    // 2. 重新加载树数据
-    const profileTree = await profileTreeService.loadProfileTreeRoot(...);
-    const converter = new TreeViewConverter(...);
-
-    // 3. 根据名称重建 expandedKeys
-    const newExpandedKeys = this.reconstructExpandedKeys(expandedFolderNames, converter.treeData);
-
-    // 4. 更新状态
-    this.setState({
-        treeData: converter.treeData,
-        expandedKeys: newExpandedKeys,
-    });
-}
-```
-
-## 排序顺序保持
-
-### 问题
-
-`ProfileTreeItem.add()` 方法使用 `unshift()` 将新节点添加到数组开头，
-导致从数据库加载时（已按 sortOrder 排序）节点顺序被反转。
-
-### 解决方案
-
-将 `unshift()` 改为 `push()`：
-
-```typescript
-// src/models/profile/ProfileTreeItem.ts
-public add(...): void {
-    // 修改前：this.children.unshift(new ProfileTreeItem(...));
-    this.children.push(new ProfileTreeItem(...));  // 修改后
-}
-```
-
-## 默认文件夹处理
-
-### 默认文件夹类型
-
-| 名称 | folder_type | 说明 |
-|------|-------------|------|
-| mod.io | modio | 从 mod.io 下载的 mod |
-| 本地 | local | 本地导入的 mod |
-
-### 特殊处理
-
-1. **不可拖拽**：默认文件夹不能被拖拽移动
-2. **不可删除**：保存时保留默认文件夹，只删除自定义文件夹
-3. **内容可编辑**：默认文件夹内的 mod 可以拖拽排序
-
-## 日志追踪
-
-关键日志标记：
-
-| 标记 | 说明 |
-|------|------|
-| `[TreeView] onDrop` | 拖拽事件开始/结束 |
-| `[DragAndDrop]` | 拖拽逻辑处理 |
-| `[ProfileTreeService] saveProfileTree` | 保存树数据 |
-| `[ProfileTreeService] loadProfileTreeRoot` | 加载树数据 |
-| `[ProfileTreeService] addFolderToTree` | 添加文件夹到树 |
-
-## 相关文件
-
-- `src/pages/HomePage/TreeView.tsx` - 树视图组件
-- `src/pages/HomePage/DragAndDropTree.ts` - 拖拽逻辑
-- `src/pages/HomePage/TreeViewConverter.ts` - 数据转换器
-- `src/pages/HomePage/index.tsx` - 主页组件，包含 updateTreeView
-- `src/models/profile/ProfileTreeItem.ts` - 树节点模型
-- `src/services/ProfileTreeService.ts` - 树数据服务
-- `src/storage/dao/ProfileDAO.ts` - 数据库访问层
+# Mod 列表：外部文件拖入与内部排序
+
+主窗口在 `src-tauri/tauri.conf.json` 中启用 `dragDropEnabled`。Windows WebView2 上，Tauri 接管文件拖放后不能再依赖 HTML5 原生拖拽给树排序。`src/pages/HomePage/TreeDrag.ts` 将两条路径分开；无需启动另一个进程。
+
+## 从文件管理器添加
+
+直接把 `.pak`、`.zip` 或解包目录拖到主页列表，松开即导入。解包目录的 `Content` 下须有 `.uasset` 或 `.uexp` 文件。导入引用本地原路径，不复制文件，也不会自动安装到游戏。
+
+| 落点 | 导入目标 |
+| --- | --- |
+| 分组行 | 该分组 |
+| Mod 行 | 该 Mod 所属分组 |
+| 列表空白或根级 Mod | 完整配置中的第一个分组 |
+| 工具栏、列表外、遮挡列表的弹窗 | 不导入 |
+
+- `getCurrentWebview().onDragDropEvent` 接收路径，`elementFromPoint` 判断目标。WebView2 设备像素要除以 `devicePixelRatio`，WKWebView 使用逻辑坐标。悬停提示显示具体分组，离开或松开后清除。切换配置或离开页面时解除绑定。
+- 主窗口把导入放入树写队列，重新核对活动配置和分组。`HomeService.importMods` 与添加窗口共用校验、重复检测及结果统计。错误按文件列出，技术详情可展开。
+- `append_profile_mod` 对每项分别开启 SQLite 事务。`Tree::append` 在事务中核对活动配置、游戏和目标分组，新条目使用目标配置的游戏 ID，同时保存库记录、版本、文件、状态和关联。追加位置是目标分组下成员与子文件夹最大序号加一。重复导入不会重置分组、版本、启用或房间同步。某项失败只回滚该项。
+
+## 在树中移动
+
+按住行或拖动手柄，移动至少 6 个 CSS 像素后开始拖动。开关、选择框和展开按钮不触发排序。分组中间是移入，靠上、靠下分别是同层前插、后插。Mod 行按上半部、下半部区分前后。拖到列表边缘自动滚动，按 Escape、失焦或取消指针时不提交。
+
+虚拟列表可能在滚动时卸载源行，所以只保存源键，松开时重新命中目标。`mod-<mod_id>` 与 `folder-<id>` 不共用命名空间；`profile_mods.id` 是成员记录 ID，不是 Mod ID。
+
+`HomePage` 顺序提交操作，较早发起的读取不能覆盖较新的列表。`src-tauri/src/profile_tree.rs` 在 SQLite `IMMEDIATE` 事务内检查活动配置并重读受影响的同级节点：
+
+- 移动只更新位置及时间戳，不删除重建成员。禁止移进自己或自己的子树。跨组写入任一步失败，两个组一起回滚。
+- 整组排序先核对提交前序列，再验证提交后序列包含相同节点且各一次。并发修改导致序列不符时，拒绝旧排序并重新加载。
+- 删除分组是显式操作，会删除子树及其中的配置关联，不能删除最后一个分组。复制配置先建立新旧分组 ID 映射，再恢复父子关系。
+
+## 搜索与性能
+
+`ProfileDAO.getProfileTree` 读取完整树；`ModListStore` 索引成员、元数据和分组。搜索只在内存中生成视图，保留匹配行及其祖先，临时展开命中路径。清除筛选恢复折叠状态。多选只保存叶子键，不会把隐藏成员一起选中。右键「移动到」在打开时根据完整分组索引生成目标。
+
+拖动时不关闭虚拟滚动。重排后只要仍是同一配置且成员 ID 对应一致，就复用元数据；新成员需要重新加载。搜索不会触发安装清单扫描，进度变化只通知对应 Mod 的订阅者。
+
+单项和批量开关共用 `setModsEnabled`，按 `profile_mods.id` 订阅行并校验整批成员。写入失败时回滚仍属于该次意图的行，再重读成员。批量删除同样先核对集合再单语句提交。
+
+回归检查：用带嵌套分组、禁用项和锁定版本的大配置，分别验证拖入混合文件、重复拖入、筛选后跨组移动、边缘滚动取消、重启后成员 ID 和设置不变。事务回滚和旧排序拒绝用 `cargo test --manifest-path src-tauri/Cargo.toml -p mintcat profile_tree` 检查。
+
+相关：[安装顺序](./mod-installation-order.md) · [并行下载](./mod-update-download-flow.md) · [应用启动与数据库](./application-startup-flow.md)

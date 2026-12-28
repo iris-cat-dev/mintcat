@@ -1,68 +1,89 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DRGInstallation {
     pub pak_path: PathBuf,
     pub root: PathBuf,
+    variant: DRGInstallationType,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DRGInstallationType {
     Steam,
     Xbox,
 }
 
 const STEAM_APP_ID_DRG: u32 = 548430;
+const STEAM_PAK: &str = "FSD-WindowsNoEditor.pak";
+const WINGDK_PAK: &str = "FSD-WinGDK.pak";
 
 impl DRGInstallation {
     /// Find DRG (Deep Rock Galactic) installation via Steam
     pub fn find() -> Option<Self> {
-        Self::find_by_steam_app_id(STEAM_APP_ID_DRG, "FSD/Content/Paks/FSD-WindowsNoEditor.pak")
-    }
-
-    fn find_by_steam_app_id(app_id: u32, pak_relative_path: &str) -> Option<Self> {
-        steamlocate::SteamDir::locate()
-            .ok()
-            .and_then(|steam_dir| {
-                steam_dir
-                    .find_app(app_id)
-                    .ok()
-                    .flatten()
-                    .map(|(app, library)| library.resolve_app_dir(&app).join(pak_relative_path))
-            })
-            .and_then(|path| Self::from_pak_path(path).ok())
+        let steam = steamlocate::SteamDir::locate().ok()?;
+        let (app, library) = steam.find_app(STEAM_APP_ID_DRG).ok()??;
+        let path = library.resolve_app_dir(&app).join("FSD/Content/Paks").join(STEAM_PAK);
+        path.is_file().then(|| Self::from_pak_path(path).ok()).flatten()
     }
 
     pub fn from_pak_path<P: AsRef<Path>>(pak_path: P) -> Result<Self> {
         let pak = pak_path.as_ref();
-        let root = pak
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .with_context(|| format!("Failed to get pak parent directory: {:?}", pak))?
-            .to_path_buf();
+        let name = pak.file_name().and_then(|n| n.to_str()).context("Missing DRG pak name")?;
+        let variant = if name.eq_ignore_ascii_case(STEAM_PAK) {
+            DRGInstallationType::Steam
+        } else if name.eq_ignore_ascii_case(WINGDK_PAK) {
+            DRGInstallationType::Xbox
+        } else {
+            anyhow::bail!("Unknown DRG main pak: {name}");
+        };
+        let mut root = pak;
+        for expected in ["Paks", "Content", "FSD"] {
+            root = root.parent().context("Missing DRG pak parent directory")?;
+            let component = root.file_name().and_then(|n| n.to_str());
+            anyhow::ensure!(
+                component.is_some_and(|n| n.eq_ignore_ascii_case(expected)),
+                "Expected DRG main pak in FSD/Content/Paks: {pak:?}"
+            );
+        }
         Ok(Self {
             pak_path: pak.to_path_buf(),
-            root,
+            root: root.to_path_buf(),
+            variant,
         })
     }
 
     pub fn install_type(&self) -> DRGInstallationType {
-        let pak_name = self.pak_path.file_name().unwrap();
-        let name_str = pak_name.to_str().expect("Invalid UTF-8 path name");
-        match name_str {
-            "FSD-WindowsNoEditor.pak" => DRGInstallationType::Steam,
-            "FSD-WinGDK.pak" => DRGInstallationType::Xbox,
-            _ => panic!("Unknown DRG installation type (not FSD): {}", name_str),
+        self.variant
+    }
+
+    pub fn main_pak_name(&self) -> &'static str {
+        match self.variant {
+            DRGInstallationType::Steam => STEAM_PAK,
+            DRGInstallationType::Xbox => WINGDK_PAK,
         }
     }
 
-    pub fn mod_pak_name(&self) -> PathBuf {
-        match self.install_type() {
-            DRGInstallationType::Steam => "FSD-WindowsNoEditor_Mods.pak".parse().unwrap(),
-            DRGInstallationType::Xbox => "FSD-WinGDK_Mods.pak".parse().unwrap(),
+    pub fn mod_pak_name(&self) -> &'static str {
+        match self.variant {
+            DRGInstallationType::Steam => "FSD-WindowsNoEditor_Mods.pak",
+            DRGInstallationType::Xbox => "FSD-WinGDK_Mods.pak",
         }
+    }
+
+    pub fn mod_pak_path(&self) -> PathBuf {
+        self.paks_path().join(self.mod_pak_name())
+    }
+
+    pub fn hook_name(&self) -> &'static str {
+        match self.variant {
+            DRGInstallationType::Steam => "x3daudio1_7.dll",
+            DRGInstallationType::Xbox => "d3d9.dll",
+        }
+    }
+
+    pub fn hook_path(&self) -> PathBuf {
+        self.binaries_directory().join(self.hook_name())
     }
 
     /// Pak 内 AssetRegistry 路径（仅 FSD）
@@ -81,19 +102,14 @@ impl DRGInstallation {
     }
 
     pub fn binaries_directory(&self) -> PathBuf {
-        self.root.join("Binaries").join("Win64")
+        self.root.join("Binaries").join(match self.variant {
+            DRGInstallationType::Steam => "Win64",
+            DRGInstallationType::Xbox => "WinGDK",
+        })
     }
 
     pub fn paks_path(&self) -> PathBuf {
-        self.root.join("Content").join("Paks")
-    }
-
-    #[allow(dead_code)]
-    pub fn main_pak(&self) -> PathBuf {
-        self.root
-            .join("Content")
-            .join("Paks")
-            .join("FSD-WindowsNoEditor.pak")
+        self.pak_path.parent().unwrap().to_owned()
     }
 
     #[allow(dead_code)]

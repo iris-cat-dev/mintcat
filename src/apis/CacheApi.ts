@@ -1,5 +1,5 @@
-import {writeFile, size, exists, mkdir, remove, readDir} from "@tauri-apps/plugin-fs";
-import {cacheDir} from '@tauri-apps/api/path';
+import {writeFile, size, exists, mkdir, remove} from "@tauri-apps/plugin-fs";
+import {appCacheDir} from '@tauri-apps/api/path';
 import {path} from "@tauri-apps/api";
 import {convertFileSrc} from "@tauri-apps/api/core";
 import {md5} from "@/utils/CryptApi.ts";
@@ -10,6 +10,7 @@ import {StorageAPI} from "@/storage";
 export class CacheApi {
 
     private static cachedPath: string | null = null;
+    private static defaultDir?: Promise<string>;
 
     public constructor() {
     }
@@ -43,12 +44,17 @@ export class CacheApi {
         return await path.join(appCachePath, newNodName);
     }
 
+    // A custom directory may already have unrelated images/ and avatars/ folders.
+    private static async previewDir(folder: 'images' | 'avatars') {
+        const root = await this.getCacheDir();
+        const isDefault = root === await (this.defaultDir ??= appCacheDir());
+        const dir = await path.join(root, isDefault ? folder : `mintcat-${folder}`);
+        if (!await exists(dir)) await mkdir(dir, {recursive: true});
+        return dir;
+    }
+
     public static async getImageCachePath(url: string) {
-        const appCachePath = await this.getCacheDir();
-        const imageCachePath = await path.join(appCachePath, "images");
-        if (!await exists(imageCachePath)) {
-            await mkdir(imageCachePath, { recursive: true });
-        }
+        const imageCachePath = await this.previewDir("images");
         return await path.join(imageCachePath, `${md5(url)}.png`);
     }
 
@@ -68,11 +74,7 @@ export class CacheApi {
     }
 
     public static async getAvatarCachePath(userId: number) {
-        const appCachePath = await this.getCacheDir();
-        const avatarCachePath = await path.join(appCachePath, "avatars");
-        if (!await exists(avatarCachePath)) {
-            await mkdir(avatarCachePath, { recursive: true });
-        }
+        const avatarCachePath = await this.previewDir("avatars");
         return await path.join(avatarCachePath, `avatar_${userId}.png`);
     }
 
@@ -133,72 +135,5 @@ export class CacheApi {
         }
         return false;
     }
-
-    public static async cleanOldCacheFiles(): Promise<boolean> {
-        try {
-            const cachePath = await cacheDir();
-            const mintCachePath = await path.join(cachePath, "drg-mod-integration", "cache");
-            if (await exists(mintCachePath)) {
-                await remove(mintCachePath, {recursive: true});
-            }
-            const mintcatCachePath = await path.join(cachePath, "mint", "cache");
-            if (await exists(mintcatCachePath)) {
-                await remove(mintcatCachePath, {recursive: true});
-            }
-            return true;
-        } catch (error) {
-            console.error(`Failed to remove file : ${error}`);
-            return false;
-        }
-    }
-
-    /**
-     * Remove orphaned .part files left by interrupted downloads.
-     * Called at app startup to prevent corrupt resumes.
-     */
-    public static async cleanOrphanedPartFiles(): Promise<number> {
-        let cleaned = 0;
-        try {
-            const cacheDirPath = await this.getCacheDir();
-            const entries = await readDir(cacheDirPath);
-            for (const entry of entries) {
-                if (entry.isFile && entry.name?.endsWith('.part')) {
-                    try {
-                        const filePath = await path.join(cacheDirPath, entry.name);
-                        await remove(filePath);
-                        cleaned++;
-                    } catch (_) { /* best effort */ }
-                }
-            }
-            if (cleaned > 0) {
-                console.log(`[CacheApi] Cleaned ${cleaned} orphaned .part file(s)`);
-            }
-        } catch (error) {
-            console.warn('[CacheApi] Failed to clean orphaned .part files:', error);
-        }
-        return cleaned;
-    }
-
-    /**
-     * 清除当前设置的缓存目录
-     * 包括 mod 缓存文件、图片缓存和头像缓存
-     */
-    public static async cleanCurrentCache(): Promise<boolean> {
-        try {
-            const currentCachePath = await this.getCacheDir();
-            if (await exists(currentCachePath)) {
-                await remove(currentCachePath, {recursive: true});
-                // 重新创建缓存目录
-                await mkdir(currentCachePath);
-                // 清除缓存路径的内存缓存
-                this.clearCache();
-            }
-            return true;
-        } catch (error) {
-            console.error(`Failed to clean current cache: ${error}`);
-            return false;
-        }
-    }
-
 }
 

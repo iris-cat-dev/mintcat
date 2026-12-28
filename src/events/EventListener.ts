@@ -45,9 +45,9 @@ function safeUnlisten(tauriUnlisten: UnlistenFn, eventName: string): UnlistenFn 
  *
  * @example
  * // ✅ 正确：复杂 payload 类型
- * const unlisten = await listenEvent('mod-treeview-update', (payload) => {
+ * const unlisten = await listenEvent('mod-conflict-update', (payload) => {
  *   console.log('Mod ID:', payload.modId);  // payload.modId 类型为 number
- *   console.log('Mod Data:', payload.data);  // payload.data 类型为 CompleteModData
+ *   console.log('Has conflict:', payload.hasConflict);
  * });
  */
 export async function listenEvent<E extends EventName>(
@@ -77,16 +77,16 @@ export async function listenEvent<E extends EventName>(
  * 旧的动态事件名模式：
  * ```typescript
  * // ❌ 问题：每个 modId 都创建一个新的事件通道
- * listen("mod-treeview-update" + modId, handler)
+ * listen("mod-conflict-update" + modId, handler)
  * ```
  *
  * 新的过滤监听器模式：
  * ```typescript
  * // ✅ 解决方案：单一事件 + 过滤器
  * listenFiltered(
- *   'mod-treeview-update',
+ *   'mod-conflict-update',
  *   (payload) => payload.modId === myModId,  // 只处理特定 modId
- *   (payload) => handleUpdate(payload.data)
+ *   (payload) => handleUpdate(payload.hasConflict)
  * )
  * ```
  *
@@ -104,10 +104,10 @@ export async function listenEvent<E extends EventName>(
  * @example
  * // 只监听 modId === 123 的更新
  * const unlisten = await listenFiltered(
- *   'mod-treeview-update',
+ *   'mod-conflict-update',
  *   (p) => p.modId === 123,
  *   (p) => {
- *     console.log('Mod 123 updated:', p.data);
+ *     console.log('Mod 123 conflict:', p.hasConflict);
  *   }
  * );
  */
@@ -176,9 +176,9 @@ export async function onceEvent<E extends EventName>(
  * });
  *
  * const unlistenFiltered = await Events.listenFiltered(
- *   'mod-treeview-update',
+ *   'mod-conflict-update',
  *   (p) => p.modId === 123,
- *   (p) => handleUpdate(p.data)
+ *   (p) => handleUpdate(p.hasConflict)
  * );
  */
 export const Events = {

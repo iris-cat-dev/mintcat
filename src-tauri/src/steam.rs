@@ -35,11 +35,9 @@ pub fn check_steam_game(exe_name: String) -> bool {
             .output()
             .unwrap();
 
-        if String::from_utf8_lossy(&output.stdout).contains(exe_name.as_str()) {
-            return true;
-        } else {
-            return false;
-        }
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .any(|field| field.eq_ignore_ascii_case(&exe_name))
     }
     #[cfg(not(windows))]
     {

@@ -89,6 +89,8 @@ export interface NetworkRequestConfig {
     headers?: Record<string, string>;
     /** Request body passed through to `fetch`. */
     body?: BodyInit | null;
+    /** Reject redirects for requests containing private payloads. */
+    redirect?: RequestRedirect;
     /** Per-request timeout override, in milliseconds. */
     timeoutMs?: number;
     /** Retry behavior for the currently selected route. */

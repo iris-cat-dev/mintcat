@@ -1,11 +1,10 @@
 import {t} from "i18next";
 import {message} from "antd";
-import { emitEvent, onceEvent } from "@/events";
+import { emitEvent, listenEvent, type UnlistenFn } from "@/events";
 import type { EventPayload } from "@/events";
 import {invoke} from '@tauri-apps/api/core';
 import {exists} from "@tauri-apps/plugin-fs";
 import {StorageAPI} from "@/storage";
-import { taskQueueAPI, TaskPriority } from "tauri-plugin-task-queue";
 
 const DEFAULT_STEAM_APP_ID = 548430;
 const STEAM_APP_IDS: Record<string, number> = {
@@ -13,62 +12,26 @@ const STEAM_APP_IDS: Record<string, number> = {
     rc: 2605790,
 };
 
+export type DrgStore = 'steam' | 'microsoft-store';
+
+export function drgStoreForPak(path?: string): DrgStore | undefined {
+    const pak = path?.split(/[\\/]/).pop()?.toLowerCase();
+    if (pak === 'fsd-wingdk.pak') return 'microsoft-store';
+    if (pak === 'fsd-windowsnoeditor.pak') return 'steam';
+    return undefined;
+}
+
 export class IntegrateApi  {
 
-    /**
-     * Install mods to game using async task system
-     * @returns Task ID for tracking progress
-     *
-     * @example
-     * ```typescript
-     * const taskId = await IntegrateApi.installMods();
-     * // UI can listen to task progress via TaskManager.onTaskUpdated()
-     * ```
-     */
-    public static async installMods(): Promise<string> {
-        console.log('[IntegrateApi] Submitting mod installation task');
-
-        // Submit install task directly to plugin
-        const taskId = await taskQueueAPI.addTask({
-            taskType: 'mod_install',
-            params: {}, 
-            priority: TaskPriority.High
-        });
-
-        console.log(`[IntegrateApi] Install task submitted: ${taskId}`);
-        return taskId;
-    }
-
     public static async uninstallMods() {
-        if (!await IntegrateApi.checkGamePath()) {
-            return false;
+        const drgPakPath = (await (await StorageAPI.getGames()).getActiveGame())?.installPath;
+        if (!drgPakPath || !await exists(drgPakPath)) {
+            await emitEvent("app-error", t("Game Path Not Found"));
+            return;
         }
-        const gameDAO = await StorageAPI.getGames();
-        const activeGame = await gameDAO.getActiveGame();
-        const drgPakPath = activeGame?.installPath;
-        if (drgPakPath && await IntegrateApi.uninstall(drgPakPath)) {
+        if (await IntegrateApi.uninstall(drgPakPath)) {
             message.success(t("Uninstall Success"));
         }
-    }
-
-    public static async checkGamePath(drgPakPath: string = undefined): Promise<boolean> {
-        const gameDAO = await StorageAPI.getGames();
-        if (drgPakPath === undefined) {
-            drgPakPath = (await gameDAO.getActiveGame())?.installPath;
-        }
-
-        try {
-            if (!await exists(drgPakPath)) {
-                //TODO: auto found or open game path dialog
-                await emitEvent("app-error", t("Game Path Not Found"));
-                return false;
-            }
-        } catch (e) {
-            await emitEvent("app-error", t("error.noPermissionGamePath"));
-            return false;
-        }
-
-        return true;
     }
 
     public static async install(
@@ -79,7 +42,13 @@ export class IntegrateApi  {
         drgZipPath?: string,
         rcZipPath?: string
     ) {
-        return new Promise<boolean>(async (resolve, reject) => {
+        // Receiver-only installs and failed preflights can finish before invoke returns.
+        let finish!: (error: EventPayload<'install-error'> | null) => void;
+        const result = new Promise<EventPayload<'install-error'> | null>(resolve => { finish = resolve; });
+        const stopSuccess = await listenEvent('install-success', () => finish(null));
+        let stopError: UnlistenFn | undefined;
+        try {
+            stopError = await listenEvent('install-error', finish);
             await invoke('install_mods', {
                 gamePath: gamePath,
                 modListJson: modListJson,
@@ -88,27 +57,18 @@ export class IntegrateApi  {
                 drgZipPath: drgZipPath ?? null,
                 rcZipPath: rcZipPath ?? null,
             });
-
-            await onceEvent('install-success', async () => {
-                resolve(true);
-            });
-            await onceEvent('install-error', async (errorMsg) => {
-                await emitEvent("status-bar-percent", 0);
-                const payload = errorMsg ?? "Unknown error";
-                await emitEvent("app-error", payload as EventPayload<'app-error'>);
-                let normalized: string;
-                if (typeof payload === 'string') {
-                    const raw = payload === 'Load failed' ? 'error.release_check_network' : payload;
-                    const translated = t(raw);
-                    normalized = translated !== raw ? translated : raw;
-                } else {
-                    const { key, ...params } = payload;
-                    const translated = t(key, params as Record<string, unknown>);
-                    normalized = translated !== key ? translated : key;
-                }
-                reject(new Error(normalized));
-            });
-        });
+            const payload = await result;
+            if (payload === null) return true;
+            await emitEvent("status-bar-percent", 0);
+            if (typeof payload === 'string') {
+                throw new Error(t(payload === 'Load failed' ? 'error.release_check_network' : payload));
+            }
+            const { key, ...params } = payload;
+            throw new Error(t(key, params));
+        } finally {
+            stopSuccess();
+            stopError?.();
+        }
     }
 
     public static async uninstall(gamePath: string, isDeleteUe4ss: boolean = true) {
@@ -118,8 +78,8 @@ export class IntegrateApi  {
         });
     }
 
-    public static async findGamePak(gameName?: string): Promise<string> {
-        return await invoke('find_game_pak', { gameName: gameName ?? null });
+    public static async findGamePak(gameName: string, store: DrgStore): Promise<string> {
+        return invoke('find_game_pak', {gameName, store});
     }
 
     /**
@@ -131,18 +91,25 @@ export class IntegrateApi  {
         return { hasForeign: fileNames.length > 0, fileNames };
     }
 
-    public static async launchGame() {
-        const gameDAO = await StorageAPI.getGames();
-        const activeGame = await gameDAO.getActiveGame();
-        const gameName = activeGame?.name?.toLowerCase();
+    public static async launchGame(name: string, gamePath: string) {
+        const gameName = name.toLowerCase();
+        if (gameName !== 'rc' && drgStoreForPak(gamePath) === 'microsoft-store') {
+            try {
+                return await invoke<void>('launch_drg_microsoft_store');
+            } catch (error) {
+                throw new Error(`${t("game.xboxLaunchFailed")} (${error})`);
+            }
+        }
         const steamAppId = gameName ? STEAM_APP_IDS[gameName] ?? DEFAULT_STEAM_APP_ID : DEFAULT_STEAM_APP_ID;
         return await invoke('launch_steam_game', { steamAppId });
     }
 
-    public static async checkSteamGame() {
-        return await invoke('check_steam_game', {
-            exeName: "FSD.exe"
-        });
+    public static async checkSteamGame(gamePath: string) {
+        const store = drgStoreForPak(gamePath);
+        if (await invoke<boolean>('check_steam_game', {exeName: 'FSD.exe'})) return true;
+        if (!store) return false;
+        const exeName = store === 'microsoft-store' ? 'FSD-WinGDK-Shipping.exe' : 'FSD-Win64-Shipping.exe';
+        return invoke<boolean>('check_steam_game', {exeName});
     }
 
     public static async checkInstalled(gamePath: string, installTime: number): Promise<string> {

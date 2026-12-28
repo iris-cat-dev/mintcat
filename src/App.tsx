@@ -1,12 +1,14 @@
 import React from 'react';
 import {Layout} from 'antd';
 import {Route, Routes, useLocation, useNavigate} from 'react-router-dom';
+import {getCurrentWindow} from '@tauri-apps/api/window';
 import {useAppError} from '@/hooks/useAppError';
 import {useDeepLinkHandler} from '@/hooks/useDeepLinkHandler';
 import {useOAuthCallback} from '@/hooks/useOAuthCallback';
 
 import TitleBar from "@/components/TitleBar.tsx";
 import StatusBar from "@/components/StatusBar.tsx";
+import OperationDiagnostics from '@/components/OperationDiagnostics';
 import MenuBar, {MenuPage} from "@/components/MenuBar.tsx";
 import UpdateDialog from "@/dialogs/UpdateDialog.tsx";
 import {initClipboardWatcher} from "@/dialogs/AddModDialog/open.ts";
@@ -15,7 +17,9 @@ import {HomePage} from "@/pages/HomePage";
 import {SearchPage} from "@/pages/SearchPage";
 import {SettingPage} from "@/pages/SettingPage";
 import {AcceleratorPage} from "@/pages/AcceleratorPage";
-import {AppInitializer} from "@/core/AppInitializer";
+import {useStartup} from '@/hooks/useStartup';
+import {submitStartupUpdateCheckTask} from '@/tasks';
+import {confirmFrontendUpdateIfHot} from '@/utils/FrontendUpdateRuntime';
 
 import './App.css';
 import {EmptyPage} from "@/pages/EmptyPage.tsx";
@@ -23,7 +27,7 @@ import {ConfigManageDialog} from "@/dialogs/ConfigManageDialog";
 
 import {SelectGameDialog} from "@/dialogs/SelectGameDialog";
 import {useKeyboardListener} from "@/hooks/useKeyboardListener.tsx";
-import {emitEvent, listenEvent, useEventListener} from "@/events";
+import {useEventListener} from "@/events";
 import {OnboardingTour} from "@/components/OnboardingTour.tsx";
 import {DeviceApi} from "@/apis/DeviceApi.ts";
 import {IoC} from "@/core/IoC";
@@ -36,12 +40,22 @@ const {
     Content
 } = Layout;
 
+let mainWindowStarted = false;
+
+// 仅在主界面首次成功提交渲染后运行。先确认当前版本，再允许启动任务下载下一个版本。
+async function startMainWindow() {
+    if (mainWindowStarted) return;
+    mainWindowStarted = true;
+    void initClipboardWatcher().catch(error => console.warn('[App] Clipboard watcher failed:', error));
+    await confirmFrontendUpdateIfHot()
+        .catch(error => console.warn('[FrontendUpdate] Failed to confirm frontend update:', error));
+    await submitStartupUpdateCheckTask()
+        .catch(error => console.warn('[App] Failed to submit startup update check task:', error));
+}
 
 const AppContent = () => {
-
-
-    const [isAppViewModelReady, setIsAppViewModelReady] = React.useState(false);
-    const [initError, setInitError] = React.useState<Error | null>(null);
+    const {startup, retry} = useStartup();
+    const isReady = startup === 'ready';
     const [showOnboarding, setShowOnboarding] = React.useState(false);
     const onboardingOpenedByUserRef = React.useRef(false);
     const navigate = useNavigate();
@@ -68,10 +82,11 @@ const AppContent = () => {
     }, [location.pathname]);
 
     useAppError();
-    useDeepLinkHandler(isAppViewModelReady);
+    useDeepLinkHandler(isReady);
     useOAuthCallback();
     // 配置导入成功后刷新主题和语言，使界面立即反映迁移后的设置
     useEventListener('config-imported', async () => {
+        if (!isReady) return;
         try {
             const vm = await IoC.get(AppViewModel);
             await vm.loadUserGuiTheme();
@@ -87,41 +102,29 @@ const AppContent = () => {
     });
 
     React.useEffect(() => {
-        console.log('App 组件加载...');
-
-        // Initialize core (database + AppViewModel)
-        setInitError(null);
-        AppInitializer.initializeCore()
-            .then(async () => {
-                console.log('[App] Core initialization complete');
-                setInitError(null);
-                setIsAppViewModelReady(true);
-                const completed = await DeviceApi.getOnboardingCompleted();
-                if (!completed) {
-                    // 首次启动：触发新手指引（欢迎 → 配置导入 → 游戏选择 → 用户设置 → 其余步骤）
-                    requestAnimationFrame(() => {
-                        setTimeout(() => setShowOnboarding(true), 100);
-                    });
-                }
-            })
-            .catch((error) => {
-                console.error('[App] Core initialization failed:', error);
-                setInitError(error instanceof Error ? error : new Error(String(error)));
-                emitEvent('app-error', error.message || 'error.applicationInitFailed').catch(console.error);
+        if (!isReady || getCurrentWindow().label !== 'main') return;
+        void startMainWindow();
+        let active = true;
+        let frame: number;
+        let timer: number;
+        void DeviceApi.getOnboardingCompleted().then(completed => {
+            if (!active || completed) return;
+            frame = requestAnimationFrame(() => {
+                timer = window.setTimeout(() => setShowOnboarding(true), 100);
             });
+        });
+        return () => {
+            active = false;
+            cancelAnimationFrame(frame);
+            window.clearTimeout(timer);
+        };
+    }, [isReady]);
 
-        initClipboardWatcher();
-
-    }, []);
-
-    React.useEffect(() => {
-        let unlisten: (() => void) | undefined;
-        listenEvent('start-onboarding', () => {
-            onboardingOpenedByUserRef.current = true;
-            requestAnimationFrame(() => setTimeout(() => setShowOnboarding(true), 100));
-        }).then((fn) => { unlisten = fn; });
-        return () => { unlisten?.(); };
-    }, []);
+    useEventListener('start-onboarding', () => {
+        if (!isReady) return;
+        onboardingOpenedByUserRef.current = true;
+        requestAnimationFrame(() => setTimeout(() => setShowOnboarding(true), 100));
+    });
 
     const handleOnboardingComplete = React.useCallback(async () => {
         setShowOnboarding(false);
@@ -133,41 +136,22 @@ const AppContent = () => {
 
     return (
         <Layout className={"app"}>
-            <OnboardingTour open={showOnboarding} onComplete={handleOnboardingComplete}/>
-            <UpdateDialog/>
-            <ConfigManageDialog/>
-            <SelectGameDialog/>
+            <OperationDiagnostics/>
+            {isReady && <>
+                <OnboardingTour open={showOnboarding} onComplete={handleOnboardingComplete}/>
+                <UpdateDialog/>
+                <ConfigManageDialog/>
+                <SelectGameDialog/>
+            </>}
             <Header className={"app-header"}>
-                <TitleBar/>
+                {isReady && <TitleBar/>}
             </Header>
             <Layout>
                 <Sider width="50px">
                     <MenuBar onClick={clickMenu} activeKey={activeMenuKey}/>
                 </Sider>
                 <Content>
-                    {initError != null && (
-                        <EmptyPage initError={initError} onRetry={() => {
-                            setInitError(null);
-                            AppInitializer.resetForRetry();
-                            AppInitializer.initializeCore()
-                                .then(async () => {
-                                    setInitError(null);
-                                    setIsAppViewModelReady(true);
-                                    const completed = await DeviceApi.getOnboardingCompleted();
-                                    if (!completed) {
-                                        requestAnimationFrame(() => {
-                                            setTimeout(() => setShowOnboarding(true), 100);
-                                        });
-                                    }
-                                })
-                                .catch((err) => {
-                                    setInitError(err instanceof Error ? err : new Error(String(err)));
-                                    emitEvent('app-error', err.message || 'error.applicationInitFailed').catch(console.error);
-                                });
-                        }}/>
-                    )}
-                    {initError == null && !isAppViewModelReady && <EmptyPage/>}
-                    {initError == null && isAppViewModelReady && (
+                    {isReady ? (
                         <Routes>
                             <Route path="/home" element={<HomePage/>}/>
                             <Route path="/home/modio" element={<SearchPage/>}/>
@@ -175,11 +159,14 @@ const AppContent = () => {
                             <Route path="/home/setting" element={<SettingPage/>}/>
                             <Route path="*" element={<HomePage/>}/>
                         </Routes>
+                    ) : (
+                        <EmptyPage initError={startup instanceof Error ? startup : null}
+                                   onRetry={retry}/>
                     )}
                 </Content>
             </Layout>
             <Footer className="app-footer" style={{height: "30px", position: "relative", zIndex: 5}}>
-                <StatusBar/>
+                <StatusBar startup={startup instanceof Error ? 'failed' : startup}/>
             </Footer>
         </Layout>
     );

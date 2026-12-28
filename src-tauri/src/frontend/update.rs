@@ -65,7 +65,8 @@ fn default_entry() -> String {
 fn root(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
-        .map(|p| p.join("frontend"))
+        // A cached 0.6 UI cannot drive the 0.5.5 import and install commands.
+        .map(|p| p.join("frontend").join(env!("CARGO_PKG_VERSION")))
         .map_err(|e| e.to_string())
 }
 fn versions(app: &AppHandle) -> Result<PathBuf, String> {

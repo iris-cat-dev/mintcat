@@ -2,6 +2,7 @@ use crate::common::audio_pak::{
     audio_pak_filename, cleanup_audio_paks, verify_audio_only_from_bytes,
     verify_audio_only_pak_file, zip_contains_file_name,
 };
+use crate::common::managed_dll;
 use crate::common::mod_bundle_writer::ModBundleWriter;
 use crate::common::ue4ss::{
     dir_contains_js_mod, install_ue4ss, install_ue4ss_js_mod_from_dir,
@@ -15,7 +16,7 @@ use crate::drg::game_pak_patch::{
     get_deferred_paths, ESCAPE_MENU_PATH, MODDING_TAB_PATH, PATCH_PATHS, PCB_PATH,
     SERVER_LIST_ENTRY_PATH,
 };
-use crate::drg::installation::DRGInstallation;
+use crate::drg::installation::{DRGInstallation, DRGInstallationType};
 use crate::drg::raw_asset::RawAsset;
 use crate::progress::{json_value, text, InstallEvent, InstallProgress};
 use crate::uasset_utils::asset_registry::{AssetRegistry, Readable as _, Writable as _};
@@ -35,6 +36,7 @@ pub struct PakIntegrator {
     installation: DRGInstallation,
     asset_registry: AssetRegistry,
     bundle: ModBundleWriter<BufWriter<fs::File>>,
+    pending_pak: tempfile::TempPath,
     deferred_assets: HashMap<&'static str, RawAsset>, // 延迟加载并且等待被 Patch 的资产
     added_paths: HashSet<String>,                     // 防止重复写入
     init_space_rig_assets: HashSet<String>,
@@ -58,6 +60,11 @@ impl PakIntegrator {
         let pak_path = fsd_path_pak.as_ref();
         let installation = DRGInstallation::from_pak_path(pak_path)
             .context("Failed to determine game installation")?;
+        anyhow::ensure!(
+            installation.binaries_directory().is_dir(),
+            "Missing DRG binaries directory: {:?}",
+            installation.binaries_directory()
+        );
         let ar_path = installation.asset_registry_pak_path();
 
         let mut fsd_pak_reader = BufReader::new(
@@ -85,25 +92,19 @@ impl PakIntegrator {
             &mut deferred_assets,
         )?;
 
-        let mod_pak_path = installation.paks_path().join(installation.mod_pak_name());
-        let bundle = ModBundleWriter::new(
-            BufWriter::new(
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&mod_pak_path)
-                    .with_context(|| format!("Failed to create mod pak: {:?}", mod_pak_path))?,
-            ),
-            &fsd_pak.files(),
-        )
-        .context("Failed to initialize mod bundle writer")?;
+        // check_installed treats a PAK at the final path as a completed install.
+        let (file, pending_pak) = tempfile::NamedTempFile::new_in(installation.paks_path())
+            .context("Failed to create temporary DRG mod pak")?
+            .into_parts();
+        let bundle = ModBundleWriter::new(BufWriter::new(file), &fsd_pak.files())
+            .context("Failed to initialize mod bundle writer")?;
 
         Ok(Self {
             installation,
             asset_registry,
             deferred_assets,
             bundle,
+            pending_pak,
             added_paths: HashSet::new(),
             init_space_rig_assets: HashSet::new(),
             init_cave_assets: HashSet::new(),
@@ -139,13 +140,14 @@ impl PakIntegrator {
         Ok(())
     }
 
-    pub fn install(
+    pub(crate) fn install(
         mut self,
         progress: &dyn InstallProgress,
         mods: &mut Vec<ModInfo>,
         skip_ue4ss: bool,
         ue4ss_zip_path: Option<&Path>,
         drg_zip_path: Option<&Path>,
+        room_sync: Option<crate::room_sync::RoomSync>,
     ) -> Result<()> {
         let total_percent = 70.0;
         let mods_size = mods.len();
@@ -165,30 +167,29 @@ impl PakIntegrator {
             let current_percent = (current_index as f32 / mods_size as f32) * total_percent + 10.0;
             progress.emit(InstallEvent::Percent(current_percent))?;
 
-            let result = self.process_mod(mod_info, ue4ss_enabled);
+            let staged = room_sync.as_ref().map_or(&[][..], |sync| sync.paks(current_index));
+            let result = self.process_mod(mod_info, ue4ss_enabled, staged);
             match result {
                 Ok(_) => {
                     progress.emit(InstallEvent::StatusLog(json_value(json!({ "key": "backend.install.process_mod_success", "name": mod_info.name }))))?;
                 }
-                Err(_) => {
+                Err(error) => {
                     progress.emit(InstallEvent::Error(json_value(
-                        json!({ "key": "backend.install.mod_failed", "name": mod_info.name }),
+                        json!({ "key": "backend.install.mod_failed", "name": mod_info.name,
+                                "reason": error.root_cause().to_string() }),
                     )))?;
-                    return Err(anyhow::anyhow!("Mod install failed: {}", mod_info.name));
+                    return Err(error.context(format!("Mod install failed: {}", mod_info.name)));
                 }
             }
         }
 
-        if drg_zip_path.is_some() {
+        if let Some(drg_zip) = drg_zip_path {
             progress.emit(InstallEvent::StatusLog(text("backend.install.patch_pak")))?;
             progress.emit(InstallEvent::Percent(80.0))?;
 
-            let drg_zip = drg_zip_path
-                .ok_or_else(|| anyhow::anyhow!("DRG asset zip path is required (DRG.zip)"))?;
             let mut mint_files = HashMap::new();
-            Self::collect_mint_files_from_drg_zip(drg_zip, &mut mint_files)?;
+            Self::load_patch_and_install_hook(&self.installation, drg_zip, &mut mint_files)?;
             self.process_loose_asset_files(&mint_files)?;
-            Self::write_hook_dll_from_drg_zip(drg_zip, &self.installation.binaries_directory())?;
 
             self.apply_mint_patch(&mut mint_files)?;
             self.apply_pcb_patch()?;
@@ -204,19 +205,15 @@ impl PakIntegrator {
         }
 
         self.serialize_asset_registry()?;
-        //ensure_ue4ss_config_directory(&binaries_dir)?;
-        //self.write_ue4ss_mods_config()?;
         self.bundle.finish().context("Failed to finalize mod pak")?;
+        if let Some(sync) = room_sync {
+            sync.deploy()?;
+        }
+        let mod_pak_path = self.installation.mod_pak_path();
+        self.pending_pak.persist(&mod_pak_path).context("Failed to publish DRG mod pak")?;
 
         progress.emit(InstallEvent::StatusLog(text("backend.install.success")))?;
         progress.emit(InstallEvent::Percent(100.0))?;
-
-        let mod_pak_path = self
-            .installation
-            .paks_path()
-            .join(self.installation.mod_pak_name());
-
-        //recovery_modio(&self.installation).unwrap();
 
         let metadata =
             fs::metadata(&mod_pak_path).context("Failed to get mod pak metadata after install")?;
@@ -290,14 +287,27 @@ impl PakIntegrator {
         }
     }
 
-    fn process_mod(&mut self, mod_info: &mut ModInfo, ue4ss_enabled: bool) -> Result<()> {
+    fn process_mod(
+        &mut self,
+        mod_info: &mut ModInfo,
+        ue4ss_enabled: bool,
+        staged: &[PathBuf],
+    ) -> Result<()> {
         let pak_path_str = mod_info.pak_path.clone();
         let pak_path = Path::new(&pak_path_str);
 
         if mod_info.is_unpacked {
-            return self
-                .process_directory_mod(mod_info, pak_path, ue4ss_enabled)
-                .with_context(|| format!("Failed to process directory mod: {}", mod_info.name));
+            self.process_directory_mod(mod_info, pak_path, ue4ss_enabled)
+                .with_context(|| format!("Failed to process directory mod: {}", mod_info.name))?;
+        }
+
+        // Integrate exactly the inspected bytes, including all selected PAKs in a mixed ZIP.
+        for path in staged {
+            let mut reader: Box<dyn ReadSeek> = Box::new(BufReader::new(fs::File::open(path)?));
+            self.process_pak_files(&mut reader)?;
+        }
+        if mod_info.is_unpacked {
+            return Ok(());
         }
 
         if mod_info.is_audio_only {
@@ -320,7 +330,7 @@ impl PakIntegrator {
         }
 
         let (mut pak_buf, mut dll_buf) = self
-            .load_mod_files(pak_path)
+            .load_mod_files(pak_path, staged.is_empty())
             .with_context(|| format!("Failed to load mod files: {:?}", pak_path))?;
         if let Some(ref mut pak) = pak_buf {
             self.process_pak_files(pak)
@@ -351,7 +361,7 @@ impl PakIntegrator {
         path: &Path,
         ue4ss_enabled: bool,
     ) -> Result<()> {
-        let mut processed_any = false;
+        let mut processed_any = mod_info.sync_to_room;
 
         if UnpackedMod::is_valid_unpacked_mod(path) {
             self.process_unpacked_mod(path).with_context(|| {
@@ -361,7 +371,7 @@ impl PakIntegrator {
         }
 
         let pak_dir = path.join("pak");
-        if pak_dir.is_dir() {
+        if !mod_info.sync_to_room && pak_dir.is_dir() {
             for entry in fs::read_dir(&pak_dir)
                 .with_context(|| format!("Failed to read pak directory: {:?}", pak_dir))?
             {
@@ -469,6 +479,7 @@ impl PakIntegrator {
     fn load_mod_files(
         &self,
         path: &Path,
+        include_pak: bool,
     ) -> Result<(Option<Box<dyn ReadSeek>>, Option<Box<dyn ReadSeek>>)> {
         let mut buf = [0; 4];
         let mut file =
@@ -481,9 +492,11 @@ impl PakIntegrator {
             let mut pak: Option<Box<dyn ReadSeek>> = None;
             let mut dll: Option<Box<dyn ReadSeek>> = None;
 
-            if let Ok(paks) = read_files_from_zip_by_extension(path.to_str().unwrap(), "pak") {
-                if let Some((_, data)) = paks.first() {
-                    pak = Some(Box::new(Cursor::new(data.clone())));
+            if include_pak {
+                if let Ok(paks) = read_files_from_zip_by_extension(path.to_str().unwrap(), "pak") {
+                    if let Some((_, data)) = paks.into_iter().next() {
+                        pak = Some(Box::new(Cursor::new(data)));
+                    }
                 }
             }
 
@@ -494,9 +507,10 @@ impl PakIntegrator {
             }
 
             Ok((pak, dll))
-        } else {
-            // PAK file (not ZIP)
+        } else if include_pak {
             Ok((Some(Box::new(BufReader::new(file))), None))
+        } else {
+            Ok((None, None))
         }
     }
 
@@ -813,8 +827,9 @@ impl PakIntegrator {
         Ok(())
     }
 
-    /// 从 DRG.zip 读取 Paks/ 目录下全部文件，映射为 FSD/Content/ 下的 pak 路径。
-    fn collect_mint_files_from_drg_zip(
+    /// Load the shared FSD patch assets and install only this store's hook.
+    fn load_patch_and_install_hook(
+        installation: &DRGInstallation,
         zip_path: &Path,
         files: &mut HashMap<String, Vec<u8>>,
     ) -> Result<()> {
@@ -825,8 +840,7 @@ impl PakIntegrator {
         let mut archive = ZipArchive::new(file).context("Failed to parse DRG zip")?;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).context("Failed to read zip entry")?;
-            let name = entry.name().to_string();
-            let name_normalized = name.replace('\\', "/");
+            let name_normalized = entry.name().replace('\\', "/");
             if !name_normalized.starts_with(ZIP_PREFIX) || name_normalized.ends_with('/') {
                 continue;
             }
@@ -838,26 +852,22 @@ impl PakIntegrator {
                 .context("Failed to read zip entry content")?;
             files.insert(key, content);
         }
-        Ok(())
-    }
-
-    /// Extract DLLs/x3daudio1_7.dll from DRG.zip to binaries directory.
-    fn write_hook_dll_from_drg_zip(zip_path: &Path, binaries_dir: &Path) -> Result<()> {
-        const HOOK_ENTRY: &str = "DLLs/x3daudio1_7.dll";
-        let file = fs::File::open(zip_path)
-            .with_context(|| format!("Failed to open DRG zip: {:?}", zip_path))?;
-        let mut archive = ZipArchive::new(file).context("Failed to parse DRG zip")?;
+        // The existing DRG.zip only supplies Steam's proxy. The x64 Windows
+        // integrator carries its own WinGDK build, independent of that archive.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if installation.install_type() == DRGInstallationType::Xbox {
+            return managed_dll::install(
+                &installation.hook_path(),
+                include_bytes!(env!("MINTCAT_WINGDK_HOOK")),
+            );
+        }
+        let hook_entry = format!("DLLs/{}", installation.hook_name());
         let mut entry = archive
-            .by_name(HOOK_ENTRY)
-            .with_context(|| format!("Missing {} in DRG zip", HOOK_ENTRY))?;
+            .by_name(&hook_entry)
+            .with_context(|| format!("Missing {hook_entry} in DRG zip"))?;
         let mut content = Vec::new();
-        entry
-            .read_to_end(&mut content)
-            .context("Failed to read hook dll from zip")?;
-        let hook_path = binaries_dir.join("x3daudio1_7.dll");
-        fs::write(&hook_path, content)
-            .with_context(|| format!("Failed to write hook dll: {:?}", hook_path))?;
-        Ok(())
+        entry.read_to_end(&mut content).context("Failed to read DRG hook")?;
+        managed_dll::install(&installation.hook_path(), &content)
     }
 
     fn serialize_asset_registry(&mut self) -> Result<()> {
@@ -880,8 +890,13 @@ impl PakIntegrator {
             return Ok("old_version_mint_installed".to_string());
         }
 
-        let mod_pak_path = installation.paks_path().join(installation.mod_pak_name());
-        if mod_pak_path.exists() {
+        let hook = installation.hook_path();
+        // Legacy Steam installs could be made without the patch zip or receipt.
+        let legacy_steam = installation.install_type() == DRGInstallationType::Steam
+            && !managed_dll::has_receipt(&hook);
+        if (installation.mod_pak_path().is_file() && (legacy_steam || managed_dll::installed(&hook)?))
+            || crate::room_sync::installed(&installation)
+        {
             return Ok("mintcat_installed".to_string());
         }
 
@@ -891,10 +906,10 @@ impl PakIntegrator {
     pub fn uninstall(fsd_path_pak: String, is_delete_ue4ss: bool) -> Result<()> {
         let installation = DRGInstallation::from_pak_path(&fsd_path_pak)
             .context("Failed to determine DRG installation")?;
+        crate::room_sync::cleanup(&installation)?;
 
         let old_mod_pak_path = installation.paks_path().join("mods_P.pak");
-        let mod_pak_path = installation.paks_path().join(installation.mod_pak_name());
-        let hook_dll_path = installation.binaries_directory().join("x3daudio1_7.dll");
+        let mod_pak_path = installation.mod_pak_path();
 
         if old_mod_pak_path.exists() {
             fs::remove_file(&old_mod_pak_path)
@@ -908,15 +923,96 @@ impl PakIntegrator {
 
         cleanup_audio_paks(&installation.paks_path())?;
 
-        if hook_dll_path.exists() {
-            fs::remove_file(&hook_dll_path)
-                .with_context(|| format!("Failed to remove hook dll: {:?}", hook_dll_path))?;
-        }
+        managed_dll::uninstall(&installation.hook_path())?;
 
         if is_delete_ue4ss {
             uninstall_ue4ss(&installation.binaries_directory())?;
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    #[test]
+    fn store_hooks_and_mod_paks_are_isolated() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let zip = temp.path().join("DRG.zip");
+        let mut writer = ZipWriter::new(fs::File::create(&zip)?);
+        writer.start_file("DLLs/x3daudio1_7.dll", SimpleFileOptions::default())?;
+        writer.write_all(b"steam")?;
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            writer.start_file("DLLs/d3d9.dll", SimpleFileOptions::default())?;
+            writer.write_all(b"wingdk")?;
+        }
+        writer.start_file("Paks/Shared.uasset", SimpleFileOptions::default())?;
+        writer.write_all(b"shared")?;
+        writer.finish()?;
+
+        let root = temp.path().join("FSD");
+        let paks = root.join("Content/Paks");
+        fs::create_dir_all(&paks)?;
+        for (stem, dir, name, other) in [
+            ("FSD-WindowsNoEditor", "Win64", "x3daudio1_7.dll", "d3d9.dll"),
+            ("FSD-WinGDK", "WinGDK", "d3d9.dll", "x3daudio1_7.dll"),
+        ] {
+            let game_path = paks.join(format!("{stem}.pak")).to_string_lossy().into_owned();
+            let game = DRGInstallation::from_pak_path(&game_path)?;
+            let binaries = root.join("Binaries").join(dir);
+            fs::create_dir_all(&binaries)?;
+            fs::write(&game_path, b"game")?;
+            fs::write(binaries.join(other), b"foreign")?;
+            fs::write(binaries.join("dwmapi.dll"), b"external proxy")?;
+            let mut files = HashMap::new();
+            PakIntegrator::load_patch_and_install_hook(&game, &zip, &mut files)?;
+            assert_eq!(files["FSD/Content/Shared.uasset"], b"shared");
+            assert!(managed_dll::installed(&binaries.join(name))?);
+            if dir == "Win64" {
+                assert_eq!(fs::read(binaries.join(name))?, b"steam");
+            } else {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                assert!(fs::read(binaries.join(name))?.starts_with(b"MZ"));
+                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                assert_eq!(fs::read(binaries.join(name))?, b"wingdk");
+            }
+            let mod_pak = paks.join(format!("{stem}_Mods.pak"));
+            fs::write(&mod_pak, b"mods")?;
+            assert_eq!(PakIntegrator::check_installed(game_path.clone(), 0)?, "mintcat_installed");
+            PakIntegrator::uninstall(game_path.clone(), true)?;
+            assert!(!mod_pak.exists());
+            assert!(!binaries.join(name).exists());
+            assert_eq!(fs::read(binaries.join(other))?, b"foreign");
+            assert_eq!(fs::read(binaries.join("dwmapi.dll"))?, b"external proxy");
+            assert_eq!(PakIntegrator::check_installed(game_path, 0)?, "no_installed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wingdk_rejects_invalid_layout_and_preserves_replaced_hooks() -> Result<()> {
+        assert!(DRGInstallation::from_pak_path("FSD/Content/Paks/FSD-WinGDK_Mods.pak").is_err());
+        assert!(DRGInstallation::from_pak_path("other/Content/Paks/FSD-WinGDK.pak").is_err());
+        let temp = tempfile::tempdir()?;
+        let pak = temp.path().join("FSD/Content/Paks/FSD-WinGDK.pak");
+        let game = DRGInstallation::from_pak_path(&pak)?;
+        fs::create_dir_all(game.binaries_directory())?;
+        fs::create_dir_all(game.paks_path())?;
+        fs::write(game.mod_pak_path(), b"mods")?;
+        let path = pak.to_string_lossy().into_owned();
+        assert_eq!(PakIntegrator::check_installed(path.clone(), 0)?, "no_installed");
+        let hook = game.hook_path();
+        managed_dll::install(&hook, b"original")?;
+        fs::write(&hook, b"other tool")?;
+        assert_eq!(PakIntegrator::check_installed(path.clone(), 0)?, "no_installed");
+        assert!(managed_dll::install(&hook, b"update").is_err());
+        PakIntegrator::uninstall(path, true)?;
+        assert_eq!(fs::read(hook)?, b"other tool");
         Ok(())
     }
 }

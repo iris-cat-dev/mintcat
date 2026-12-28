@@ -2,7 +2,6 @@ export type {
     UpdateCheckItem,
     UpdateCheckManifestItem,
     UpdateCheckResult,
-    CloudBackupConfig,
     CloudBackupMetadata,
     CloudBackupRecord,
     VipInfo,

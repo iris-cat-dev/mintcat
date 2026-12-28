@@ -66,6 +66,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 mintcat-integrator-api = { path = "crates/mintcat-integrator-api" }
 libloading = "0.8"
+rusqlite = { version = "0.40", features = ["backup", "bundled"] }
+tempfile = "3"
 
 # integrate
 zip = { version = "2.2.0", default-features = false, features = ["aes-crypto", "deflate", "time"] }
@@ -73,7 +75,5 @@ zip = { version = "2.2.0", default-features = false, features = ["aes-crypto", "
 # 系统代理检测（未手动设置代理时使用），通过注册表读取兼容所有 Win10 版本
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
-
-[dev-dependencies]
-tempfile = "3"
+windows = { version = "0.61", features = ["ApplicationModel_Core", "Management_Deployment", "Win32_System_WinRT", "Win32_Storage_FileSystem"] }
 

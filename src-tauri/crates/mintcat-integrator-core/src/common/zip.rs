@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use zip::read::ZipArchive;
 
@@ -52,7 +52,11 @@ pub fn is_valid_zip_file(path: &str) -> bool {
 
 /// Extracts all files from a ZIP archive to a specified directory
 /// preserving the directory structure.
-pub fn extract_zip_to_directory(zip_path: &str, output_dir: &str) -> Result<(), Box<dyn Error>> {
+pub fn extract_zip_to_directory(
+    zip_path: &str,
+    output_dir: &str,
+    loader_archive: bool,
+) -> Result<(), Box<dyn Error>> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
     let output_path = Path::new(output_dir);
@@ -82,10 +86,16 @@ pub fn extract_zip_to_directory(zip_path: &str, output_dir: &str) -> Result<(), 
             }
 
             // Extract file
-            let mut outfile = File::create(&full_path)?;
-            let mut contents = Vec::new();
-            entry.read_to_end(&mut contents)?;
-            outfile.write_all(&contents)?;
+            if loader_archive && entry_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")) {
+                let mut contents = Vec::new();
+                entry.read_to_end(&mut contents)?;
+                super::managed_dll::install(&full_path, &contents)?;
+            } else {
+                std::io::copy(&mut entry, &mut File::create(&full_path)?)?;
+                if let Some(parent) = full_path.parent().filter(|p| loader_archive && *p != output_path) {
+                    fs::write(parent.join(super::ue4ss::LOADER_MARKER), [])?;
+                }
+            }
         }
     }
 

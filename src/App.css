@@ -139,6 +139,55 @@ body::before {
     background-color: transparent !important;
 }
 
+.mod-tree-drop-zone {
+    height: 100%;
+    position: relative;
+    user-select: none;
+}
+
+.mod-tree-drop-zone .ant-tree-indent::after {
+    content: "";
+    display: inline-block;
+    width: 10px;
+    height: 15px;
+    margin: 0 5px;
+    vertical-align: middle;
+    background: radial-gradient(circle, currentColor 1px, transparent 1.5px) 0 0 / 5px 5px;
+    opacity: .35;
+    cursor: grab;
+    touch-action: none;
+}
+
+.mod-tree-drop-zone[data-dragging] { cursor: grabbing; }
+.mod-tree-drop-zone [data-drop-position="before"] { box-shadow: inset 0 2px #1677ff; }
+.mod-tree-drop-zone [data-drop-position="after"] { box-shadow: inset 0 -2px #1677ff; }
+.mod-tree-drop-zone [data-drop-position="inside"] {
+    outline: 2px solid #1677ff;
+    outline-offset: -2px;
+    background-color: rgba(22, 119, 255, .12);
+}
+
+.mod-tree-drop-zone[data-file-drop] {
+    outline: 2px dashed #1677ff;
+    outline-offset: -3px;
+}
+
+.mod-tree-drop-zone[data-file-drop]::after {
+    content: attr(data-file-drop);
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    z-index: 1;
+    max-width: 90%;
+    overflow-wrap: anywhere;
+    border-radius: 6px;
+    padding: 8px 16px;
+    background: #0958d9;
+    color: white;
+}
+
 .ant-tree-content {
     height: 100%;
     margin-top: 0;

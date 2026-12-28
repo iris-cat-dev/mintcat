@@ -1,6 +1,6 @@
 import { ITask, ITaskContext, Task } from 'tauri-plugin-task-queue';
-import { ProfileViewModel } from '@/dialogs/ProfileEditDialog/ProfileViewModel';
-import { IoC } from '@/core/IoC.ts';
+import {loadOrderedMods} from '@/services/ModDownloads';
+import {cachedProfileFile, pinsFor} from '@/services/ModVersions';
 import { StorageAPI } from '@/storage';
 import { invoke } from '@tauri-apps/api/core';
 import { exists, stat } from '@tauri-apps/plugin-fs';
@@ -59,12 +59,10 @@ export class ModConflictCheckTask implements ITask {
         await context.setStep(t('Load mod list'), 1, TOTAL_STEPS);
         await context.setMessage(t('Loading mod list...'));
 
-        const profileVM = await IoC.get(ProfileViewModel);
         const profilesDAO = await StorageAPI.getProfiles();
-        const modsDAO = await StorageAPI.getMods();
         const gameDAO = await StorageAPI.getGames();
 
-        const activeProfileData = await profileVM.getActiveProfileData();
+        const activeProfileData = await profilesDAO.getActiveProfile();
         if (!activeProfileData || !activeProfileData.id) {
             throw new Error(t('No active profile'));
         }
@@ -90,18 +88,15 @@ export class ModConflictCheckTask implements ITask {
         await context.setStep(t('Prepare mod data'), 2, TOTAL_STEPS);
         
         const modInfoList: ConflictCheckModInfo[] = [];
+        const [entries, pins] = await Promise.all([loadOrderedMods(enabledProfileMods), pinsFor(enabledProfileMods)]);
         
         for (let i = 0; i < enabledProfileMods.length; i++) {
             if (context.checkCancelled()) {
                 throw new Error('Task cancelled');
             }
 
-            const pm = enabledProfileMods[i];
-            const modData = await modsDAO.getCompleteModData(pm.modId);
-            
-            if (!modData) {
-                continue;
-            }
+            const {item, mod} = entries[i];
+            const modData = cachedProfileFile(mod, item, pins);
 
             const cachePath = modData.download?.cachePath || '';
             

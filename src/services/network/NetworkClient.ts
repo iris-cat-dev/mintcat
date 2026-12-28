@@ -170,6 +170,7 @@ export class NetworkClient {
                     method,
                     headers,
                     body: config.body,
+                    redirect: config.redirect,
                 }, timeoutMs);
                 const durationMs = Math.round(nowMs() - started);
 

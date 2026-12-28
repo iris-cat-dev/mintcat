@@ -87,7 +87,9 @@ impl<W: Write + Seek> ModBundleWriter<W> {
     pub fn finish(self) -> Result<()> {
         self.pak_writer
             .write_index()
-            .context("Failed to write pak index")?;
+            .context("Failed to write pak index")?
+            .flush()
+            .context("Failed to flush mod pak")?;
         Ok(())
     }
 }

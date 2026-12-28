@@ -16,11 +16,11 @@ import type { EventName, EventPayload, VoidEventName, NonVoidEventName } from '.
  * @example
  * // ✅ 正确：类型匹配
  * await emitEvent('app-error', '发生错误');
- * await emitEvent('mod-treeview-update', { modId: 123, data: modData });
+ * await emitEvent('mod-conflict-update', { modId: 123, hasConflict: true });
  *
  * // ❌ 错误：类型不匹配，编译失败
  * await emitEvent('app-error', 123);  // 期望 string，得到 number
- * await emitEvent('mod-treeview-update', modData);  // 缺少 modId 字段
+ * await emitEvent('mod-conflict-update', { hasConflict: true });  // 缺少 modId 字段
  */
 export async function emitEvent<E extends EventName>(
   event: E,

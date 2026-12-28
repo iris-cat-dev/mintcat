@@ -1,96 +1,22 @@
 import {open} from "@tauri-apps/plugin-dialog";
-import {exists, stat} from "@tauri-apps/plugin-fs";
-import {path} from "@tauri-apps/api";
-import {invoke} from "@tauri-apps/api/core";
 import {useEventListener} from "@/events";
 import {getCurrentWindow} from "@tauri-apps/api/window";
 import React, {useEffect, useState} from "react";
 import {Button, Flex, Form, List} from "antd";
 import {t} from "i18next";
-import {CloseOutlined, FilePptOutlined, FileZipOutlined, FolderOutlined, FolderOpenOutlined, InboxOutlined} from "@ant-design/icons";
+import {CloseOutlined, FilePptOutlined, FileZipOutlined, FolderOutlined, InboxOutlined} from "@ant-design/icons";
 
-
-interface FileItem {
-    name: string;
-    path: string;
-    type: string;  // "folder" | ".pak" | ".zip"
-    isUnpackedMod?: boolean;  // true if folder is a valid unpacked mod directory
-}
-
-/**
- * Check if a directory is a valid unpacked mod directory
- * A valid unpacked mod directory contains a Content folder with uasset/uexp files
- */
-async function isValidUnpackedMod(dirPath: string): Promise<boolean> {
-    try {
-        return await invoke<boolean>('is_valid_unpacked_mod', { path: dirPath });
-    } catch (e) {
-        console.error('Failed to check unpacked mod:', e);
-        return false;
-    }
-}
-
-async function makeFileItem(filePath: string): Promise<FileItem> {
-    const fileInfo = await stat(filePath);
-    const fileName = await path.basename(filePath);
-
-    if (fileInfo.isDirectory) {
-        // Check if it's a valid unpacked mod directory
-        const isUnpacked = await isValidUnpackedMod(filePath);
-        return {
-            path: filePath,
-            name: fileName,
-            type: "folder",
-            isUnpackedMod: isUnpacked
-        };
-    }
-
-    return {
-        path: filePath,
-        name: fileName,
-        type: await path.extname(filePath)
-    };
-}
-
-export const LocalTab = React.forwardRef(({}: any, ref) => {
-
-    const [fileList, setFileList] = useState<FileItem[]>([]);
+export const LocalTab = React.forwardRef<{submit: () => string[]}>((_, ref) => {
+    const [fileList, setFileList] = useState<string[]>([]);
 
     React.useImperativeHandle(ref, () => ({
-        submit: () => {
-            return fileList.map(file => file.path);
-        }
+        submit: () => fileList,
     }));
 
-
-    const addFileList = async (filePath: string) => {
-        if (!(await exists(filePath))) {
-            return;
-        }
-
-        const fileInfo = await stat(filePath);
-        const fileItem = await makeFileItem(filePath);
-
-        // Accept: .pak files, .zip files, or valid unpacked mod directories
-        if (fileInfo.isDirectory) {
-            // For directories, only accept if it's a valid unpacked mod
-            if (!fileItem.isUnpackedMod) {
-                return;
-            }
-        } else {
-            // For files, only accept .pak or .zip
-            if (!(filePath.endsWith(".zip") || filePath.endsWith(".pak"))) {
-                return;
-            }
-        }
-
-        setFileList(prevList => {
-            if (prevList.find(file => file.path === filePath)) {
-                return prevList;
-            }
-            return [...prevList, fileItem];
-        });
-    }
+    // 推迟到确认时逐项检查文件，避免某个失效路径中断多选或被静默丢弃。
+    const addPaths = (paths: string[]) => {
+        setFileList(previous => [...new Set([...previous, ...paths])]);
+    };
 
     const onSelectPathClick = async () => {
         const results = await open({
@@ -98,57 +24,28 @@ export const LocalTab = React.forwardRef(({}: any, ref) => {
             multiple: true,
         });
 
-        if (results) {
-            for (let result of results) {
-                await addFileList(result);
-            }
-        }
+        if (results) addPaths(results);
     }
 
     const onSelectFileClick = async () => {
         const results = await open({
             filters: [{
-                name: '*',
+                name: "ZIP / PAK",
                 extensions: ['pak', 'zip'],
             }],
             multiple: true,
         });
 
-        if (results) {
-            for (let result of results) {
-                await addFileList(result);
-            }
-        }
+        if (results) addPaths(results);
     }
 
-    const registerDragDropEvent = () => {
-        getCurrentWindow().onDragDropEvent(
-            async (event) => {
-                if (event.payload.type === 'drop') {
-                    for (let path of event.payload.paths) {
-                        await addFileList(path);
-                    }
-                }
-            }
-        ).then();
-    }
-
-    // ✅ 使用 useEventListener 监听 Tauri 文件拖放事件
-    useEventListener('tauri://file-drop', async (event) => {
-        // EventRegistry 中的 payload 结构是 { paths, position }，没有 type 字段
-        for (let path of event.paths) {
-            await addFileList(path);
-        }
-    });
-
-    const onDeleteClick = (item) => {
-        setFileList(fileList.filter(file => file.path !== item.path));
-    }
+    useEventListener('tauri://file-drop', event => addPaths(event.paths));
 
     useEffect(() => {
-        registerDragDropEvent();
-        return () => {
-        }
+        const registration = getCurrentWindow().onDragDropEvent(({payload}) => {
+            if (payload.type === "drop") addPaths(payload.paths);
+        });
+        return () => { void registration.then(unlisten => unlisten()); };
     }, []);
 
     return (
@@ -173,7 +70,7 @@ export const LocalTab = React.forwardRef(({}: any, ref) => {
                         <InboxOutlined/>
                     </p>
                     <p className="app-drag-hint">
-                        {t("Select File")}
+                        {t("Select File")} (.zip / .pak)
                     </p>
                 </div>
             </Flex>
@@ -185,32 +82,25 @@ export const LocalTab = React.forwardRef(({}: any, ref) => {
                      }}>
                     <List size={"small"}
                           dataSource={fileList}
-                          style={{
-                              height: window.innerHeight - 400,
-                          }}
+                          rowKey={item => item}
                           renderItem={item => (
                               <List.Item className={"app-drag-list-item"}>
                                   <Flex justify={"space-between"}
                                         gap={"small"}
                                         style={{width: "100%"}}
                                   >
-                                      <Flex gap={"small"}>
-                                          {
-                                              item.type === "folder" ? (
-                                                  item.isUnpackedMod ? <FolderOpenOutlined style={{color: '#52c41a'}}/> : <FolderOutlined/>
-                                              ) :
-                                              item.type === ".pak" ? <FilePptOutlined/> : <FileZipOutlined/>
-                                          }
-                                          <span>
-                                              {item.name}
-                                              {item.isUnpackedMod && <span style={{color: '#52c41a', marginLeft: 8, fontSize: 12}}>(Unpacked)</span>}
+                                      <Flex gap={"small"} align="center" style={{minWidth: 0}}>
+                                          {/\.pak$/i.test(item) ? <FilePptOutlined/> :
+                                              /\.zip$/i.test(item) ? <FileZipOutlined/> : <FolderOutlined/>}
+                                          <span title={item} style={{overflowWrap: "anywhere"}}>
+                                              {item.split(/[\\/]/).pop() || item}
                                           </span>
                                       </Flex>
                                       <Button variant={"text"}
                                               size={"small"}
                                               color={"red"}
                                               icon={<CloseOutlined/>}
-                                              onClick={() => onDeleteClick(item)}
+                                              onClick={() => setFileList(list => list.filter(path => path !== item))}
                                       />
                                   </Flex>
                               </List.Item>

@@ -92,11 +92,6 @@ export function useSearchViewModel() {
         return viewModelRef.current?.getSearchPlaceholder() || 'Search...';
     }, []);
 
-    // 刷新可用的搜索源（按当前游戏过滤），返回 Promise 便于在首次加载前 await
-    const refreshAvailableSources = useCallback((): Promise<void> | undefined => {
-        return viewModelRef.current?.refreshAvailableSources();
-    }, []);
-
     // 设置排序
     const setSort = useCallback((sortBy: SearchSortBy, sortOrder: SearchSortOrder) => {
         return viewModelRef.current?.setSort(sortBy, sortOrder);
@@ -125,7 +120,6 @@ export function useSearchViewModel() {
         translateItem,
         restoreItem,
         getSearchPlaceholder,
-        refreshAvailableSources,
     };
 }
 

@@ -13,6 +13,7 @@ import {FolderAddOutlined} from "@ant-design/icons";
 import {ClipboardApi} from "@/apis/ClipboardApi.ts";
 import Search from "antd/es/input/Search";
 import {ButtonLayout, SettingLayout} from "@/pages/SettingPage/Layout.ts";
+import {CacheCleanup} from "@/pages/SettingPage/CacheCleanup";
 import {emitEvent, emitVoidEvent, useEventListener} from "@/events";
 import {
     normalizeUe4ssSetting,
@@ -147,24 +148,6 @@ export function MintCatSettings() {
         await IntegrateApi.openDevTools();
     }
 
-    const onClearCacheClick = async () => {
-        Modal.confirm({
-            title: t("Clear Current Cache"),
-            icon: <ExclamationCircleFilled />,
-            content: t("Clear Cache Warning"),
-            okText: t("Clean"),
-            okType: 'danger',
-            cancelText: t("Cancel"),
-            onOk: async () => {
-                if (await CacheApi.cleanCurrentCache()) {
-                    message.success(t("Clean Cache Success"));
-                } else {
-                    message.error(t("Clean Cache Failed"));
-                }
-            }
-        });
-    }
-
     const onImportConfigClick = async () => {
         await emitVoidEvent("config-manage-dialog-open");
     }
@@ -247,13 +230,8 @@ export function MintCatSettings() {
                             </Button>
                         </Flex>
                     </Form.Item>
-                    <Form.Item label={t("Clear Current Cache")}>
-                        <Button type="dashed"
-                                danger
-                                {...ButtonLayout}
-                                onClick={onClearCacheClick}>
-                            {t("Clean")}
-                        </Button>
+                    <Form.Item label={t("cache.cleanup")}>
+                        <CacheCleanup/>
                     </Form.Item>
                     <Form.Item label={t("Clipboard Monitor")}>
                         <Switch checked={clipboardMonitor}

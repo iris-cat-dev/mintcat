@@ -108,6 +108,7 @@ export const ALL_SQL_CONTENT = `
         \`parent_folder_id\` integer,
         \`sort_order\`       integer DEFAULT 0             NOT NULL,
         \`is_enabled\`       integer DEFAULT true          NOT NULL,
+        \`sync_to_room\`     integer DEFAULT 0             NOT NULL,
         \`used_version\`     text    DEFAULT ''            NOT NULL,
         \`created_at\`       integer DEFAULT (unixepoch()) NOT NULL,
         \`updated_at\`       integer DEFAULT (unixepoch()) NOT NULL,

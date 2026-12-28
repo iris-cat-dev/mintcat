@@ -4,30 +4,27 @@ import ReactDOM from "react-dom/client";
 import {Routes, Route, HashRouter} from "react-router-dom";
 
 import {ConfigProvider, App as AntdApp} from "antd";
-import {getCurrentWindow} from "@tauri-apps/api/window";
 import {useEventListener, enableEventDebugger} from "@/events";
 
 import App from "@/App";
 import {AddModDialog} from "@/dialogs/AddModDialog";
+import {useStartup} from '@/hooks/useStartup';
+import {EmptyPage} from '@/pages/EmptyPage';
 import {MessageBoxThemeBridge} from "@/components/MessageBox.ts";
 import {getDefaultTheme, renderTheme} from "@/themes/default.ts";
 import i18n from "@/locales/i18n"
 import packageJson from '../package.json';
 import {InitLog} from "./apis/LogApi.ts";
-import {initializeTaskSystem} from "@/tasks";
 import {registerIoC} from "@/core/IoCRegistration.ts";
-import {confirmFrontendUpdateIfHot} from "@/utils/FrontendUpdateRuntime.ts";
 
 InitLog();
 registerIoC();
-const isMainWindow = getCurrentWindow().label === 'main';
 
-if (isMainWindow) {
-    initializeTaskSystem()
-        .then(() => console.log('[Main] Task system initialized (startup)'))
-        .catch((error) => console.error('[Main] Failed to initialize task system (startup):', error));
+function AddModWindow() {
+    const {startup, retry} = useStartup();
+    return startup === 'ready' ? <AddModDialog/> :
+        <EmptyPage initError={startup instanceof Error ? startup : null} onRetry={retry}/>;
 }
-
 
 const Main = () => {
 
@@ -41,8 +38,6 @@ const Main = () => {
     });
 
     useEffect(() => {
-        // Task system initialized at startup
-
         let cleanupContextMenu: (() => void) | undefined;
 
         if (packageJson.version.indexOf("beta") > 0) {
@@ -62,9 +57,6 @@ const Main = () => {
 
         renderTheme();
 
-        confirmFrontendUpdateIfHot()
-            .catch((error) => console.warn('[FrontendUpdate] Failed to confirm frontend update:', error));
-
         return cleanupContextMenu;
 
     }, []);
@@ -77,7 +69,7 @@ const Main = () => {
                     <HashRouter>
                         <Routes>
                             <Route path="/*" element={<App/>}/>
-                            <Route path="/add_mod_dialog" element={<AddModDialog/>}/>
+                            <Route path="/add_mod_dialog" element={<AddModWindow/>}/>
                         </Routes>
                     </HashRouter>
                 </AntdApp>

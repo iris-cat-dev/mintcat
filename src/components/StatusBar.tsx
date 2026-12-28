@@ -1,7 +1,8 @@
 import { useState, useRef, useEffect } from "react";
 import { t } from "i18next";
 import { Flex, Progress, ProgressProps, theme } from "antd";
-import { emitEvent, useEventListener } from "@/events";
+import {useEventListener} from '@/events';
+import {operationStatus} from '@/services/OperationStatus';
 import { taskQueueAPI } from 'tauri-plugin-task-queue';
 
 const ProgressColors: ProgressProps['strokeColor'] = {
@@ -18,11 +19,11 @@ type LogLevel = 'info' | 'success' | 'warning' | 'error';
  * 状态栏组件
  * 显示应用状态消息和进度条
  *
- * 集中管理任务队列监听，作为项目中唯一的任务监听点
+ * 集中显示任务队列进度；任务发起方只等待各自的终态。
  */
-function StatusBar() {
+function StatusBar({startup}: {startup: 'loading' | 'ready' | 'failed'}) {
     const { token } = theme.useToken();
-    const [message, setMessage] = useState<string>(t("Ready"));
+    const [message, setMessage] = useState<string | null>(null);
     const [logLevel, setLogLevel] = useState<LogLevel>('info');
     const [percent, setPercent] = useState<number>(0);
     const timerRef = useRef<NodeJS.Timeout | undefined>(undefined);
@@ -60,14 +61,9 @@ function StatusBar() {
         setMessage(text);
         setLogLevel((msg && typeof msg === 'object' && 'level' in msg) ? ((msg as { level?: LogLevel }).level || 'info') : 'info');
 
-        // 清除之前的定时器
-        if (timerRef.current) {
-            clearTimeout(timerRef.current);
-        }
-
-        // 清空消息
+        clearTimeout(timerRef.current);
         timerRef.current = setTimeout(() => {
-            setMessage("");
+            setMessage(null);
         }, 60000);
     });
 
@@ -76,15 +72,17 @@ function StatusBar() {
         setPercent(progressPercent);
     });
 
-    // ✅ 任务队列监听器 - 项目中唯一的任务监听点
     useEffect(() => {
+        let active = true;
         let unlisten: (() => void) | undefined;
 
         const setupTaskListener = async () => {
-            unlisten = await taskQueueAPI.onTaskUpdated((task) => {
-                // 更新进度条
-                emitEvent("status-bar-percent", task.progress).catch(console.error);
-                
+            const unsubscribe = await taskQueueAPI.onTaskUpdated((task) => {
+                if (!active) return;
+                if (task.status === 'pending') return;
+                clearTimeout(timerRef.current);
+                setPercent(task.status === 'processing' ? task.progress : 0);
+
                 // 根据任务状态更新消息
                 if (task.status === 'processing') {
                     // 优先显示最新的任务消息
@@ -110,34 +108,32 @@ function StatusBar() {
                         setMessage(`${t("Processing")}: ${taskName} (${task.progress}%)`);
                         setLogLevel('info');
                     }
-                } else if (task.status === 'completed') {
-                    // 完成后清空进度条
-                    emitEvent("status-bar-percent", 0).catch(console.error);
                 } else if (task.status === 'failed') {
-                    // 失败后清空进度条
-                    emitEvent("status-bar-percent", 0).catch(console.error);
-                    emitEvent('status-bar-log', { message: task.error, level: 'error' });
+                    // The initiating action owns the detailed, redacted report.
+                    setMessage(t(task.type === 'mod_install' ? 'Installation Failed' :
+                        task.type === 'mod_conflict_check' ? 'Conflict check failed' : 'Update Failed'));
+                    setLogLevel('error');
+                } else if (task.status === 'cancelled') {
+                    setMessage(t('Task Cancelled'));
+                    setLogLevel('warning');
+                } else if (task.status === 'completed') {
+                    setMessage(task.messages?.at(-1)?.message || (task.type === 'mod_install' ? t('Installation Finish') : null));
+                    setLogLevel('success');
                 }
             });
+            if (active) unlisten = unsubscribe;
+            else unsubscribe();
         };
 
-        setupTaskListener();
+        void setupTaskListener().catch(error => console.error('[StatusBar] Failed to listen for task updates:', error));
 
         return () => {
-            if (unlisten) {
-                unlisten();
-            }
+            active = false;
+            unlisten?.();
         };
     }, []);
 
-    // 清理定时器
-    useEffect(() => {
-        return () => {
-            if (timerRef.current) {
-                clearTimeout(timerRef.current);
-            }
-        };
-    }, []);
+    useEffect(() => () => clearTimeout(timerRef.current), []);
 
     return (
         <Flex className="status-bar" vertical={true} style={{ borderTop: "1px solid rgba(2, 2, 2, 0.01)" }}>
@@ -158,9 +154,9 @@ function StatusBar() {
             <div className="status-bar-message" style={{
                 lineHeight: "30px",
                 marginLeft: "10px",
-                color: getLogLevelColor(logLevel)
+                color: getLogLevelColor(startup === 'failed' ? 'error' : startup === 'loading' ? 'info' : logLevel)
             }}>
-                {message}
+                {startup === 'failed' ? t('error.applicationInitFailed') : startup === 'loading' ? t('Loading') : message ?? t('Ready')}
             </div>
         </Flex>
     );
@@ -174,36 +170,10 @@ function StatusBar() {
  * await StatusBar.log("操作完成");
  * await StatusBar.log("操作完成", "success");
  */
-StatusBar.log = async function(message: string, level?: LogLevel) {
-    await emitEvent('status-bar-log', { message, level: level || 'info' });
-};
-
-/**
- * 静态方法：发送 info 级别日志
- */
-StatusBar.info = async function(message: string) {
-    await emitEvent('status-bar-log', { message, level: 'info' });
-};
-
-/**
- * 静态方法：发送 success 级别日志
- */
-StatusBar.success = async function(message: string) {
-    await emitEvent('status-bar-log', { message, level: 'success' });
-};
-
-/**
- * 静态方法：发送 warning 级别日志
- */
-StatusBar.warning = async function(message: string) {
-    await emitEvent('status-bar-log', { message, level: 'warning' });
-};
-
-/**
- * 静态方法：发送 error 级别日志
- */
-StatusBar.error = async function(message: string) {
-    await emitEvent('status-bar-log', { message, level: 'error' });
-};
+StatusBar.log = operationStatus;
+StatusBar.info = (message: string) => operationStatus(message);
+StatusBar.success = (message: string) => operationStatus(message, 'success');
+StatusBar.warning = (message: string) => operationStatus(message, 'warning');
+StatusBar.error = (message: string) => operationStatus(message, 'error');
 
 export default StatusBar;

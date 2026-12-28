@@ -2,7 +2,6 @@ import { t } from "i18next";
 import i18n from "@/locales/i18n";
 import { appCacheDir, appConfigDir } from "@tauri-apps/api/path";
 import { getVersion } from "@tauri-apps/api/app";
-import { IntegrateApi } from "@/apis/IntegrateApi.ts";
 import { ModUpdateService } from "@/services/ModUpdateService.ts";
 import { exists } from "@tauri-apps/plugin-fs";
 import { emitEvent, emitVoidEvent } from "@/events";
@@ -48,8 +47,8 @@ export class AppViewModel extends BaseViewModel {
     }
 
     public appStartAutoCheckModUpdate() {
-        setTimeout(async () => {
-            await ModUpdateService.checkModUpdate();
+        setTimeout(() => {
+            ModUpdateService.checkModUpdate().catch(error => console.warn('[AppViewModel] Background mod check failed', error));
         }, 1000 * 120);
     }
 
@@ -103,8 +102,6 @@ export class AppViewModel extends BaseViewModel {
         await this.loadUserInfo();
         await this.loadGameInfo();
         await this.checkAppPath();
-        //await this.checkOauth();
-        //await IntegrateApi.checkGamePath();
         await this.saveAppVersion();
 
         await emitVoidEvent("title-bar-load-avatar");

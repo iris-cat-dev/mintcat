@@ -1,6 +1,7 @@
 import {profiles, profileFolders, profileMods} from '@/storage/db/Schema';
-import {eq, ne, and, desc, asc, like, inArray} from 'drizzle-orm';
-import {getDb} from "@/storage/db/Client.ts";
+import {eq, and, desc, sql} from 'drizzle-orm';
+import {invoke} from '@tauri-apps/api/core';
+import {getDb, initDb} from "@/storage/db/Client.ts";
 import {StorageAPI} from "@/storage";
 
 /**
@@ -40,20 +41,18 @@ export interface ProfileModData {
     parentFolderId?: number;
     sortOrder?: number;
     isEnabled?: boolean;
+    syncToRoom?: boolean;
     usedVersion?: string;
     createdAt?: Date;
     updatedAt?: Date;
 }
 
-export interface ProfileTreeData extends ProfileData {
-    folders: ProfileFolderTreeData[];
-    mods: ProfileModData[];
+export interface ProfileTreeData {
+    children: ProfileTreeRow[];
+    orderedMods: ProfileModData[];
 }
 
-export interface ProfileFolderTreeData extends ProfileFolderData {
-    children: ProfileFolderTreeData[];
-    mods: ProfileModData[];
-}
+export type ProfileTreeRow = ProfileModData | (ProfileFolderData & {children: ProfileTreeRow[]});
 
 export class ProfileDAO {
 
@@ -233,11 +232,11 @@ export class ProfileDAO {
 
             updateData.updatedAt = new Date();
 
-            await db.update(profiles)
+            const updated = await db.update(profiles)
                 .set(updateData)
-                .where(eq(profiles.id, id));
-
-            return true;
+                .where(eq(profiles.id, id))
+                .returning({id: profiles.id});
+            return updated.length === 1;
         } catch (error) {
             console.error(`更新配置文件失败 [ID: ${id}]:`, error);
             return false;
@@ -252,9 +251,8 @@ export class ProfileDAO {
             const db = await getDb();
 
             // 由于外键约束设置了CASCADE，删除配置文件时会自动删除相关的文件夹和模组关联
-            await db.delete(profiles).where(eq(profiles.id, id));
-
-            return true;
+            const deleted = await db.delete(profiles).where(eq(profiles.id, id)).returning({id: profiles.id});
+            return deleted.length === 1;
         } catch (error) {
             console.error(`删除配置文件失败 [ID: ${id}]:`, error);
             return false;
@@ -270,24 +268,19 @@ export class ProfileDAO {
             const profile = await this.getProfileById(id);
             if (!profile) return false;
 
-            // 取消同一用户和游戏的其他配置文件的激活状态
-            await db.update(profiles)
-                .set({isActive: false, updatedAt: new Date()})
-                .where(and(
-                    eq(profiles.userId, profile.userId),
-                    eq(profiles.gameId, profile.gameId)
-                ));
-
-            // 激活当前配置文件并更新使用时间
-            await db.update(profiles)
+            // A drag must see either the old or new active profile, never a gap between them.
+            const updated = await db.update(profiles)
                 .set({
-                    isActive: true,
-                    lastUsedAt: new Date(),
+                    isActive: sql`${profiles.id} = ${id}`,
+                    lastUsedAt: sql`CASE WHEN ${profiles.id} = ${id} THEN unixepoch() ELSE ${profiles.lastUsedAt} END`,
                     updatedAt: new Date()
                 })
-                .where(eq(profiles.id, id));
-
-            return true;
+                .where(and(
+                    eq(profiles.userId, profile.userId),
+                    eq(profiles.gameId, profile.gameId),
+                    sql`EXISTS (SELECT 1 FROM profiles WHERE id = ${id})`
+                )).returning({id: profiles.id});
+            return updated.some(row => row.id === id);
         } catch (error) {
             console.error(`激活配置文件失败 [ID: ${id}]:`, error);
             return false;
@@ -308,7 +301,7 @@ export class ProfileDAO {
             const db = await getDb();
             const result = await db.select().from(profileFolders)
                 .where(eq(profileFolders.profileId, profileId))
-                .orderBy(profileFolders.sortOrder);
+                .orderBy(profileFolders.sortOrder, profileFolders.id);
             return result.map(this.mapToProfileFolderData);
         } catch (error) {
             console.error(`获取配置文件文件夹失败 [配置ID: ${profileId}]:`, error);
@@ -354,11 +347,11 @@ export class ProfileDAO {
 
             updateData.updatedAt = new Date();
 
-            await db.update(profileFolders)
+            const updated = await db.update(profileFolders)
                 .set(updateData)
-                .where(eq(profileFolders.id, id));
-
-            return true;
+                .where(eq(profileFolders.id, id))
+                .returning({id: profileFolders.id});
+            return updated.length === 1;
         } catch (error) {
             console.error(`更新文件夹失败 [ID: ${id}]:`, error);
             return false;
@@ -368,32 +361,8 @@ export class ProfileDAO {
     /**
      * 删除文件夹（包括子文件夹和相关的模组）
      */
-    public async deleteFolder(id: number): Promise<boolean> {
-        try {
-            const db = await getDb();
-
-            // First, recursively delete all child folders
-            const childFolderRecords = await db.select().from(profileFolders)
-                .where(eq(profileFolders.parentFolderId, id));
-
-            const childFolders = childFolderRecords.map(this.mapToProfileFolderData);
-
-            for (const childFolder of childFolders) {
-                await this.deleteFolder(childFolder.id!);
-            }
-
-            // Delete all mods in this folder
-            const deleteModsResult = await db.delete(profileMods)
-                .where(eq(profileMods.parentFolderId, id));
-
-            // Finally, delete the folder itself
-            const deleteFolderResult = await db.delete(profileFolders).where(eq(profileFolders.id, id));
-
-            return true;
-        } catch (error) {
-            console.error(`[ProfileDAO] 删除文件夹失败 [ID: ${id}]:`, error);
-            return false;
-        }
+    public async deleteFolder(profileId: number, folderId: number): Promise<void> {
+        await invoke('delete_profile_group', {profileId, folderId});
     }
 
     /**
@@ -406,16 +375,7 @@ export class ProfileDAO {
      * 获取配置文件的所有模组关联
      */
     public async getProfileMods(profileId: number): Promise<ProfileModData[]> {
-        try {
-            const db = await getDb();
-            const result = await db.select().from(profileMods)
-                .where(eq(profileMods.profileId, profileId))
-                .orderBy(profileMods.sortOrder);
-            return result.map(this.mapToProfileModData);
-        } catch (error) {
-            console.error(`获取配置文件模组关联失败 [配置ID: ${profileId}]:`, error);
-            throw error;
-        }
+        return (await this.getProfileTree(profileId)).orderedMods;
     }
 
     public async getProfileMod(profileId: number, modId: number): Promise<ProfileModData | null> {
@@ -446,6 +406,7 @@ export class ProfileDAO {
                 parentFolderId: modData.parentFolderId || null,
                 sortOrder: modData.sortOrder || 0,
                 isEnabled: modData.isEnabled ?? true,
+                syncToRoom: modData.syncToRoom ?? false,
                 usedVersion: modData.usedVersion || "",
             }).onConflictDoUpdate({
                 target: [profileMods.profileId, profileMods.modId],
@@ -453,6 +414,7 @@ export class ProfileDAO {
                     parentFolderId: modData.parentFolderId || null,
                     sortOrder: modData.sortOrder || 0,
                     isEnabled: modData.isEnabled ?? true,
+                    syncToRoom: modData.syncToRoom,
                     usedVersion: modData.usedVersion || "",
                     updatedAt: new Date(),
                 }
@@ -465,71 +427,20 @@ export class ProfileDAO {
         }
     }
 
-    /**
-     * 设置配置文件中的模组启用状态
-     */
-    public async setModEnabled(profileId: number, modId: number, enabled: boolean): Promise<boolean> {
-        try {
-            const db = await getDb();
-            await db.update(profileMods)
-                .set({
-                    isEnabled: enabled,
-                    updatedAt: new Date()
-                })
-                .where(and(
-                    eq(profileMods.profileId, profileId),
-                    eq(profileMods.modId, modId)
-                ));
-            return true;
-        } catch (error) {
-            console.error(`设置配置文件模组启用状态失败 [配置ID: ${profileId}, 模组ID: ${modId}]:`, error);
-            return false;
-        }
+    /** 单项和批量共用关联主键。成员已被移除时整批不写，避免只回滚了界面。 */
+    public async setModsEnabled(profileId: number, profileModIds: number[], enabled: boolean): Promise<boolean> {
+        if (!profileModIds.length) return false;
+        const db = await initDb();
+        const result = await db.execute(`
+            WITH targets AS (
+                SELECT id FROM profile_mods
+                WHERE profile_id = ?1 AND id IN (SELECT value FROM json_each(?2))
+            )
+            UPDATE profile_mods SET is_enabled = ?3, updated_at = unixepoch()
+            WHERE id IN (SELECT id FROM targets) AND (SELECT count(*) FROM targets) = ?4
+        `, [profileId, JSON.stringify(profileModIds), Number(enabled), profileModIds.length]);
+        return result.rowsAffected === profileModIds.length;
     }
-
-    /**
-     * 批量设置配置文件中多个模组的启用状态（单条 SQL，避免连接池争抢）
-     */
-    public async batchSetModEnabled(profileId: number, modIds: number[], enabled: boolean): Promise<boolean> {
-        if (modIds.length === 0) return true;
-        try {
-            const db = await getDb();
-            await db.update(profileMods)
-                .set({
-                    isEnabled: enabled,
-                    updatedAt: new Date()
-                })
-                .where(and(
-                    eq(profileMods.profileId, profileId),
-                    inArray(profileMods.modId, modIds)
-                ));
-            return true;
-        } catch (error) {
-            console.error(`批量设置模组启用状态失败 [配置ID: ${profileId}, 模组数: ${modIds.length}]:`, error);
-            return false;
-        }
-    }
-
-    /**
-     * 通过 profile_mods.id 设置模组启用状态
-     * 这种方式可以避免切换 profile 时的竞态条件问题
-     */
-    public async setModEnabledById(profileModId: number, enabled: boolean): Promise<boolean> {
-        try {
-            const db = await getDb();
-            await db.update(profileMods)
-                .set({
-                    isEnabled: enabled,
-                    updatedAt: new Date()
-                })
-                .where(eq(profileMods.id, profileModId));
-            return true;
-        } catch (error) {
-            console.error(`设置配置文件模组启用状态失败 [ProfileModID: ${profileModId}]:`, error);
-            return false;
-        }
-    }
-
 
     /**
      * 更新配置文件中的模组设置
@@ -542,56 +453,32 @@ export class ProfileDAO {
             if (modData.parentFolderId !== undefined) updateData.parentFolderId = modData.parentFolderId;
             if (modData.sortOrder !== undefined) updateData.sortOrder = modData.sortOrder;
             if (modData.isEnabled !== undefined) updateData.isEnabled = modData.isEnabled;
+            if (modData.syncToRoom !== undefined) updateData.syncToRoom = modData.syncToRoom;
             if (modData.usedVersion !== undefined) updateData.usedVersion = modData.usedVersion;
 
             updateData.updatedAt = new Date();
 
-            await db.update(profileMods)
+            const updated = await db.update(profileMods)
                 .set(updateData)
-                .where(eq(profileMods.id, id));
-
-            return true;
+                .where(eq(profileMods.id, id))
+                .returning({id: profileMods.id});
+            return updated.length === 1;
         } catch (error) {
             console.error(`更新配置文件模组设置失败 [ID: ${id}]:`, error);
             return false;
         }
     }
 
-    /**
-     * 清除所有 profile_mods 中的 usedVersion 值
-     * 用于一次性修复历史数据中错误写入的 usedVersion
-     */
-    public async clearAllUsedVersions(): Promise<number> {
-        try {
-            const db = await getDb();
-            const result = await db.update(profileMods)
-                .set({ usedVersion: "", updatedAt: new Date() })
-                .where(ne(profileMods.usedVersion, ""))
-                .returning();
-            console.log(`[ProfileDAO] 已清除 ${result.length} 条 usedVersion 记录`);
-            return result.length;
-        } catch (error) {
-            console.error('[ProfileDAO] 清除 usedVersion 失败:', error);
-            return 0;
-        }
-    }
-
-    /**
-     * 从配置文件中移除模组
-     */
-    public async removeModFromProfile(profileId: number, modId: number): Promise<boolean> {
-        try {
-            const db = await getDb();
-            await db.delete(profileMods)
-                .where(and(
-                    eq(profileMods.profileId, profileId),
-                    eq(profileMods.modId, modId)
-                ));
-            return true;
-        } catch (error) {
-            console.error(`从配置文件中移除模组失败 [配置ID: ${profileId}, 模组ID: ${modId}]:`, error);
-            return false;
-        }
+    /** 删除也要核对整个集合：成员已被移走时，不能只删剩下的几项。 */
+    public async removeModsFromProfile(profileId: number, modIds: number[]): Promise<boolean> {
+        const db = await initDb();
+        const result = await db.execute(`
+            WITH targets AS MATERIALIZED (
+                SELECT id FROM profile_mods WHERE profile_id=?1 AND mod_id IN (SELECT value FROM json_each(?2))
+            )
+            DELETE FROM profile_mods WHERE id IN (SELECT id FROM targets) AND (SELECT count(*) FROM targets)=?3
+        `, [profileId, JSON.stringify(modIds), modIds.length]);
+        return result.rowsAffected === modIds.length;
     }
 
     /**
@@ -600,82 +487,64 @@ export class ProfileDAO {
      * =============================
      */
 
-    /**
-     * 获取配置文件的完整树数据（原始数据，不构建树结构）
-     * Tree building logic moved to ProfileViewModel
-     */
-    public async getProfileTree(profileId: number): Promise<ProfileTreeData | null> {
-        try {
-            const profile = await this.getProfileById(profileId);
-            if (!profile) return null;
+    // One SQLite statement gives the tree a single snapshot, even if the add
+    // window or a drag commits while this window is refreshing.
+    public async getProfileTree(profileId: number): Promise<ProfileTreeData> {
+        const db = await initDb();
+        type Row = {
+            id: number; parentId: number | null; sortOrder: number;
+            created: number; updated: number;
+        } & (
+            | {kind: 0; name: string; folderType: string; expanded: number}
+            | {kind: 1; modId: number; enabled: number; sync: number; version: string}
+        );
+        const rows = await db.select<Row[]>(`
+            SELECT 0 AS kind, id, parent_folder_id AS parentId, sort_order AS sortOrder,
+                   created_at AS created, updated_at AS updated, name, folder_type AS folderType,
+                   is_expanded AS expanded, NULL AS modId, NULL AS enabled, NULL AS sync, NULL AS version
+            FROM profile_folders WHERE profile_id = ?1
+            UNION ALL
+            SELECT 1, id, parent_folder_id, sort_order, created_at, updated_at, NULL, NULL,
+                   NULL, mod_id, is_enabled, sync_to_room, used_version
+            FROM profile_mods WHERE profile_id = ?1
+            ORDER BY sortOrder, kind, id`, [profileId]);
 
-            const [folders, mods] = await Promise.all([
-                this.getProfileFolders(profileId),
-                this.getProfileMods(profileId)
-            ]);
-
-            // Return raw data - tree building is now done in ProfileViewModel
-            // Use the buildFolderTree helper to organize folders hierarchically
-            const folderTree = this.buildFolderTree(folders, mods);
-
-            // Collect root mods: no folder assignment, OR orphaned (parentFolderId references a deleted folder)
-            const folderIds = new Set(folders.map(f => f.id));
-            const rootMods = mods.filter(mod =>
-                !mod.parentFolderId || !folderIds.has(mod.parentFolderId)
-            );
-
-            return {
-                ...profile,
-                folders: folderTree,
-                mods: rootMods
-            };
-        } catch (error) {
-            console.error(`获取配置文件树结构失败 [配置ID: ${profileId}]:`, error);
-            return null;
+        const folderIds = new Set(rows.filter(row => row.kind === 0).map(row => row.id));
+        const children = new Map<number | null, Row[]>();
+        for (const row of rows) {
+            // Pre-migration libraries can have orphans. Display them at root,
+            // without rewriting or deleting any of those records during a read.
+            const parent = folderIds.has(row.parentId) ? row.parentId : null;
+            const siblings = children.get(parent);
+            if (siblings) siblings.push(row);
+            else children.set(parent, [row]);
         }
-    }
 
-    /**
-     * 构建文件夹树结构
-     * Helper method to organize flat folder data into hierarchical structure
-     */
-    private buildFolderTree(folders: ProfileFolderData[], mods: ProfileModData[]): ProfileFolderTreeData[] {
-        const folderMap = new Map<number, ProfileFolderTreeData>();
-        const rootFolders: ProfileFolderTreeData[] = [];
-
-        // 初始化所有文件夹
-        folders.forEach(folder => {
-            folderMap.set(folder.id!, {
-                ...folder,
-                children: [],
-                mods: []
-            });
-        });
-
-        // 分配模组到对应的文件夹
-        mods.forEach(mod => {
-            if (mod.parentFolderId && folderMap.has(mod.parentFolderId)) {
-                folderMap.get(mod.parentFolderId)!.mods.push(mod);
+        const orderedMods: ProfileModData[] = [];
+        const build = (parent: number | null): ProfileTreeRow[] => {
+            const nodes: ProfileTreeRow[] = [];
+            const siblings = children.get(parent) ?? [];
+            children.delete(parent);
+            for (const row of siblings) {
+                const fields = {
+                    id: row.id, profileId, parentFolderId: parent, sortOrder: row.sortOrder,
+                    createdAt: new Date(row.created * 1000), updatedAt: new Date(row.updated * 1000),
+                };
+                if (row.kind === 0) {
+                    nodes.push({...fields, name: row.name, folderType: row.folderType,
+                        isExpanded: !!row.expanded, children: build(row.id)});
+                } else {
+                    const item = {...fields, modId: row.modId, isEnabled: !!row.enabled,
+                        syncToRoom: !!row.sync, usedVersion: row.version};
+                    nodes.push(item);
+                    orderedMods.push(item);
+                }
             }
-        });
-
-        // 构建树结构
-        folders.forEach(folder => {
-            const treeFolder = folderMap.get(folder.id!)!;
-            if (folder.parentFolderId && folderMap.has(folder.parentFolderId)) {
-                folderMap.get(folder.parentFolderId)!.children.push(treeFolder);
-            } else {
-                rootFolders.push(treeFolder);
-            }
-        });
-
-        // 对每个文件夹内的 mods 和 children 按 sortOrder 排序
-        folderMap.forEach(folder => {
-            folder.mods.sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
-            folder.children.sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
-        });
-
-        return rootFolders.sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+            return nodes;
+        };
+        const root = build(null);
+        if (children.size) throw new Error(`Profile ${profileId}: cyclic folder hierarchy`);
+        return {children: root, orderedMods};
     }
 
 
@@ -722,6 +591,7 @@ export class ProfileDAO {
             parentFolderId: record.parentFolderId,
             sortOrder: record.sortOrder,
             isEnabled: record.isEnabled,
+            syncToRoom: record.syncToRoom,
             usedVersion: record.usedVersion,
             createdAt: record.createdAt,
             updatedAt: record.updatedAt,
