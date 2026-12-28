@@ -1,19 +1,24 @@
-target/
-.env
-/hook/target
-/release/integrator/
-/src-tauri/assets/plugins/mintcat_integrator.dll
-
-# WebView2 固定版运行时（build-fixed-webview2 解压产物，体积大）
-src-tauri/Microsoft.WebView2.FixedVersionRuntime.x64
-/.idea
-/result
-.DS_Store
-Cargo.lock
-!mintcat-proxy/Cargo.lock
-mintcat-proxy/target
+# Frontend dependencies and build output
+node_modules/
+dist/
+dist-ssr/
 pnpm-lock.yaml
 package-lock.json
+
+# Cargo
+target/
+Cargo.lock
+
+# Packaged assets
+/release/frontend/
+/release/integrator/
+/src-tauri/assets/plugins/mintcat_integrator.dll
+/src-tauri/Microsoft.WebView2.FixedVersionRuntime.x64/
+/result
+
+# Local configuration and data
+.env
+*.local
 
 # Logs
 logs
@@ -24,16 +29,11 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
-*.local
-
-# Editor directories and files
+# Editor and OS files
+.DS_Store
 .vscode/*
 !.vscode/extensions.json
 .idea
-.DS_Store
 *.suo
 *.ntvs*
 *.njsproj

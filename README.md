@@ -28,6 +28,18 @@ In configuration management, select a 0.5/0.6 `mintcat.sqlite`, a 1.0 `library.s
 2. Backend: Rust + Tauri. The desktop app uses SQLite transactions directly; it does not require the 1.0 CLI, Agent or plugin host.
 3. [Frontend architecture and state ownership](docs/design/architecture-layers.md) · [Startup and retry](docs/design/application-startup-flow.md)
 
+## Project layout
+
+| Path | Contents |
+| --- | --- |
+| [`src/`](src/) | React entry point (`main.tsx`), pages, components, services, tasks and local storage |
+| [`public/`](public/) | Static assets and themes served by Vite |
+| [`src-tauri/src/`](src-tauri/src/) | Desktop commands, library transactions, downloads and native integrations |
+| [`src-tauri/crates/`](src-tauri/crates/) | Mod integrator API, core and runtime DLL |
+| [`scripts/`](scripts/) | Build and packaging commands invoked through `package.json` |
+| [`docs/design/`](docs/design/) | Architecture, workflows and packaging notes |
+
+Run `pnpm` from the repository root and desktop `cargo` commands from `src-tauri/`. The root is not a Cargo workspace. Generated files live in `dist/` (frontend), `release/` (frontend and runtime packages), `target/portable/` (portable ZIP) and `src-tauri/target/` (desktop builds and installers).
 
 ## Tauri 2.0
 https://v2.tauri.app/start/

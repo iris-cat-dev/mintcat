@@ -32,9 +32,7 @@
     "emitDecoratorMetadata": true,
     "useDefineForClassFields": false
   },
-  "include": [
-    "src"
-, "tests/storage/dao.test.ts"  ],
+  "include": ["src"],
   "references": [
     {
       "path": "./tsconfig.node.json"
