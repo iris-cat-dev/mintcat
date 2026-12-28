@@ -130,13 +130,13 @@ function main() {
     }
 
     try {
-      // 4. 构建（与 release.sh 一致：cargo-xwin + target；签名可设 TAURI_SIGNING_PRIVATE_KEY）
+      // 4. 与安装版一样，先用 MinGW 构建集成器，再打包主程序。
       execSync('pnpm package:integrator-runtime', {
         cwd: ROOT,
         stdio: 'inherit',
         env: { ...process.env, INTEGRATOR_TARGET: 'x86_64-pc-windows-gnu' },
       });
-      const buildCmd = 'pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-gnu';
+      const buildCmd = 'pnpm tauri build --target x86_64-pc-windows-gnu';
       execSync(buildCmd, { cwd: ROOT, stdio: 'inherit' });
 
       // 5. 重命名产物：添加 _fixed_webview2 后缀

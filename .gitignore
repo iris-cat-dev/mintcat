@@ -1,6 +1,8 @@
 target/
 .env
 /hook/target
+/release/integrator/
+/src-tauri/assets/plugins/mintcat_integrator.dll
 
 # WebView2 固定版运行时（build-fixed-webview2 解压产物，体积大）
 src-tauri/Microsoft.WebView2.FixedVersionRuntime.x64

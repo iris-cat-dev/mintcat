@@ -48,15 +48,21 @@ pnpm install
 pnpm tauri dev
 ```
 
-Build the matching ABI 2 integrator before packaging the Windows desktop app: `pnpm package:integrator-runtime x86_64-pc-windows-msvc`. The build embeds the WinGDK hook. An ABI 1 runtime cannot handle the store layout or room selections.
+## Windows x64 packages
+
+On macOS, install MinGW-w64 and NSIS (`brew install mingw-w64 nsis`). The toolchain in `src-tauri/rust-toolchain.toml` includes `x86_64-pc-windows-gnu`. This target uses Cargo directly, not `cargo-xwin`. Keep the Tauri CLI, JS API and Rust crate on the same minor release; match the JS and Rust deep-link plugin versions separately.
+
+`pnpm package` builds the ABI 2 integrator with the WinGDK hook before bundling the app. If the integrator fails, packaging stops rather than bundling an older DLL. An ABI 1 runtime cannot handle the store layout or room selections.
 
 For Steam room sync, set `MINTCAT_PAKSYNC_DLL` and `MINTCAT_PAKSYNC_HELPER` to absolute paths to the reviewed PakSync `main.dll` and `paksync-room.exe`, and set `MINTCAT_PAKSYNC_SHA256` and `MINTCAT_PAKSYNC_HELPER_SHA256` to their respective SHA-256 digests **before building the integrator**. Leave all four unset for a build without room sync. A partial configuration or mismatched digest fails the build.
 
-# Publish
-
-```shell
-./release.sh
+```sh
+pnpm package --local   # mintcat-local installer, no updater signature
+pnpm package           # release installer and updater .sig
+pnpm package:portable  # portable ZIP
 ```
+
+Installers are written to `src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/`. For a release, use `TAURI_SIGNING_PRIVATE_KEY` or set `TAURI_KEY_FILE` to the updater key path (default `$HOME/.tauri/mintcat.key`). Enter the key password when prompted; for CI, supply `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` via the secret store. This signature is for the Tauri updater, not Windows Authenticode. Do not publish a local test installer as an update.
 
 
 # App Path

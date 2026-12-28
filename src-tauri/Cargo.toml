@@ -31,7 +31,7 @@ tauri-build = { version = "2", features = [] }
 
 
 [dependencies]
-tauri = { version = "2.8.4", features = ["devtools", "protocol-asset"] }
+tauri = { version = "~2.13.1", features = ["devtools", "protocol-asset"] }
 tauri-plugin-fs = "2.2.1"
 tauri-plugin-shell = "2.2.1"
 tauri-plugin-os = "2.2.1"
@@ -45,7 +45,7 @@ tauri-plugin-store = "2"
 tauri-plugin-sql = { version = "2.3.0",features = ["sqlite"] }
 tauri-plugin-sentry = "0.4"
 tauri-plugin-task-queue = { git = "https://github.com/iriscats/tauri-plugin-task-queue" }
-tauri-plugin-deep-link = "2"
+tauri-plugin-deep-link = "~2.6.3"
 tauri-plugin-single-instance = "2"
 
 anyhow = "1"

@@ -20,13 +20,13 @@
 # macOS/Linux 需先安装 cabextract（解压 .cab）
 # brew install cabextract   # macOS
 
-pnpm build:fixed-webview2
+pnpm package:fixed-webview2
 ```
 
 或指定 WebView2 版本：
 
 ```bash
-WEBVIEW2_VERSION=133.0.3065.92 pnpm build:fixed-webview2
+WEBVIEW2_VERSION=133.0.3065.92 pnpm package:fixed-webview2
 # 或
 node scripts/build-fixed-webview2.mjs 133.0.3065.92
 ```
@@ -36,7 +36,7 @@ node scripts/build-fixed-webview2.mjs 133.0.3065.92
 1. **下载**：从 [WebView2RuntimeArchive](https://github.com/westinyang/WebView2RuntimeArchive/releases) 下载指定版本的 x64 固定版运行时 **.cab**（默认 `133.0.3065.92`；该仓库仅提供 .cab，无 .zip）。
 2. **解压**：用系统工具解压 .cab 到 `src-tauri/Microsoft.WebView2.FixedVersionRuntime.x64/`（macOS/Linux 需已安装 `cabextract`，如 `brew install cabextract`）。
 3. **切换配置**：用 `src-tauri/webview2.x64.json` 覆盖 `tauri.windows.conf.json`（`webviewInstallMode` 改为 `fixedRuntime`，并将 WebView2 目录加入 `bundle.resources` 以打入安装包）。
-4. **构建**：执行 `pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-gnu`（与 `release.sh` 一致）。
+4. **构建**：先用 Cargo 和 MinGW 构建集成器，再执行 `pnpm tauri build --target x86_64-pc-windows-gnu`。安装包中包含 `plugins/mintcat_integrator.dll`。
 5. **重命名产物**：在 NSIS 产物文件名中加入 `_fixed_webview2` 后缀，便于与普通安装包区分。
 6. **恢复配置**：还原 `tauri.windows.conf.json`。
 
@@ -51,11 +51,11 @@ node scripts/build-fixed-webview2.mjs 133.0.3065.92
 ### 4. 签名与 Updater 产物（可选）
 
 - **不设置签名**：脚本会临时关闭 `createUpdaterArtifacts`，构建能正常完成，产物约 200MB+。不会生成 `latest.json` 等更新检测文件。
-- **需要签名并生成更新检测文件**：设置签名私钥后再执行打包：
+- **需要生成更新签名**：设置签名私钥后再执行打包：
 
 ```bash
-export TAURI_SIGNING_PRIVATE_KEY="~/.tauri/mintcat.key"
-pnpm build:fixed-webview2
+export TAURI_SIGNING_PRIVATE_KEY="$HOME/.tauri/mintcat.key"
+pnpm package:fixed-webview2
 ```
 
 ## 配置文件说明
@@ -69,5 +69,5 @@ pnpm build:fixed-webview2
 ## 更新 fixed_webview2 的 WebView2 版本
 
 1. 在 [WebView2RuntimeArchive Releases](https://github.com/westinyang/WebView2RuntimeArchive/releases) 中确认目标版本是否存在 x64 zip。
-2. 执行打包时传入版本号，例如：`WEBVIEW2_VERSION=145.0.3800.65 pnpm build:fixed-webview2`。
+2. 执行打包时传入版本号，例如：`WEBVIEW2_VERSION=145.0.3800.65 pnpm package:fixed-webview2`。
 3. 若新版本解压后的目录名与 `Microsoft.WebView2.FixedVersionRuntime.x64` 不一致，脚本会先解压到临时目录再重命名为该目录，无需改 `webview2.x64.json` 中的 `path`。

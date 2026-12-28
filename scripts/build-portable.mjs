@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Windows 便携版（zip）：无需安装程序，解压后运行 mintcat.exe。
- * 与 release 相同交叉编译（cargo-xwin + x86_64-pc-windows-gnu），但关闭 NSIS 与更新产物。
+ * 与安装版一样使用 MinGW 交叉编译，但关闭 NSIS 与更新产物。
  *
  * 产物：target/portable/mintcat_<version>_x64_portable.zip（内含 mintcat_<version>_x64_portable/ 目录）
  *
@@ -120,7 +120,7 @@ function main() {
     throw new Error(`未找到 ${PORTABLE_CONFIG}`);
   }
 
-  const buildCmd = `pnpm exec tauri build --runner cargo-xwin --target ${TARGET_TRIPLE} --config ${JSON.stringify(PORTABLE_CONFIG)}`;
+  const buildCmd = `pnpm exec tauri build --target ${TARGET_TRIPLE} --config ${JSON.stringify(PORTABLE_CONFIG)}`;
   execSync(`pnpm package:integrator-runtime`, {
     cwd: ROOT,
     stdio: 'inherit',

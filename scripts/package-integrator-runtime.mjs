@@ -39,7 +39,7 @@ function buildRuntime() {
     cargoArgs.push('--target', target);
   }
 
-  if (isWindowsTarget && process.platform !== 'win32') {
+  if (target.endsWith('-windows-msvc') && process.platform !== 'win32') {
     run('cargo', ['xwin', ...cargoArgs]);
   } else {
     run('cargo', cargoArgs);
