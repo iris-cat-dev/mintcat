@@ -2,15 +2,8 @@
  * MintCat 后端 API 的源站、代理与服务路由约定（单处维护）。
  * 解析后的线路由设置页 / AppInitializer 写入 resolvedOrigin；未初始化前回退到语言启发式。
  */
+import { invoke } from '@tauri-apps/api/core';
 import i18n from '@/locales/i18n';
-
-type MintcatProxyPresetId = 'zh' | 'global';
-type MintcatApiOriginPreset = {
-    id: string;
-    origin: string;
-    labelKey: string;
-    proxyPresetId: MintcatProxyPresetId;
-};
 
 /** 内置 API 节点（顺序即设置页展示顺序） */
 export const MINTCAT_API_ORIGINS = [
@@ -18,24 +11,22 @@ export const MINTCAT_API_ORIGINS = [
         id: 'zh',
         origin: 'https://api.v1st.net',
         labelKey: 'China Mainland Node',
-        proxyPresetId: 'zh',
     },
     {
         id: 'global',
         origin: 'https://api.mintcat.work',
         labelKey: 'International Node',
-        proxyPresetId: 'global',
     },
-] as const satisfies readonly MintcatApiOriginPreset[];
+] as const;
 
 export type MintcatApiOriginId = (typeof MINTCAT_API_ORIGINS)[number]['id'];
 
 let resolvedOrigin: string | null = null;
 
-const MINTCAT_PROXY_PATH = '/proxy';
-
-export function setMintcatApiResolvedOrigin(origin: string | null): void {
-    resolvedOrigin = origin ? normalizeMintcatApiOrigin(origin) : null;
+export async function setMintcatApiResolvedOrigin(origin: string): Promise<void> {
+    const normalized = normalizeMintcatApiOrigin(origin);
+    await invoke('set_network_route', { origin: normalized });
+    resolvedOrigin = normalized;
 }
 
 export function getMintcatApiResolvedOrigin(): string | null {
@@ -54,33 +45,6 @@ export function getMintcatApiOrigin(): string {
         return resolvedOrigin;
     }
     return getMintcatApiOriginLanguageFallback();
-}
-
-/**
- * 代理下载统一走固定 `/proxy` 路径：
- * - 大陆节点统一复用 `zh` 的 `/proxy`
- * - 国际节点复用 `global` 的 `/proxy`
- *
- * 其他非常规源站仍回退为当前源站下的 `/proxy`。
- */
-export function getMintcatProxyOrigin(): string {
-    const origin = normalizeMintcatApiOrigin(getMintcatApiOrigin());
-    const preset = getMintcatOriginPresetByOrigin(origin);
-    if (preset) {
-        return mintcatApiUrl(getMintcatOriginByPresetId(preset.proxyPresetId), MINTCAT_PROXY_PATH);
-    }
-
-    return mintcatApiUrl(origin, MINTCAT_PROXY_PATH);
-}
-
-export function mintcatProxyUrl(targetUrl: string, proxyOrigin: string = getMintcatProxyOrigin()): string {
-    const proxyBase = normalizeMintcatApiOrigin(proxyOrigin);
-    const normalizedTargetUrl = targetUrl.trim().replace(/^\/+/, '');
-    return `${proxyBase}/${normalizedTargetUrl}`;
-}
-
-export function isMintcatProxyUrl(url: string, proxyOrigin: string = getMintcatProxyOrigin()): boolean {
-    return url.startsWith(`${normalizeMintcatApiOrigin(proxyOrigin)}/`);
 }
 
 export function normalizeMintcatApiOrigin(url: string): string {
@@ -176,11 +140,6 @@ export function mintcatReleaseDownloadUrl(
     channel: string,
 ): string {
     return MintCatApiUrls.releases.download(version, appType, platform, channel, origin);
-}
-
-function getMintcatOriginPresetByOrigin(origin: string) {
-    const normalizedOrigin = normalizeMintcatApiOrigin(origin);
-    return MINTCAT_API_ORIGINS.find((row) => normalizeMintcatApiOrigin(row.origin) === normalizedOrigin);
 }
 
 export function getMintcatOriginByPresetId(id: MintcatApiOriginId): string {

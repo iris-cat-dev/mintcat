@@ -39,7 +39,6 @@ pub fn run() {
             // 其 URL 参数会传递到这里
             for arg in args {
                 if arg.starts_with("mintcat://") {
-                    log::info!("[SingleInstance] Received deep link: {}", arg);
                     // 发送事件给前端处理
                     let _ = app.emit("single-instance-deep-link", &arg);
                 }
@@ -56,11 +55,8 @@ pub fn run() {
                 );
             }
 
-            // 网络代理状态（前端通过 set_network_proxy 设置，供下载等请求走 Clash 等代理）
-            let proxy_state = network::NetworkProxyState::new();
-            let proxy_arc = proxy_state.0.clone();
-            app.manage(proxy_state);
-            app.manage(download::init_download_manager(proxy_arc));
+            app.manage(network::NetworkService::default());
+            app.manage(download::init_download_manager());
 
             let mut main_window_config = app
                 .config()
@@ -144,6 +140,9 @@ pub fn run() {
             download::download_file,
             download::cancel_download,
             network::set_network_proxy,
+            network::set_network_route,
+            network::updater_options,
+            network::request::network_request,
             network::fetch_update_manifest,
             crate::cloud_backup::export_cloud_snapshot,
             crate::cloud_backup::fetch_signed_cloud_snapshot,

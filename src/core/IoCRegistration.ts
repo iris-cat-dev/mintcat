@@ -2,12 +2,7 @@ import { IoC } from '@/core/IoC.ts';
 import { AppViewModel } from '@/AppViewModel';
 import { ProfileViewModel } from '@/dialogs/ProfileEditDialog/ProfileViewModel';
 import { ProfileService } from '@/services/ProfileService';
-import {
-    AuthResolver,
-    NetworkClient,
-    RequestLogger,
-    RoutePolicy,
-} from '@/services/network';
+import { AuthResolver, NetworkClient } from '@/services/network';
 import { StorageAPI } from '@/storage';
 import { EventDebugger } from '@/events/EventDebugger';
 
@@ -36,22 +31,8 @@ export function registerIoC(): void {
     );
 
     IoC.register(
-        RoutePolicy,
-        async () => new RoutePolicy()
-    );
-
-    IoC.register(
-        RequestLogger,
-        async () => new RequestLogger()
-    );
-
-    IoC.register(
         NetworkClient,
-        async () => new NetworkClient(
-            await IoC.get(AuthResolver),
-            await IoC.get(RoutePolicy),
-            await IoC.get(RequestLogger),
-        )
+        async () => new NetworkClient(await IoC.get(AuthResolver))
     );
 
     // Core ViewModel - shared across windows

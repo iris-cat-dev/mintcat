@@ -5,7 +5,7 @@ import type {CompleteModData} from "@/storage/dao/ModDAO";
 import {UserInfo} from "@/apis/modio/UserInfo.ts";
 import {EventInfo} from "@/apis/modio/EventInfo.ts";
 import {CacheApi} from "@/apis/CacheApi.ts";
-import {DownloadApi} from "@/apis/DownloadApi.ts";
+import {DownloadApi, DownloadError} from "@/apis/DownloadApi.ts";
 import {NetworkApi} from "@/apis/NetworkApi.ts";
 import {IntegrateApi} from "@/apis/IntegrateApi.ts";
 import {ModFile, ModInfo, Tags} from "@/apis/modio/ModInfo.ts";
@@ -32,7 +32,6 @@ export class ModioApi {
         let url = host + path;
 
         let resp = (await NetworkApi.request<Response>({
-            service: 'modio.request',
             url,
             method: 'GET',
             authPolicy: 'modioToken',
@@ -42,13 +41,17 @@ export class ModioApi {
 
         switch (resp.status) {
             case 200:
-                return await resp.json();
+                try {
+                    return await resp.json();
+                } catch {
+                    throw new Error(t("mod.io Error"));
+                }
             case 401:
                 throw Error(`${t("mod.io Unauthorized")}`);
             case 404:
                 throw Error(`${t("mod.io Not Found")}`);
             case 422:
-                throw Error(`${t("mod.io Request Parameter Error")}: ${url}`);
+                throw new Error(t("mod.io Request Parameter Error"));
             case 429:
                 throw Error(`${t("mod.io Too Many Requests")}`);
             default:
@@ -59,12 +62,12 @@ export class ModioApi {
     public static async getModInfoByLink(url: string): Promise<ModInfo> {
         const link = parseModLink(url.trim());
         if (link?.source !== "modio") {
-            message.error(`${t("Invalid Mod Link")}: ${url}`);
+            message.error(t("Invalid Mod Link"));
             return;
         }
         const modData = await ModioApi.getModInfoByName(link.id);
         if (modData === undefined) {
-            message.error(`${t("Mod Not Existed")}: ${url}`);
+            message.error(t("Mod Not Existed"));
             return;
         }
         return modData;
@@ -189,8 +192,8 @@ export class ModioApi {
                 name_localized: t.name_localized ?? t.name ?? "",
                 date_added: t.date_added ?? 0
             }));
-        } catch (e) {
-            console.warn("[ModioApi] getModTags failed for mod", platformModId, e);
+        } catch {
+            console.warn("[ModioApi] getModTags failed for mod", platformModId);
             return [];
         }
     }
@@ -291,7 +294,7 @@ export class ModioApi {
     }
 
     /**
-     * 下载 mod 文件。先用数据库中的下载地址尝试，失败（如链接过期）后再拉取最新 binary_url 重试一次。
+     * 仅未锁定版本的已存链接疑似过期时，允许刷新一次同版本的 binary_url。
      */
     public static async downloadModFile(modInfo: CompleteModData,
                                         onProgress?: (loaded: number, total: number) => void,
@@ -299,7 +302,8 @@ export class ModioApi {
         const fileName = pinnedFileId ? `modio-${modInfo.nameId}-${pinnedFileId}` : modInfo.nameId;
         const version = modInfo.version?.currentVersion || "-";
         let fileSize = modInfo.download?.fileSize || 0;
-        let downloadUrl = modInfo.download?.downloadUrl || "";
+        const storedUrl = modInfo.download?.downloadUrl;
+        let downloadUrl = storedUrl;
 
         // 数据库没有链接时必须先拉取一次
         if (!downloadUrl) {
@@ -328,19 +332,21 @@ export class ModioApi {
             DownloadApi.downloadFile(
                 url,
                 cachePath,
-                { resume: true, retryCount: 3, timeoutSecs: 900 },
+                { resume: true, timeoutSecs: 900 },
                 (downloaded, total) => onProgress?.(downloaded, total)
             );
 
         try {
             await doDownload(downloadUrl);
         } catch (firstError) {
-            if (pinnedFileId) throw firstError;
-            // 先用数据库地址试一次，失败后再获取最新链接重试（mod.io binary_url 会过期）
+            if (pinnedFileId || !storedUrl || version === "-" ||
+                !(firstError instanceof DownloadError) || ![401, 403, 404, 410].includes(firstError.httpStatus)) {
+                throw firstError;
+            }
             const freshInfo = await ModioApi.getModInfoByName(modInfo.nameId);
             const freshUrl = freshInfo?.modfile?.download?.binary_url;
-            const freshVersion = freshInfo?.modfile?.version || freshInfo?.modfile?.filename || "-";
-            if (freshUrl && freshVersion === version) {
+            const freshVersion = freshInfo?.modfile?.version || freshInfo?.modfile?.filename;
+            if (freshUrl && freshUrl !== storedUrl && freshVersion === version) {
                 if (freshInfo.modfile.filesize) fileSize = freshInfo.modfile.filesize;
                 await doDownload(freshUrl);
             } else {

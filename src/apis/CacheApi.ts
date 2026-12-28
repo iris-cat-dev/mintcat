@@ -58,18 +58,24 @@ export class CacheApi {
         return await path.join(imageCachePath, `${md5(url)}.png`);
     }
 
+    private static async cachePreview(url: string, filePath: string) {
+        if (!await exists(filePath)) {
+            const {data} = await NetworkApi.request<Uint8Array>({
+                url,
+                proxyPolicy: 'mintcatProxyFallback',
+                throwOnHttpError: true,
+                parseAs: 'bytes',
+            });
+            await writeFile(filePath, data);
+        }
+        return convertFileSrc(filePath);
+    }
+
     public static async cacheImage(url: string) {
         try {
-            const imgPath = await CacheApi.getImageCachePath(url);
-            if (!await exists(imgPath)) {
-                const response = await NetworkApi.get(url);
-                const data = await response.arrayBuffer();
-                const buffer = new Uint8Array(data);
-                await writeFile(imgPath, buffer);
-            }
-            return convertFileSrc(imgPath);
-        } catch (error) {
-            console.error(`Failed to cache image ${url}:`, error);
+            return await this.cachePreview(url, await this.getImageCachePath(url));
+        } catch {
+            console.error('Failed to cache image');
         }
     }
 
@@ -80,16 +86,9 @@ export class CacheApi {
 
     public static async cacheAvatar(userId: number, avatarUrl: string) {
         try {
-            const avatarPath = await CacheApi.getAvatarCachePath(userId);
-            if (!await exists(avatarPath)) {
-                const response = await NetworkApi.get(avatarUrl);
-                const data = await response.arrayBuffer();
-                const buffer = new Uint8Array(data);
-                await writeFile(avatarPath, buffer);
-            }
-            return convertFileSrc(avatarPath);
-        } catch (error) {
-            console.error(`Failed to cache avatar for user ${userId}:`, error);
+            return await this.cachePreview(avatarUrl, await this.getAvatarCachePath(userId));
+        } catch {
+            console.error('Failed to cache avatar');
         }
     }
 

@@ -1,5 +1,6 @@
 import {t} from 'i18next';
 import {operationStatus} from './OperationStatus';
+import {redact} from '@/utils/redact';
 
 export type OperationIssue = {
     name: string;
@@ -35,16 +36,6 @@ export function getReport(): OperationReport | undefined {
 
 function notify() {
     listeners.forEach(listener => listener());
-}
-
-// Download links may carry signed query strings; errors may include request headers.
-function redact(text: string): string {
-    return text
-        .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@')
-        .replace(/(https?:\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi, '$1?[REDACTED]')
-        .replace(/((?:authorization|cookie|token|api[-_]?key|password|secret|oauth)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n,}]+)/gi, '$1[REDACTED]')
-        .replace(/\bBearer\s+[^\s,"']+/gi, 'Bearer [REDACTED]')
-        .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[REDACTED]');
 }
 
 function describeError(error: unknown): Pick<OperationIssue, 'reason' | 'detail'> {

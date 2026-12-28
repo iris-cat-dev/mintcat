@@ -2,6 +2,9 @@ import { StorageAPI } from '@/storage';
 import { NetworkApi } from '@/apis/NetworkApi';
 import { NetworkRequestError } from '@/services/network';
 import {
+    getMintcatApiOriginLanguageFallback,
+    getMintcatOriginByPresetId,
+    isMintcatApiOriginId,
     MintCatApiUrls,
     MINTCAT_API_ORIGINS,
     type MintcatApiOriginId,
@@ -33,10 +36,10 @@ export async function probeOrigin(origin: string, timeoutMs = 4000): Promise<Pro
     const started = performance.now();
     try {
         const result = await NetworkApi.request<unknown>({
-            service: 'mintcat.routing.probeOrigin',
             url,
             method: 'GET',
             timeoutMs,
+            maxTry: 1,
             proxyPolicy: 'direct',
             parseAs: 'json',
         });
@@ -50,15 +53,11 @@ export async function probeOrigin(origin: string, timeoutMs = 4000): Promise<Pro
         }
         return { key: 'unknown', origin: normalized, ok: true, latencyMs };
     } catch (e) {
-        const err = e instanceof Error ? e.message : String(e);
-        const aborted = e instanceof NetworkRequestError
-            ? e.code === 'timeout'
-            : err.includes('abort') || err === 'AbortError';
         return {
             key: 'unknown',
             origin: normalized,
             ok: false,
-            error: aborted ? 'timeout' : err,
+            error: e instanceof NetworkRequestError ? e.code : 'network',
         };
     }
 }
@@ -109,21 +108,40 @@ export function pickFastestReachableOrigin(results: ProbeResult[]): string | nul
     return ok[0].origin;
 }
 
+/** Startup and Settings must pick the same trusted relay as the API origin. */
+export async function applyMintcatApiRouting(): Promise<void> {
+    const settings = await StorageAPI.getSettings();
+    const mode = (await settings.getValue(NETWORK_SERVER_MODE_KEY))?.trim();
+    if (isMintcatApiOriginId(mode)) {
+        await setMintcatApiResolvedOrigin(getMintcatOriginByPresetId(mode));
+        return;
+    }
+
+    const cached = (await settings.getValue(NETWORK_SERVER_AUTO_ORIGIN_KEY))?.trim();
+    const known = MINTCAT_API_ORIGINS.find(row => row.origin === cached);
+    const origin = known && (await probeOrigin(known.origin, 1500)).ok
+        ? known.origin : getMintcatApiOriginLanguageFallback();
+    if (isMintcatApiOriginId((await settings.getValue(NETWORK_SERVER_MODE_KEY))?.trim())) return;
+    await setMintcatApiResolvedOrigin(origin);
+    void refreshAutoMintcatApiRoutingInBackground();
+}
+
 /** 自动模式下后台重新探测并更新缓存（供启动与设置页复用） */
 export async function refreshAutoMintcatApiRoutingInBackground(): Promise<void> {
     try {
         const settings = await StorageAPI.getSettings();
-        const mode = ((await settings.getValue(NETWORK_SERVER_MODE_KEY))?.trim() as MintcatServerMode) || 'auto';
-        if (mode !== 'auto') {
+        const isAuto = async () => ((await settings.getValue(NETWORK_SERVER_MODE_KEY))?.trim() || 'auto') === 'auto';
+        if (!await isAuto()) {
             return;
         }
         const results = await probeAllOrigins();
         const best = pickFastestReachableOrigin(results);
-        if (best) {
-            setMintcatApiResolvedOrigin(best);
+        // A manual selection made while probes were running must take precedence.
+        if (best && await isAuto()) {
+            await setMintcatApiResolvedOrigin(best);
             await settings.setValue(NETWORK_SERVER_AUTO_ORIGIN_KEY, best);
         }
-    } catch (e) {
-        console.warn('[mintcat routing] Background API re-probe failed', e);
+    } catch {
+        console.warn('[mintcat routing] Background API re-probe failed');
     }
 }

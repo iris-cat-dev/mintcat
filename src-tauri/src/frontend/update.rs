@@ -252,7 +252,11 @@ pub async fn install_frontend_update_from_manifest(
 ) -> Result<FrontendUpdateStatus, String> {
     validate_manifest(&manifest)?;
     validate_compatibility(&manifest)?;
-    let bytes = download(&manifest.url).await?;
+    let bytes = app
+        .state::<crate::network::NetworkService>()
+        .update_asset(&manifest.url)
+        .await
+        .map_err(|error| error.to_string())?;
     verify_hash(&bytes, &manifest)?;
     verify_signature(&manifest)?;
     extract_zip(&app, &manifest, &bytes)?;
@@ -367,17 +371,6 @@ fn cmp_version(left: &str, right: &str) -> std::cmp::Ordering {
             .collect::<Vec<_>>()
     };
     parse(left).cmp(&parse(right))
-}
-
-async fn download(url: &str) -> Result<Vec<u8>, String> {
-    let res = reqwest::get(url).await.map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("zip download failed: {}", res.status()));
-    }
-    res.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| e.to_string())
 }
 
 fn verify_hash(bytes: &[u8], manifest: &FrontendUpdateManifest) -> Result<(), String> {

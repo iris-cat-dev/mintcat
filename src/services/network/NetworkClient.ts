@@ -1,285 +1,92 @@
+import { invoke } from '@tauri-apps/api/core';
 import { AuthResolver } from './AuthResolver';
-import { RequestLogger } from './RequestLogger';
-import { RoutePolicy } from './RoutePolicy';
 import {
-    DEFAULT_NETWORK_MAX_TRY,
-    DEFAULT_NETWORK_RETRY_DELAY_MS,
-    DEFAULT_NETWORK_TIMEOUT_MS,
     type NetworkParseAs,
     NetworkRequestError,
     type NetworkRequestConfig,
-    type NetworkResolvedRoute,
     type NetworkResponse,
-    type NetworkRoutePlan,
 } from './RequestTypes';
 
-function nowMs(): number {
-    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
-        return performance.now();
+// Both directions use [u32 LE metadata length][UTF-8 JSON metadata][raw body].
+// The frame itself is the invoke payload, not a byte array nested inside JSON.
+async function encodeRequest(config: NetworkRequestConfig, method: string, headers: Headers) {
+    let body: ArrayBuffer | undefined;
+    if (config.body != null) {
+        // Serialize once so that a FormData boundary always matches the wire bytes.
+        const encoded = new Response(config.body);
+        const contentType = encoded.headers.get('content-type');
+        if (contentType && (config.body instanceof FormData || !headers.has('content-type'))) {
+            headers.set('content-type', contentType);
+        }
+        body = await encoded.arrayBuffer();
     }
-    return Date.now();
+    const metadata = new TextEncoder().encode(JSON.stringify({
+        url: config.url,
+        method,
+        headers: Object.fromEntries(headers),
+        policy: config.proxyPolicy === 'mintcatProxyFallback' ? 'external' : 'direct',
+        redirect: config.redirect,
+        timeoutMs: config.timeoutMs,
+        maxTry: config.maxTry,
+    }));
+    const frame = new Uint8Array(4 + metadata.length + (body?.byteLength ?? 0));
+    new DataView(frame.buffer).setUint32(0, metadata.length, true);
+    frame.set(metadata, 4);
+    if (body) frame.set(new Uint8Array(body), 4 + metadata.length);
+    return frame;
 }
 
-function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+function decodeResponse(frame: ArrayBuffer, method: string): Response {
+    const length = new DataView(frame).getUint32(0, true);
+    const metadata = new TextDecoder().decode(new Uint8Array(frame, 4, length));
+    const { status, headers } = JSON.parse(metadata) as { status: number; headers: [string, string][] };
+    const noBody = method === 'HEAD' || status === 204 || status === 205 || status === 304;
+    return new Response(noBody ? null : new Uint8Array(frame, 4 + length), { status, headers });
 }
 
-function buildRequestId(service: string): string {
-    return `${service}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+function transportError(error: unknown): NetworkRequestError {
+    // IPC failures may include request details. Only expose known codes and numeric statuses.
+    const failure = error as { code?: unknown; status?: unknown };
+    if (failure?.code === 'timeout') {
+        return new NetworkRequestError('Network request timed out', 'timeout');
+    }
+    if (failure?.code === 'http' && typeof failure.status === 'number') {
+        return new NetworkRequestError(`HTTP ${failure.status}`, 'http', failure.status);
+    }
+    return new NetworkRequestError('Network request failed', 'network');
 }
 
-function isAbortError(error: unknown): boolean {
-    if (error instanceof DOMException && error.name === 'AbortError') {
-        return true;
+async function parseResponse<T>(response: Response, parseAs?: NetworkParseAs): Promise<T> {
+    if (!parseAs || parseAs === 'response') return response as T;
+    try {
+        if (parseAs === 'bytes') return new Uint8Array(await response.arrayBuffer()) as T;
+        const text = await response.text();
+        if (parseAs === 'text') return text as T;
+        return text ? JSON.parse(text) : undefined;
+    } catch {
+        throw new NetworkRequestError('Failed to parse response body', 'parse', response.status);
     }
-    if (error instanceof Error) {
-        return error.name === 'AbortError' || /abort/i.test(error.message);
-    }
-    return false;
 }
 
 export class NetworkClient {
-    public constructor(
-        private readonly authResolver: AuthResolver = new AuthResolver(),
-        private readonly routePolicy: RoutePolicy = new RoutePolicy(),
-        private readonly requestLogger: RequestLogger = new RequestLogger(),
-    ) {}
-
-    public async resolveRoutePlan(
-        url: string,
-        config?: Pick<NetworkRequestConfig, 'proxyPolicy'>,
-    ): Promise<NetworkRoutePlan> {
-        return await this.routePolicy.resolveUrl(url, { proxyPolicy: config?.proxyPolicy });
-    }
-
-    private async fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-        try {
-            return await fetch(url, {
-                ...init,
-                signal: controller.signal,
-            });
-        } finally {
-            clearTimeout(timeoutId);
-        }
-    }
-
-    private createTransportError(
-        error: unknown,
-        config: NetworkRequestConfig,
-        route: NetworkResolvedRoute,
-        requestId: string,
-        durationMs: number,
-    ): NetworkRequestError {
-        const code = isAbortError(error) ? 'timeout' : 'network';
-        const message = error instanceof Error ? error.message : String(error);
-        return new NetworkRequestError(message || 'Network request failed', {
-            code,
-            requestId,
-            service: config.service,
-            route,
-            durationMs,
-            cause: error,
-        });
-    }
-
-    private createHttpError(
-        response: Response,
-        config: NetworkRequestConfig,
-        route: NetworkResolvedRoute,
-        requestId: string,
-        durationMs: number,
-    ): NetworkRequestError {
-        return new NetworkRequestError(`HTTP ${response.status}`, {
-            code: 'http',
-            requestId,
-            service: config.service,
-            route,
-            durationMs,
-            status: response.status,
-            response,
-        });
-    }
-
-    private async parseResponse<T>(
-        parseAs: NetworkParseAs | undefined,
-        response: Response,
-        config: NetworkRequestConfig,
-        route: NetworkResolvedRoute,
-        requestId: string,
-        durationMs: number,
-    ): Promise<T> {
-        if (!parseAs || parseAs === 'response') {
-            return response as T;
-        }
-
-        try {
-            if (parseAs === 'text') {
-                return await response.text() as T;
-            }
-
-            if (parseAs === 'bytes') {
-                return new Uint8Array(await response.arrayBuffer()) as T;
-            }
-
-            const text = await response.text();
-            if (!text) {
-                return undefined as T;
-            }
-            return JSON.parse(text) as T;
-        } catch (error) {
-            throw new NetworkRequestError('Failed to parse response body', {
-                code: 'parse',
-                requestId,
-                service: config.service,
-                route,
-                durationMs,
-                status: response.status,
-                response,
-                cause: error,
-            });
-        }
-    }
-
-    private async executeRoute(
-        config: NetworkRequestConfig,
-        route: NetworkResolvedRoute,
-        headers: Record<string, string>,
-        requestId: string,
-    ): Promise<{ response: Response; durationMs: number }> {
-        const method = (config.method ?? 'GET').toUpperCase();
-        const timeoutMs = config.timeoutMs ?? DEFAULT_NETWORK_TIMEOUT_MS;
-        const maxTry = config.retry?.maxTry ?? DEFAULT_NETWORK_MAX_TRY;
-        const delayMs = config.retry?.delayMs ?? DEFAULT_NETWORK_RETRY_DELAY_MS;
-
-        for (let attempt = 1; attempt <= maxTry; attempt++) {
-            this.requestLogger.logAttemptStart({
-                requestId,
-                service: config.service,
-                method,
-                attempt,
-                route,
-                headers,
-            });
-
-            const started = nowMs();
-            try {
-                const response = await this.fetchWithTimeout(route.resolvedUrl, {
-                    method,
-                    headers,
-                    body: config.body,
-                    redirect: config.redirect,
-                }, timeoutMs);
-                const durationMs = Math.round(nowMs() - started);
-
-                if (config.throwOnHttpError && !response.ok) {
-                    const error = this.createHttpError(response, config, route, requestId, durationMs);
-                    this.requestLogger.logAttemptFailure({
-                        requestId,
-                        service: config.service,
-                        method,
-                        attempt,
-                        route,
-                        durationMs,
-                        status: response.status,
-                        error,
-                        final: true,
-                        headers,
-                    });
-                    throw error;
-                }
-
-                this.requestLogger.logAttemptSuccess({
-                    requestId,
-                    service: config.service,
-                    method,
-                    attempt,
-                    route,
-                    durationMs,
-                    status: response.status,
-                    headers,
-                });
-                return { response, durationMs };
-            } catch (error) {
-                if (error instanceof NetworkRequestError) {
-                    throw error;
-                }
-
-                const durationMs = Math.round(nowMs() - started);
-                const requestError = this.createTransportError(error, config, route, requestId, durationMs);
-                this.requestLogger.logAttemptFailure({
-                    requestId,
-                    service: config.service,
-                    method,
-                    attempt,
-                    route,
-                    durationMs,
-                    error: requestError,
-                    final: attempt >= maxTry,
-                    headers,
-                });
-
-                if (attempt >= maxTry) {
-                    throw requestError;
-                }
-
-                if (delayMs > 0) {
-                    await sleep(delayMs);
-                }
-            }
-        }
-
-        throw new NetworkRequestError('Network request exhausted retries', {
-            code: 'network',
-            requestId,
-            service: config.service,
-            route,
-        });
-    }
+    public constructor(private readonly authResolver = new AuthResolver()) {}
 
     public async request<T = Response>(config: NetworkRequestConfig): Promise<NetworkResponse<T>> {
-        const requestId = buildRequestId(config.service);
-        const authHeaders = await this.authResolver.resolveHeaders(config.authPolicy ?? 'none');
-        const headers = {
-            ...authHeaders,
-            ...(config.headers ?? {}),
-        };
-        const plan = await this.resolveRoutePlan(config.url, config);
-        const routes = [plan.primary, plan.fallback].filter(Boolean) as NetworkResolvedRoute[];
-
-        let lastError: unknown;
-        for (let i = 0; i < routes.length; i++) {
-            const route = routes[i];
-            try {
-                const { response, durationMs } = await this.executeRoute(config, route, headers, requestId);
-                const data = await this.parseResponse<T>(config.parseAs, response, config, route, requestId, durationMs);
-                return {
-                    data,
-                    response,
-                    route,
-                    requestId,
-                    durationMs,
-                };
-            } catch (error) {
-                lastError = error;
-                if (
-                    error instanceof NetworkRequestError &&
-                    (error.code === 'http' || error.code === 'parse')
-                ) {
-                    throw error;
-                }
-                if (i >= routes.length - 1) {
-                    throw error;
-                }
+        let response: Response;
+        try {
+            const method = (config.method ?? 'GET').toUpperCase();
+            const headers = new Headers(await this.authResolver.resolveHeaders(config.authPolicy));
+            for (const [name, value] of Object.entries(config.headers ?? {})) {
+                headers.set(name, value);
             }
+            const frame = await encodeRequest(config, method, headers);
+            response = decodeResponse(await invoke<ArrayBuffer>('network_request', frame), method);
+        } catch (error) {
+            throw transportError(error);
         }
-
-        if (lastError instanceof Error) {
-            throw lastError;
+        if (config.throwOnHttpError && !response.ok) {
+            throw new NetworkRequestError(`HTTP ${response.status}`, 'http', response.status);
         }
-        throw new Error('Unknown network request failure');
+        return { data: await parseResponse<T>(response, config.parseAs), response };
     }
 }
-

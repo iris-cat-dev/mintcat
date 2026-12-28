@@ -1,118 +1,77 @@
 use crate::download::checksum::{swap_hex_nibbles_per_byte, ChecksumCalculator, ChecksumType};
-use crate::download::error::DownloadError;
+use crate::network::{NetworkError, Transfer};
 use futures::StreamExt;
-use rand::Rng;
+use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::{RequestBuilder, StatusCode};
 use serde::Serialize;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::fs::{self, File, OpenOptions};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DownloadProgress {
-    pub download_id: String,
-    pub downloaded_bytes: u64,
-    pub total_bytes: u64,
-    pub speed_bytes_per_sec: f64,
-    pub eta_secs: f64,
+struct DownloadProgress<'a> {
+    download_id: &'a str,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    speed_bytes_per_sec: f64,
+    eta_secs: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DownloadStatus {
-    pub download_id: String,
-    pub status: String,
-    pub error: Option<String>,
-    pub file_path: Option<String>,
+struct DownloadStatus<'a> {
+    download_id: &'a str,
+    status: &'static str,
+    error: Option<String>,
+    file_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
 }
 
-#[derive(Debug, Clone)]
-pub struct DownloadOptions {
-    pub checksum: Option<String>,
-    pub checksum_type: Option<ChecksumType>,
-    pub timeout_secs: Option<u64>,
-    pub retry_count: Option<u32>,
-    pub resume: Option<bool>,
-    pub headers: Option<std::collections::HashMap<String, String>>,
-}
-
-impl Default for DownloadOptions {
-    fn default() -> Self {
+impl<'a> DownloadStatus<'a> {
+    fn new(download_id: &'a str, file_path: &'a str, result: Result<(), NetworkError>) -> Self {
+        let (status, error, file_path) = match &result {
+            Ok(()) => ("completed", None, Some(file_path)),
+            Err(NetworkError::Cancelled) => ("cancelled", None, None),
+            Err(error) => ("failed", Some(error.to_string()), None),
+        };
+        let failure = result.err();
         Self {
-            checksum: None,
-            checksum_type: None,
-            timeout_secs: Some(300),
-            retry_count: Some(3),
-            resume: Some(true),
-            headers: None,
+            download_id,
+            status,
+            error,
+            file_path,
+            error_code: failure.as_ref().map(NetworkError::code),
+            http_status: failure.as_ref().and_then(NetworkError::status),
         }
     }
 }
 
 pub struct DownloadTask {
     pub id: String,
-    pub url: String,
-    pub file_path: PathBuf,
-    pub options: DownloadOptions,
+    pub file_path: String,
+    pub checksum: Option<(ChecksumType, String)>,
+    pub resume: bool,
+    pub headers: HashMap<String, String>,
     pub app: AppHandle,
-    pub client: reqwest::Client,
-    cancelled: Arc<Mutex<bool>>,
+    pub transfer: Transfer,
 }
 
 impl DownloadTask {
-    pub fn new(
-        id: String,
-        url: String,
-        file_path: PathBuf,
-        options: DownloadOptions,
-        app: AppHandle,
-        client: reqwest::Client,
-    ) -> Self {
-        Self {
-            id,
-            url,
-            file_path,
-            options,
-            app,
-            client,
-            cancelled: Arc::new(Mutex::new(false)),
-        }
-    }
-
-    pub async fn cancel(&self) {
-        let mut cancelled = self.cancelled.lock().await;
-        *cancelled = true;
-    }
-
-    async fn is_cancelled(&self) -> bool {
-        *self.cancelled.lock().await
-    }
-
-    fn calculate_backoff_delay(&self, attempt: u32) -> Duration {
-        let base_delay_ms = 1000u64;
-        let max_delay_ms = 30000u64;
-        let multiplier = 2u64;
-
-        let delay_ms = base_delay_ms * multiplier.pow(attempt);
-        let delay_ms = delay_ms.min(max_delay_ms);
-
-        // Add jitter (±25%)
-        let mut rng = rand::thread_rng();
-        let jitter = rng.gen_range(-0.25..=0.25);
-        let jittered_delay = (delay_ms as f64 * (1.0 + jitter)) as u64;
-
-        Duration::from_millis(jittered_delay)
-    }
-
     fn emit_progress(&self, downloaded: u64, total: u64, speed: f64, eta: f64) {
         let _ = self.app.emit(
             "download-progress",
             DownloadProgress {
-                download_id: self.id.clone(),
+                download_id: &self.id,
                 downloaded_bytes: downloaded,
                 total_bytes: total,
                 speed_bytes_per_sec: speed,
@@ -121,133 +80,85 @@ impl DownloadTask {
         );
     }
 
-    fn emit_status(&self, status: &str, error: Option<String>, file_path: Option<String>) {
+    pub fn emit_status(&self, result: Result<(), NetworkError>) {
         let _ = self.app.emit(
             "download-status",
-            DownloadStatus {
-                download_id: self.id.clone(),
-                status: status.to_string(),
-                error,
-                file_path,
-            },
+            DownloadStatus::new(&self.id, &self.file_path, result),
         );
     }
 
-    async fn get_partial_file_size(&self) -> Result<u64, DownloadError> {
-        let part_path = self.file_path.with_extension("part");
-        if part_path.exists() {
-            let metadata = tokio::fs::metadata(&part_path).await?;
-            Ok(metadata.len())
+    pub async fn execute(&self, cancelled: oneshot::Receiver<()>) -> Result<(), NetworkError> {
+        let destination = Path::new(&self.file_path);
+        let part_path = if destination
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+        {
+            destination.with_extension("part.part")
         } else {
-            Ok(0)
-        }
+            destination.with_extension("part")
+        };
+        let download = async {
+            if let Some(parent) = part_path.parent() {
+                fs::create_dir_all(parent).await?;
+            }
+            self.transfer
+                .run(|request, _| self.download_with_resume(request, &part_path))
+                .await
+        };
+        save_download(destination, &part_path, cancelled, download).await
     }
 
-    async fn download_with_resume(&self, _attempt: u32) -> Result<(), DownloadError> {
-        let part_path = self.file_path.with_extension("part");
-        // When verifying checksum, never resume: hash only the bytes we receive in this request.
-        let resume_enabled = self.options.resume.unwrap_or(true) && self.options.checksum.is_none();
-
-        // Ensure parent directory exists before downloading
-        if let Some(parent) = self.file_path.parent() {
-            if !parent.exists() {
-                tokio::fs::create_dir_all(parent).await?;
+    async fn download_with_resume(
+        &self,
+        mut request: RequestBuilder,
+        part_path: &Path,
+    ) -> Result<(), NetworkError> {
+        // Checksummed downloads always hash a fresh, complete body.
+        let start_byte = if self.resume && self.checksum.is_none() {
+            match fs::metadata(part_path).await {
+                Ok(metadata) => metadata.len(),
+                Err(error) if error.kind() == ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.into()),
             }
-        }
-
-        let start_byte = if resume_enabled {
-            self.get_partial_file_size().await?
         } else {
-            // Remove any stale .part so we do a full download when checksum is required
-            if part_path.exists() {
-                let _ = tokio::fs::remove_file(&part_path).await;
-            }
             0
         };
-
-        // Build request
-        let mut request = self.client.get(&self.url);
-
-        // Add custom headers
-        if let Some(headers) = &self.options.headers {
-            for (key, value) in headers {
-                request = request.header(key, value);
-            }
+        for (key, value) in &self.headers {
+            request = request.header(key, value);
         }
-
         if start_byte > 0 {
-            request = request.header("Range", format!("bytes={}-", start_byte));
+            request = request.header(RANGE, format!("bytes={start_byte}-"));
         }
 
-        if let Some(timeout) = self.options.timeout_secs {
-            request = request.timeout(Duration::from_secs(timeout));
-        }
-
-        // Send request
         let response = request.send().await?;
-
         let status = response.status();
-
-        if !status.is_success() && status.as_u16() != 206 {
-            return Err(DownloadError::HttpError(
-                status.as_u16(),
-                status.to_string(),
-            ));
+        if !status.is_success() {
+            return Err(NetworkError::Http(status.as_u16()));
         }
 
-        // If we sent a Range request but server returned 200 (full body) instead
-        // of 206, the partial file is no longer useful — delete it and restart
-        // from byte 0 to avoid appending the full body to existing data.
-        let start_byte = if start_byte > 0 && status.as_u16() == 200 {
-            log::warn!(
-                "Server returned 200 instead of 206 for Range request; restarting full download (download_id={})",
-                self.id
-            );
-            let _ = tokio::fs::remove_file(&part_path).await;
-            0
+        let (start_byte, expected_size) = if status == StatusCode::PARTIAL_CONTENT {
+            let total = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|header| header.to_str().ok())
+                .and_then(|range| partial_total(range, start_byte))
+                .ok_or(NetworkError::Integrity)?;
+            (start_byte, Some(total))
         } else {
-            start_byte
+            // A server may ignore Range. Truncate the partial file rather than append.
+            (0, response.content_length())
         };
-
-        let total_size = if start_byte > 0 {
-            // 206: content_length is partial body size
-            response.content_length().unwrap_or(0) + start_byte
-        } else {
-            // 200: content_length is the full file size
-            response.content_length().unwrap_or(0)
-        };
-
-        // Initialize checksum calculator if needed
-        let mut checksum_calculator = if let Some(checksum_type) = &self.options.checksum_type {
-            Some(ChecksumCalculator::new(checksum_type.clone()))
-        } else {
-            None
-        };
-
-        // When resuming with checksum: feed existing partial file bytes into calculator
-        // so we compute hash of the full file, not just the new bytes.
-        if start_byte > 0 {
-            if let Some(calculator) = &mut checksum_calculator {
-                let mut read_file = File::open(&part_path).await?;
-                let mut remaining = start_byte;
-                let mut buf = [0u8; 65536];
-                while remaining > 0 {
-                    let to_read = remaining.min(buf.len() as u64) as usize;
-                    let n = read_file.read(&mut buf[..to_read]).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    calculator.update(&buf[..n]);
-                    remaining -= n as u64;
-                }
-            }
-        }
+        let total_size = expected_size.unwrap_or(0);
+        let mut checksum_calculator = self
+            .checksum
+            .as_ref()
+            .map(|(kind, _)| ChecksumCalculator::new(kind.clone()));
 
         // Open file for writing (append when resuming, create fresh otherwise)
         let mut file = if start_byte > 0 {
-            OpenOptions::new().append(true).open(&part_path).await?
+            OpenOptions::new().append(true).open(part_path).await?
         } else {
-            File::create(&part_path).await?
+            File::create(part_path).await?
         };
 
         // Download with progress tracking
@@ -257,11 +168,14 @@ impl DownloadTask {
         let mut last_progress_time = Instant::now();
 
         while let Some(chunk) = stream.next().await {
-            if self.is_cancelled().await {
-                return Err(DownloadError::Cancelled);
-            }
-
-            let chunk = chunk?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    // The next attempt uses the on-disk length for its Range header.
+                    file.flush().await?;
+                    return Err(error.into());
+                }
+            };
             file.write_all(&chunk).await?;
 
             if let Some(calculator) = &mut checksum_calculator {
@@ -292,105 +206,163 @@ impl DownloadTask {
         file.flush().await?;
         drop(file);
 
-        // Verify checksum if provided
-        if let (Some(expected_checksum), Some(calculator)) =
-            (&self.options.checksum, checksum_calculator)
-        {
-            let actual_checksum = calculator.finalize();
-            let expected_normalized = expected_checksum.trim().to_lowercase();
-            let actual_normalized = actual_checksum.trim().to_lowercase();
-
-            let md5_nibble_swapped_match =
-                matches!(self.options.checksum_type, Some(ChecksumType::Md5))
-                    && swap_hex_nibbles_per_byte(&expected_normalized)
-                        .map(|swapped| swapped == actual_normalized)
-                        .unwrap_or(false);
-
-            if expected_normalized != actual_normalized && !md5_nibble_swapped_match {
-                return Err(DownloadError::ChecksumMismatch {
-                    expected: expected_normalized,
-                    actual: actual_normalized,
-                });
-            }
-
-            if md5_nibble_swapped_match {
-                log::warn!(
-                    "Checksum matched only after MD5 nibble-swap normalization (download_id={}, expected={}, actual={})",
-                    self.id,
-                    expected_normalized,
-                    actual_normalized
-                );
+        if expected_size.is_some_and(|size| downloaded != size) {
+            return Err(NetworkError::Integrity);
+        }
+        if let (Some((kind, expected)), Some(calculator)) = (&self.checksum, checksum_calculator) {
+            let actual = calculator.finalize();
+            let expected = expected.trim();
+            if !actual.eq_ignore_ascii_case(expected)
+                && !(matches!(kind, ChecksumType::Md5)
+                    && swap_hex_nibbles_per_byte(expected).as_deref() == Some(actual.as_str()))
+            {
+                return Err(NetworkError::ChecksumMismatch);
             }
         }
+        Ok(())
+    }
+}
 
-        // Rename .part to final file
-        tokio::fs::rename(&part_path, &self.file_path).await?;
+// A response to bytes=N- must cover the rest of the file, starting exactly at N.
+fn partial_total(value: &str, requested: u64) -> Option<u64> {
+    let (unit, value) = value.split_once(' ')?;
+    let (range, total) = value.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let first = first.parse::<u64>().ok()?;
+    let last = last.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    (unit.eq_ignore_ascii_case("bytes")
+        && first == requested
+        && first <= last
+        && last.checked_add(1) == Some(total))
+    .then_some(total)
+}
 
+async fn save_download(
+    destination: &Path,
+    part_path: &Path,
+    mut cancelled: oneshot::Receiver<()>,
+    download: impl Future<Output = Result<(), NetworkError>>,
+) -> Result<(), NetworkError> {
+    let result = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(NetworkError::Cancelled),
+        result = download => result,
+    };
+    // Honor a cancellation accepted while polling the final chunk, then close
+    // the cancellation window before starting the non-cancellable rename.
+    cancelled.close();
+    if cancelled.try_recv().is_ok() {
+        return Err(NetworkError::Cancelled);
+    }
+
+    let result = match result {
+        Ok(()) => fs::rename(part_path, destination)
+            .await
+            .map_err(NetworkError::from),
+        Err(error) => Err(error),
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(part_path).await;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download::manager::DownloadManager;
+
+    #[test]
+    fn terminal_status_reports_http_codes_only_for_http_failures() {
+        let payload =
+            |result| serde_json::to_value(DownloadStatus::new("id", "target", result)).unwrap();
+        let failed = payload(Err(NetworkError::Http(403)));
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["errorCode"], "http");
+        assert_eq!(failed["httpStatus"], 403);
+        assert!(failed["filePath"].is_null());
+
+        let cancelled = payload(Err(NetworkError::Cancelled));
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["errorCode"], "cancelled");
+        assert!(cancelled.get("httpStatus").is_none());
+
+        let completed = payload(Ok(()));
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["filePath"], "target");
+        assert!(completed.get("errorCode").is_none());
+        assert!(completed.get("httpStatus").is_none());
+    }
+
+    #[test]
+    fn partial_response_must_match_the_requested_suffix() {
+        assert_eq!(partial_total("bytes 42-99/100", 42), Some(100));
+        assert_eq!(partial_total("bytes 0-99/100", 42), None);
+        assert_eq!(partial_total("bytes 42-88/100", 42), None);
+        assert_eq!(partial_total("bytes 42-99/*", 42), None);
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_waiting_transfer_but_keeps_it_registered_until_exit(
+    ) -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("asset.zip");
+        let part = dest.with_extension("part");
+        fs::write(&dest, b"original").await?;
+        fs::write(&part, b"partial").await?;
+        let mut manager = DownloadManager::default();
+        let cancelled = manager.add_download("id".into());
+        let waiting = async {
+            manager.cancel_download("id").unwrap();
+            std::future::pending().await
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            save_download(&dest, &part, cancelled, waiting),
+        )
+        .await
+        .expect("cancellation must wake a pending transfer");
+        assert!(matches!(result, Err(NetworkError::Cancelled)));
+        assert_eq!(fs::read(&dest).await?, b"original");
+        assert_eq!(fs::read(&part).await?, b"partial");
+        assert!(!manager.is_idle().await);
+        manager.remove_download("id");
+        assert!(manager.is_idle().await);
         Ok(())
     }
 
-    pub async fn execute(&self) -> Result<(), DownloadError> {
-        let max_retries = self.options.retry_count.unwrap_or(3);
-        let mut last_error = None;
-
-        for attempt in 0..=max_retries {
-            if self.is_cancelled().await {
-                self.emit_status("cancelled", None, None);
-                return Err(DownloadError::Cancelled);
-            }
-
-            match self.download_with_resume(attempt).await {
-                Ok(_) => {
-                    self.emit_status(
-                        "completed",
-                        None,
-                        Some(self.file_path.to_string_lossy().to_string()),
-                    );
-                    return Ok(());
-                }
-                Err(e) => {
-                    last_error = Some(e.clone());
-
-                    // Don't retry on certain errors
-                    match &e {
-                        DownloadError::Cancelled => {
-                            self.emit_status("cancelled", None, None);
-                            return Err(e);
-                        }
-                        DownloadError::ChecksumMismatch { .. } => {
-                            // Delete partial and final file so retry does a full re-download
-                            let _ = tokio::fs::remove_file(&self.file_path).await;
-                            let _ =
-                                tokio::fs::remove_file(self.file_path.with_extension("part")).await;
-                            self.emit_status("failed", Some(e.to_string()), None);
-                            return Err(e);
-                        }
-                        DownloadError::InvalidUrl(_) => {
-                            self.emit_status("failed", Some(e.to_string()), None);
-                            return Err(e);
-                        }
-                        _ => {}
-                    }
-
-                    // Wait before retry (except on last attempt)
-                    if attempt < max_retries {
-                        let delay = self.calculate_backoff_delay(attempt);
-                        tokio::time::sleep(delay).await;
-                    }
-                }
-            }
+    #[tokio::test]
+    async fn only_successful_transfers_replace_existing_files() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("asset.zip");
+        let part = dest.with_extension("part");
+        fs::write(&dest, b"original").await?;
+        for error in [NetworkError::Timeout, NetworkError::ChecksumMismatch] {
+            fs::write(&part, b"invalid").await?;
+            let (_cancel, cancelled) = oneshot::channel();
+            let result = save_download(&dest, &part, cancelled, async { Err(error) }).await;
+            assert!(result.is_err());
+            assert!(!part.exists());
+            assert_eq!(fs::read(&dest).await?, b"original");
         }
 
-        // All retries failed — clean up .part to avoid corrupt resume on next attempt
-        let _ = tokio::fs::remove_file(self.file_path.with_extension("part")).await;
+        fs::write(&part, b"replacement").await?;
+        let (cancel, cancelled) = oneshot::channel();
+        let result = save_download(&dest, &part, cancelled, async {
+            cancel.send(()).unwrap();
+            Ok(())
+        })
+        .await;
+        assert!(matches!(result, Err(NetworkError::Cancelled)));
+        assert_eq!(fs::read(&dest).await?, b"original");
 
-        if let Some(error) = last_error {
-            self.emit_status("failed", Some(error.to_string()), None);
-            Err(error)
-        } else {
-            let error = DownloadError::NetworkError("Unknown error".to_string());
-            self.emit_status("failed", Some(error.to_string()), None);
-            Err(error)
-        }
+        let (_cancel, cancelled) = oneshot::channel();
+        save_download(&dest, &part, cancelled, async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&dest).await?, b"replacement");
+        assert!(!part.exists());
+        Ok(())
     }
 }

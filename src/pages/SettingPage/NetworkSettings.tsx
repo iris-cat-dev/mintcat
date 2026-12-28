@@ -7,27 +7,18 @@ import { ReloadOutlined } from '@ant-design/icons';
 import { StorageAPI } from '@/storage';
 import { ButtonLayout, SettingLayout } from '@/pages/SettingPage/Layout.ts';
 import { useEventListener } from '@/events';
+import type { MintcatProxyMode } from '@/services/network';
 import {
-    setMintcatProxyModeResolved,
-    type MintcatProxyMode,
-} from '@/services/network';
-import {
-    getMintcatApiOriginLanguageFallback,
-    getMintcatOriginByPresetId,
     getMintcatOriginLabelKey,
     isMintcatApiOriginId,
     MINTCAT_API_ORIGINS,
-    normalizeMintcatApiOrigin,
-    setMintcatApiResolvedOrigin,
 } from '@/apis/mintcat/urls';
 import {
-    NETWORK_SERVER_AUTO_ORIGIN_KEY,
+    applyMintcatApiRouting,
     NETWORK_SERVER_MODE_KEY,
     type MintcatServerMode,
-    probeOrigin,
     type ProbeResult,
     probeAllOrigins,
-    refreshAutoMintcatApiRoutingInBackground,
 } from '@/apis/mintcat/routing';
 
 const { Text } = Typography;
@@ -55,26 +46,6 @@ export function NetworkSettings() {
     const [mintcatProxyMode, setMintcatProxyMode] = React.useState<MintcatProxyMode>('auto');
     const [probeResults, setProbeResults] = React.useState<ProbeResult[]>([]);
     const [probing, setProbing] = React.useState(false);
-
-    const applyRuntimeForMode = React.useCallback(async (mode: ServerModeUi) => {
-        const settings = await StorageAPI.getSettings();
-        if (mode !== 'auto') {
-            setMintcatApiResolvedOrigin(getMintcatOriginByPresetId(mode));
-            return;
-        }
-        const cached = (await settings.getValue(NETWORK_SERVER_AUTO_ORIGIN_KEY))?.trim() ?? '';
-        if (cached) {
-            const normalizedCached = normalizeMintcatApiOrigin(cached);
-            const probe = await probeOrigin(normalizedCached, 1500);
-            if (probe.ok) {
-                setMintcatApiResolvedOrigin(normalizedCached);
-                void refreshAutoMintcatApiRoutingInBackground();
-                return;
-            }
-        }
-        setMintcatApiResolvedOrigin(getMintcatApiOriginLanguageFallback());
-        void refreshAutoMintcatApiRoutingInBackground();
-    }, []);
 
     const fetchSettings = React.useCallback(async () => {
         const settings = await StorageAPI.getSettings();
@@ -104,7 +75,7 @@ export function NetworkSettings() {
         const settings = await StorageAPI.getSettings();
         await settings.setValue(NETWORK_SERVER_MODE_KEY, mode);
         try {
-            await applyRuntimeForMode(mode);
+            await applyMintcatApiRouting();
             message.success(t('Server changed'));
         } catch (err) {
             console.error('[NetworkSettings] network.applyServerModeFailed', err);
@@ -116,14 +87,14 @@ export function NetworkSettings() {
         const trimmed = value?.trim() ?? '';
         setNetworkProxy(trimmed);
         const settings = await StorageAPI.getSettings();
-        await settings.setNetworkProxy(trimmed);
         await invoke('set_network_proxy', { proxy: trimmed || null });
+        await settings.setNetworkProxy(trimmed);
     };
 
     const onMintcatProxyModeChange = async (e: any) => {
         const mode = e.target.value as MintcatProxyMode;
         setMintcatProxyMode(mode);
-        setMintcatProxyModeResolved(mode);
+        await invoke('set_network_route', { mode });
         const settings = await StorageAPI.getSettings();
         await settings.setMintcatProxyMode(mode);
     };

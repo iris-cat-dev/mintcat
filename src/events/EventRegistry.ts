@@ -119,6 +119,8 @@ export interface EventPayloads {
     downloadId: string;
     status: string;
     error?: string;
+    httpStatus?: number;
+    errorCode?: string;
     filePath?: string;
   };
 
@@ -201,11 +203,6 @@ export interface EventPayloads {
   /** OAuth 回调接收 */
   'oauth-callback-received': {
     platform: string;
-    code?: string;
-    accessToken?: string;
-    state?: string;
-    error?: string;
-    errorDescription?: string;
   };
 
   /** OAuth 成功 */

@@ -53,7 +53,8 @@ log = "0.4.27"
 tracing = { version = "0.1.41", features = ["attributes"] }
 
 # http
-reqwest = { version = "0.12.15", features = ["blocking", "stream", "json", "native-tls"] }
+bytes = "1"
+reqwest = { version = "0.12.28", features = ["stream", "native-tls"] }
 tokio = { version = "1", features = ["full"] }
 md5 = "0.7"
 sha2 = "0.10"

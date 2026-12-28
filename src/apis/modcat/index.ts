@@ -28,6 +28,11 @@ import type {
 
 /** ModCat API 基础 URL */
 const MODCAT_API_BASE_URL = "https://modcat.top:8089";
+// reqwest 不会自动附带 ModCat 服务端校验的来源头。
+const MODCAT_ORIGIN_HEADERS = {
+    Origin: "http://tauri.localhost",
+    Referer: "http://tauri.localhost/",
+};
 
 /** OAuth 平台标识 */
 export const MODCAT_PLATFORM = "modcat";
@@ -96,11 +101,11 @@ export class ModcatApi {
     ): Promise<ModcatResultEntity<T>> {
         const url = `${ModcatApi.getBaseUrl()}${path}`;
         const headers = {
+            ...MODCAT_ORIGIN_HEADERS,
             "Content-Type": "application/json",
         };
 
         const resp = (await NetworkApi.request<Response>({
-            service: 'modcat.request',
             url,
             method: "POST",
             headers,
@@ -131,8 +136,8 @@ export class ModcatApi {
         try {
             const result = await ModcatApi.postRequest<string>("/api/Login/Test", null, false);
             return true; // 如果请求成功就认为连通
-        } catch (error) {
-            console.warn("[ModcatApi] Ping failed:", error);
+        } catch {
+            console.warn("[ModcatApi] Ping failed");
             return false;
         }
     }
@@ -154,12 +159,12 @@ export class ModcatApi {
             const result = await ModcatApi.postRequest<ModcatUserEntity>("/api/User/GetUserByUserId");
             
             if (!ModcatApi.isSuccess(result)) {
-                throw new Error(result.ResultMsg || "Get user info failed");
+                return null;
             }
             
             return result.ResultData || null;
-        } catch (error) {
-            console.error("[ModcatApi] Get user info failed:", error);
+        } catch {
+            console.error("[ModcatApi] Get user info failed");
             return null;
         }
     }
@@ -191,8 +196,8 @@ export class ModcatApi {
             }
             
             return result.ResultData || [];
-        } catch (error) {
-            console.error("[ModcatApi] Get mod types failed:", error);
+        } catch {
+            console.error("[ModcatApi] Get mod types failed");
             return [];
         }
     }
@@ -232,8 +237,8 @@ export class ModcatApi {
             }
             
             return result.ResultData || [];
-        } catch (error) {
-            console.error("[ModcatApi] Get mod list failed:", error);
+        } catch {
+            console.error("[ModcatApi] Get mod list failed");
             return [];
         }
     }
@@ -262,13 +267,12 @@ export class ModcatApi {
             );
             
             if (!ModcatApi.isSuccess(result)) {
-                throw new Error(result.ResultMsg || "Get mod detail failed");
+                throw new Error("Get mod detail failed");
             }
             
             return result.ResultData || null;
-        } catch (error) {
-            console.error("[ModcatApi] Get mod detail failed:", error);
-            message.error(`${t("Fetch Mod Info Error")}: ${error}`);
+        } catch {
+            message.error(t("Fetch Mod Info Error"));
             return null;
         }
     }
@@ -297,12 +301,12 @@ export class ModcatApi {
                 body
             );
             if (!ModcatApi.isSuccess(result)) {
-                throw new Error(result.ResultMsg || "Get versions by mod ids failed");
+                return [];
             }
             const list = result.ResultData;
             return Array.isArray(list) ? list : [];
-        } catch (error) {
-            console.error("[ModcatApi] getVersionsByModIds failed:", error);
+        } catch {
+            console.error("[ModcatApi] getVersionsByModIds failed");
             return [];
         }
     }
@@ -333,8 +337,8 @@ export class ModcatApi {
             }
             
             return result.ResultData || [];
-        } catch (error) {
-            console.error("[ModcatApi] Get subscribed mods failed:", error);
+        } catch {
+            console.error("[ModcatApi] Get subscribed mods failed");
             return [];
         }
     }
@@ -356,8 +360,12 @@ export class ModcatApi {
         onProgress?: ModcatDownloadProgressCallback
     ) {
         // 只用所选的文件 ID 重建可信下载地址；不要在并发下载时再次查询并切到最新版。
-        const url = mod.download?.downloadUrl;
-        const fileId = url && new URL(url).searchParams.get("FileId");
+        let fileId: string | null;
+        try {
+            fileId = new URL(mod.download?.downloadUrl).searchParams.get("FileId");
+        } catch {
+            fileId = null;
+        }
         if (!fileId) throw new Error(t("mod.noDownloadableVersion"));
         const fileName = `modcat-${mod.nameId}-${fileId}`;
         const version = mod.version?.currentVersion || "-";
@@ -374,13 +382,9 @@ export class ModcatApi {
         const downloadUrl = ModcatApi.getDownloadUrl(fileId);
         const cachePath = await CacheApi.getModCachePath(fileName, version);
         
-        // 获取认证token；同时带上 Origin/Referer 以通过服务端跨域校验
-        // （reqwest 不会自动发送这些头，而 modcat.top 只允许 localhost:1420 / tauri.localhost）
+        // 下载与普通请求共用来源头，认证信息仅添加到本次下载。
         const token = await ModcatApi.getToken();
-        const headers: Record<string, string> = {
-            "Origin": "http://tauri.localhost",
-            "Referer": "http://tauri.localhost/",
-        };
+        const headers: Record<string, string> = { ...MODCAT_ORIGIN_HEADERS };
         if (token) {
             headers["Authorization"] = `Bearer ${token}`;
         }
@@ -388,7 +392,7 @@ export class ModcatApi {
         await DownloadApi.downloadFile(
             downloadUrl,
             cachePath,
-            { resume: true, retryCount: 3, timeoutSecs: 900, headers },
+            { resume: true, timeoutSecs: 900, headers },
             (downloaded, total) => {
                 onProgress?.(downloaded, total);
             }

@@ -60,14 +60,13 @@ async function request(
 ) {
     if (!accessToken) throw failure("auth_required");
     const { response } = await NetworkApi.request({
-        service: `mintcat.cloudBackup.${method}`,
         url, method, body,
         headers: { Authorization: `Bearer ${accessToken}`, ...headers },
         proxyPolicy: "direct",
         redirect: "error",
         timeoutMs: 60_000,
         // A timed-out upload may already have committed. Never replay it.
-        retry: { maxTry: 1 },
+        maxTry: 1,
     });
     return checked(response);
 }
@@ -111,7 +110,8 @@ async function snapshot<T>(command: string, input?: ArrayBuffer | { url: string;
     try {
         return await invoke<T>(command, input);
     } catch (reason) {
-        throw failure(String(reason));
+        const known = typeof reason === "string" && i18n.exists(`cloudBackup.error.${reason}`);
+        throw failure(known ? reason : "snapshot_failed");
     }
 }
 

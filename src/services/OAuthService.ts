@@ -59,8 +59,8 @@ export class OAuthService {
                 error: params.get('error') || undefined,
                 errorDescription: params.get('error_description') || undefined,
             };
-        } catch (error) {
-            console.error('[OAuthService] Failed to parse URL:', error);
+        } catch {
+            console.error('[OAuthService] Failed to parse URL');
             return null;
         }
     }
@@ -125,14 +125,13 @@ export class OAuthService {
      * @param params OAuth 回调参数
      */
     static async processOAuthCallback(params: OAuthCallbackParams): Promise<void> {
-        // 发出回调接收事件
-        await emitEvent('oauth-callback-received', params);
+        // Authorization codes and tokens must stay out of cross-window events.
+        await emitEvent('oauth-callback-received', {platform: params.platform});
 
         try {
             // 检查错误
             if (params.error) {
                 const errorMsg = params.errorDescription || params.error;
-                console.error('[OAuthService] OAuth error:', errorMsg);
                 await emitEvent('oauth-error', {
                     platform: params.platform,
                     error: errorMsg,
@@ -196,14 +195,11 @@ export class OAuthService {
      * @param token OAuth token
      */
     private static async storeOAuthToken(platform: string, token: string): Promise<void> {
-        console.log('[OAuthService] Storing token for platform:', platform);
-        
         const oauthDAO = await StorageAPI.getOAuths();
         const userDAO = await StorageAPI.getUsers();
 
         // 获取当前活跃用户
         const activeUser = await userDAO.getActiveUser();
-        console.log('[OAuthService] Active user:', activeUser);
         
         if (!activeUser) {
             throw new Error('No active user found. Please ensure the application is properly initialized.');
@@ -211,8 +207,6 @@ export class OAuthService {
 
         // 统一使用通用方法存储 token
         const result = await oauthDAO.upsertOAuth(activeUser.id, platform, token);
-        
-        console.log('[OAuthService] Token storage result:', result);
         
         if (!result) {
             throw new Error(`Failed to store OAuth token for platform: ${platform}`);

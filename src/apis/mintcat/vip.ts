@@ -13,14 +13,11 @@ export async function validateVipStatus(): Promise<VipInfo | null> {
     }
 
     try {
-        const result = await NetworkApi.request({
-            service: 'mintcat.vip.validate',
+        const { response } = await NetworkApi.request({
             url: MintCatApiUrls.auth.validateAccessToken(),
             headers: { Authorization: `Bearer ${accessToken}` },
             proxyPolicy: 'direct',
-            parseAs: 'response',
         });
-        const response = result.response;
 
         if (!response.ok) {
             return null;

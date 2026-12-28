@@ -58,8 +58,6 @@ const DEFAULT_MANIFEST: AssetManifest = {
     rc: '0',
     channel: DEFAULT_RELEASE_CHANNEL,
 };
-const MAX_DOWNLOAD_RETRIES = 3;
-const RETRY_BACKOFF_MS = 1200;
 const PROGRESS_MESSAGE_INTERVAL_MS = 1000;
 
 async function removeInternalAssetZips(cacheDir: string): Promise<void> {
@@ -136,10 +134,6 @@ async function validateAndCleanZip(
         return false;
     }
     return true;
-}
-
-function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function formatBytes(bytes: number): string {
@@ -245,8 +239,7 @@ export async function ensureInternalAssets(
             ...(receiverOnly ? [] : [{ currentVersion: secondVersionForCheck, appType: secondAppType, platform: PLATFORM, channel }]),
         ];
         results = await checkUpdatesBatch(updateChecks);
-    } catch (error) {
-        console.error('[InternalAssets] Failed to check update metadata:', error);
+    } catch {
         throw new Error(t('error.checkInternalAssetsUpdates'));
     }
     const ue4sslResult = includeUe4ss ? results[0] : null;
@@ -340,7 +333,7 @@ export async function ensureInternalAssets(
     return { ue4ssZipPath: includeUe4ss ? ue4ssZipPath : undefined, drgZipPath };
 }
 
-/** Download a ZIP asset with post-download validation and automatic retry */
+/** Publish the manifest version only after both the native MD5 and ZIP checks pass. */
 async function downloadAndValidateZip(
     result: { latestVersion?: string; md5?: string; downloadUrl?: string },
     appType: string,
@@ -354,121 +347,65 @@ async function downloadAndValidateZip(
     current: number,
     total: number,
 ): Promise<void> {
-    const label = appType.toUpperCase();
-    const fileName = `${label}.zip`;
-    let lastError = '';
+    const fileName = `${appType.toUpperCase()}.zip`;
+    await setMessage(t('download.progressWithIndex', { name: fileName, current, total }));
+    if (checkCancelled()) throw new Error(t('Task Cancelled'));
 
-    for (let attempt = 0; attempt < MAX_DOWNLOAD_RETRIES; attempt++) {
-        if (checkCancelled()) throw new Error(t('Task Cancelled'));
-        let statusError = '';
-        const attemptNumber = attempt + 1;
+    const downloadUrl = result.downloadUrl
+        ? getDownloadUrl(result.downloadUrl)
+        : getReleaseDownloadUrl(result.latestVersion!, appType, PLATFORM, channel);
 
-        if (attemptNumber > 1) {
-            await setMessage(t('download.retryingWithAttempt', {
+    let lastReportedPercent = -1;
+    let lastReportedAt = 0;
+    await DownloadApi.downloadFile(
+        downloadUrl,
+        destPath,
+        { checksum: result.md5!, checksumType: 'md5' },
+        (downloaded, totalBytes, speedBytesPerSec, etaSecs) => {
+            const percent = totalBytes > 0
+                ? Math.min(100, Math.floor((downloaded / totalBytes) * 100))
+                : 0;
+            onProgress(percent);
+
+            const now = Date.now();
+            const shouldReport =
+                percent === 100 ||
+                percent >= lastReportedPercent + 5 ||
+                now - lastReportedAt >= PROGRESS_MESSAGE_INTERVAL_MS;
+            if (!shouldReport) return;
+
+            lastReportedPercent = percent;
+            lastReportedAt = now;
+            const speed = speedBytesPerSec > 0 ? `${formatBytes(speedBytesPerSec)}/s` : '--';
+            const detail = totalBytes > 0
+                ? t('Download detail with total', {
+                    downloaded: formatBytes(downloaded),
+                    total: formatBytes(totalBytes),
+                    speed,
+                    eta: formatEta(etaSecs),
+                })
+                : t('Download detail without total', {
+                    downloaded: formatBytes(downloaded),
+                    speed,
+                });
+            void setMessage(t('download.progressWithPercent', {
                 name: fileName,
                 current,
                 total,
-                n: attemptNumber,
-                max: MAX_DOWNLOAD_RETRIES,
-            }), 'warning');
-            console.warn(`[InternalAssets] Retry ${attemptNumber}/${MAX_DOWNLOAD_RETRIES} for ${fileName}`);
-        } else {
-            await setMessage(t('download.progressWithIndex', { name: fileName, current, total }));
-        }
-
-        const downloadUrl = result.downloadUrl
-            ? getDownloadUrl(result.downloadUrl)
-            : getReleaseDownloadUrl(result.latestVersion!, appType, PLATFORM, channel);
-
-        let lastReportedPercent = -1;
-        let lastReportedAt = 0;
-        try {
-            await DownloadApi.downloadFile(
-                downloadUrl,
-                destPath,
-                { checksum: result.md5!, checksumType: 'md5' },
-                (downloaded, totalBytes, speedBytesPerSec, etaSecs) => {
-                    const percent = totalBytes > 0
-                        ? Math.min(100, Math.floor((downloaded / totalBytes) * 100))
-                        : 0;
-                    onProgress(percent);
-
-                    const now = Date.now();
-                    const shouldReport =
-                        percent === 100 ||
-                        percent >= lastReportedPercent + 5 ||
-                        now - lastReportedAt >= PROGRESS_MESSAGE_INTERVAL_MS;
-                    if (!shouldReport) return;
-
-                    lastReportedPercent = percent;
-                    lastReportedAt = now;
-                    const speed = speedBytesPerSec > 0 ? `${formatBytes(speedBytesPerSec)}/s` : '--';
-                    const detail = totalBytes > 0
-                        ? t('Download detail with total', {
-                            downloaded: formatBytes(downloaded),
-                            total: formatBytes(totalBytes),
-                            speed,
-                            eta: formatEta(etaSecs),
-                        })
-                        : t('Download detail without total', {
-                            downloaded: formatBytes(downloaded),
-                            speed,
-                        });
-                    void setMessage(t('download.progressWithPercent', {
-                        name: fileName,
-                        current,
-                        total,
-                        percent,
-                        detail,
-                    }));
-                },
-                (status, error) => {
-                    if (status === 'failed') {
-                        statusError = error || '';
-                    }
-                },
-            );
-        } catch (error) {
-            lastError = statusError || ((error as Error)?.message || t('Network Error'));
-            console.error(`[InternalAssets] Download failed for ${fileName} (attempt ${attemptNumber}):`, error);
-            try { await remove(destPath); } catch (_) { /* best effort */ }
-            if (attemptNumber < MAX_DOWNLOAD_RETRIES) {
-                await setMessage(t('download.failedWaitRetry', {
-                    name: fileName,
-                    error: lastError,
-                }), 'warning');
-                await sleep(RETRY_BACKOFF_MS * attemptNumber);
-                continue;
-            }
-            throw new Error(t('error.downloadValidAfterAttempts', {
-                name: fileName,
-                n: MAX_DOWNLOAD_RETRIES,
-            }) + `: ${lastError}`);
-        }
-        onProgress(100);
-
-        if (await IntegrateApi.validateZipFile(destPath)) {
-            await writeManifest(cacheDir, { [manifestKey]: result.latestVersion!, channel });
-            await setMessage(t('download.successWithName', { name: fileName }));
-            return;
-        }
-
-        lastError = statusError || t('Downloaded file is corrupted');
-        console.error(`[InternalAssets] Downloaded ${fileName} is corrupted (attempt ${attemptNumber})`);
-        try { await remove(destPath); } catch (_) { /* best effort */ }
-        if (attemptNumber < MAX_DOWNLOAD_RETRIES) {
-            await setMessage(t('download.failedWaitRetry', {
-                name: fileName,
-                error: lastError,
-            }), 'warning');
-            await sleep(RETRY_BACKOFF_MS * attemptNumber);
-        }
+                percent,
+                detail,
+            }));
+        },
+    );
+    onProgress(100);
+    if (!await IntegrateApi.validateZipFile(destPath)) {
+        try { await remove(destPath); } catch { /* best effort */ }
+        throw new Error(`${t('Downloaded file is corrupted')}: ${fileName}`);
     }
+    if (checkCancelled()) throw new Error(t('Task Cancelled'));
 
-    throw new Error(t('error.downloadValidAfterAttempts', {
-        name: fileName,
-        n: MAX_DOWNLOAD_RETRIES,
-    }) + (lastError ? `: ${lastError}` : ''));
+    await writeManifest(cacheDir, { [manifestKey]: result.latestVersion!, channel });
+    await setMessage(t('download.successWithName', { name: fileName }));
 }
 
 /**

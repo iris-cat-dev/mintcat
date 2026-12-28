@@ -4,7 +4,6 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
 };
 use tauri::{
     ipc::{InvokeBody, Request, Response},
@@ -109,7 +108,7 @@ fn trusted_download(url: &Url) -> bool {
 // logger, cookies, a MintCat Authorization header, redirects or raw error URLs.
 #[tauri::command]
 pub async fn fetch_signed_cloud_snapshot(
-    state: State<'_, network::NetworkProxyState>,
+    state: State<'_, network::NetworkService>,
     url: String,
     size: usize,
 ) -> Result<Response, String> {
@@ -117,28 +116,27 @@ pub async fn fetch_signed_cloud_snapshot(
     if !trusted_download(&url) {
         return Err("invalid_endpoint".into());
     }
-    let proxy = network::resolve_proxy(state.get());
-    let builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(60));
-    let client = network::apply_proxy_builder(builder, proxy.as_deref())
-        .and_then(|builder| builder.build())
-        .map_err(|_| "signed_download")?;
-    let mut response = client
-        .get(url)
-        .send()
+    let transfer = state.signed_backup(&url).map_err(|_| "signed_download")?;
+    let bytes = transfer
+        .run(|request, _| async move {
+            let mut response = network::successful(request.send().await?)?;
+            let mut bytes = Vec::with_capacity(size.min(1024 * 1024));
+            while let Some(chunk) = response.chunk().await? {
+                if chunk.len() > size - bytes.len() {
+                    return Err(network::NetworkError::Integrity);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() != size {
+                return Err(network::NetworkError::Integrity);
+            }
+            Ok(bytes)
+        })
         .await
-        .map_err(|_| "signed_download")?;
-    if !response.status().is_success() {
-        return Err("signed_download".into());
-    }
-    let mut bytes = Vec::with_capacity(size.min(1024 * 1024));
-    while let Some(chunk) = response.chunk().await.map_err(|_| "signed_download")? {
-        if chunk.len() > size - bytes.len() {
-            return Err("integrity".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+        .map_err(|error| match error {
+            network::NetworkError::Integrity => "integrity",
+            _ => "signed_download",
+        })?;
     Ok(Response::new(bytes))
 }
 

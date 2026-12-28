@@ -12,7 +12,7 @@
 
 `src-tauri/src/library_db.rs` 的 `prepare_library` 在原生端协调多个窗口。新库创建基础表和本机缓存表；旧库先检查，必要时在事务修改前生成 `mintcat.pre-migration-*.sqlite` 快照。快照含本机数据，不应直接用于分享。损坏库不会被自动重建。
 
-`src/storage/db/Client.ts` 打开已准备的数据库，检查 WAL、同步级别、外键、等待时间和配置锁定文件表。当前版本需要包含 `append_profile_mod` 和新下载回执的完整客户端；不能只向旧壳发布前端资源。
+`src/storage/db/Client.ts` 打开已准备的数据库，检查 WAL、同步级别、外键、等待时间和配置锁定文件表。当前版本需要包含 `append_profile_mod`、新下载回执和 `network_request`、`set_network_route`、`updater_options` 等命令的完整客户端。发布前端热更新时，清单的 `minAppVersion` 不得早于提供这些能力的首个桌面版本。
 
 ## 失败与恢复
 

@@ -177,7 +177,11 @@ pub async fn install_integrator_runtime_from_manifest(
 ) -> Result<IntegratorRuntimeStatus, String> {
     validate_manifest(&manifest)?;
     validate_compatibility(&manifest)?;
-    let bytes = download(&app, &manifest.url).await?;
+    let bytes = app
+        .state::<crate::network::NetworkService>()
+        .update_asset(&manifest.url)
+        .await
+        .map_err(|error| error.to_string())?;
     verify_hash(&bytes, &manifest)?;
     verify_signature(&manifest)?;
 
@@ -575,30 +579,6 @@ fn cmp_version(left: &str, right: &str) -> std::cmp::Ordering {
             .collect::<Vec<_>>()
     };
     parse(left).cmp(&parse(right))
-}
-
-async fn download(app: &AppHandle, url: &str) -> Result<Vec<u8>, String> {
-    let manual_proxy = app
-        .try_state::<crate::network::NetworkProxyState>()
-        .and_then(|state| state.get());
-    let proxy_url = crate::network::resolve_proxy(manual_proxy);
-    let builder = reqwest::Client::builder();
-    let client = crate::network::apply_proxy_builder(builder, proxy_url.as_deref())
-        .map_err(|e| e.to_string())?
-        .build()
-        .map_err(|e| e.to_string())?;
-    let response = client.get(url).send().await.map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "integrator runtime download failed: {}",
-            response.status()
-        ));
-    }
-    response
-        .bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(|e| e.to_string())
 }
 
 fn verify_hash(bytes: &[u8], manifest: &IntegratorRuntimeManifest) -> Result<(), String> {

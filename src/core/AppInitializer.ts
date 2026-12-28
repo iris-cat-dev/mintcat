@@ -3,22 +3,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { IoC } from '@/core/IoC.ts';
 import { StorageAPI } from '@/storage';
 import { AppViewModel } from '@/AppViewModel';
-import {
-    getMintcatApiOriginLanguageFallback,
-    getMintcatOriginByPresetId,
-    isMintcatApiOriginId,
-    normalizeMintcatApiOrigin,
-    setMintcatApiResolvedOrigin,
-} from '@/apis/mintcat/urls';
-import {
-    NETWORK_SERVER_AUTO_ORIGIN_KEY,
-    NETWORK_SERVER_MODE_KEY,
-    type MintcatServerMode,
-    probeOrigin,
-    refreshAutoMintcatApiRoutingInBackground,
-} from '@/apis/mintcat/routing';
+import { applyMintcatApiRouting } from '@/apis/mintcat/routing';
 import { resetDb } from '@/storage/db/Client';
-import { setMintcatProxyModeResolved } from '@/services/network';
 import { initializeTaskSystem } from '@/tasks';
 
 /**
@@ -64,11 +50,11 @@ export class AppInitializer {
             console.log('[AppInitializer] Initializing database...');
             await IoC.get(StorageAPI);
 
-            // 应用网络代理设置（使后端下载等请求可走 Clash 等代理）
-            await this.applyNetworkProxy();
-            await this.applyMintcatProxyMode();
-
-            await this.initApiServerRouting();
+            const settings = await StorageAPI.getSettings();
+            const proxy = (await settings.getNetworkProxy())?.trim() || null;
+            await invoke('set_network_proxy', { proxy });
+            await invoke('set_network_route', { mode: await settings.getMintcatProxyMode() });
+            await applyMintcatApiRouting();
 
             // Phase 2: Core ViewModel
             this.currentPhase = InitPhase.CoreViewModel;
@@ -125,71 +111,5 @@ export class AppInitializer {
      */
     static isCoreReady(): boolean {
         return this.currentPhase === InitPhase.Complete;
-    }
-
-    /**
-     * 从 settings 读取 network.proxy 并同步到后端，使下载等请求走 Clash 等代理。
-     */
-    private static async applyNetworkProxy(): Promise<void> {
-        try {
-            const settings = await StorageAPI.getSettings();
-            const raw = await settings.getNetworkProxy();
-            const proxy = raw?.trim() ? raw.trim() : null;
-            await invoke('set_network_proxy', { proxy });
-        } catch (error) {
-            console.warn('[AppInitializer] Failed to apply network proxy:', error);
-        }
-    }
-
-    /**
-     * 从 settings 读取 MintCat 反代模式并写入运行时缓存。
-     * 该设置仅影响外部请求是否借助 MintCat /proxy，不影响 MintCat 自身 API。
-     */
-    private static async applyMintcatProxyMode(): Promise<void> {
-        try {
-            const settings = await StorageAPI.getSettings();
-            setMintcatProxyModeResolved(await settings.getMintcatProxyMode());
-        } catch (error) {
-            console.warn('[AppInitializer] Failed to apply MintCat proxy mode:', error);
-        }
-    }
-
-    /**
-     * 根据设置解析 MintCat API 源站（手动线路 / 自动探测）。
-     */
-    private static async initApiServerRouting(): Promise<void> {
-        try {
-            const settings = await StorageAPI.getSettings();
-            const modeRaw = await settings.getValue(NETWORK_SERVER_MODE_KEY);
-            const mode: MintcatServerMode = (modeRaw?.trim() as MintcatServerMode) || 'auto';
-            const autoCached = (await settings.getValue(NETWORK_SERVER_AUTO_ORIGIN_KEY))?.trim() ?? '';
-
-            const applyLanguageFallback = () => {
-                setMintcatApiResolvedOrigin(getMintcatApiOriginLanguageFallback());
-            };
-
-            if (isMintcatApiOriginId(mode)) {
-                setMintcatApiResolvedOrigin(getMintcatOriginByPresetId(mode));
-                return;
-            }
-
-            // auto（含历史 custom：设置页已迁移为自动）
-            if (autoCached) {
-                const normalizedCached = normalizeMintcatApiOrigin(autoCached);
-                const probe = await probeOrigin(normalizedCached, 1500);
-                if (probe.ok) {
-                    setMintcatApiResolvedOrigin(normalizedCached);
-                    void refreshAutoMintcatApiRoutingInBackground();
-                    return;
-                }
-                console.warn('[AppInitializer] Cached API origin failed validation:', normalizedCached, probe.error);
-            }
-
-            applyLanguageFallback();
-            void refreshAutoMintcatApiRoutingInBackground();
-        } catch (error) {
-            console.warn('[AppInitializer] Failed to init API server routing:', error);
-            setMintcatApiResolvedOrigin(getMintcatApiOriginLanguageFallback());
-        }
     }
 }
