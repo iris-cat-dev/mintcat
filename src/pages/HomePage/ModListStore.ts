@@ -82,6 +82,21 @@ interface Entry {
     node?: DataNode & {key: string; 'data-node-key': string; profileModId: number};
 }
 
+export interface MoveSelection {
+    profileModIds: number[];
+    // null 表示未分组，undefined 表示选中了多个分组的成员。
+    commonFolderId?: number | null;
+}
+
+interface ExpansionIntent {
+    profileId: number;
+    expanded: boolean;
+    saving?: Promise<void>;
+}
+
+// 只串行化同一分组的展开操作，不占用列表写入队列。保留读取快照期间的点击。
+const expansionIntents = new Map<number, ExpansionIntent>();
+
 /** 一次完整配置读取对应一个索引。筛选只产生视图，不能成为保存、排序或安装的输入。 */
 export class ModListStore {
     // modId 只用于库元数据、原生拖动键；行读写和订阅使用 profile_mods.id。
@@ -104,6 +119,9 @@ export class ModListStore {
             const revision = previous?.revision;
             await waitForListWrites(profile.id);
             if (stale()) return;
+            for (const [id, intent] of expansionIntents) {
+                if (!intent.saving) expansionIntents.delete(id);
+            }
             const tree = await profiles.getProfileTree(profile.id!);
             if (stale()) return;
             const reuse = reorderOnly && previous?.profile.id === profile.id &&
@@ -150,6 +168,43 @@ export class ModListStore {
             if (entry) selected.push(select(entry.item, entry.mod));
         }
         return selected;
+    }
+
+    /** 右键或拖动未勾选的行只移动该行。多选按完整树中的顺序提交，而非勾选顺序。 */
+    public moveSelection(checked: string[], source?: string): MoveSelection {
+        const keys = source && !checked.includes(source) ? [source] : checked;
+        if (keys.length === 1) {
+            const item = this.entries.get(Number(keys[0].slice(4)))!.item;
+            return {profileModIds: [item.id!], commonFolderId: item.parentFolderId ?? null};
+        }
+        const selected = new Set(keys.map(key => Number(key.slice(4))));
+        const profileModIds: number[] = [];
+        let commonFolderId: number | null | undefined;
+        for (const [id, {item}] of this.entries) {
+            if (!selected.has(id)) continue;
+            const folderId = item.parentFolderId ?? null;
+            if (!profileModIds.length) commonFolderId = folderId;
+            else if (commonFolderId !== folderId) commonFolderId = undefined;
+            profileModIds.push(item.id!);
+        }
+        return {profileModIds, commonFolderId};
+    }
+
+    public setExpanded(key: string, expanded: boolean) {
+        const folder = this.folders.get(key);
+        if (folder?.id == null) return;
+        folder.isExpanded = expanded;
+        const id = folder.id;
+        const intent: ExpansionIntent = {profileId: this.profile.id!, expanded};
+        const previous = expansionIntents.get(id)?.saving;
+        expansionIntents.set(id, intent);
+        intent.saving = (previous ?? Promise.resolve()).then(async () => {
+            if (expansionIntents.get(id) !== intent) return;
+            const profiles = await StorageAPI.getProfiles();
+            await profiles.setFolderExpanded(intent.profileId, id, expanded);
+        }).catch(error => {
+            if (expansionIntents.get(id) === intent) reportError(t('tree.expansionFailed'), error);
+        }).finally(() => { intent.saving = undefined; });
     }
 
     public subscribe(id: number, notify: () => void) {
@@ -308,9 +363,11 @@ export class ModListStore {
                 } else {
                     const key = `folder-${item.id}`;
                     this.folders.set(key, item);
-                    expandedKeys.push(key);
+                    const intent = expansionIntents.get(item.id!);
+                    if (intent?.profileId === this.profile.id) item.isExpanded = intent.expanded;
+                    if (item.isExpanded !== false) expandedKeys.push(key);
+                    // 搜索仍保留空分组作为移动目标，展开状态仅在搜索视图生效。
                     const children = visit(item.children);
-                    if (filtering && !children.length) continue;
                     visibleKeys.add(key);
                     const folder = {key, 'data-node-key': key, title: item.name, isLeaf: false, children};
                     nodes.push(folder);
@@ -319,7 +376,7 @@ export class ModListStore {
             return nodes;
         };
         const treeData = visit(this.tree.children);
-        const searchExpandedKeys = filtering ? expandedKeys.filter(key => visibleKeys.has(key)) : undefined;
+        const searchExpandedKeys = filtering ? Array.from(this.folders.keys()) : undefined;
         return {treeData, visibleKeys, leafKeys, expandedKeys, searchExpandedKeys};
     }
 }

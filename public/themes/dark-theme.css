@@ -21,8 +21,7 @@ body,
 
 .app-header,
 .status-bar,
-.home-menu-bar,
-.home-footer-bar {
+.home-menu-bar {
     border-color: rgba(255, 255, 255, 0.1) !important;
 }
 
@@ -107,7 +106,7 @@ body,
     background: #e98800 !important;
 }
 
-.ant-btn:not(.ant-btn-primary):not(.ant-btn-link):not(.app-title-bar-skin-button) {
+.ant-btn:not(.ant-btn-primary):not(.ant-btn-link):not(.app-title-bar-skin-button):not(.mod-list-sheet .ant-btn-text) {
     background: var(--mc-dark-bg) !important;
     border-color: var(--mc-dark-border) !important;
     color: var(--mc-dark-text) !important;

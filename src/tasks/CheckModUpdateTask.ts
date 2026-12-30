@@ -4,6 +4,9 @@ import { IoC } from '@/core/IoC.ts';
 import { StorageAPI } from '@/storage';
 import { TimeUtils } from '@/utils/TimeUtils';
 import { ModioApi } from '@/apis/modio';
+import {NexusModsApi} from '@/apis/nexusmods';
+import {nexusIdentity} from '@/apis/nexusmods/catalog';
+import {asyncPoolAll} from '@/utils/AsyncPool';
 import { ModcatApi, MODCAT_PLATFORM } from '@/apis/modcat';
 import type { ModcatModVersionEntity } from '@/apis/modcat/types';
 import { ModSourceType } from '@/models/mod/types';
@@ -45,7 +48,7 @@ function groupVersionsByModId(versions: ModcatModVersionEntity[]): Map<string, M
 })
 export class CheckModUpdateTask implements ITask {
     async run(context: ITaskContext): Promise<void> {
-        const TOTAL_STEPS = 5;
+        const TOTAL_STEPS = 6;
 
         // Step 1: Check internal assets required by the current UE4SS setting.
         await context.setStep(t('Check internal assets'), 1, TOTAL_STEPS);
@@ -95,9 +98,10 @@ export class CheckModUpdateTask implements ITask {
         
         // 分类 mod
         const modioMods = allMods.filter(m => m.sourceType === ModSourceType.Modio);
-        const modcatMods = allMods.filter(m => m.sourceType === MODCAT_PLATFORM || m.sourceType === "modcat");
+        const modcatMods = allMods.filter(m => m.sourceType === MODCAT_PLATFORM);
+        const nexusMods = allMods.filter(m => m.sourceType === ModSourceType.Nexusmods);
 
-        if (modioMods.length === 0 && modcatMods.length === 0) {
+        if (!modioMods.length && !modcatMods.length && !nexusMods.length) {
             await context.setMessage(t('No mods to check'));
             await context.updateProgress(100);
             return;
@@ -151,7 +155,7 @@ export class CheckModUpdateTask implements ITask {
                 if (context.checkCancelled()) {
                     throw new Error('Task cancelled');
                 }
-                await context.updateProgress(Math.floor((i / modcatMods.length) * 50) + 50);
+                await context.updateProgress(Math.floor((i / modcatMods.length) * 30) + 50);
 
                 const mod = modcatMods[i];
                 const modId = mod.nameId;
@@ -178,8 +182,29 @@ export class CheckModUpdateTask implements ITask {
             }
         }
 
-        // Step 5: Complete
-        await context.setStep(t('Complete'), 5, TOTAL_STEPS);
+        // Check availability without changing the selected version or evicting an offline cache.
+        if (nexusMods.length) {
+            await context.setStep(t('nexus.checkUpdates'), 5, TOTAL_STEPS);
+            if (await NexusModsApi.isAuthenticated()) {
+                const {errors} = await asyncPoolAll(nexusMods, async mod => {
+                    if (context.checkCancelled()) throw new Error('Task cancelled');
+                    const {domain, modId} = nexusIdentity(mod);
+                    const [latest] = await NexusModsApi.getModFiles(domain, modId);
+                    if (!latest) return updateStatus(mod, {isOnlineAvailable: false});
+                    const fileId = NexusModsApi.getFileId(latest);
+                    const previous = NexusModsApi.parseModLinks(mod.download?.downloadUrl || '');
+                    const changed = previous?.fileId !== fileId;
+                    const uploaded = (latest.uploaded_timestamp || 0) * 1000;
+                    const onlineUpdateDate = changed ? Math.max(uploaded, (mod.status?.lastUpdateDate || 0) + 1) : uploaded;
+                    await updateStatus(mod, {isOnlineAvailable: true, ...(onlineUpdateDate && {onlineUpdateDate})});
+                }, 3);
+                if (errors.length) throw errors[0].error;
+            } else {
+                await context.setMessage(t('nexusmods.apiKeyRequired'));
+            }
+        }
+
+        await context.setStep(t('Complete'), TOTAL_STEPS, TOTAL_STEPS);
         profiles.setLastUpdate(activeProfile.id, TimeUtils.nowSeconds());
 
         await context.setMessage(t("Mod Update Check Finish"));

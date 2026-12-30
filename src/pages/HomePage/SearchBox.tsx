@@ -12,6 +12,7 @@ const defaultFilterOptionDefinitions = [
             {value: "source:Local", labelKey: "Local"},
             {value: "source:Modio", labelKey: "Modio"},
             {value: "source:modcat", labelKey: "ModCat"},
+            {value: "source:nexusmods", labelKey: "Nexus Mods"},
         ],
     },
     {
@@ -135,7 +136,7 @@ export const SearchBox = ({ onFilter }: SearchBoxProps) => {
                 options={searchOptions}
                 onChange={onSearchSelectChange}
                 onBlur={onBlur}
-                className="w-300"
+                className="home-search"
                 suffixIcon={<SearchOutlined/>}
                 notFoundContent={null}
                 defaultActiveFirstOption={false}

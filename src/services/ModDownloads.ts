@@ -59,14 +59,14 @@ export async function prepareFiles(entries: ModEntry[], installPins?: Map<number
             }
             return mod;
         }
-        if (locked(item)) return ensurePinnedFile(mod, item, pins);
+        if (locked(item)) return ensurePinnedFile(mod, item, pins, cancelled);
         const target = catalog.updated.get(item.modId) ?? mod;
         const failure = failures.get(item.modId);
         if (failure instanceof MetadataWriteError) throw failure;
         // Offline installation remains possible with an already complete cached file.
         if (installing && !await ModUpdateService.needsOnlineModDownload(target)) return target;
         if (failure) throw failure;
-        return ModUpdateService.updateModFile(target);
+        return ModUpdateService.updateModFile(target, target, undefined, cancelled);
     }, 3);
     const issues: OperationIssue[] = errors.map(({item: entry, error}) => ({
         name: entry.mod.displayName, reason: error.message, detail: error.stack,

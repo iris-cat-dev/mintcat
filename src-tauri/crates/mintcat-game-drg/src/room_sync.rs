@@ -6,10 +6,10 @@ use std::time::UNIX_EPOCH;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
-use zip::ZipArchive;
 
 use crate::installation::{DRGInstallation, DRGInstallationType};
 use mintcat_game_core::common::ue4ss::install_ue4ss;
+use mintcat_game_core::common::zip::ModArchive;
 use mintcat_game_core::{InstallEvent, InstallProgress, InstallRequest, ModInfo};
 
 const PLUGIN: &str = "ue4ss/mods/UE4SSL.PakSync";
@@ -282,43 +282,12 @@ fn visit_paks(
             }
         }
     } else {
-        let mut file = File::open(path)?;
-        let mut magic = [0; 4];
-        file.read_exact(&mut magic)?;
-        file.rewind()?;
-        if &magic == b"PK\x03\x04" {
-            let mut archive = ZipArchive::new(BufReader::new(file))?;
-            let mut entries = Vec::new();
-            for i in 0..archive.len() {
-                let entry = archive.by_index_raw(i)?;
-                if entry.is_file()
-                    && Path::new(entry.name())
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pak"))
-                {
-                    ensure!(
-                        entry.enclosed_name().is_some() && !entry.is_symlink(),
-                        "Invalid ZIP PAK path"
-                    );
-                    entries.push((entry.name().to_ascii_lowercase(), i));
-                }
-            }
-            entries.sort_unstable();
-            for (_, index) in entries {
-                let mut entry = archive.by_index(index)?;
-                let name = entry
-                    .name()
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
-                visit(&mut entry, &name)?;
-            }
-        } else {
-            visit(
+        match ModArchive::open(path)? {
+            ModArchive::Zip(mut zip) => zip.visit_paks(visit)?,
+            ModArchive::Pak(mut file) => visit(
                 &mut file,
                 item.room_display_name.as_deref().unwrap_or(&item.name),
-            )?;
+            )?,
         }
     }
     Ok(())

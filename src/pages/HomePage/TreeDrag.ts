@@ -2,6 +2,7 @@ import {getCurrentWebview} from '@tauri-apps/api/webview';
 import {t} from 'i18next';
 import type {ProfileTreeMove} from '@/models/profile/types';
 import type {TreeViewProps} from './TreeView';
+import type {MoveSelection} from './ModListStore';
 
 const rowAt = (element: Element | null) => element?.closest<HTMLElement>('[role=treeitem][data-node-key]');
 
@@ -45,6 +46,8 @@ export function bindTreeDrag(root: HTMLElement, props: () => TreeViewProps) {
 
     let start: PointerEvent | undefined;
     let source: string | undefined;
+    let dragTree: TreeViewProps['treeData'];
+    let selection: MoveSelection | undefined;
     let marked: HTMLElement | undefined;
     let frame: number | undefined;
     let suppressClick = false;
@@ -60,19 +63,32 @@ export function bindTreeDrag(root: HTMLElement, props: () => TreeViewProps) {
         delete root.dataset.dragging;
         start = undefined;
         source = undefined;
+        dragTree = undefined;
+        selection = undefined;
     };
     const resolve = (x: number, y: number): ProfileTreeMove | undefined => {
         const row = rowAt(hit(x, y));
         const target = row?.dataset.nodeKey;
         if (!source || !row || !target || target === source) return;
+        const {list, treeData} = props();
+        if (treeData !== dragTree) return;
+        const isFolder = target.startsWith('folder-');
+        const destination = isFolder ? list.folders.get(target) : list.entries.get(Number(target.slice(4)))?.item;
+        if (!destination) return;
+        if (selection) {
+            // 多选与搜索只能改变归属。落在某一行时用它的父分组，不推算完整列表中的插入位置。
+            const folderId = isFolder ? destination.id : destination.parentFolderId ?? null;
+            if (folderId === undefined || folderId === selection.commonFolderId) return;
+            marked = row;
+            row.dataset.dropPosition = 'inside';
+            return {profileModIds: selection.profileModIds, folderId};
+        }
         const rect = row.getBoundingClientRect();
         const ratio = (y - rect.top) / rect.height;
-        const position = target.startsWith('folder-') && ratio >= 0.25 && ratio <= 0.75
+        const position = isFolder && ratio >= 0.25 && ratio <= 0.75
             ? 'inside' : ratio < 0.5 ? 'before' : 'after';
         if (source.startsWith('folder-')) {
-            const list = props().list;
-            let parent = target.startsWith('folder-') ? list.folders.get(target)?.parentFolderId
-                : list.entries.get(Number(target.slice(4)))?.item.parentFolderId;
+            let parent = destination.parentFolderId;
             while (parent) {
                 const key = `folder-${parent}`;
                 if (key === source) return;
@@ -102,15 +118,22 @@ export function bindTreeDrag(root: HTMLElement, props: () => TreeViewProps) {
         if (!event.isPrimary || event.button !== 0 || !(event.target instanceof Element)) return;
         cancel();
         suppressClick = false;
-        if (event.target.closest('button, input, label, .ant-tree-switcher, .ant-select, [role=checkbox], [role=switch]')) return;
+        if (event.target.closest('button, input, label, .ant-tree-switcher, .ant-tree-checkbox, .ant-select, [role=checkbox], [role=switch]')) return;
         source = rowAt(event.target)?.dataset.nodeKey;
-        if (source) start = event;
+        if (!source || (props().filtering && source.startsWith('folder-'))) return;
+        dragTree = props().treeData;
+        start = event;
     }, {signal, capture: true});
     window.addEventListener('pointermove', event => {
         if (!start || event.pointerId !== start.pointerId) return;
         if (!(event.buttons & 1)) return cancel();
         if (!root.dataset.dragging) {
             if (Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 6) return;
+            const {list, treeData, filtering, checkedKeys} = props();
+            if (treeData !== dragTree || !source) return cancel();
+            if (filtering || (checkedKeys.length > 1 && checkedKeys.includes(source))) {
+                selection = list.moveSelection(checkedKeys, source);
+            }
             root.setPointerCapture(event.pointerId);
             root.dataset.dragging = source;
         }

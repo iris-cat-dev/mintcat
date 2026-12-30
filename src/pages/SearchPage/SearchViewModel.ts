@@ -8,6 +8,9 @@ import {
 import {CacheApi} from '@/apis/CacheApi';
 import {TranslateApi} from '@/apis/TranslateApi';
 import {StorageAPI} from '@/storage';
+import {NexusModsApi, showNexusModsApiKeyRequiredMessage} from '@/apis/nexusmods';
+import {message} from 'antd';
+import {t} from 'i18next';
 
 /**
  * 搜索状态
@@ -84,26 +87,15 @@ export class SearchViewModel {
         }
     }
 
-    /**
-     * 根据当前游戏解析 ModCat 游戏 ID：drg -> "drg", rc -> "drgrc"
-     */
-    private async getModcatGameIdForCurrentGame(): Promise<string | undefined> {
-        const gameDAO = await StorageAPI.getGames();
-        const activeGame = await gameDAO.getActiveGame();
-        const name = activeGame?.name?.toLowerCase();
-        if (name === 'drg') return 'drg';
-        if (name === 'rc') return 'drgrc';
-        return undefined;
-    }
-
     /** 在首页请求所属的搜索轮次内筛选来源，避免异步初始化覆盖稍后的查询。 */
-    private refreshAvailableSources(modcatGameId: string | undefined): void {
+    private refreshAvailableSources(gameName?: string): void {
         const sources = SearchProviderRegistry.getInstance().getSources();
-        const newSources = modcatGameId === 'drgrc'
-            ? sources.filter(source => source === SearchSource.MODCAT)
-            : modcatGameId === 'drg'
-                ? sources.filter(source => source === SearchSource.MODIO || source === SearchSource.MODCAT)
-                : sources;
+        const newSources = sources.filter(source => {
+            if (source === SearchSource.NEXUSMODS) return !!NexusModsApi.getGameDomain(gameName);
+            if (gameName === 'rc') return source === SearchSource.MODCAT;
+            if (gameName === 'drg') return source === SearchSource.MODIO || source === SearchSource.MODCAT;
+            return true;
+        });
         if (newSources.length === 0) return;
 
         const prev = this.state.availableSources;
@@ -184,16 +176,22 @@ export class SearchViewModel {
             : {loading: true, error: null});
 
         try {
-            const modcatGameId = await this.getModcatGameIdForCurrentGame();
+            const gameDAO = await StorageAPI.getGames();
+            const gameName = (await gameDAO.getActiveGame())?.name?.toLowerCase();
             if (generation !== this.generation) return;
-            if (page === 0) this.refreshAvailableSources(modcatGameId);
+            if (page === 0) this.refreshAvailableSources(gameName);
             const provider = this.getCurrentProvider();
             if (!provider) {
                 throw new Error('No search provider available');
             }
 
             const {query, pageSize, sortBy, sortOrder} = this.state;
-            const params: SearchParams = {query, page, pageSize, modcatGameId, sortBy, sortOrder};
+            const params: SearchParams = {
+                query, page, pageSize, sortBy, sortOrder,
+                offset: this.state.items.length,
+                modcatGameId: gameName === 'rc' ? 'drgrc' : gameName === 'drg' ? 'drg' : undefined,
+                nexusmodsGameDomain: NexusModsApi.getGameDomain(gameName),
+            };
             const result = await provider.search(params);
             if (generation !== this.generation) return;
 
@@ -208,6 +206,17 @@ export class SearchViewModel {
             void this.loadImagesAsync(result.items, generation);
         } catch (error) {
             if (generation !== this.generation) return;
+            if (this.state.currentSource === SearchSource.NEXUSMODS) {
+                const authRequired = NexusModsApi.isAuthenticationRequiredError(error);
+                if (authRequired) showNexusModsApiKeyRequiredMessage();
+                else message.error(t('nexusmods.searchFailed'));
+                this.setState({
+                    loading: false,
+                    hasMore: false,
+                    error: t(authRequired ? 'nexusmods.apiKeyRequired' : 'nexusmods.searchFailed'),
+                });
+                return;
+            }
 
             this.setState({
                 loading: false,

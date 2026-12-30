@@ -56,7 +56,7 @@
     },
     "deep-link": {
       "desktop": {
-        "schemes": ["mintcat"]
+        "schemes": ["mintcat", "nxm"]
       }
     }
   }

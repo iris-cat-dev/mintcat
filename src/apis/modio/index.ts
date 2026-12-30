@@ -12,11 +12,37 @@ import {ModFile, ModInfo, Tags} from "@/apis/modio/ModInfo.ts";
 import {TimeUtils} from "@/utils/TimeUtils.ts";
 import {AuthResolver} from "@/services/network";
 import {parseModLink} from "@/utils/ModLinks";
+import {confirmDownloadRisk} from "@/components/DownloadRisk";
 
 //const MODIO_API_URL = "https://api.mod.io/v1";
 const MODIO_GAME_ID = 2475;
 const MODIO_UID = "13595141";
 const authResolver = new AuthResolver();
+
+// Only a completed scan marked “potentially harmful” may be overridden. Snapshot
+// the fields the user sees; never treat a signed URL or a version label as consent.
+function downloadTarget(file: ModFile | undefined, platformId: number, fileId: string | undefined,
+                        version: string, size: number) {
+    if (!file?.download?.binary_url?.trim()) throw new Error(t("mod.noDownloadableVersion"));
+    if (!Number.isSafeInteger(file.id) || file.id <= 0 || !Number.isSafeInteger(platformId) || platformId <= 0 ||
+        file.mod_id !== platformId || (fileId !== undefined && String(file.id) !== fileId) ||
+        (version !== "-" && (file.version || file.filename) !== version) || (size > 0 && file.filesize !== size)) {
+        throw new Error(t("download.targetChanged"));
+    }
+    if (file.virus_status !== 1 || (file.virus_positive !== 0 && file.virus_positive !== 2)) {
+        throw new Error(t("downloadRisk.blocked"));
+    }
+    let checksum = "";
+    if (file.virus_positive === 2) {
+        const md5 = file.filehash?.md5;
+        if (!/^[a-f0-9]{32}$/i.test(md5)) throw new Error(t("downloadRisk.noChecksum"));
+        checksum = md5.toLowerCase();
+    }
+    return {
+        id: file.id, mod_id: file.mod_id, filename: file.filename, version: file.version,
+        filesize: file.filesize, checksum, url: file.download.binary_url,
+    };
+}
 
 export class ModioApi {
     private static platformIdByNameIdCache = new Map<string, number>();
@@ -293,64 +319,78 @@ export class ModioApi {
         }
     }
 
-    /**
-     * 仅未锁定版本的已存链接疑似过期时，允许刷新一次同版本的 binary_url。
-     */
-    public static async downloadModFile(modInfo: CompleteModData,
+    public static async downloadModFile(modInfo: CompleteModData & {modioFile?: ModFile},
                                         onProgress?: (loaded: number, total: number) => void,
-                                        pinnedFileId?: string) {
-        const fileName = pinnedFileId ? `modio-${modInfo.nameId}-${pinnedFileId}` : modInfo.nameId;
+                                        selection?: {fileId: string; pinned: boolean},
+                                        cancelled?: () => boolean) {
+        const {nameId, displayName, modioFile} = modInfo;
+        const fileName = selection?.pinned ? `modio-${nameId}-${selection.fileId}` : nameId;
         const version = modInfo.version?.currentVersion || "-";
-        let fileSize = modInfo.download?.fileSize || 0;
+        const fileSize = modInfo.download?.fileSize || modioFile?.filesize || 0;
         const storedUrl = modInfo.download?.downloadUrl;
-        let downloadUrl = storedUrl;
-
-        // 数据库没有链接时必须先拉取一次
-        if (!downloadUrl) {
-            if (pinnedFileId) throw new Error(t("mod.noDownloadableVersion"));
-            const freshInfo = await ModioApi.getModInfoByName(modInfo.nameId);
-            if (version !== "-" && (freshInfo?.modfile?.version || freshInfo?.modfile?.filename) !== version) {
-                throw new Error(t("download.targetChanged"));
-            }
-            if (freshInfo?.modfile?.download?.binary_url) {
-                downloadUrl = freshInfo.modfile.download.binary_url;
-                if (freshInfo.modfile.filesize) fileSize = freshInfo.modfile.filesize;
-            } else {
-                throw new Error(t("Fetch Mod Info Error") || "无法获取模组信息，请检查模组链接或网络");
-            }
-        }
-
         if (await CacheApi.checkCacheFile(fileName, version, fileSize)) {
             const cachePath = await CacheApi.getModCachePath(fileName, version);
             onProgress?.(fileSize, fileSize);
             return {cachePath, downloaded: false};
         }
 
-        const cachePath = await CacheApi.getModCachePath(fileName, version);
-        // mod 文件可能较大或网络较慢，使用 15 分钟超时，减少 Download timeout
-        const doDownload = (url: string) =>
-            DownloadApi.downloadFile(
-                url,
-                cachePath,
-                { resume: true, timeoutSecs: 900 },
-                (downloaded, total) => onProgress?.(downloaded, total)
-            );
-
-        try {
-            await doDownload(downloadUrl);
-        } catch (firstError) {
-            if (pinnedFileId || !storedUrl || version === "-" ||
-                !(firstError instanceof DownloadError) || ![401, 403, 404, 410].includes(firstError.httpStatus)) {
-                throw firstError;
+        const checkCancelled = () => {
+            if (cancelled?.()) throw new DownloadError(t("Task Cancelled"), undefined, "cancelled");
+        };
+        let platformId = modInfo.platformId;
+        let fileId = selection?.fileId;
+        const refresh = async () => {
+            checkCancelled();
+            if (selection) {
+                if (!platformId) platformId = await ModioApi.resolvePlatformIdByNameId(nameId);
+                if (!platformId) throw new Error(t("mod.noDownloadableVersion"));
+                const files = await ModioApi.getModFiles(platformId);
+                return downloadTarget(files.find(file => String(file.id) === fileId), platformId, fileId, version, fileSize);
             }
-            const freshInfo = await ModioApi.getModInfoByName(modInfo.nameId);
-            const freshUrl = freshInfo?.modfile?.download?.binary_url;
-            const freshVersion = freshInfo?.modfile?.version || freshInfo?.modfile?.filename;
-            if (freshUrl && freshUrl !== storedUrl && freshVersion === version) {
-                if (freshInfo.modfile.filesize) fileSize = freshInfo.modfile.filesize;
-                await doDownload(freshUrl);
-            } else {
-                throw firstError;
+            const info = await ModioApi.getModInfoByName(nameId);
+            if (!info || info.name_id !== nameId || (platformId && info.id !== platformId)) {
+                throw new Error(t("download.targetChanged"));
+            }
+            platformId = info.id;
+            return downloadTarget(info.modfile, platformId, fileId, version, fileSize);
+        };
+
+        // Catalog and version selection already fetched the scan with the exact URL.
+        // A saved URL on its own carries no verdict; resolve it before fetching bytes.
+        if (modioFile && storedUrl && modioFile.download?.binary_url !== storedUrl) {
+            throw new Error(t("download.targetChanged"));
+        }
+        let target = modioFile
+            ? downloadTarget(modioFile, platformId, fileId, version, fileSize)
+            : await refresh();
+        fileId = String(target.id);
+        const cachePath = await CacheApi.getModCachePath(fileName, version);
+        let approved: typeof target | undefined;
+        let canRefresh = !selection?.pinned && !!storedUrl && version !== "-";
+        for (;;) {
+            checkCancelled();
+            if (target.checksum && (approved?.checksum !== target.checksum || approved.filename !== target.filename ||
+                approved.version !== target.version || approved.filesize !== target.filesize)) {
+                if (!await confirmDownloadRisk(displayName || nameId, target, cancelled)) {
+                    throw new DownloadError(t("downloadRisk.cancelled"), undefined, "cancelled");
+                }
+                approved = target;
+                target = await refresh();
+                continue;
+            }
+            try {
+                await DownloadApi.downloadFile(target.url, cachePath, target.checksum
+                    ? {timeoutSecs: 900, checksumType: "md5", checksum: target.checksum, resume: false}
+                    : {timeoutSecs: 900, resume: true}, onProgress);
+                break;
+            } catch (error) {
+                if (!canRefresh || !(error instanceof DownloadError) || ![401, 403, 404, 410].includes(error.httpStatus)) {
+                    throw error;
+                }
+                canRefresh = false;
+                const fresh = await refresh();
+                if (fresh.url === target.url) throw error;
+                target = fresh;
             }
         }
 
@@ -361,7 +401,8 @@ export class ModioApi {
             throw new Error(`${t("Downloaded file is corrupted")}: ${modInfo.displayName}`);
         }
 
-        onProgress?.(fileSize, fileSize);
+        checkCancelled();
+        onProgress?.(target.filesize, target.filesize);
         return {cachePath, downloaded: true};
     }
 

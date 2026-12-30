@@ -1,5 +1,6 @@
 import {invoke} from '@tauri-apps/api/core';
 import {drgStoreForPak} from '@/apis/IntegrateApi';
+import {StorageAPI} from '@/storage';
 import type {CompleteModData} from '@/storage/dao/ModDAO';
 import type {ProfileModData} from '@/storage/dao/ProfileDAO';
 import {md5} from '@/utils/CryptApi';
@@ -62,7 +63,10 @@ export async function inspectManifest(
         assetPaths?.drgZipPath || "",
         assetPaths?.rcZipPath || "",
     );
-    const stats = await invoke<ManifestStat[]>('install_manifest_stats', { paths, modCount });
+    const [stats, compressModPak] = await Promise.all([
+        invoke<ManifestStat[]>('install_manifest_stats', {paths, modCount}),
+        StorageAPI.getSettings().then(settings => settings.getIntegratorCompressModPak()),
+    ]);
 
     const modEntries = enabledMods.map((mod, index) => {
         const [fileSize, mtime, isUnpacked] = stats[index];
@@ -87,9 +91,10 @@ export async function inspectManifest(
         mods: modEntries,
         roomReceiver: room.resource,
         ue4ssMode: ue4ssEnabled ? "Enabled" : "Disabled",
+        compressModPak,
         ue4ssZip: asset(modCount),
         drgZip: asset(modCount + 1),
         rcZip: asset(modCount + 2),
     };
-    return {hash: await md5(JSON.stringify(manifest)), files: modEntries};
+    return {hash: await md5(JSON.stringify(manifest)), files: modEntries, compressModPak};
 }

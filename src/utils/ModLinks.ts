@@ -1,10 +1,18 @@
+import {NexusModsApi, type NexusModsParsedUrl} from '@/apis/nexusmods';
+
 export function splitModLinks(text: string): string[] {
     return [...new Set(text.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
 }
 
-/** Only recognize mod pages supported by the DRG importer, never arbitrary clipboard text. */
-export function parseModLink(link: string): {source: 'modio' | 'modcat'; id: string} | undefined {
-    if (link.length > 4096 || !/^https:\/\//i.test(link) || /[\s\\]/.test(link)) return;
+type ModLink = {source: 'modio' | 'modcat'; id: string}
+    | ({source: 'nexusmods'} & NexusModsParsedUrl);
+
+/** Only accept supported mod pages and Nexus manager links, never arbitrary clipboard text. */
+export function parseModLink(link: string): ModLink | undefined {
+    if (link.length > 4096 || /[\s\\]/.test(link)) return;
+    const nexus = NexusModsApi.parseModLinks(link);
+    if (nexus) return {source: 'nexusmods', ...nexus};
+    if (!/^https:\/\//i.test(link)) return;
     let url: URL;
     try {
         url = new URL(link);

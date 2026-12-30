@@ -7,7 +7,8 @@
 body::before {
     background-image: url("https://www.loliapi.com/acg/pc/") !important;
     opacity: 0.1;
-    z-index: 9999 !important;
+    /* 仅覆盖页面，保持弹窗和下拉菜单清晰。 */
+    z-index: 999;
 }
 
 .app-header .ant-btn-primary:not([disabled]):not(.ant-btn-dangerous)::before {

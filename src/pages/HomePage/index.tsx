@@ -3,22 +3,21 @@ import {t} from "i18next";
 import {
     Button, Checkbox, Divider, Dropdown,
     Flex, message, Select,
-    SelectProps, Space, Spin, Tooltip, TreeProps, Typography,
+    SelectProps, Spin, Tooltip, TreeProps,
 } from 'antd';
 import {
-    CheckSquareOutlined, ClearOutlined, CloseCircleOutlined, CloseOutlined, CopyOutlined,
+    ClearOutlined, CloseCircleOutlined, CloseOutlined, CopyOutlined,
     DeleteOutlined,
-    EditOutlined, FieldTimeOutlined, LoadingOutlined, MinusSquareOutlined, PauseCircleOutlined, PlayCircleOutlined,
-    PlusCircleOutlined, SaveOutlined, SortAscendingOutlined, SortDescendingOutlined, SyncOutlined,
+    EditOutlined, FieldTimeOutlined, LoadingOutlined, PauseCircleOutlined, PlayCircleOutlined,
+    PlusCircleOutlined, QuestionCircleOutlined, SaveOutlined, SortAscendingOutlined, SortDescendingOutlined, SyncOutlined,
     WarningOutlined
 } from "@ant-design/icons";
-import * as checkbox from "antd/es/checkbox";
 
 import {openWindow} from "@/dialogs/AddModDialog/open";
 import ProfileEditDialog from "@/dialogs/ProfileEditDialog/index.tsx";
 import {InputDialog} from "@/dialogs/InputDialog.tsx";
 import {ModListStore, type ListChange} from "./ModListStore";
-import {copyLinks, exportMod, readInstallState, updateProfileMods} from "./HomeActions";
+import {copyLinks, exportMod, readInstallState, revealLocalMod, updateProfileMods} from "./HomeActions";
 import {enqueueListWrite} from "@/services/ListWrites";
 import {downloadSelection} from "@/services/ModDownloads";
 import {installCurrentProfile} from "@/components/InstallActions";
@@ -39,20 +38,19 @@ import {SearchBox} from "@/pages/HomePage/SearchBox.tsx";
 import type {CompleteModData} from "@/storage/dao/ModDAO";
 import type {ProfileTreeEdit} from "@/models/profile/types";
 import {TreeView} from "./TreeView.tsx";
+import {MoveToGroup} from "./TreeViewItem";
 import {IoC} from "@/core/IoC.ts";
 import {runTask} from '@/services/RunTask';
 import type {RoomSyncStatus} from "@/services/InstallManifest";
-
 
 interface ModListPageState {
     profileOptions?: SelectProps['options'];
     treeProfileId?: number;
     treeData?: TreeProps['treeData'];
-    isMultiSelect?: boolean;
-    expandedKeys?: any[];
+    expandedKeys?: string[];
     searchExpandedKeys?: string[];
     selectedKeys?: any[];
-    checkedKeys?: any[];
+    checkedKeys: string[];
     defaultProfile?: string;
     loading?: boolean;
     leafKeys: string[];
@@ -74,6 +72,7 @@ export class HomePage extends BasePage<any, ModListPageState> {
     private profileListLoad = 0;
     private list?: ModListStore;
     private filters: string[] = [];
+    private readonly searchCollapsed = new Set<string>();
     private updatesDuringLoad?: Map<number, CompleteModData>;
     private filterFrame?: number;
     private manifestFrame?: number;
@@ -94,7 +93,6 @@ export class HomePage extends BasePage<any, ModListPageState> {
             leafKeys: [],
             enableCount: 0,
             totalCount: 0,
-            sortOrder: "name_asc",
             hasUnsavedChanges: false,
         }
 
@@ -137,40 +135,11 @@ export class HomePage extends BasePage<any, ModListPageState> {
         });
     };
 
-    /** 多选时用勾选列表，否则用高亮列表（兼容） */
-    private getBulkOpKeys(): string[] {
-        return this.state.isMultiSelect ? (this.state.checkedKeys || []) : (this.state.selectedKeys || []);
-    }
-
-    private isAllSelected(): boolean {
-        const allKeys = this.state.leafKeys;
-        if (allKeys.length === 0) return false;
-        const checkedSet = new Set(this.getBulkOpKeys());
-        return allKeys.every(key => checkedSet.has(key));
-    }
-
-    @autoBind
-    private onMultiSelectAllClick() {
-        const allKeys = this.state.leafKeys;
-        const isAllSelected = this.isAllSelected();
-        this.setState({ checkedKeys: isAllSelected ? [] : allKeys });
-    }
-
-    // Multi Operations
-    @autoBind
-    private onMultiCheckboxChange(e: checkbox.CheckboxChangeEvent) {
-        const enabled = e.target.checked;
-        this.setState((state) => ({
-            isMultiSelect: enabled,
-            checkedKeys: enabled ? (state.selectedKeys?.length ? [...state.selectedKeys] : []) : [],
-        }));
-    }
-
     @autoBind
     private async onMultiDeleteClick() {
         const list = this.list;
         if (!list) return;
-        const modIds = list.selection(this.getBulkOpKeys(), item => item.modId);
+        const modIds = list.selection(this.state.checkedKeys, item => item.modId);
         if (!modIds.length) return;
 
         const confirm = await MessageBox.confirm({
@@ -186,21 +155,21 @@ export class HomePage extends BasePage<any, ModListPageState> {
     @autoBind
     private async onMultiEnableClick(isEnable: boolean) {
         const list = this.list;
-        if (list) await list.setEnabled(list.selection(this.getBulkOpKeys(), item => item.id!), isEnable);
+        if (list) await list.setEnabled(list.selection(this.state.checkedKeys, item => item.id!), isEnable);
     }
 
     @autoBind
     private async onMultiUpdateClick() {
         const list = this.list;
         if (!list) return;
-        const mods = list.selection(this.getBulkOpKeys(), (_, mod) => mod);
+        const mods = list.selection(this.state.checkedKeys, (_, mod) => mod);
         if (mods.length) await downloadSelection(mods, list.profile.id!);
     }
 
     @autoBind
     private async onMultiCopyClick() {
         const list = this.list;
-        if (list) await copyLinks(list.selection(this.getBulkOpKeys(), (_, mod) => mod), 'selection');
+        if (list) await copyLinks(list.selection(this.state.checkedKeys, (_, mod) => mod), 'selection');
     }
 
     // Menu Bar Operations
@@ -288,11 +257,11 @@ export class HomePage extends BasePage<any, ModListPageState> {
     }
 
     private applyTreeEdit(profileId: number, edit: ProfileTreeEdit) {
+        if (this.list?.profile.id !== profileId || (this.state.searchExpandedKeys && !('profileModIds' in edit))) return;
         return this.enqueueTreeChange(async () => {
             await homeService.applyEdit(profileId, edit);
-            if ('order' in edit) {
-                this.setState(state => state.treeProfileId === profileId ? {sortOrder: edit.order} : null);
-            }
+            this.setState(state => state.treeProfileId === profileId
+                ? {sortOrder: 'order' in edit ? edit.order : undefined} : null);
         });
     }
 
@@ -354,13 +323,21 @@ export class HomePage extends BasePage<any, ModListPageState> {
     }
 
     @autoBind
-    private onTreeNodeExpand(keys) {
-        if (this.state.searchExpandedKeys) this.setState({searchExpandedKeys: keys});
-        else this.setState({expandedKeys: keys});
+    private onTreeNodeExpand(keys: string[], key: string, expanded: boolean) {
+        if (!this.list || this.list.profile.id !== this.state.treeProfileId) return;
+        if (this.state.searchExpandedKeys) {
+            if (expanded) this.searchCollapsed.delete(key);
+            else this.searchCollapsed.add(key);
+            this.setState({searchExpandedKeys: keys});
+            return;
+        }
+        this.setState({expandedKeys: keys});
+        this.list.setExpanded(key, expanded);
     };
 
     @autoBind
     private onTreeRightClick(info) {
+        if (this.state.checkedKeys.includes(info.node.key)) return;
         this.setState({
             selectedKeys: [info.node.key],
         })
@@ -388,8 +365,8 @@ export class HomePage extends BasePage<any, ModListPageState> {
             ++this.manifestRequest;
             this.setState({
                 treeProfileId: undefined, treeData: undefined, selectedKeys: [], checkedKeys: [],
-                expandedKeys: [], leafKeys: [], enableCount: 0, totalCount: 0, loading: true,
-                hasUnsavedChanges: false, roomSync: undefined, sortOrder: "name_asc",
+                expandedKeys: [], searchExpandedKeys: undefined, leafKeys: [], enableCount: 0, totalCount: 0, loading: true,
+                hasUnsavedChanges: false, roomSync: undefined, sortOrder: undefined,
             });
         }
 
@@ -400,6 +377,7 @@ export class HomePage extends BasePage<any, ModListPageState> {
             if (!list || stale()) return;
             for (const mod of updates.values()) list.updateMod(mod);
             this.updatesDuringLoad = undefined;
+            if (list.profile.id !== this.list?.profile.id) this.searchCollapsed.clear();
             this.list = list;
             this.showList(list, resetProfile);
             await this.refreshUnsavedState();
@@ -420,14 +398,15 @@ export class HomePage extends BasePage<any, ModListPageState> {
             return {
                 treeProfileId: list.profile.id,
                 defaultProfile: list.profile.name,
-                treeData, leafKeys, searchExpandedKeys,
-                expandedKeys: reset ? expandedKeys : state.expandedKeys,
+                treeData, leafKeys, expandedKeys,
+                searchExpandedKeys: this.searchCollapsed.size
+                    ? searchExpandedKeys?.filter(key => !this.searchCollapsed.has(key)) : searchExpandedKeys,
                 selectedKeys: reset ? [] : keepVisible(state.selectedKeys),
                 checkedKeys: reset ? [] : keepVisible(state.checkedKeys),
                 enableCount: list.enableCount,
                 totalCount: list.entries.size,
                 loading: reset ? false : state.loading,
-                sortOrder: reset ? 'name_asc' : state.sortOrder,
+                sortOrder: reset ? undefined : state.sortOrder,
                 roomSync: reset ? undefined : state.roomSync,
                 hasUnsavedChanges: reset ? false : state.hasUnsavedChanges,
             };
@@ -436,7 +415,10 @@ export class HomePage extends BasePage<any, ModListPageState> {
 
     @autoBind
     private filterList(filters?: string[]) {
-        if (filters) this.filters = filters;
+        if (filters) {
+            this.searchCollapsed.clear();
+            this.filters = filters;
+        }
         if (this.filterFrame != null) return;
         this.filterFrame = requestAnimationFrame(() => {
             this.filterFrame = undefined;
@@ -486,6 +468,9 @@ export class HomePage extends BasePage<any, ModListPageState> {
             case "copy_link":
                 if (entry) await copyLinks([entry.mod], 'single');
                 break;
+            case "reveal_local":
+                if (entry) await revealLocalMod(entry.mod);
+                break;
             case "export":
                 if (entry) await exportMod(entry.item);
                 break;
@@ -494,7 +479,6 @@ export class HomePage extends BasePage<any, ModListPageState> {
 
     async componentDidMount(): Promise<void> {
         const generation = ++this.eventGeneration;
-        this.hookWindowResized();
         const reset = async () => {
             await Promise.all([this.updateProfileSelect(), this.updateTreeView(true)]);
         };
@@ -530,13 +514,69 @@ export class HomePage extends BasePage<any, ModListPageState> {
         this.listeners = [];
     }
 
+    private renderListHeader() {
+        const {treeProfileId, checkedKeys, leafKeys, sortOrder, roomSync, searchExpandedKeys} = this.state;
+        const count = checkedKeys.length;
+        const allChecked = count > 0 && count === leafKeys.length;
+        const nextOrder = sortOrder === 'name_asc' ? 'name_desc' : 'name_asc';
+
+        return (
+            <div className="mod-list-header">
+                <Checkbox aria-label={t("modList.selectAll")} checked={allChecked}
+                          indeterminate={count > 0 && !allChecked} disabled={!leafKeys.length}
+                          onChange={() => this.setState({checkedKeys: allChecked ? [] : leafKeys})}/>
+                {count > 0 ? (
+                    <div className="mod-list-batch" role="toolbar" aria-label={t("modList.bulkActions")}>
+                        <strong role="status">{t("modList.selected", {count})}</strong>
+                        <Button type="text" size="small" icon={<PlayCircleOutlined/>}
+                                onClick={() => this.onMultiEnableClick(true)}>{t("Enable")}</Button>
+                        <Button type="text" size="small" icon={<PauseCircleOutlined/>}
+                                onClick={() => this.onMultiEnableClick(false)}>{t("Disable")}</Button>
+                        <Button type="text" size="small" icon={<SyncOutlined/>}
+                                onClick={this.onMultiUpdateClick}>{t("Update")}</Button>
+                        {this.list && <MoveToGroup list={this.list} checkedKeys={checkedKeys}
+                                                  onMoveNode={move => this.applyTreeEdit(treeProfileId, move)}/>}
+                        <Button type="text" size="small" icon={<CopyOutlined/>}
+                                onClick={this.onMultiCopyClick}>{t("Copy")}</Button>
+                        <Button type="text" size="small" danger icon={<CloseCircleOutlined/>}
+                                onClick={this.onMultiDeleteClick}>{t("Delete")}</Button>
+                        <Button type="text" size="small" icon={<CloseOutlined/>}
+                                onClick={() => this.setState({checkedKeys: []})}>{t("modList.clearSelection")}</Button>
+                    </div>
+                ) : (
+                    <>
+                        <button type="button" className="mod-list-sort"
+                                disabled={!leafKeys.length || searchExpandedKeys != null}
+                                title={t(nextOrder === 'name_asc' ? 'Name A → Z' : 'Name Z → A')}
+                                onClick={() => this.applyTreeEdit(treeProfileId, {order: nextOrder})}>
+                            {t("modList.name")}
+                            {sortOrder === 'name_desc' ? <SortDescendingOutlined/> : <SortAscendingOutlined/>}
+                        </button>
+                        <span>{t("modList.version")}</span>
+                        <span>{t("modList.gameVersion")}</span>
+                        <span>{t("Tags")}</span>
+                        <span className="mod-list-center">{t("Enable")}</span>
+                        {roomSync && (
+                            <Tooltip title={t(`roomSync.${roomSync}`)} trigger="click">
+                                <button type="button" className="mod-list-sync-help">
+                                    {t("roomSync.label")} <QuestionCircleOutlined/>
+                                </button>
+                            </Tooltip>
+                        )}
+                    </>
+                )}
+            </div>
+        );
+    }
+
     render() {
-        const {treeProfileId} = this.state;
+        const {treeProfileId, roomSync, checkedKeys, sortOrder} = this.state;
         return (
             <div className="mod-list-page-card">
                 <ProfileEditDialog ref={this.profileEditDialogRef}/>
                 <InputDialog ref={this.inputDialogRef}/>
                 <Spin spinning={this.state.loading}
+                      styles={{root: {height: '100%'}, container: {height: '100%'}}}
                       delay={500}
                       size={"large"}
                       indicator={null}
@@ -558,10 +598,9 @@ export class HomePage extends BasePage<any, ModListPageState> {
                           </Flex>
                       }
                 >
-                    <Flex vertical={true}>
-                        <Space separator={<Divider orientation="vertical"/>} size={2}
-                               className="home-menu-bar">
-                            <Typography.Link>
+                    <Flex vertical style={{height: '100%'}}>
+                        <Flex align="center" gap={2} className="home-menu-bar">
+                            <Flex>
                                 <Tooltip title={t("Save Changes")}>
                                     <Button icon={<SaveOutlined/>} type={"text"}
                                             className={`tour-step-save ${this.state.hasUnsavedChanges ? "save-btn-unsaved" : ""}`}
@@ -588,10 +627,11 @@ export class HomePage extends BasePage<any, ModListPageState> {
                                 <Tooltip title={t("Check Conflicts")}>
                                     <Button icon={<WarningOutlined/>} type={"text"} onClick={this.onMenuBarCheckConflictsClick}/>
                                 </Tooltip>
-                            </Typography.Link>
-                            <Typography.Link>
+                            </Flex>
+                            <Divider orientation="vertical"/>
+                            <Flex>
                                 <Dropdown
-                                    disabled={treeProfileId == null}
+                                    disabled={treeProfileId == null || this.state.searchExpandedKeys != null}
                                     menu={{
                                         items: [
                                             {
@@ -628,18 +668,18 @@ export class HomePage extends BasePage<any, ModListPageState> {
                                             },
                                         ],
                                         onClick: ({key}) => this.applyTreeEdit(treeProfileId, {order: key}),
-                                        selectedKeys: [this.state.sortOrder || 'name_asc'],
+                                        selectedKeys: sortOrder ? [sortOrder] : [],
                                     }}
                                 >
                                     <Tooltip title={t("Sort")}>
                                         <Button icon={<SortAscendingOutlined/>} type={"text"} />
                                     </Tooltip>
                                 </Dropdown>
-                            </Typography.Link>
-                            <Typography.Link className="tour-step-profile">
+                            </Flex>
+                            <Divider orientation="vertical"/>
+                            <Flex className="tour-step-profile" align="center">
                                 <Select
                                     size={"small"}
-                                    className="w-300"
                                     value={this.state.defaultProfile}
                                     options={this.state.profileOptions}
                                     onChange={this.onSelectChange}
@@ -647,26 +687,23 @@ export class HomePage extends BasePage<any, ModListPageState> {
                                 <Tooltip title={t("Edit Profile")}>
                                     <Button icon={<EditOutlined/>} type={"text"} onClick={this.onEditProfileClick}/>
                                 </Tooltip>
-                            </Typography.Link>
-                            <Typography.Link>
-                                <SearchBox onFilter={this.filterList}/>
-                            </Typography.Link>
-                        </Space>
-                        <div style={{
-                            height: window.innerHeight - 145,
-                            overflow: "hidden",
-                            position: "relative",
-                        }}>
+                            </Flex>
+                            <Divider orientation="vertical"/>
+                            <SearchBox onFilter={this.filterList}/>
+                            <CountLabel enableCount={this.state.enableCount} totalCount={this.state.totalCount}/>
+                        </Flex>
+                        <div className="mod-list-sheet" data-room-sync={roomSync}
+                             data-selecting={checkedKeys.length > 0 || undefined}>
+                            {this.renderListHeader()}
                             {treeProfileId != null && this.list && <TreeView
                                 list={this.list}
                                 key={treeProfileId}
                                 treeData={this.state.treeData}
-                                roomSync={this.state.roomSync}
-                                isMultiSelect={this.state.isMultiSelect}
+                                roomSync={roomSync}
                                 expandedKeys={this.state.searchExpandedKeys ?? this.state.expandedKeys}
                                 selectedKeys={this.state.selectedKeys}
-                                checkedKeys={this.state.checkedKeys}
-                                height={window.innerHeight - 145}
+                                checkedKeys={checkedKeys}
+                                filtering={this.state.searchExpandedKeys != null}
                                 onMenuClick={(key, nodeKey) => this.onMenuClick(treeProfileId, key, nodeKey)}
                                 onMoveNode={move => this.applyTreeEdit(treeProfileId, move)}
                                 onDropFiles={(paths, folderId) => this.importDroppedFiles(treeProfileId, paths, folderId)}
@@ -676,56 +713,6 @@ export class HomePage extends BasePage<any, ModListPageState> {
                                 onTreeRightClick={this.onTreeRightClick}
                             />}
                         </div>
-                        <Flex className="home-footer-bar" gap={4} align="center"
-                              style={{ position: "relative", zIndex: 5 }}>
-                            <Checkbox onChange={this.onMultiCheckboxChange}
-                            />
-                            {
-                                this.state.isMultiSelect === true &&
-                                <Space size={4} className="mr-auto">
-                                    <Button type="text"
-                                            size={"small"}
-                                            icon={this.isAllSelected() ? <MinusSquareOutlined/> : <CheckSquareOutlined/>}
-                                            onClick={this.onMultiSelectAllClick}>
-                                        {this.isAllSelected() ? t("Deselect All") : t("All")}
-                                    </Button>
-                                    <Button type="text"
-                                            size={"small"}
-                                            icon={<CloseCircleOutlined/>}
-                                            onClick={this.onMultiDeleteClick}>
-                                        {t("Delete")}
-                                    </Button>
-                                    <Button type="text" size={"small"}
-                                            icon={<PlayCircleOutlined/>}
-                                            onClick={() => this.onMultiEnableClick(true)}>
-                                        {t("Enable")}
-                                    </Button>
-                                    <Button type="text" size={"small"}
-                                            icon={<PauseCircleOutlined/>}
-                                            onClick={() => this.onMultiEnableClick(false)}>
-                                        {t("Disable")}
-                                    </Button>
-                                    <Button type="text" size={"small"}
-                                            icon={<SyncOutlined/>}
-                                            onClick={this.onMultiUpdateClick}>
-                                        {t("Update")}
-                                    </Button>
-                                    <Button type="text" size={"small"}
-                                            icon={<CopyOutlined/>}
-                                            onClick={this.onMultiCopyClick}>
-                                        {t("Copy")}
-                                    </Button>
-                                </Space>
-                            }
-                            {!this.state.isMultiSelect && this.state.roomSync && (
-                                <Tooltip title={t(`roomSync.${this.state.roomSync}`)}>
-                                    <Typography.Text type="secondary" style={{fontSize: 12}}>
-                                        {t(`roomSync.status.${this.state.roomSync}`)}
-                                    </Typography.Text>
-                                </Tooltip>
-                            )}
-                            <CountLabel enableCount={this.state.enableCount} totalCount={this.state.totalCount}/>
-                        </Flex>
                     </Flex>
                 </Spin>
             </div>

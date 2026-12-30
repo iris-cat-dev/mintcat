@@ -18,7 +18,7 @@ export const OnlineTab = React.forwardRef<{submit: () => string[]}, {text: strin
             <Form.Item label={t("Mod Links")} required extra={t("modImport.linkHint")}>
                 <TextArea value={url}
                           onChange={e => setUrl(e.target.value)}
-                          placeholder="https://mod.io/g/drg/m/xxx&#10;https://modcat.top/#/modDetail?ModId=xxx"
+                          placeholder="https://mod.io/g/drg/m/xxx&#10;https://modcat.top/#/modDetail?ModId=xxx&#10;https://www.nexusmods.com/deeprockgalactic/mods/123"
                           rows={8}
                 />
             </Form.Item>

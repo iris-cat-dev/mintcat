@@ -19,10 +19,10 @@ import type {SearchSortBy, SearchSortOrder} from './SearchViewModel';
 import {SearchSource, initializeSearchProviders} from '@/apis/search';
 import {AddModType} from '@/dialogs/AddModDialog';
 import {openWindow} from '@/dialogs/AddModDialog/open';
+import {useEventListener} from '@/events';
 import './styles.css';
 
-// mod.io 排序选项：value 为 sortBy_sortOrder，便于与 state 同步
-const MODIO_SORT_OPTIONS: { value: string; sortBy: SearchSortBy; sortOrder: SearchSortOrder }[] = [
+const SORT_OPTIONS: { value: string; sortBy: SearchSortBy; sortOrder: SearchSortOrder }[] = [
     { value: 'date_desc', sortBy: 'date', sortOrder: 'desc' },
     { value: 'downloads_desc', sortBy: 'downloads', sortOrder: 'desc' },
     { value: 'rating_desc', sortBy: 'rating', sortOrder: 'desc' },
@@ -68,6 +68,11 @@ export function SearchPage() {
         initializeSearchProviders();
         void loadInitial();
     }, [loadInitial]);
+
+    useEventListener('active-game-change', () => refresh());
+    useEventListener('user-setting-dialog-closed', () => {
+        if (state?.currentSource === SearchSource.NEXUSMODS && state.error) return refresh();
+    });
 
     // 监听窗口大小变化
     useEffect(() => {
@@ -130,10 +135,9 @@ export function SearchPage() {
         [switchSource]
     );
 
-    // 处理 mod.io 排序变更
     const handleSortChange = useCallback(
         (value: string) => {
-            const option = MODIO_SORT_OPTIONS.find((o) => o.value === value);
+            const option = SORT_OPTIONS.find((o) => o.value === value);
             if (option) setSort(option.sortBy, option.sortOrder);
         },
         [setSort]
@@ -197,7 +201,7 @@ export function SearchPage() {
     // 渲染空状态
     const renderEmpty = () => (
         <Empty
-            description={t('No results found')}
+            description={state?.currentSource === SearchSource.NEXUSMODS && state.error || t('No results found')}
             style={{marginTop: 60}}
         />
     );
@@ -227,15 +231,14 @@ export function SearchPage() {
                             options={sourceOptions}
                             onChange={handleSourceChange}
                             disabled={isLoading}
-                            style={{width: 110}}
+                            style={{width: 128}}
                         />
                     )}
 
-                    {/* mod.io 排序（仅当前源为 mod.io 时显示） */}
-                    {state?.currentSource === SearchSource.MODIO && (
+                    {(state?.currentSource === SearchSource.MODIO || state?.currentSource === SearchSource.NEXUSMODS) && (
                         <Select
                             value={`${state?.sortBy ?? 'date'}_${state?.sortOrder ?? 'desc'}`}
-                            options={MODIO_SORT_OPTIONS.map((o) => ({
+                            options={SORT_OPTIONS.map((o) => ({
                                 value: o.value,
                                 label: t(
                                     o.value === 'date_desc'

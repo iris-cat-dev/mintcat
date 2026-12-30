@@ -2,7 +2,7 @@
 export function redact(text: string): string {
     return text
         .replace(/((?:https?|socks[45]h?):\/\/)[^/\s@]+@/gi, '$1[REDACTED]@')
-        .replace(/((?:https?|mintcat):\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi, '$1?[REDACTED]')
+        .replace(/((?:https?|mintcat|nxm):\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi, '$1?[REDACTED]')
         .replace(/((?:authorization|cookie|token|api[-_]?key|password|secret|oauth|signature)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n,}]+)/gi, '$1[REDACTED]')
         .replace(/\bBearer\s+[^\s,"']+/gi, 'Bearer [REDACTED]')
         .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[REDACTED]');

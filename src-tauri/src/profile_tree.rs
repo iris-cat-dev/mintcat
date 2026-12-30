@@ -91,6 +91,15 @@ pub(crate) struct ImportMod {
     download_url: String,
     file_size: i64,
     updated: i64,
+    pin: Option<ImportPin>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportPin {
+    file_id: i64,
+    version: String,
+    size: i64,
 }
 
 impl Tree<'_> {
@@ -99,6 +108,7 @@ impl Tree<'_> {
         self.parent(Key::Folder(folder))?;
         let item = match input {
             ImportItem::Cached { existing, source, name } => {
+                ensure!(source != "nexusmods", "Nexus imports require a game-specific URL");
                 ensure!(self.tx.prepare(
                     "SELECT 1 FROM mods WHERE mod_id=?1 AND source_type=?2 AND name_id=?3"
                 )?.exists(params![existing, source, name])?, "Mod changed");
@@ -107,7 +117,23 @@ impl Tree<'_> {
             ImportItem::New(item) => item,
         };
         let local = item.source == "Local";
-        ensure!(local || matches!(item.source.as_str(), "Modio" | "modcat"), "Unknown source");
+        let nexus = item.source == "nexusmods";
+        ensure!(local || nexus || matches!(item.source.as_str(), "Modio" | "modcat"), "Unknown source");
+        ensure!(item.pin.is_none() || nexus, "Unexpected file selection");
+        if nexus {
+            let game: String = self.tx.query_row(
+                "SELECT g.name FROM profiles p JOIN games g ON p.game_id=g.id WHERE p.id=?1",
+                [self.profile], |row| row.get(0),
+            )?;
+            let url = crate::library_import::nexus_url(&game, item.platform_id, None);
+            ensure!(url.as_ref() == Some(&item.url) && item.name_id == item.platform_id.to_string(),
+                    "Nexus mod does not belong to this game");
+            // The only durable download locator is a public file page, never a signed URL.
+            let latest = item.download_url.strip_prefix(&item.url)
+                .and_then(|s| s.strip_prefix("?tab=files&file_id="))
+                .and_then(|s| s.parse::<i64>().ok());
+            ensure!(latest.is_some_and(|id| id > 0), "Invalid Nexus file URL");
+        }
         ensure!(!item.url.is_empty(), "Missing mod URL or path");
         // The URL is globally unique; only online items have a platform-specific identity.
         let existing: Option<i64> = self.tx.query_row(
@@ -140,7 +166,21 @@ impl Tree<'_> {
             )?;
             id
         };
-        self.associate(folder, id, local)
+        let added = self.associate(folder, id, local)?;
+        if let (true, Some(pin)) = (added, item.pin) {
+            ensure!(pin.file_id > 0 && !pin.version.is_empty() && pin.version != "-" && pin.size >= 0,
+                    "Invalid Nexus file selection");
+            let member: i64 = self.tx.query_row(
+                "UPDATE profile_mods SET used_version=?3 WHERE profile_id=?1 AND mod_id=?2 RETURNING id",
+                params![self.profile, id, pin.version], |row| row.get(0),
+            )?;
+            self.tx.execute(
+                "INSERT INTO profile_mod_files(profile_mod_id,version,file_id,cache_path,file_size)
+                 VALUES(?1,?2,?3,'',?4)",
+                params![member, pin.version, pin.file_id.to_string(), pin.size],
+            )?;
+        }
+        Ok(added)
     }
 
     fn associate(&self, folder: i64, id: i64, local: bool) -> Result<bool> {
@@ -192,7 +232,7 @@ impl Tree<'_> {
 
     // Write only structural fields. A checkbox, version selection or room flag
     // edited since the gesture started must not be replaced by UI snapshot data.
-    fn order(&self, parent: Option<i64>, keys: &[Key]) -> Result<()> {
+    fn order(&self, parent: Option<i64>, keys: impl IntoIterator<Item = Key>) -> Result<()> {
         let mut folder = self.tx.prepare_cached(
             "UPDATE profile_folders SET parent_folder_id=?1, sort_order=?2, updated_at=unixepoch()
              WHERE profile_id=?3 AND id=?4 AND (parent_folder_id IS NOT ?1 OR sort_order<>?2)",
@@ -201,7 +241,7 @@ impl Tree<'_> {
             "UPDATE profile_mods SET parent_folder_id=?1, sort_order=?2, updated_at=unixepoch()
              WHERE profile_id=?3 AND mod_id=?4 AND (parent_folder_id IS NOT ?1 OR sort_order<>?2)",
         )?;
-        for (index, &key) in keys.iter().enumerate() {
+        for (index, key) in keys.into_iter().enumerate() {
             let (stmt, id) = match key {
                 Key::Folder(id) => (&mut folder, id),
                 Key::Mod(id) => (&mut member, id),
@@ -235,7 +275,7 @@ impl Tree<'_> {
             .context("Missing drag source")?;
         keys.remove(from);
         if old != parent {
-            self.order(old, &keys)?;
+            self.order(old, keys)?;
             keys = self.children(parent)?;
         }
         let index = match position {
@@ -248,7 +288,42 @@ impl Tree<'_> {
             }
         };
         keys.insert(index, source);
-        self.order(parent, &keys)
+        self.order(parent, keys)
+    }
+
+    // Membership changes carry association IDs, never positions from a filtered view.
+    // Only incoming members move; existing siblings keep their full relative order.
+    pub(crate) fn move_mods(&self, ids: &[i64], parent: Option<i64>) -> Result<()> {
+        ensure!(!ids.is_empty(), "Empty mod selection");
+        if let Some(id) = parent {
+            self.parent(Key::Folder(id))?;
+        }
+        let mut unique = HashSet::with_capacity(ids.len());
+        let mut sources = HashSet::new();
+        let mut moving = Vec::with_capacity(ids.len());
+        let mut membership = self.tx.prepare_cached(
+            "SELECT mod_id, parent_folder_id FROM profile_mods WHERE profile_id=? AND id=?",
+        )?;
+        for &id in ids {
+            ensure!(unique.insert(id), "Duplicate profile mod");
+            let (key, source) = membership
+                .query_row([self.profile, id], |r| {
+                    Ok((Key::Mod(r.get(0)?), r.get::<_, Option<i64>>(1)?))
+                })
+                .context("Profile mod no longer exists")?;
+            if source != parent {
+                sources.insert(source);
+                moving.push(key);
+            }
+        }
+        if moving.is_empty() {
+            return Ok(());
+        }
+        self.order(parent, moving.into_iter().chain(self.children(parent)?))?;
+        for source in sources {
+            self.order(source, self.children(source)?)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn sort(&self, groups: &[GroupOrder]) -> Result<()> {
@@ -266,7 +341,7 @@ impl Tree<'_> {
                 group.after.iter().all(|k| remaining.remove(k)) && remaining.is_empty(),
                 "Sorting must preserve every sibling exactly once"
             );
-            self.order(parent, &group.after)?;
+            self.order(parent, group.after.iter().copied())?;
         }
         Ok(())
     }

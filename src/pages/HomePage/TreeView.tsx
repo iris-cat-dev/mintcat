@@ -7,6 +7,8 @@ import type {RoomSyncStatus} from "@/services/InstallManifest";
 import type {ModListStore} from "./ModListStore";
 import {bindTreeDrag} from "./TreeDrag";
 
+const rowHeight = 32;
+const rowStyle = {'--mod-row-height': `${rowHeight}px`} as React.CSSProperties;
 
 export interface FolderInfo {
     key: string;
@@ -17,44 +19,50 @@ export interface TreeViewProps {
     list: ModListStore;
     treeData?: TreeProps['treeData'];
     roomSync?: RoomSyncStatus;
-    isMultiSelect?: boolean;
     expandedKeys?: any[];
     selectedKeys?: any[];
-    checkedKeys?: any[];
-    height?: number;
+    checkedKeys: string[];
+    filtering: boolean;
     onMenuClick: (key: string, nodeKey: string) => void;
     onTreeNodeSelect?: (keys: any) => void;
     onTreeNodeCheck?: (checkedKeys: any) => void;
-    onTreeNodeExpand?: (keys: any) => void;
+    onTreeNodeExpand: (keys: string[], key: string, expanded: boolean) => void;
     onTreeRightClick?: (info: any) => void;
     onMoveNode: (move: ProfileTreeMove) => void;
     onDropFiles: (paths: string[], folderId?: number) => void;
 }
 
-export class TreeView extends React.Component<TreeViewProps> {
+export class TreeView extends React.Component<TreeViewProps, {height: number}> {
+    state = {height: 0};
     private indexedTree?: TreeProps['treeData'];
     private folderItemOrderMap = new Map<string, number>();
     private readonly root = React.createRef<HTMLDivElement>();
     private unbindDrag?: () => void;
+    private readonly resize = new ResizeObserver(([entry]) => {
+        const height = Math.floor(entry.contentRect.height);
+        if (height !== this.state.height) this.setState({height});
+    });
 
     componentDidMount() {
+        this.resize.observe(this.root.current!);
         this.unbindDrag = bindTreeDrag(this.root.current!, () => this.props);
     }
 
     componentWillUnmount() {
+        this.resize.disconnect();
         this.unbindDrag?.();
     }
 
-    shouldComponentUpdate(nextProps: TreeViewProps) {
+    shouldComponentUpdate(nextProps: TreeViewProps, nextState: {height: number}) {
         return (
             nextProps.list !== this.props.list ||
             nextProps.treeData !== this.props.treeData ||
+            nextProps.filtering !== this.props.filtering ||
             nextProps.roomSync !== this.props.roomSync ||
             nextProps.expandedKeys !== this.props.expandedKeys ||
             nextProps.selectedKeys !== this.props.selectedKeys ||
             nextProps.checkedKeys !== this.props.checkedKeys ||
-            nextProps.isMultiSelect !== this.props.isMultiSelect ||
-            nextProps.height !== this.props.height
+            nextState.height !== this.state.height
         );
     }
 
@@ -63,8 +71,8 @@ export class TreeView extends React.Component<TreeViewProps> {
      */
     @autoBind
     private getFolderList(sourceKey: string): FolderInfo[] {
+        if (this.props.filtering) return [];
         const folders: FolderInfo[] = [];
-        // 使用完整树的先序索引，搜索隐藏的分组仍是可选目标。
         const excluded = new Set([sourceKey]);
         for (const [key, folder] of this.props.list.folders) {
             if (key === sourceKey || excluded.has(`folder-${folder.parentFolderId}`)) {
@@ -122,10 +130,8 @@ export class TreeView extends React.Component<TreeViewProps> {
     }
 
     @autoBind
-    private onTreeNodeExpand(keys: any) {
-        if (this.props.onTreeNodeExpand) {
-            this.props.onTreeNodeExpand(keys);
-        }
+    private onTreeNodeExpand(keys: React.Key[], {node, expanded}: {node: {key: React.Key}; expanded: boolean}) {
+        this.props.onTreeNodeExpand(keys as string[], String(node.key), expanded);
     }
 
     @autoBind
@@ -136,8 +142,13 @@ export class TreeView extends React.Component<TreeViewProps> {
     }
 
     @autoBind
-    private moveToFolder(source: string, target: string) {
-        this.props.onMoveNode({source, target, position: 'inside'});
+    private moveNode(move: ProfileTreeMove) {
+        this.props.onMoveNode(move);
+    }
+
+    @autoBind
+    private getMoveSelection(source: string) {
+        return this.props.list.moveSelection(this.props.checkedKeys, source);
     }
 
     @autoBind
@@ -156,7 +167,9 @@ export class TreeView extends React.Component<TreeViewProps> {
                 list={this.props.list}
                 onMenuClick={this.menuClick}
                 getFolders={this.getFolderList}
-                onMoveToFolder={this.moveToFolder}
+                onMoveNode={this.moveNode}
+                getMoveSelection={this.getMoveSelection}
+                filtering={this.props.filtering}
                 itemOrder={itemOrder}
             />
         );
@@ -166,25 +179,28 @@ export class TreeView extends React.Component<TreeViewProps> {
         this.buildFolderItemOrderMap();
 
         return (
-            <div className="mod-tree-drop-zone" ref={this.root}>
-                <Tree
+            <div className="mod-tree-drop-zone" ref={this.root} style={rowStyle}>
+                {this.state.height > 0 && <Tree
                     className="ant-tree-content"
                     blockNode
                     focusable={false}
                     tabIndex={-1}
                     virtual
-                    height={this.props.height ?? window.innerHeight - 145}
-                    checkable={this.props.isMultiSelect}
+                    itemHeight={rowHeight}
+                    motion={false}
+                    height={this.state.height}
+                    checkable
+                    defaultExpandParent={false}
                     expandedKeys={this.props.expandedKeys}
                     selectedKeys={this.props.selectedKeys}
-                    checkedKeys={this.props.isMultiSelect ? this.props.checkedKeys : undefined}
+                    checkedKeys={this.props.checkedKeys}
                     treeData={this.props.treeData}
                     onCheck={this.onTreeNodeCheck}
                     onSelect={this.onTreeNodeSelect}
                     onRightClick={this.onTreeRightClick}
                     onExpand={this.onTreeNodeExpand}
                     titleRender={this.onCustomTitleRender}
-                />
+                />}
             </div>
         );
     }

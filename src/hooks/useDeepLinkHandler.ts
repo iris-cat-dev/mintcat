@@ -3,10 +3,20 @@ import { onOpenUrl, getCurrent } from '@tauri-apps/plugin-deep-link';
 import { listen } from '@tauri-apps/api/event';
 import { OAuthService } from '@/services/OAuthService';
 import { AppInitializer } from '@/core/AppInitializer';
+import {t} from 'i18next';
+import {NexusModsApi} from '@/apis/nexusmods';
+import {acceptNexusCallback} from '@/apis/nexusmods/downloadWebview';
+import {IoC} from '@/core/IoC';
+import {StorageAPI} from '@/storage';
+import {ProfileService} from '@/services/ProfileService';
+import {homeService} from '@/services/HomeService';
+import {listenForManagerDownloads} from '@/services/NexusDownload';
+import {operationStatus} from '@/services/OperationStatus';
+import {reportError} from '@/services/OperationReport';
 
 /**
  * Hook for handling deep link events
- * Processes OAuth callbacks from mintcat:// URLs
+ * Processes mintcat:// OAuth callbacks and nxm:// file authorizations.
  * 
  * @param isAppReady - Whether the app core is initialized and ready
  */
@@ -48,6 +58,7 @@ export function useDeepLinkHandler(isAppReady: boolean = false) {
         // Listen for deep links while app is running (only register once)
         let cleanupDeepLink: (() => void) | null = null;
         let cleanupSingleInstance: (() => void) | null = null;
+        const managerListener = listenForManagerDownloads();
 
         if (!listenerRegisteredRef.current) {
             listenerRegisteredRef.current = true;
@@ -77,7 +88,7 @@ export function useDeepLinkHandler(isAppReady: boolean = false) {
                 } else {
                     pendingUrlsRef.current.push(url);
                 }
-            })
+            }, {target: 'main'})
                 .then((unlisten) => {
                     cleanupSingleInstance = unlisten;
                 })
@@ -87,6 +98,7 @@ export function useDeepLinkHandler(isAppReady: boolean = false) {
         }
 
         return () => {
+            void managerListener.then(unlisten => unlisten());
             if (cleanupDeepLink) {
                 cleanupDeepLink();
             }
@@ -103,6 +115,22 @@ export function useDeepLinkHandler(isAppReady: boolean = false) {
  * @param url The deep link URL to process
  */
 async function handleDeepLink(url: string) {
+    if (/^nxm:\/\//i.test(url)) {
+        try {
+            // A callback belongs to its waiting transfer, not the profile now visible in the UI.
+            if (await acceptNexusCallback(url)) return;
+            const link = NexusModsApi.parseModLinks(url);
+            if (!link?.fileId) throw new Error(t('nexusmods.invalidNxmLink'));
+            const profile = await (await IoC.get(ProfileService)).ensureActiveProfile();
+            const [folder] = await (await StorageAPI.getProfiles()).getProfileFolders(profile.id!);
+            if (!folder?.id) throw new Error(t('modImport.groupChanged'));
+            await operationStatus(t('nexus.received'));
+            await homeService.addNexusMod(link, {profileId: profile.id!, folderId: folder.id}, true);
+        } catch (error) {
+            reportError(t('Download Failed'), error);
+        }
+        return;
+    }
     // Check if this is an OAuth callback
     if (url.includes('oauth/callback')) {
         const params = OAuthService.parseOAuthUrl(url);

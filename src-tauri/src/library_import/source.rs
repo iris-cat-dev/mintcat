@@ -71,6 +71,8 @@ pub(super) struct Version {
     pub current: bool,
     pub file_size: i64,
     pub legacy_location: Option<String>,
+    pub remote_file_id: Option<String>,
+    pub source_url: Option<String>,
     #[serde(default)]
     pub available: Vec<String>,
 }
@@ -85,10 +87,20 @@ pub(super) struct Member {
     pub enabled: bool,
     pub used_version: Option<String>,
     pub selected_version_id: Option<String>,
+    pub version_selection_kind: Option<String>,
     #[serde(default)]
     pub sync_to_room: bool,
     #[serde(skip_deserializing)]
     pub local_path: Option<String>,
+    #[serde(skip_deserializing)]
+    pub pin: Option<Pin>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Pin {
+    pub file_id: String,
+    pub cache_path: String,
+    pub file_size: i64,
 }
 
 pub(super) fn read(path: &Path) -> Result<Library> {
@@ -255,18 +267,21 @@ pub(super) fn from_db(db: &Connection) -> Result<Library> {
             })
         },
     )?;
+    let versions_sql = if modern {
+        let column = |name: &'static str, fallback: &'static str| -> rusqlite::Result<_> {
+            Ok(if db.column_exists(None, "library_mod_versions", name)? { name } else { fallback })
+        };
+        format!("SELECT mod_id, version_id, {}, current, file_size, legacy_location, '[]', {}, {}
+                 FROM library_mod_versions ORDER BY mod_id,version_id",
+            column("display_version", "''")?, column("remote_file_id", "NULL")?, column("source_url", "NULL")?)
+    } else {
+        "SELECT CAST(m.mod_id AS TEXT), COALESCE(v.current_version,'-'), '', 1, COALESCE(d.file_size,0), d.cache_path,
+                COALESCE(v.available_versions,'[]'), NULL, d.download_url
+         FROM mods m LEFT JOIN mod_versions v USING(mod_id) LEFT JOIN mod_downloads d USING(mod_id) ORDER BY m.mod_id".into()
+    };
     let versions = rows(
         db,
-        if modern {
-            if db.column_exists(None, "library_mod_versions", "display_version")? {
-                "SELECT mod_id, version_id, display_version, current, file_size, legacy_location, '[]' FROM library_mod_versions ORDER BY mod_id,version_id"
-            } else {
-                "SELECT mod_id, version_id, '', current, file_size, legacy_location, '[]' FROM library_mod_versions ORDER BY mod_id,version_id"
-            }
-        } else {
-            "SELECT CAST(m.mod_id AS TEXT), COALESCE(v.current_version,'-'), '', 1, COALESCE(d.file_size,0), d.cache_path, COALESCE(v.available_versions,'[]')
-         FROM mods m LEFT JOIN mod_versions v USING(mod_id) LEFT JOIN mod_downloads d USING(mod_id) ORDER BY m.mod_id"
-        },
+        &versions_sql,
         |r| {
             Ok(Version {
                 mod_id: r.get(0)?,
@@ -276,6 +291,8 @@ pub(super) fn from_db(db: &Connection) -> Result<Library> {
                 file_size: r.get(4)?,
                 legacy_location: r.get(5)?,
                 available: strings(r, 6)?,
+                remote_file_id: r.get(7)?,
+                source_url: r.get(8)?,
             })
         },
     )?;
@@ -298,11 +315,23 @@ pub(super) fn from_db(db: &Connection) -> Result<Library> {
         } else {
             ("NULL", "")
         };
+        let selection = if db.column_exists(None, table, "version_selection_kind")? {
+            "pm.version_selection_kind"
+        } else {
+            "NULL"
+        };
         format!("SELECT pm.profile_id, pm.mod_id, pm.group_id, pm.sort_order, pm.enabled, pm.used_version,
-                 pm.selected_version_id, {sync}, {path} FROM library_profile_mods pm {join} ORDER BY pm.profile_mod_id")
+                 pm.selected_version_id, {sync}, {path}, {selection}, NULL, NULL, NULL
+                 FROM library_profile_mods pm {join} ORDER BY pm.profile_mod_id")
     } else {
+        let (pin, join) = if db.table_exists(None, "profile_mod_files")? {
+            ("NULL, f.file_id, f.cache_path, f.file_size",
+             "LEFT JOIN profile_mod_files f ON f.profile_mod_id=pm.id AND f.version=pm.used_version")
+        } else {
+            ("'legacy', NULL, NULL, NULL", "")
+        };
         format!("SELECT CAST(profile_id AS TEXT), CAST(mod_id AS TEXT), CAST(parent_folder_id AS TEXT), sort_order,
-                 is_enabled, used_version, NULL, {sync}, NULL FROM profile_mods pm ORDER BY pm.id")
+                 is_enabled, used_version, NULL, {sync}, NULL, {pin} FROM profile_mods pm {join} ORDER BY pm.id")
     };
     let profile_mods = rows(db, &sql, |r| {
         Ok(Member {
@@ -315,6 +344,11 @@ pub(super) fn from_db(db: &Connection) -> Result<Library> {
             selected_version_id: r.get(6)?,
             sync_to_room: r.get(7)?,
             local_path: r.get(8)?,
+            version_selection_kind: r.get(9)?,
+            pin: match r.get(10)? {
+                Some(file_id) => Some(Pin { file_id, cache_path: r.get(11)?, file_size: r.get(12)? }),
+                None => None,
+            },
         })
     })?;
     let mut library = Library {

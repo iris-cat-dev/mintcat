@@ -123,7 +123,7 @@ pub(super) fn record(
     version: &str,
 ) -> Result<()> {
     let source = source.to_ascii_lowercase();
-    if !matches!(source.as_str(), "modio" | "mod.io" | "modcat")
+    if !matches!(source.as_str(), "modio" | "mod.io" | "modcat" | "nexusmods")
         || name.is_empty()
         || version.is_empty()
     {
@@ -140,6 +140,14 @@ pub(super) fn record(
     let valid = if source == "modcat" {
         stem.strip_prefix(&format!("modcat-{name}-"))
             .is_some_and(|id| !id.is_empty())
+    } else if source == "nexusmods" {
+        let mut parts = stem.split('-');
+        parts.next() == Some("nexusmods")
+            && matches!(parts.next(), Some("deeprockgalactic" | "deeprockgalacticroguecore"))
+            && parts.next() == Some(name)
+            && parts.next().is_some_and(|id| id.parse::<u64>().is_ok())
+            && parts.next() == Some(name)
+            && parts.next().is_none()
     } else {
         stem == name || stem.strip_prefix(&format!("modio-{name}-"))
             .is_some_and(|id| id.parse::<u64>().is_ok())
@@ -161,7 +169,7 @@ fn protected_paths(db: &Connection) -> Result<HashSet<PathBuf>> {
     let mut stmt = db.prepare(
         "SELECT cache_path FROM mod_downloads WHERE cache_path<>''
         UNION ALL SELECT cache_path FROM profile_mod_files
-        UNION ALL SELECT url FROM mods WHERE lower(source_type) NOT IN ('modio','mod.io','modcat')",
+        UNION ALL SELECT url FROM mods WHERE lower(source_type) NOT IN ('modio','mod.io','modcat','nexusmods')",
     )?;
     for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
         let path = PathBuf::from(row?);

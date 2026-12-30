@@ -8,6 +8,7 @@ pub mod integrator;
 mod library_db;
 mod library_import;
 pub mod network;
+mod nexus_download;
 mod profile_tree;
 pub mod steam;
 mod store_game;

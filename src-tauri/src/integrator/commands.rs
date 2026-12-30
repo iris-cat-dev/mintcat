@@ -8,12 +8,19 @@ use std::path::PathBuf;
 use tauri::{fs::Scope, utils::config::FsScope, AppHandle, Webview};
 use tauri_plugin_fs::{FsExt, SafeFilePath};
 
+// Frontend hot updates must check the linked installer before uninstalling existing mods.
+#[tauri::command]
+pub fn integrator_capabilities() -> [&'static str; 2] {
+    ["multi-pak-zip", "pak-compression"]
+}
+
 #[tauri::command]
 pub fn install_mods(
     app: AppHandle,
     game_path: String,
     mod_list_json: Box<str>,
     skip_ue4ss: bool,
+    compress_mod_pak: Option<bool>,
     ue4ss_zip_path: Option<PathBuf>,
     drg_zip_path: Option<PathBuf>,
     rc_zip_path: Option<PathBuf>,
@@ -27,6 +34,7 @@ pub fn install_mods(
                 game_path,
                 mods: serde_json::from_str(&mod_list_json).context("Failed to parse mod list")?,
                 skip_ue4ss,
+                compress_mod_pak: compress_mod_pak.unwrap_or_default(),
                 ue4ss_zip_path,
                 game_zip_path: match game {
                     Game::Drg => drg_zip_path,
@@ -220,10 +228,8 @@ pub fn check_mod_conflicts(
     let mods: Vec<ConflictCheckModInfo> = serde_json::from_str(&mod_list_json)
         .map_err(|_| "backend.error.parse_mod_list".to_owned())?;
     let game = Game::from_name(game_name.as_deref().unwrap_or_default());
-    Ok(mintcat_game_core::check_mod_conflicts(
-        &mods,
-        game.integrator().content_prefix(),
-    ))
+    mintcat_game_core::check_mod_conflicts(&mods, game.integrator().content_prefix())
+        .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]

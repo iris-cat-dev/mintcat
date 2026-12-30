@@ -14,7 +14,9 @@
 
 `src-tauri/src/library_db.rs` 的 `prepare_library` 在原生端协调多个窗口。新库创建基础表和本机缓存表；旧库先检查，必要时在事务修改前生成 `mintcat.pre-migration-*.sqlite` 快照。快照含本机数据，不应直接用于分享。损坏库不会被自动重建。
 
-`src/storage/db/Client.ts` 打开已准备的数据库，检查 WAL、同步级别、外键、等待时间和配置锁定文件表。当前版本需要包含 `append_profile_mod`、新下载回执和 `network_request`、`set_network_route`、`updater_options` 等命令的完整客户端。发布前端热更新时，清单的 `minAppVersion` 不得早于提供这些能力的首个桌面版本。
+`library_storage_v2` 在同一事务中规范旧来源名，按公开页面或历史记录恢复 Nexus Mods 的游戏域、Mod ID 和文件 ID。URL 归一后重名的记录以 `#mintcat-序号` 区分，保留原有配置关联。旧库快照仍可能包含原始授权信息。SQLite、便携 JSON 和云备份导入共用来源解析逻辑。
+
+`src/storage/db/Client.ts` 打开已准备的数据库，检查 WAL、同步级别、外键、等待时间和配置锁定文件表。当前版本需要包含 `append_profile_mod`、`move_profile_mods`、`request_nexus_download`、`accept_nexus_callback`、新下载回执和 `network_request`、`set_network_route`、`updater_options`、`integrator_capabilities` 等命令并内置多 PAK 集成支持的完整客户端。发布前端热更新时，清单的 `minAppVersion` 不得早于提供这些能力的首个桌面版本。
 
 ## 失败与恢复
 

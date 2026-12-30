@@ -12,7 +12,7 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 use tempfile::NamedTempFile;
 
-use crate::{library_import::validate_source, network};
+use crate::{library_import::{nexus_url, validate_source}, network};
 
 // Select only library fields into a fresh database. Copying the live database and
 // deleting secrets afterwards can leak deleted rows, free pages and extra tables.
@@ -49,6 +49,7 @@ fn export_library(source: &Path, destination: &Path) -> Result<()> {
                        THEN substr(url, 1, min(instr(url || '?', '?'), instr(url || '#', '#')) - 1)
                      WHEN lower(source_type) IN ('modio', 'mod.io') THEN 'modio://' || mod_id || '/' || name_id
                      WHEN lower(source_type) = 'modcat' THEN 'https://modcat.top/#/modDetail?ModId=' || name_id
+                     WHEN lower(source_type) = 'nexusmods' THEN ''
                      ELSE 'local://' || mod_id || '/' || original_name
                    END AS url,
                    source_type, tags, approval_status, depend_mod_id, created_at, updated_at
@@ -64,6 +65,40 @@ fn export_library(source: &Path, destination: &Path) -> Result<()> {
             SELECT mod_id, last_update_date, online_update_date, is_online_available,
                    1 AS is_local_not_found, created_at, updated_at FROM library.mod_status;",
     )?;
+    // Rebuild Nexus links from public IDs. Never copy the original URL and
+    // scrub it later: SQLite can retain the old bytes in free pages.
+    {
+        let mut nexus = tx.prepare(
+            "SELECT m.mod_id, g.name, m.platform_id, d.download_url
+             FROM library.mods m JOIN library.games g ON g.id=m.game_id
+             LEFT JOIN library.mod_downloads d USING(mod_id) WHERE m.source_type='nexusmods'",
+        )?;
+        let mut rows = nexus.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let game = row.get_ref(1)?.as_str()?;
+            let platform = row.get(2)?;
+            if let Some(url) = nexus_url(game, platform, None) {
+                tx.execute("UPDATE mods SET url=?1 WHERE mod_id=?2", rusqlite::params![url, id])?;
+            }
+            let download: Option<String> = row.get(3)?;
+            let file = download.as_deref().and_then(|s| s.rsplit_once("&file_id="))
+                .and_then(|(_, id)| id.parse().ok());
+            if let Some(url) = file.and_then(|id| nexus_url(game, platform, Some(id))) {
+                tx.execute("UPDATE mod_downloads SET download_url=?1 WHERE mod_id=?2", rusqlite::params![url, id])?;
+            }
+        }
+    }
+    if tx.prepare("SELECT 1 FROM library.sqlite_master WHERE type='table' AND name='profile_mod_files'")?.exists([])? {
+        tx.execute_batch(
+            "CREATE TABLE profile_mod_files AS
+             SELECT f.profile_mod_id, f.version, f.file_id, '' AS cache_path, 0 AS file_size
+             FROM library.profile_mod_files f JOIN library.profile_mods p ON p.id=f.profile_mod_id
+             JOIN library.mods m ON m.mod_id=p.mod_id
+             WHERE p.used_version=f.version AND f.file_id<>'' AND
+               (m.source_type<>'nexusmods' OR f.file_id NOT GLOB '*[^0-9]*')",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -223,6 +258,39 @@ mod tests {
         let db = Connection::open(path)?;
         db.execute_batch(&crate::library_db::schema())?;
         Ok(db)
+    }
+
+    #[test]
+    fn snapshot_restores_public_nexus_file_selection_without_private_data() -> Result<()> {
+        use crate::library_import::import;
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("live.sqlite");
+        let snapshot = dir.path().join("cloud.sqlite");
+        let db = create_database(&live)?;
+        db.execute_batch(crate::download_receipt::CREATE_PINS)?;
+        db.execute_batch(
+            "INSERT INTO games(id,name,display_name) VALUES(1,'drg','DRG'),(2,'rc','RC');
+             INSERT INTO users(username) VALUES('player');
+             INSERT INTO profiles(id,game_id,user_id,name,display_name) VALUES(1,2,1,'p','P');
+             INSERT INTO mods(mod_id,game_id,source_type,display_name,name_id,url,platform_id)
+                VALUES(4,2,'nexusmods','Mod','9','nxm://deeprockgalacticroguecore/mods/9/files/30?key=private',9);
+             INSERT INTO mod_downloads(mod_id,download_url)
+                VALUES(4,'https://www.nexusmods.com/deeprockgalacticroguecore/mods/9?tab=files&file_id=31');
+             INSERT INTO profile_mods(id,mod_id,profile_id,used_version) VALUES(6,4,1,'1.0');
+             INSERT INTO profile_mod_files VALUES(6,'1.0','30','/private/mod.zip',901);",
+        )?;
+        export_library(&live, &snapshot)?;
+        assert!(!fs::read(&snapshot)?.windows(7).any(|s| s == b"private"));
+        let preview = import(&snapshot, &live, None)?;
+        import(&snapshot, &live, Some((&preview.fingerprint, true)))?;
+        assert!(db.prepare(
+            "SELECT 1 FROM profile_mods p JOIN profile_mod_files f ON f.profile_mod_id=p.id
+             JOIN mods m ON m.mod_id=p.mod_id JOIN mod_downloads d ON d.mod_id=m.mod_id
+             WHERE p.used_version=f.version AND f.file_id='30' AND f.cache_path='' AND f.file_size=0
+               AND m.url='https://www.nexusmods.com/deeprockgalacticroguecore/mods/9'
+               AND d.download_url=m.url||'?tab=files&file_id=31'",
+        )?.exists([])?);
+        Ok(())
     }
 
     #[test]

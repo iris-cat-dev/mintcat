@@ -331,6 +331,15 @@ export class ProfileDAO {
         }
     }
 
+    /** 展开状态仅影响视图，不修改分组内容时间或操作其他配置的同名分组。 */
+    public async setFolderExpanded(profileId: number, folderId: number, expanded: boolean): Promise<void> {
+        const db = await initDb();
+        await db.execute(
+            'UPDATE profile_folders SET is_expanded = ?3 WHERE profile_id = ?1 AND id = ?2',
+            [profileId, folderId, Number(expanded)]
+        );
+    }
+
     /**
      * 更新文件夹
      */

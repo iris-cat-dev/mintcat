@@ -1,9 +1,8 @@
 use crate::common::managed_dll;
 use crate::common::zip::{extract_zip_to_directory, is_valid_zip_file};
-use crate::ReadSeek;
 use anyhow::{Context, Result};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use zip::read::ZipArchive;
 
@@ -314,29 +313,6 @@ mod tests {
     }
 }
 
-/// Returns true if the zip contains a JS script mod (e.g. path ending with `js/main.js`).
-pub fn zip_contains_js_mod(path: &Path) -> bool {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut archive = match ZipArchive::new(file) {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
-    for i in 0..archive.len() {
-        let entry = match archive.by_index(i) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let name = entry.name().replace('\\', "/").to_lowercase();
-        if name.ends_with("js/main.js") {
-            return true;
-        }
-    }
-    false
-}
-
 /// Install a JS script mod by extracting the entire zip to ue4ss/mods/.
 /// Prefer `install_ue4ss_js_mod_from_zip_targeted` for mixed zips (pak + js).
 #[allow(dead_code)]
@@ -364,44 +340,29 @@ pub fn install_ue4ss_js_mod(install_path: &PathBuf, zip_path: &Path) -> Result<(
 
 /// Install JS mod from a zip, extracting only the js/ content to ue4ss/mods/{name}/js/.
 /// Works for both pure JS zips and mixed zips (containing pak + js).
-pub fn install_ue4ss_js_mod_from_zip_targeted(
-    install_path: &PathBuf,
+pub(super) fn install_ue4ss_js_mod_from_zip_targeted(
+    install_path: &Path,
     mod_name: &str,
-    zip_path: &Path,
+    archive: &mut ZipArchive<impl Read + Seek>,
+    js_prefix: &str,
 ) -> Result<()> {
     let mods_dir = install_path.join("ue4ss").join("mods");
     let sanitized = sanitize_dir_name(mod_name);
-    let mod_dir = mods_dir.join(&sanitized);
-
-    let file =
-        File::open(zip_path).with_context(|| format!("Failed to open zip: {:?}", zip_path))?;
-    let mut archive = ZipArchive::new(file).context("Failed to parse zip")?;
-
-    let mut js_base = String::new();
-    for i in 0..archive.len() {
-        let entry = archive
-            .by_index(i)
-            .with_context(|| format!("Failed to read zip entry at index {}", i))?;
-        let name = entry.name().replace('\\', "/");
-        let lower = name.to_lowercase();
-        if lower.ends_with("js/main.js") {
-            if let Some(pos) = lower.rfind("js/main.js") {
-                js_base = name[..pos].to_string();
-            }
-            break;
-        }
-    }
-
-    let js_prefix = format!("{}js/", js_base);
+    let mod_dir = mods_dir.join(sanitized).join("js");
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .with_context(|| format!("Failed to read zip entry at index {}", i))?;
         let name = entry.name().replace('\\', "/");
-        if !name.starts_with(&js_prefix) {
+        if !name.get(..js_prefix.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(js_prefix)) {
             continue;
         }
-        let relative = &name[js_base.len()..];
+        let relative = &name[js_prefix.len()..];
+        anyhow::ensure!(
+            Path::new(relative).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+                && !entry.is_symlink(),
+            "Invalid JS path in ZIP: {name}"
+        );
         let target = mod_dir.join(relative);
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
@@ -410,14 +371,11 @@ pub fn install_ue4ss_js_mod_from_zip_targeted(
                 fs::create_dir_all(parent)?;
                 fs::write(parent.join(LOADER_MARKER), [])?;
             }
-            let mut content = Vec::new();
-            entry.read_to_end(&mut content)?;
-            let mut out = File::create(&target)?;
-            out.write_all(&content)?;
+            std::io::copy(&mut entry, &mut File::create(&target)?)?;
         }
     }
 
-    log::info!("Installed JS mod from zip: {:?} -> {:?}", zip_path, mod_dir);
+    log::info!("Installed JS mod from ZIP into {mod_dir:?}");
     Ok(())
 }
 
@@ -475,7 +433,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 pub fn install_ue4ss_mod(
     install_path: &PathBuf,
     mod_name: &String,
-    mod_data: &mut Box<dyn ReadSeek>,
+    mod_data: &mut impl Read,
 ) -> Result<()> {
     let mods_home_path = install_path.join("ue4ss").join("mods");
 

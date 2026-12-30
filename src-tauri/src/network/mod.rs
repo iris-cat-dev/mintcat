@@ -147,6 +147,10 @@ impl NetworkService {
             Some(retry_count.unwrap_or(3).saturating_add(1)),
         )?;
         transfer.streaming = true;
+        // Signed Nexus file URLs authorize a specific user. Never forward them to the MintCat relay.
+        if crate::nexus_download::is_nexus_cdn(&transfer.url) {
+            transfer.policy = RoutePolicy::Direct;
+        }
         Ok(transfer)
     }
 

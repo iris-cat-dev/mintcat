@@ -18,6 +18,7 @@ export interface ImportMod {
     downloadUrl: string;
     fileSize: number;
     updated: number;
+    pin?: {fileId: number; version: string; size: number};
 }
 
 export class ModMapper {

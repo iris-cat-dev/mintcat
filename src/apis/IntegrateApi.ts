@@ -34,10 +34,21 @@ export class IntegrateApi  {
         }
     }
 
+    // A frontend hot update can run on an older host that ignores new install arguments.
+    public static async requireMultiPakRuntime() {
+        const capabilities = await invoke<string[]>('integrator_capabilities').catch(cause => {
+            throw new Error(`${t('install.integratorUpdateRequired')} (${cause})`);
+        });
+        if (!capabilities.includes('multi-pak-zip') || !capabilities.includes('pak-compression')) {
+            throw new Error(t('install.integratorUpdateRequired'));
+        }
+    }
+
     public static async install(
         gamePath: string,
         modListJson: string,
-        skipUe4ss: boolean = false,
+        skipUe4ss: boolean,
+        compressModPak: boolean,
         ue4ssZipPath?: string,
         drgZipPath?: string,
         rcZipPath?: string
@@ -53,6 +64,7 @@ export class IntegrateApi  {
                 gamePath: gamePath,
                 modListJson: modListJson,
                 skipUe4ss: skipUe4ss,
+                compressModPak,
                 ue4ssZipPath: ue4ssZipPath ?? null,
                 drgZipPath: drgZipPath ?? null,
                 rcZipPath: rcZipPath ?? null,

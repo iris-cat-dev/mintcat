@@ -69,6 +69,7 @@ tracing.workspace = true
 
 # http
 bytes = "1"
+percent-encoding = "2"
 reqwest = { version = "0.12.28", features = ["stream", "native-tls"] }
 tokio = { version = "1", features = ["full"] }
 md5 = "0.7"
@@ -88,6 +89,9 @@ zip.workspace = true
 mintcat-game-core.workspace = true
 mintcat-game-drg = { path = "crates/mintcat-game-drg" }
 mintcat-game-drgrc = { path = "crates/mintcat-game-drgrc" }
+
+[dev-dependencies]
+repak.workspace = true
 
 # 系统代理检测（未手动设置代理时使用），通过注册表读取兼容所有 Win10 版本
 [target.'cfg(windows)'.dependencies]

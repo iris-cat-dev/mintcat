@@ -57,6 +57,9 @@ export class ProfileTreeService {
     }
 
     public async applyEdit(profileId: number, edit: ProfileTreeEdit): Promise<void> {
+        if ('profileModIds' in edit) {
+            return invoke<void>('move_profile_mods', { profileId, ...edit });
+        }
         if ('position' in edit) {
             const { source, target, position } = edit;
             return invoke<void>('move_profile_node', { profileId, source, target, position });

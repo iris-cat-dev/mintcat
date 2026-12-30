@@ -2,6 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { t } from "i18next";
 import { exists } from "@tauri-apps/plugin-fs";
 import { ModioApi } from "@/apis/modio";
+import type {ModFile} from "@/apis/modio/ModInfo";
+import type {NexusModsParsedUrl} from "@/apis/nexusmods";
+import {downloadNexusFile} from "@/apis/nexusmods/download";
 import { ModcatApi, MODCAT_PLATFORM } from "@/apis/modcat";
 import { ModSourceType } from "@/models/mod/types";
 import { TimeUtils } from "@/utils/TimeUtils.ts";
@@ -13,6 +16,9 @@ import {TaskPriority, TaskStatus} from "tauri-plugin-task-queue";
 import { asyncPoolAll } from "@/utils/AsyncPool";
 
 const DOWNLOAD_LIMIT = 3;
+
+// Short-lived authorization and file scan evidence never belong in the library or event payloads.
+export type TransferMod = CompleteModData & {modioFile?: ModFile; nexusAuth?: NexusModsParsedUrl};
 
 export interface VersionSelection {
     profileModId: number;
@@ -51,7 +57,8 @@ export class ModUpdateService {
     }
 
     public static isOnlineMod(mod: CompleteModData): boolean {
-        return mod.sourceType === ModSourceType.Modio || mod.sourceType === MODCAT_PLATFORM;
+        return mod.sourceType === ModSourceType.Modio || mod.sourceType === MODCAT_PLATFORM ||
+            mod.sourceType === ModSourceType.Nexusmods;
     }
 
     public static async needsOnlineModDownload(mod: CompleteModData): Promise<boolean> {
@@ -94,17 +101,19 @@ export class ModUpdateService {
     }
 
     /** 同一窗口的单项更新、批量更新和安装补下载共用三个名额。 */
-    public static async updateModFile(mod: CompleteModData, original = mod, selection?: VersionSelection): Promise<CompleteModData> {
+    public static async updateModFile(mod: TransferMod, original: CompleteModData = mod, selection?: VersionSelection,
+                                      cancelled = () => false): Promise<CompleteModData> {
         const id = mod.modId!;
         const target = JSON.stringify([mod.gameId, mod.sourceType, mod.nameId, mod.version?.currentVersion,
-            mod.download?.downloadUrl, mod.download?.fileSize, mod.status?.onlineUpdateDate, selection]);
+            mod.download?.downloadUrl, mod.download?.fileSize, mod.status?.onlineUpdateDate, selection,
+            mod.modioFile?.id, mod.modioFile?.filehash?.md5, mod.modioFile?.virus_status, mod.modioFile?.virus_positive]);
         const existing = this.transfers.get(id);
         if (existing) {
             if (existing.target !== target) throw new Error(`${t("Version switch in progress")}: ${mod.displayName}`);
             return existing.task;
         }
 
-        const task = this.transfer(mod, original, selection);
+        const task = this.transfer(mod, original, selection, cancelled);
         this.transfers.set(id, {target, task});
         try {
             return await task;
@@ -113,12 +122,15 @@ export class ModUpdateService {
         }
     }
 
-    private static async transfer(mod: CompleteModData, original: CompleteModData, selection?: VersionSelection): Promise<CompleteModData> {
+    private static async transfer(target: TransferMod, original: CompleteModData, selection: VersionSelection | undefined,
+                                  cancelled: () => boolean): Promise<CompleteModData> {
         if (this.active < DOWNLOAD_LIMIT) this.active++;
         else await new Promise<void>(resolve => this.waiting.push(resolve));
 
+        const {nexusAuth, modioFile, ...mod} = target;
         const modId = mod.modId!;
         try {
+            if (cancelled()) throw new Error('Task cancelled');
             await operationStatus(t("Batch downloading mod", {name: mod.displayName}));
             this.setProgress(modId, 0);
             const progress = (loaded: number, total: number) => {
@@ -126,9 +138,21 @@ export class ModUpdateService {
                 // 100% 要等文件校验和结果提交完成。
                 if (size > 0) this.setProgress(modId, Math.min(99, Math.floor(loaded * 100 / size)));
             };
-            const {cachePath, downloaded} = mod.sourceType === MODCAT_PLATFORM
-                ? await ModcatApi.downloadModFile(mod, progress)
-                : await ModioApi.downloadModFile(mod, progress, selection?.pinned ? selection.fileId : undefined);
+            let result: {cachePath: string; downloaded: boolean};
+            switch (mod.sourceType) {
+                case MODCAT_PLATFORM:
+                    result = await ModcatApi.downloadModFile(mod, progress);
+                    break;
+                case ModSourceType.Modio:
+                    result = await ModioApi.downloadModFile(target, progress, selection, cancelled);
+                    break;
+                case ModSourceType.Nexusmods:
+                    result = await downloadNexusFile(mod, progress, cancelled, nexusAuth);
+                    break;
+                default:
+                    throw new Error(t('Invalid Mod Link'));
+            }
+            const {cachePath, downloaded} = result;
             if (!cachePath || !await exists(cachePath)) throw new Error(`${t("File Not Found")}: ${mod.displayName}`);
 
             const committed = await invoke<boolean>("commit_mod_download", {receipt: {

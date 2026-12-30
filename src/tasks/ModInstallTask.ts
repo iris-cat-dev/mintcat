@@ -1,6 +1,7 @@
 import {type ITask, type ITaskContext, Task} from 'tauri-plugin-task-queue';
 import {t} from 'i18next';
 import {IntegrateApi} from '@/apis/IntegrateApi';
+import {ModSourceType} from '@/models/mod/types';
 import {assertPlan, installRequest} from '@/services/InstallService';
 import {getRoomSyncOptions, inspectManifest} from '@/services/InstallManifest';
 import {prepareFiles} from '@/services/ModDownloads';
@@ -33,6 +34,7 @@ export class ModInstallTask implements ITask {
 
         await step(1, 'Validate game environment');
         if (await IntegrateApi.checkSteamGame(gamePath)) throw new Error(t('Game Not Closed'));
+        await IntegrateApi.requireMultiPakRuntime();
         const {hasForeign, fileNames} = await IntegrateApi.checkForeignPaksInPaksDir(gamePath);
         if (hasForeign) await confirm(prompts.foreignPaks(fileNames));
 
@@ -60,7 +62,7 @@ export class ModInstallTask implements ITask {
             game: isRc ? 'rc' : 'drg', includeUe4ss: ue4ss, receiverOnly: room.receiverOnly,
         });
         await step(7, 'Check installation status');
-        const {hash, files} = await inspectManifest(mods, ue4ss, assets, room, gamePath);
+        const {hash, files, compressModPak} = await inspectManifest(mods, ue4ss, assets, room, gamePath);
         const {savedHash, installedHash} = await installHashes(profileId, gameId);
         const modList = mods.map((item, index) => {
             const file = files[index];
@@ -72,7 +74,8 @@ export class ModInstallTask implements ITask {
             const sync = room.selected.has(item.modId!);
             if (sync && audio) throw new Error(t('roomSync.audioOnly', {name: item.displayName}));
             return {
-                name: item.nameId || item.displayName, modio_id: item.platformId, pak_path: file.cachePath,
+                name: item.nameId || item.displayName, pak_path: file.cachePath,
+                modio_id: item.sourceType === ModSourceType.Modio ? item.platformId : undefined,
                 is_unpacked: file.isUnpacked, is_audio_only: audio, sync_to_room: sync,
                 room_display_name: sync ? item.displayName : undefined,
             };
@@ -94,7 +97,8 @@ export class ModInstallTask implements ITask {
         if (!room.resource) await IntegrateApi.uninstall(gamePath, true);
         await step(9, 'Install mods');
         await context.setMessage(t('Writing mod files...'));
-        await IntegrateApi.install(gamePath, JSON.stringify(modList), !ue4ss, ue4ss ? assets.ue4ssZipPath : undefined,
+        await IntegrateApi.install(gamePath, JSON.stringify(modList), !ue4ss, compressModPak,
+            ue4ss ? assets.ue4ssZipPath : undefined,
             isRc ? undefined : assets.drgZipPath, isRc ? assets.rcZipPath : undefined);
         await saveInstallHashes(target, hash);
         await context.setMessage(t('Installation Finish'));

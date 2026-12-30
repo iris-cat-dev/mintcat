@@ -1,6 +1,9 @@
 pub mod commands;
 mod progress;
 
+#[cfg(test)]
+mod tests;
+
 use mintcat_game_core::GameIntegrator;
 use mintcat_game_drg::Drg;
 use mintcat_game_drgrc::RogueCore;

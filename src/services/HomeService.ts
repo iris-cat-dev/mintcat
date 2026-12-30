@@ -1,6 +1,11 @@
 import { exists, stat } from "@tauri-apps/plugin-fs";
 import { path } from "@tauri-apps/api";
 import { invoke } from "@tauri-apps/api/core";
+import {t} from 'i18next';
+import {NexusModsApi, type NexusModsParsedUrl} from '@/apis/nexusmods';
+import {fetchNexusMod} from '@/apis/nexusmods/catalog';
+import {downloadManagerFile} from './NexusDownload';
+import {redact} from '@/utils/redact';
 import { ModioApi } from "@/apis/modio";
 import { ModcatApi, MODCAT_PLATFORM } from "@/apis/modcat";
 import { StorageAPI } from "@/storage";
@@ -55,7 +60,7 @@ class HomeService {
         const results: ModImportResult[] = [];
         // 按输入顺序写入同一配置，避免并发计算出相同的排序位置。
         for (const item of input.items) {
-            const label = typeof item === "string" ? item : item.name;
+            const label = typeof item !== "string" ? item.name : /^nxm:/i.test(item) ? redact(item) : item;
             try {
                 let outcome: ModImportOutcome;
                 if (typeof item !== "string") {
@@ -67,7 +72,12 @@ class HomeService {
                 }
                 results.push({ input: label, ...outcome });
             } catch (error) {
-                results.push({input: label, status: "failed", reason: "Add Mod Error", detail: diagnosticDetail(error)});
+                let reason = "Add Mod Error";
+                if (input.kind === "online" && typeof item === "string" && parseModLink(item)?.source === "nexusmods") {
+                    if (NexusModsApi.isAuthenticationRequiredError(error)) reason = "nexusmods.apiKeyRequired";
+                    else if (error instanceof Error && error.message) reason = redact(error.message);
+                }
+                results.push({input: label, status: "failed", reason, detail: diagnosticDetail(error)});
             }
         }
 
@@ -96,6 +106,7 @@ class HomeService {
     private async addModFromUrl(url: string, target: ModImportTarget): Promise<ModImportOutcome> {
         const link = parseModLink(url);
         if (!link) return { status: "failed", reason: "Invalid Mod Link" };
+        if (link.source === "nexusmods") return this.addNexusMod(link, target, /^nxm:/i.test(url));
 
         const mods = await StorageAPI.getMods();
         const source = link.source === "modcat" ? MODCAT_PLATFORM : "Modio";
@@ -117,6 +128,21 @@ class HomeService {
         const info = await ModcatApi.getModDetail(link.id);
         if (!info) return { status: "failed", reason: "mod.unavailableOrDeletedByAuthor" };
         return {status: await append(target, ModMapper.fromModcatResponse(info))};
+    }
+
+    public async addNexusMod(link: NexusModsParsedUrl, target: ModImportTarget, manager: boolean): Promise<ModImportOutcome> {
+        if (manager) {
+            if (!link.fileId || !link.key || !link.expires) throw new Error(t("nexusmods.nxmCredentialsRequired"));
+            if (link.expires <= Date.now() / 1000) throw new Error(t("nexusmods.downloadLinkExpired"));
+        }
+        const game = await (await StorageAPI.getGames()).getActiveGame();
+        if (NexusModsApi.getGameDomain(game?.name) !== link.domain) throw new Error(t("nexus.wrongGame"));
+        const item = await fetchNexusMod(link);
+        const status = await append(target, item);
+        if (manager && item.pin) {
+            await downloadManagerFile({profileId: target.profileId, auth: link, version: item.pin.version, size: item.pin.size});
+        }
+        return {status};
     }
 
     private async addModioMod(info: ModInfo, target: ModImportTarget): Promise<ModImportOutcome> {

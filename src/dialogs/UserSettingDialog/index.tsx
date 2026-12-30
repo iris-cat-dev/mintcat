@@ -1,11 +1,12 @@
 import React from "react";
 import {t} from "i18next";
-import {Avatar, Button, Divider, Flex, Input, message, Modal, Typography} from "antd";
+import {Avatar, Button, Divider, Flex, Input, message, Modal, Tabs, Typography} from "antd";
 import {UserOutlined, LinkOutlined, KeyOutlined, CrownOutlined} from "@ant-design/icons";
 import {open as openShell} from "@tauri-apps/plugin-shell";
 
 import {ModioApi} from "@/apis/modio";
 import {MODCAT_PLATFORM} from "@/apis/modcat";
+import {NEXUSMODS_PLATFORM, NexusModsApi} from "@/apis/nexusmods";
 import {CacheApi} from "@/apis/CacheApi";
 import {validateVipStatus} from "@/apis/mintcat";
 import {AppViewModel} from "@/AppViewModel";
@@ -25,6 +26,10 @@ interface UserSettingDialogStates {
     modioOAuth?: string;
     mintcatOAuth?: string;
     modcatOAuth?: string;
+    nexusmodsOAuth?: string;
+    nexusmodsEdited: boolean;
+    activeTab: string;
+    saving: boolean;
     vipStatus?: 'Active' | 'Expired' | 'None';
     vipType?: string | null;
     vipExpirationTime?: string | null;
@@ -44,6 +49,9 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
             modioOAuth: "",
             mintcatOAuth: "",
             modcatOAuth: "",
+            nexusmodsEdited: false,
+            activeTab: "mintcat",
+            saving: false,
             vipStatus: "None",
             vipType: null,
             vipExpirationTime: null,
@@ -54,7 +62,9 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
     @autoBind
     public async show() {
         this.setState({
-            isModalOpen: true
+            isModalOpen: true,
+            nexusmodsOAuth: undefined,
+            nexusmodsEdited: false,
         });
         await this.loadUserInfo();
     }
@@ -62,6 +72,9 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
     @autoBind
     private async loadUserInfo() {
         try {
+            // The API key is local to the active user, independent of mod.io and VIP availability.
+            const nexusmodsOAuth = await NexusModsApi.getApiKey();
+            this.setState({nexusmodsOAuth});
             const vm = await IoC.get(AppViewModel);
             // 检查OAuth是否有效
             await vm.checkOauth();
@@ -106,8 +119,11 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
 
     @autoBind
     private handleCancel() {
+        if (this.state.saving) return;
         this.setState({
-            isModalOpen: false
+            isModalOpen: false,
+            nexusmodsOAuth: undefined,
+            nexusmodsEdited: false,
         });
         emitVoidEvent("user-setting-dialog-closed");
     }
@@ -231,7 +247,67 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
         await openShell("https://modcat.top");
     }
 
+    @autoBind
+    private async handleSave() {
+        const {nexusmodsEdited, nexusmodsOAuth, activeTab} = this.state;
+        const key = nexusmodsOAuth?.trim();
+        if (!nexusmodsEdited && !(activeTab === NEXUSMODS_PLATFORM && key)) {
+            this.handleCancel();
+            return;
+        }
+        this.setState({saving: true, activeTab: NEXUSMODS_PLATFORM});
+        try {
+            if (key && !await NexusModsApi.checkStatus(key)) {
+                message.error(t("nexusmods.apiKeyInvalid"));
+                return;
+            }
+            if (nexusmodsEdited) {
+                const user = await this.appService.getActiveUser();
+                if (!user?.id) {
+                    message.error(t("userSetting.saveOAuthFailed"));
+                    return;
+                }
+                await this.appService.setOAuth(user.id, NEXUSMODS_PLATFORM, key);
+            }
+            if (key) message.success(t("nexusmods.apiKeyVerified"));
+            this.setState({isModalOpen: false, nexusmodsOAuth: undefined, nexusmodsEdited: false});
+            emitVoidEvent("user-setting-dialog-closed");
+        } catch {
+            message.error(t("nexusmods.apiKeySaveFailed"));
+        } finally {
+            this.setState({saving: false});
+        }
+    }
+
     render() {
+        const {activeTab, nexusmodsEdited, nexusmodsOAuth, saving} = this.state;
+        const validateKey = (activeTab === NEXUSMODS_PLATFORM || nexusmodsEdited) && nexusmodsOAuth?.trim();
+        const tabs = [
+            {
+                key: "mintcat", label: "MintCat", title: t("userSetting.mintcatConfig"),
+                placeholder: t("userSetting.placeholderMintcatOAuth"), description: t("userSetting.descMintcatOAuth"),
+                value: this.state.mintcatOAuth, onChange: this.onMintcatOAuthChange, onOpen: this.onOpenMintcatClick,
+            },
+            {
+                key: "modio", label: "mod.io", title: t("userSetting.modioConfig"),
+                placeholder: t("userSetting.placeholderModioOAuth"), description: t("userSetting.descModioOAuth"),
+                value: this.state.modioOAuth, onChange: this.onOAuthChange, onOpen: this.onOpenModioClick,
+            },
+            {
+                key: NEXUSMODS_PLATFORM, label: "Nexus Mods", title: t("nexusmods.apiKeyTitle"),
+                placeholder: t("nexusmods.apiKeyPlaceholder"), description: t("nexusmods.apiKeyDescription"),
+                value: nexusmodsOAuth ?? "",
+                onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+                    this.setState({nexusmodsOAuth: event.target.value, nexusmodsEdited: true});
+                },
+                onOpen: () => openShell("https://www.nexusmods.com/users/myaccount?tab=api%20access"),
+            },
+            {
+                key: "modcat", label: "ModCat", title: t("userSetting.modcatConfig"),
+                placeholder: t("userSetting.placeholderModcatOAuth"), description: t("userSetting.descModcatOAuth"),
+                value: this.state.modcatOAuth, onChange: this.onModcatOAuthChange, onOpen: this.onOpenModcatClick,
+            },
+        ];
         return (
             <Modal title={t("userSetting.title")}
                    open={this.state.isModalOpen}
@@ -297,101 +373,48 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
 
                     <Divider className="user-settings-divider" />
 
-                    {/* MintCat Configuration Section */}
-                    <Flex vertical gap={8}>
-                        <Flex justify="space-between" align="center">
-                            <Text strong className="user-settings-config-title">{t("userSetting.mintcatConfig")}</Text>
-                            <Button 
-                                color="primary"
-                                variant="link" 
-                                size="small" 
-                                onClick={this.onOpenMintcatClick}
-                                icon={<LinkOutlined/>}
-                                className="user-settings-link"
-                            >
-                                {t("userSetting.getAccessKey")}
-                            </Button>
-                        </Flex>
-                        
-                        <Input 
-                            prefix={<KeyOutlined className="user-settings-input-icon" />}
-                            onChange={this.onMintcatOAuthChange}
-                            allowClear
-                            value={this.state.mintcatOAuth}
-                            placeholder={t("userSetting.placeholderMintcatOAuth")}
-                        />
-                        <Text type="secondary" className="user-settings-desc">
-                            {t("userSetting.descMintcatOAuth")}
-                        </Text>
-                    </Flex>
-
-                    <Divider className="user-settings-divider" />
-
-                    {/* Mod.io Configuration Section */}
-                    <Flex vertical gap={8}>
-                        <Flex justify="space-between" align="center">
-                            <Text strong className="user-settings-config-title">{t("userSetting.modioConfig")}</Text>
-                            <Button 
-                                color="primary"
-                                variant="link" 
-                                size="small" 
-                                onClick={this.onOpenModioClick}
-                                icon={<LinkOutlined/>}
-                                className="user-settings-link"
-                            >
-                                {t("userSetting.getAccessKey")}
-                            </Button>
-                        </Flex>
-                        
-                        <Input 
-                            prefix={<KeyOutlined className="user-settings-input-icon" />}
-                            onChange={this.onOAuthChange}
-                            allowClear
-                            value={this.state.modioOAuth}
-                            placeholder={t("userSetting.placeholderModioOAuth")}
-                        />
-                        <Text type="secondary" className="user-settings-desc">
-                            {t("userSetting.descModioOAuth")}
-                        </Text>
-                    </Flex>
-
-
-                    {/* ModCat Configuration Section */}
-                    <Flex vertical gap={8}>
-                        <Flex justify="space-between" align="center">
-                            <Text strong className="user-settings-config-title">{t("userSetting.modcatConfig")}</Text>
-                            <Button 
-                                color="primary"
-                                variant="link" 
-                                size="small" 
-                                onClick={this.onOpenModcatClick}
-                                icon={<LinkOutlined/>}
-                                className="user-settings-link"
-                            >
-                                {t("userSetting.getAccessKey")}
-                            </Button>
-                        </Flex>
-                        
-                        <Input 
-                            prefix={<KeyOutlined className="user-settings-input-icon" />}
-                            onChange={this.onModcatOAuthChange}
-                            allowClear
-                            value={this.state.modcatOAuth}
-                            placeholder={t("userSetting.placeholderModcatOAuth")}
-                        />
-                        <Text type="secondary" className="user-settings-desc">
-                            {t("userSetting.descModcatOAuth")}
-                        </Text>
-                    </Flex>
-
+                    <Tabs
+                        size="small"
+                        activeKey={activeTab}
+                        onChange={activeTab => this.setState({activeTab})}
+                        items={tabs.map(({key, label, title, placeholder, description, value, onChange, onOpen}) => {
+                            const isNexus = key === NEXUSMODS_PLATFORM;
+                            const Field = isNexus ? Input.Password : Input;
+                            return {
+                                key, label,
+                                children: (
+                                    <Flex vertical gap={8}>
+                                        <Flex justify="space-between" align="center">
+                                            <Text strong className="user-settings-section-title">{title}</Text>
+                                            <Button type="link" size="small" onClick={onOpen}
+                                                    icon={<LinkOutlined/>} className="user-settings-link-button">
+                                                {t("userSetting.getAccessKey")}
+                                            </Button>
+                                        </Flex>
+                                        <Field
+                                            prefix={<KeyOutlined className="user-settings-oauth-icon"/>}
+                                            disabled={isNexus && (saving || nexusmodsOAuth === undefined)}
+                                            onChange={onChange}
+                                            autoComplete="off"
+                                            allowClear
+                                            value={value}
+                                            placeholder={placeholder}
+                                        />
+                                        <Text type="secondary" className="user-settings-help-text">{description}</Text>
+                                    </Flex>
+                                ),
+                            };
+                        })}
+                    />
 
                     {/* Footer Actions */}
                     <Button type="primary"
                             block
-                            onClick={this.handleCancel}
+                            onClick={this.handleSave}
+                            loading={saving}
                             className="user-settings-save"
                     >
-                        {t("userSetting.saveChanges")}
+                        {validateKey ? t("nexusmods.apiKeyValidateSave") : t("userSetting.saveChanges")}
                     </Button>
                 </Flex>
             </Modal>

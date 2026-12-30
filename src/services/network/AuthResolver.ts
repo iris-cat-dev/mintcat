@@ -1,4 +1,5 @@
 import { StorageAPI } from '@/storage';
+import { NEXUSMODS_PLATFORM } from '@/apis/nexusmods/types';
 import type { NetworkAuthPolicy } from './RequestTypes';
 
 type OAuthLike = {
@@ -32,6 +33,11 @@ export class AuthResolver {
 
     public async getModcatToken(): Promise<string> {
         const oauth = await this.getOAuthByPlatform('modcat');
+        return oauth?.oauth?.trim() ?? '';
+    }
+
+    public async getNexusmodsToken(): Promise<string> {
+        const oauth = await this.getOAuthByPlatform(NEXUSMODS_PLATFORM);
         return oauth?.oauth?.trim() ?? '';
     }
 

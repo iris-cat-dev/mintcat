@@ -1,7 +1,7 @@
 pub mod devtools;
 mod library;
 
-use crate::{download, frontend, integrator, network, steam};
+use crate::{download, frontend, integrator, network, nexus_download, steam};
 use tauri::{Emitter, Manager, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_sentry::{minidump, sentry};
 
@@ -34,13 +34,13 @@ pub fn run() {
                 let _ = window.set_focus();
             }
 
-            // 处理从第二个实例传递过来的 deep link URL
-            // 当应用已运行时，通过 deep link 启动的第二个实例会被阻止，
-            // 其 URL 参数会传递到这里
+            // The single-instance plugin has no deep-link feature enabled. Forward
+            // once, only to the main UI; protocol URLs can contain credentials.
             for arg in args {
-                if arg.starts_with("mintcat://") {
-                    // 发送事件给前端处理
-                    let _ = app.emit("single-instance-deep-link", &arg);
+                if tauri::Url::parse(&arg)
+                    .is_ok_and(|url| matches!(url.scheme(), "mintcat" | "nxm"))
+                {
+                    let _ = app.emit_to("main", "single-instance-deep-link", &arg);
                 }
             }
         }))
@@ -51,6 +51,7 @@ pub fn run() {
 
             app.manage(network::NetworkService::default());
             app.manage(download::init_download_manager());
+            app.manage(nexus_download::NexusDownloads::default());
 
             let mut main_window_config = app
                 .config()
@@ -112,12 +113,14 @@ pub fn run() {
             crate::library_db::prepare_library,
             library::append_profile_mod,
             library::move_profile_node,
+            library::move_profile_mods,
             library::sort_profile_tree,
             library::delete_profile_group,
             library::copy_profile,
             library::commit_mod_download,
             library::clean_cache,
             library::import_library,
+            integrator::commands::integrator_capabilities,
             integrator::commands::install_mods,
             integrator::commands::room_sync_resource,
             integrator::commands::uninstall_mods,
@@ -133,6 +136,8 @@ pub fn run() {
             steam::check_steam_game,
             download::download_file,
             download::cancel_download,
+            nexus_download::request_nexus_download,
+            nexus_download::accept_nexus_callback,
             network::set_network_proxy,
             network::set_network_route,
             network::updater_options,

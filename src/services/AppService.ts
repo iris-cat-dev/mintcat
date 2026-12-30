@@ -19,7 +19,9 @@ export class AppService {
      */
     public async setOAuth(userId: number, platform: string, oauth: string): Promise<void> {
         const oauths = await StorageAPI.getOAuths();
-        await oauths.upsertOAuth(userId, platform, oauth);
+        if (!await oauths.upsertOAuth(userId, platform, oauth)) {
+            throw new Error(`Failed to save ${platform} credentials`);
+        }
     }
 
     public async getCachePath(): Promise<string> {
