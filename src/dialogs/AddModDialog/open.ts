@@ -42,7 +42,8 @@ function onClipboardChange(text: string) {
     // Never overwrite a draft the user is already editing.
     if (windowInstance) return;
     const links = splitModLinks(text);
-    if (!links.length || !links.every(parseModLink)) return;
+    // Manager links can contain one-use credentials. Only handle them on explicit paste or OS activation.
+    if (!links.length || !links.every(link => /^https:/i.test(link) && parseModLink(link))) return;
     void openWindow(AddModType.ONLINE, 0, links.join("\n"));
 }
 

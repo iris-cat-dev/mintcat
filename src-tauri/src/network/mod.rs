@@ -112,11 +112,11 @@ impl NetworkService {
         {
             return Err(NetworkError::InvalidRequest);
         }
-        // Nexus CDN links carry a per-user download signature. Never send that
-        // URL to the relay (including on retries) or follow it off the CDN.
-        let (policy, redirect) = if url
-            .domain()
-            .is_some_and(|host| host == "nexus-cdn.com" || host.ends_with(".nexus-cdn.com"))
+        // API requests and signed Nexus downloads are origin-bound. Enforce
+        // this before selecting the client, for both streaming and JSON calls.
+        let (policy, redirect) = if url.host_str() == Some("api.nexusmods.com")
+            || crate::nexus_download::is_nexus_cdn(&url)
+            || url.domain().is_some_and(|host| host == "nexus-cdn.com" || host.ends_with(".nexus-cdn.com"))
         {
             (RoutePolicy::Direct, Redirect::Error)
         } else {

@@ -29,7 +29,7 @@ fn failed_import_leaves_no_library_item_and_repeating_an_import_keeps_the_origin
         source: "Local".into(), name_id: "tools.pak".into(), platform_id: 0,
         url: "/tools.pak".into(), display_name: "tools".into(), tags: vec![],
         approval: String::new(), version: "-".into(), versions: vec![],
-        download_url: String::new(), file_size: 200, updated: 99, selected_file: None,
+        download_url: String::new(), file_size: 200, updated: 99, pin: None,
     });
     db.execute_batch("CREATE TRIGGER deny BEFORE INSERT ON profile_mods BEGIN SELECT RAISE(ABORT,'full'); END;")?;
     assert!(change(&mut db, 1, |tree| tree.append(1, local())).is_err());
@@ -46,24 +46,35 @@ fn failed_import_leaves_no_library_item_and_repeating_an_import_keeps_the_origin
 }
 
 #[test]
-fn nexus_file_links_pin_only_the_new_member_and_reject_other_games() -> Result<()> {
+fn nexus_file_is_pinned_per_profile_without_storing_authorization() -> Result<()> {
     let mut db = fixture(":memory:".as_ref())?;
-    let link = |domain: &str, file_id: u64| ImportItem::New(ImportMod {
-        source: "nexusmods".into(), name_id: format!("{domain}-42"), platform_id: 42,
-        url: format!("https://www.nexusmods.com/{domain}/mods/42"), display_name: "HUD".into(),
-        tags: vec![], approval: String::new(), version: "2".into(), versions: vec![],
-        download_url: format!("https://www.nexusmods.com/{domain}/mods/42?tab=files&file_id=210"),
-        file_size: 230, updated: 99,
-        selected_file: Some(SelectedFile { file_id, version: "1".into(), size: 150 }),
+    let nexus = |game, file_id| ImportItem::New(ImportMod {
+        source: "nexusmods".into(), name_id: "17".into(), platform_id: 17,
+        url: crate::library_import::nexus_url(game, 17, None).unwrap(),
+        download_url: crate::library_import::nexus_url(game, 17, Some(99)).unwrap(),
+        display_name: "HUD".into(), tags: vec![], approval: String::new(),
+        version: "2".into(), versions: vec!["2".into(), "1".into()], file_size: 42, updated: 99,
+        pin: Some(ImportPin {file_id, version: "1".into(), size: 35}),
     });
-    assert!(change(&mut db, 1, |t| t.append(1, link("deeprockgalacticroguecore", 11))).is_err());
-    assert!(change(&mut db, 1, |t| t.append(1, link("deeprockgalactic", 11)))?);
-    assert!(!change(&mut db, 1, |t| t.append(2, link("deeprockgalactic", 12)))?);
-    assert!(db.prepare(
-        "SELECT 1 FROM profile_mods p JOIN profile_mod_files f ON f.profile_mod_id=p.id
-         JOIN mod_versions v ON p.mod_id=v.mod_id WHERE p.parent_folder_id=1 AND p.used_version='1'
-         AND f.file_id='11' AND f.cache_path='' AND v.current_version='2'"
-    )?.exists([])?);
+    assert!(change(&mut db, 1, |tree| tree.append(1, nexus("rc", 5))).is_err());
+    let mut signed = nexus("drg", 5);
+    if let ImportItem::New(item) = &mut signed {
+        item.download_url.push_str("&key=secret");
+    }
+    assert!(change(&mut db, 1, |tree| tree.append(1, signed)).is_err());
+    assert!(change(&mut db, 1, |tree| tree.append(1, nexus("drg", 5)))?);
+    assert!(!change(&mut db, 1, |tree| tree.append(2, nexus("drg", 6)))?);
+    db.execute("UPDATE profiles SET is_active=(id=2)", [])?;
+    assert!(change(&mut db, 2, |tree| tree.append(3, nexus("drg", 7)))?);
+    let rows = db.prepare(
+        "SELECT p.profile_id, p.parent_folder_id, f.file_id, p.used_version, v.current_version
+         FROM profile_mods p JOIN profile_mod_files f ON p.id=f.profile_mod_id
+         JOIN mod_versions v ON v.mod_id=p.mod_id ORDER BY p.profile_id"
+    )?.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?,
+                             r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(rows, [(1, 1, "5".into(), "1".into(), "2".into()),
+                      (2, 3, "7".into(), "1".into(), "2".into())]);
     Ok(())
 }
 
@@ -124,6 +135,67 @@ fn invalid_destinations_and_mid_move_write_errors_cannot_detach_a_mod() -> Resul
         })?;
     assert_eq!(position, 1);
     Ok(())
+}
+
+#[test]
+fn group_moves_keep_hidden_siblings_pins_and_the_order_of_incoming_members() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("library.sqlite");
+    let mut db = fixture(&path)?;
+    db.execute_batch(
+        "INSERT INTO profile_mod_files VALUES(10,'v2','61','hud-61-v2.zip',27);
+         INSERT INTO profile_folders(id,profile_id,name,parent_folder_id,sort_order,is_expanded)
+            VALUES(4,1,'Nested',2,1,0);
+         INSERT INTO mods(mod_id,game_id,display_name,original_name,url,source_type)
+            VALUES(4,1,'D','D','d','Local'),(5,1,'E','E','e','Local');
+         INSERT INTO profile_mods(id,profile_id,mod_id,parent_folder_id,sort_order)
+            VALUES(14,1,4,4,0),(15,1,5,4,1);",
+    )?;
+    // A search shows only D, C and A. C belongs to the destination already.
+    change(&mut db, 1, |t| t.move_mods(&[14, 12, 10], Some(2)))?;
+    drop(db);
+    let mut db = crate::library_db::open_existing(&path)?;
+    change(&mut db, 1, |t| {
+        assert_eq!(t.children(Some(1))?, [Mod(2)]);
+        assert_eq!(t.children(Some(4))?, [Mod(5)]);
+        assert_eq!(t.children(Some(2))?, [Mod(4), Mod(1), Mod(3), Folder(4)]);
+        t.move_mods(&[12, 10, 14], Some(2))?;
+        assert_eq!(t.children(Some(2))?, [Mod(4), Mod(1), Mod(3), Folder(4)]);
+        t.move_mods(&[10, 14], None)?;
+        assert_eq!(t.children(None)?, [Mod(1), Mod(4), Folder(1), Folder(2)]);
+        assert_eq!(t.children(Some(2))?, [Mod(3), Folder(4)]);
+        Ok(())
+    })?;
+    assert!(db.prepare(
+        "SELECT 1 FROM profile_mods m JOIN profile_mod_files p ON p.profile_mod_id=m.id
+         WHERE m.id=10 AND mod_id=1 AND parent_folder_id IS NULL AND NOT is_enabled
+         AND sync_to_room AND used_version='v2' AND p.file_id='61'",
+    )?.exists([])?);
+    assert!(db.prepare("SELECT 1 FROM profile_folders WHERE id=4 AND NOT is_expanded")?.exists([])?);
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn stale_batch_members_or_a_mid_move_error_roll_back_the_entire_selection() -> Result<()> {
+    let mut db = fixture(":memory:".as_ref())?;
+    for ids in [&[][..], &[10, 10], &[10, 13], &[10, 99]] {
+        assert!(change(&mut db, 1, |t| t.move_mods(ids, Some(2))).is_err());
+    }
+    for folder in [3, 99] {
+        assert!(change(&mut db, 1, |t| t.move_mods(&[10, 11], Some(folder))).is_err());
+    }
+    assert!(change(&mut db, 2, |t| t.move_mods(&[13], None)).is_err());
+    db.execute_batch(
+        "CREATE TRIGGER abort_second BEFORE UPDATE ON profile_mods WHEN OLD.id=11
+            BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+    )?;
+    assert!(change(&mut db, 1, |t| t.move_mods(&[10, 11], Some(2))).is_err());
+    change(&mut db, 1, |t| {
+        assert_eq!(t.children(Some(1))?, [Mod(1), Mod(2)]);
+        assert_eq!(t.children(Some(2))?, [Mod(3)]);
+        Ok(())
+    })
 }
 
 #[test]

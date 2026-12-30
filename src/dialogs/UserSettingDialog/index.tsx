@@ -6,7 +6,7 @@ import {open as openShell} from "@tauri-apps/plugin-shell";
 
 import {ModioApi} from "@/apis/modio";
 import {MODCAT_PLATFORM} from "@/apis/modcat";
-import {NEXUSMODS_PLATFORM} from "@/apis/nexusmods";
+import {NEXUSMODS_PLATFORM, NexusModsApi} from "@/apis/nexusmods";
 import {CacheApi} from "@/apis/CacheApi";
 import {validateVipStatus} from "@/apis/mintcat";
 import {AppViewModel} from "@/AppViewModel";
@@ -28,7 +28,7 @@ const accessKeys = [
     },
     {
         platform: NEXUSMODS_PLATFORM, label: 'Nexus Mods', url: 'https://www.nexusmods.com/users/myaccount?tab=api%20access',
-        title: 'userSetting.nexusmodsConfig', placeholder: 'userSetting.placeholderNexusmodsOAuth', description: 'userSetting.descNexusmodsOAuth',
+        title: 'nexusmods.apiKeyTitle', placeholder: 'nexusmods.apiKeyPlaceholder', description: 'nexusmods.apiKeyDescription',
     },
     {
         platform: MODCAT_PLATFORM, label: 'ModCat', url: 'https://modcat.top',
@@ -40,7 +40,10 @@ type Platform = typeof accessKeys[number]['platform'];
 
 interface UserSettingDialogStates {
     isModalOpen?: boolean;
-    initialPlatform?: Platform;
+    activeTab: string;
+    userId?: number;
+    nexusmodsEdited: boolean;
+    saving: boolean;
     profileUrl?: string;
     username?: string;
     modioId?: number;
@@ -61,6 +64,9 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
 
         this.state = {
             isModalOpen: false,
+            activeTab: 'mintcat',
+            nexusmodsEdited: false,
+            saving: false,
             username: "",
             modioId: 0,
             userEmail: "",
@@ -73,7 +79,16 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
 
     @autoBind
     public async show(initialPlatform: Platform = 'mintcat') {
-        this.setState({isModalOpen: true, initialPlatform, oauths: undefined});
+        if (this.state.saving) return;
+        if (this.state.isModalOpen) {
+            this.setState({activeTab: initialPlatform});
+            return;
+        }
+        this.setState({
+            isModalOpen: true, activeTab: initialPlatform, userId: undefined, oauths: undefined,
+            nexusmodsEdited: false, profileUrl: undefined, username: "", modioId: 0,
+            vipStatus: "None", vipType: null, vipExpirationTime: null,
+        });
         await this.loadUserInfo(++this.loadSequence);
     }
 
@@ -81,18 +96,22 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
     private async loadUserInfo(sequence: number) {
         try {
             // 先显示本地密钥，避免慢速的账号查询覆盖用户刚粘贴的内容。
+            const userId = (await this.appService.getActiveUser())?.id;
+            if (!userId) throw new Error('No active user');
             const entries = await Promise.all(accessKeys.map(async ({platform}) => {
-                const auth = await this.appService.getOAuthByPlatform(platform);
+                const auth = await this.appService.getOAuthByPlatform(platform, userId);
                 return [platform, auth?.oauth || ""] as const;
             }));
             if (sequence !== this.loadSequence) return;
-            this.setState({oauths: Object.fromEntries(entries)});
+            this.setState({userId, oauths: Object.fromEntries(entries)});
 
             const vm = await IoC.get(AppViewModel);
             // 检查OAuth是否有效
             await vm.checkOauth();
 
-            await this.refreshVipStatus();
+            if (sequence !== this.loadSequence) return;
+            await this.refreshVipStatus(sequence);
+            if (sequence !== this.loadSequence) return;
             const userInfo = await ModioApi.getUserInfo();
             if (userInfo) {
                 const url = await CacheApi.cacheAvatar(userInfo.id, userInfo.avatar.thumb_100x100);
@@ -111,10 +130,41 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
 
     @autoBind
     private async handleCancel() {
+        if (this.state.saving) return;
+        this.setState({saving: true});
         await this.pendingSave;
+        this.close();
+    }
+
+    private close() {
         ++this.loadSequence;
-        this.setState({isModalOpen: false, oauths: undefined});
-        emitVoidEvent("user-setting-dialog-closed");
+        this.setState({isModalOpen: false, oauths: undefined, userId: undefined, saving: false, nexusmodsEdited: false});
+        void emitVoidEvent("user-setting-dialog-closed");
+    }
+
+    @autoBind
+    private async handleSave() {
+        const {saving, userId, activeTab, nexusmodsEdited, oauths} = this.state;
+        if (saving || !userId || !oauths) return;
+        const key = oauths[NEXUSMODS_PLATFORM]?.trim() ?? "";
+        if (!nexusmodsEdited && !(activeTab === NEXUSMODS_PLATFORM && key)) {
+            return this.handleCancel();
+        }
+        this.setState({saving: true, activeTab: NEXUSMODS_PLATFORM});
+        try {
+            await this.pendingSave;
+            if (key && !await NexusModsApi.checkStatus(key)) {
+                message.error(t("nexusmods.apiKeyInvalid"));
+                this.setState({saving: false});
+                return;
+            }
+            if (nexusmodsEdited) await this.appService.setOAuth(userId, NEXUSMODS_PLATFORM, key);
+            if (key) message.success(t("nexusmods.apiKeyVerified"));
+            this.close();
+        } catch {
+            message.error(t("nexusmods.apiKeySaveFailed"));
+            this.setState({saving: false});
+        }
     }
 
     @autoBind
@@ -122,10 +172,10 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
         await openShell("https://vip.mintcat.work");
     }
 
-    private async refreshVipStatus() {
+    private async refreshVipStatus(sequence: number) {
         const key = this.state.oauths?.mintcat;
         const vipInfo = await validateVipStatus();
-        if (key !== this.state.oauths?.mintcat) return;
+        if (sequence !== this.loadSequence || key !== this.state.oauths?.mintcat) return;
         this.setState({
             vipStatus: vipInfo?.vipStatus ?? "None",
             vipType: vipInfo?.vipType ?? null,
@@ -134,7 +184,13 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
     }
 
     private onOAuthChange(platform: Platform, value: string) {
+        const {userId, saving} = this.state;
+        if (!userId || saving) return;
         this.setState(state => ({oauths: {...state.oauths, [platform]: value}}));
+        if (platform === NEXUSMODS_PLATFORM) {
+            this.setState({nexusmodsEdited: true});
+            return;
+        }
         if (platform === 'mintcat' && value.length < 20) {
             this.setState({vipStatus: "None", vipType: null, vipExpirationTime: null});
         }
@@ -145,11 +201,12 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
 
         // 连续输入或清空时按操作顺序写入，避免较早的写入覆盖新密钥。
         this.pendingSave = this.pendingSave.then(async () => {
-            const activeUser = await this.appService.getActiveUser();
-            if (!activeUser) throw new Error(t("userSetting.saveOAuthFailed"));
-            await this.appService.setOAuth(activeUser.id, platform, value);
+            await this.appService.setOAuth(userId, platform, value);
             if (platform === 'mintcat' && value && this.state.oauths?.mintcat === value) {
-                void this.refreshVipStatus().catch(() => message.error(t("userSetting.loadUserInfoFailed")));
+                const sequence = this.loadSequence;
+                void this.refreshVipStatus(sequence).catch(() => {
+                    if (sequence === this.loadSequence) message.error(t("userSetting.loadUserInfoFailed"));
+                });
             }
         }).catch(() => {
             message.error(t("userSetting.saveOAuthFailed"));
@@ -157,6 +214,8 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
     }
 
     render() {
+        const {activeTab, nexusmodsEdited, oauths, saving} = this.state;
+        const validateKey = (activeTab === NEXUSMODS_PLATFORM || nexusmodsEdited) && oauths?.[NEXUSMODS_PLATFORM]?.trim();
         return (
             <Modal title={t("userSetting.title")}
                    open={this.state.isModalOpen}
@@ -223,7 +282,8 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
                     <Divider className="user-settings-divider" />
 
                     {this.state.isModalOpen && (
-                        <Tabs size="small" defaultActiveKey={this.state.initialPlatform}
+                        <Tabs size="small" activeKey={activeTab}
+                              onChange={activeTab => this.setState({activeTab})}
                               items={accessKeys.map(({platform, label, url, title, placeholder, description}) => ({
                             key: platform,
                             label,
@@ -247,7 +307,7 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
                                         onChange={e => this.onOAuthChange(platform, e.target.value.trim())}
                                         autoComplete="off"
                                         allowClear
-                                        disabled={!this.state.oauths}
+                                        disabled={saving || !oauths}
                                         value={this.state.oauths?.[platform] || ""}
                                         placeholder={t(placeholder)}
                                     />
@@ -262,10 +322,12 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
                     {/* Footer Actions */}
                     <Button type="primary"
                             block
-                            onClick={this.handleCancel}
+                            onClick={this.handleSave}
+                            loading={saving}
+                            disabled={!oauths}
                             className="user-settings-save"
                     >
-                        {t("userSetting.saveChanges")}
+                        {validateKey ? t("nexusmods.apiKeyValidateSave") : t("userSetting.saveChanges")}
                     </Button>
                 </Flex>
             </Modal>

@@ -1,7 +1,7 @@
 pub mod devtools;
 mod library;
 
-use crate::{download, frontend, integrator, network, nexus_webview, steam};
+use crate::{download, frontend, integrator, network, nexus_download, steam};
 use tauri::{ipc::Invoke, Emitter, Manager, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_sentry::{minidump, sentry};
 
@@ -41,12 +41,13 @@ pub fn run() {
                 let _ = window.set_focus();
             }
 
-            // 处理从第二个实例传递过来的 deep link URL
-            // 当应用已运行时，通过 deep link 启动的第二个实例会被阻止，
-            // 其 URL 参数会传递到这里
+            // The single-instance plugin has no deep-link feature enabled. Forward
+            // once, only to the main UI; protocol URLs can contain credentials.
             for arg in args {
-                if arg.starts_with("mintcat://") || arg.starts_with("nxm://") {
-                    let _ = app.emit_to("main", "single-instance-deep-link", arg);
+                if tauri::Url::parse(&arg)
+                    .is_ok_and(|url| matches!(url.scheme(), "mintcat" | "nxm"))
+                {
+                    let _ = app.emit_to("main", "single-instance-deep-link", &arg);
                 }
             }
         }))
@@ -57,6 +58,7 @@ pub fn run() {
 
             app.manage(network::NetworkService::default());
             app.manage(download::init_download_manager());
+            app.manage(nexus_download::NexusDownloads::default());
 
             let mut main_window_config = app
                 .config()
@@ -118,6 +120,7 @@ pub fn run() {
             crate::library_db::prepare_library,
             library::append_profile_mod,
             library::move_profile_node,
+            library::move_profile_mods,
             library::sort_profile_tree,
             library::delete_profile_group,
             library::copy_profile,
@@ -125,6 +128,7 @@ pub fn run() {
             library::clean_cache,
             crate::cache_cleanup::migrate_mod_cache,
             library::import_library,
+            integrator::commands::integrator_capabilities,
             integrator::commands::install_mods,
             integrator::commands::room_sync_resource,
             integrator::commands::uninstall_mods,
@@ -140,12 +144,13 @@ pub fn run() {
             steam::check_steam_game,
             download::download_file,
             download::cancel_download,
+            nexus_download::request_nexus_download,
+            nexus_download::accept_nexus_callback,
             network::set_network_proxy,
             network::set_network_route,
             network::updater_options,
             network::request::network_request,
             network::fetch_update_manifest,
-            nexus_webview::open_nexus_download_webview,
             crate::cloud_backup::export_cloud_snapshot,
             crate::cloud_backup::fetch_signed_cloud_snapshot,
             crate::cloud_backup::stage_cloud_snapshot,

@@ -1,6 +1,6 @@
 import {t} from "i18next";
 import React, {useState} from "react";
-import {Checkbox, Dropdown, MenuProps, Select, Spin, Switch, Tag, theme, Tooltip} from "antd";
+import {Button, Dropdown, MenuProps, Select, Spin, Tooltip} from "antd";
 import {
     ClockCircleOutlined,
     DeleteOutlined,
@@ -9,6 +9,7 @@ import {
     ExclamationCircleOutlined,
     ExportOutlined,
     FolderAddOutlined,
+    FolderOpenOutlined,
     FolderOutlined,
     LinkOutlined,
     LockOutlined,
@@ -18,16 +19,15 @@ import {
     WarningOutlined,
 } from "@ant-design/icons";
 import {open} from "@tauri-apps/plugin-shell";
-import {ModSourceType} from "@/storage/db/Schema.ts";
 import {listModVersions, type VersionOption} from "@/services/ModVersions";
 import {reportError} from "@/services/OperationReport";
-import type {ModListStore, ModRow} from "./ModListStore";
+import type {ModListStore, ModRow, MoveSelection} from "./ModListStore";
+import {ModSourceType} from "@/models/mod/types";
+import type {ProfileTreeMove} from "@/models/profile/types";
 import {ModUpdateService} from "@/services/ModUpdateService.ts";
 import {TimeUtils} from "@/utils/TimeUtils.ts";
 import type {FolderInfo} from "./TreeView";
 import type {RoomSyncStatus} from "@/services/InstallManifest";
-
-const {useToken} = theme;
 
 function useDownloadProgress(modId: number) {
     const subscribe = React.useCallback((notify: () => void) =>
@@ -35,12 +35,7 @@ function useDownloadProgress(modId: number) {
     return React.useSyncExternalStore(subscribe, () => ModUpdateService.getProgress(modId) ?? 100);
 }
 
-function ModTreeViewFolder({nodeData, onMenuClick, getFolders, onMoveToFolder}: {
-    nodeData: any;
-    onMenuClick: any;
-    getFolders: (source: string) => FolderInfo[];
-    onMoveToFolder?: (sourceKey: string, targetFolderKey: string) => void;
-}) {
+function ModTreeViewFolder({nodeData, onMenuClick, getFolders, onMoveNode}: TreeViewItemProps) {
     const [open, setOpen] = useState(false);
     const moveToChildren: MenuProps['items'] = open ? getFolders(nodeData.key).map(f => ({
             key: `move_to_${f.key}`,
@@ -70,7 +65,7 @@ function ModTreeViewFolder({nodeData, onMenuClick, getFolders, onMoveToFolder}: 
                           // 处理 "移动到" 子菜单点击
                           if (e.key.startsWith('move_to_folder-')) {
                               const targetFolderKey = e.key.replace('move_to_', '');
-                              onMoveToFolder?.(nodeData.key, targetFolderKey);
+                              onMoveNode({source: nodeData.key, target: targetFolderKey, position: 'inside'});
                           } else {
                               onMenuClick(e.key, nodeData.key);
                           }
@@ -95,10 +90,12 @@ function ModTreeViewFolder({nodeData, onMenuClick, getFolders, onMoveToFolder}: 
 
 
 function ModTreeViewVersionSelect({nodeData, list}: {nodeData: ModRow; list: ModListStore}) {
+    const [open, setOpen] = useState(false);
     const [fetching, setFetching] = useState(false);
     const [options, setOptions] = useState<VersionOption[]>([]);
-    const onDropdownVisibleChange = async (visible: boolean) => {
-        if (!visible || fetching) return;
+    const openVersions = async () => {
+        setOpen(true);
+        if (fetching) return;
         setFetching(true);
         setOptions([]);
         try {
@@ -113,31 +110,35 @@ function ModTreeViewVersionSelect({nodeData, list}: {nodeData: ModRow; list: Mod
         const option = options.find(item => item.value === value);
         if (option) void list.selectVersion(nodeData.profileModId, option, option === options[0]);
     };
-    const {token} = useToken();
+    const label = `${t("modList.version")}: ${nodeData.title}`;
+    const lock = nodeData.locked && <LockOutlined className="mod-version-lock"/>;
 
+    // 虚拟滚动只挂载轻量按钮，用户打开时才创建下拉框和弹层。
+    if (!open) {
+        return (
+            <button type="button" className="mod-version-button" aria-label={label} aria-haspopup="listbox"
+                    disabled={nodeData.switching} onClick={openVersions}
+                    title={nodeData.locked ? t("mod.versionLockedUnlockLatest") : nodeData.displayVersion}>
+                <span>{nodeData.displayVersion}</span>
+                {nodeData.switching ? <SyncOutlined spin/> : lock || <i/>}
+            </button>
+        );
+    }
     return (
-        <Tooltip title={nodeData.locked ? t("mod.versionLockedUnlockLatest") : ""}>
-            <Select size={"small"}
-                    suffixIcon={nodeData.locked
-                        ? <LockOutlined style={{color: token.colorWarning, fontSize: "10px"}}/>
-                        : null}
-                    popupMatchSelectWidth={false}
-                    variant="filled"
-                    style={{
-                        marginRight: "4px",
-                        maxWidth: "80px",
-                        fontSize: "12px",
-                        color: token.colorTextSecondary,
-                    }}
-                    value={nodeData.displayVersion}
-                    notFoundContent={fetching ? <Spin size="small"/> : null}
-                    options={options}
-                    onSelect={onSelect}
-                    onOpenChange={onDropdownVisibleChange}
-                    disabled={nodeData.switching}
-                    loading={nodeData.switching}
-            />
-        </Tooltip>
+        <Select size="small" autoFocus defaultOpen
+                aria-label={label}
+                suffixIcon={lock || undefined}
+                popupMatchSelectWidth={false}
+                variant="borderless"
+                value={nodeData.displayVersion}
+                notFoundContent={fetching ? <Spin size="small"/> : null}
+                options={options}
+                optionRender={option => option.data.description || option.label}
+                onSelect={onSelect}
+                onOpenChange={setOpen}
+                disabled={nodeData.switching}
+                loading={nodeData.switching}
+        />
     );
 }
 
@@ -173,36 +174,25 @@ function ModTreeViewWarning({nodeData}: {nodeData: ModRow}) {
                 </Tooltip>
             }
 
-            {
-                isOnlineUnavailable &&
-                <Tooltip title={t("mod.unavailableOrDeletedByAuthor")}>
-                                <span className="text-red mr-4">
-                                    <ExclamationCircleOutlined/>
-                                </span>
-                </Tooltip>
-            }
-
-            {
-                isLocalNoFound &&
-                <Tooltip title={t("File Not Found")}>
-                                <span className="text-red mr-4">
-                                    <ExclamationCircleOutlined/>
-                                </span>
-                </Tooltip>
-            }
+            {isOnlineUnavailable && (
+                <span className="text-red mr-4" title={t("mod.unavailableOrDeletedByAuthor")}>
+                    <ExclamationCircleOutlined/>
+                </span>
+            )}
+            {isLocalNoFound && (
+                <span className="text-red mr-4" title={t("File Not Found")}>
+                    <ExclamationCircleOutlined/>
+                </span>
+            )}
 
         </>
     )
 }
 
 
-function ModTreeViewProgressBackground({nodeData, children, ...restProps}) {
-    const downloadProgress = useDownloadProgress(nodeData.modId);
-
-    const isDownloading = downloadProgress !== 100;
-
-    // 渐变背景样式：从左到右的进度色块
-    const progressStyle: React.CSSProperties = isDownloading ? {
+function progressBackground(downloadProgress: number): React.CSSProperties | undefined {
+    if (downloadProgress === 100) return;
+    return {
         background: `linear-gradient(
             90deg,
             rgba(22, 119, 255, 0.35) 0%,
@@ -210,71 +200,41 @@ function ModTreeViewProgressBackground({nodeData, children, ...restProps}) {
             rgba(22, 119, 255, 0.05) ${downloadProgress}%,
             transparent ${downloadProgress}%
         )`,
-    } : {};
-
-    const stopBubble = (e: React.SyntheticEvent) => e.stopPropagation();
-
-    return (
-        <div style={{
-            width: "100%",
-            boxSizing: "border-box",
-            display: "flex",
-            alignItems: "center",
-            borderRadius: "4px",
-            padding: "2px 4px",
-            transition: "background 0.3s ease",
-            ...progressStyle
-        }} {...restProps}
-            onClick={stopBubble}
-            onMouseDown={stopBubble}
-            onFocus={stopBubble}
-        >
-            {children}
-        </div>
-    );
+    };
 }
 
-
-function ModTreeViewProgressPercent({nodeData}) {
-    const downloadProgress = useDownloadProgress(nodeData.modId);
-
-    if (downloadProgress === 100) return null;
-
-    return (
-        <Tag color="blue">{downloadProgress.toFixed(2)}%</Tag>
-    );
-}
-
-
-function ModTreeViewLocalTitle({nodeData}: {nodeData: ModRow}) {
-    const {token} = useToken();
-    const {enabled} = nodeData;
-    return (
-        <span style={{color: enabled ? token.colorText : token.colorTextSecondary}}>
+function ModTreeViewTitle({nodeData, downloading}: {nodeData: ModRow; downloading: boolean}) {
+    if (!nodeData.online) {
+        return <span className="mod-list-title" title={nodeData.title}
+                     style={{color: nodeData.enabled ? 'var(--ant-color-text)' : 'var(--ant-color-text-secondary)'}}>
             {nodeData.title}
-        </span>
-    );
-}
-
-
-function ModTreeViewTitle({nodeData}: {nodeData: ModRow}) {
-    const downloadProgress = useDownloadProgress(nodeData.modId);
-    const {enabled} = nodeData;
-    const {token} = useToken();
+        </span>;
+    }
 
     return (
-        <a style={{
-            color: enabled &&
-            downloadProgress === 100 ? token.colorPrimary : token.colorTextDisabled
-        }}
-           onClick={async () => {
-               await open(nodeData.url);
-           }}
-        >
+        <a className="mod-list-title" title={nodeData.title}
+           style={{color: nodeData.enabled && !downloading ? 'var(--ant-color-primary)' : 'var(--ant-color-text-disabled)'}}
+           onClick={() => open(nodeData.url)}>
             {nodeData.title}
         </a>
-    )
+    );
+}
 
+function ModTreeViewTags({nodeData}: {nodeData: ModRow}) {
+    const {approval, required, tags} = nodeData;
+    const color = approval === "Verified" ? "blue" : approval === "Approved" ? "green"
+        : approval === "Sandbox" ? "orange" : undefined;
+    if (!color && !required && !tags.length) return <span className="mod-list-empty">—</span>;
+    const visibleTags = required ? 1 : 2;
+
+    return (
+        <span className="mod-list-tags" title={tags.join(', ')}>
+            {color && <span className="mod-tag" data-color={color} title={t(approval)}>{approval[0]}</span>}
+            {required && <span className="mod-tag" data-color="orange" title={t("RequiredByAll")}>{t("RequiredByAll")}</span>}
+            {tags.slice(0, visibleTags).map(tag => <span className="mod-tag" key={tag}>{tag}</span>)}
+            {tags.length > visibleTags && <small>+{tags.length - visibleTags}</small>}
+        </span>
+    );
 }
 
 
@@ -284,7 +244,9 @@ export interface TreeViewItemProps {
     list: ModListStore;
     onMenuClick: any;
     getFolders: (source: string) => FolderInfo[];
-    onMoveToFolder?: (sourceKey: string, targetFolderKey: string) => void;
+    getMoveSelection: (source: string) => MoveSelection;
+    onMoveNode: (move: ProfileTreeMove) => void;
+    filtering: boolean;
     itemOrder?: number;
 }
 
@@ -295,130 +257,143 @@ export const TreeViewItem = React.memo(function TreeViewItem(props: TreeViewItem
         : <ModTreeViewFolder {...props}/>;
 });
 
-function ModTreeViewLeaf({
-    nodeData: {profileModId},
-    roomSync,
-    list,
-    onMenuClick,
-    getFolders,
-    onMoveToFolder,
-    itemOrder,
-}: TreeViewItemProps) {
-    const {token} = useToken();
-    const subscribe = React.useCallback((notify: () => void) =>
-        list.subscribe(profileModId, notify), [list, profileModId]);
-    const nodeData = React.useSyncExternalStore(subscribe, () => list.snapshot(profileModId));
-    const {enabled, savingSync, online} = nodeData;
+function moveMenu(list: ModListStore, selection: MoveSelection, onMove: (move: ProfileTreeMove) => void) {
+    const {profileModIds, commonFolderId} = selection;
+    const items: MenuProps['items'] = [
+        {key: 'root', label: t('tree.ungrouped'), icon: <FolderOutlined/>, disabled: commonFolderId === null},
+    ];
+    const paths = new Map<number, string>();
+    for (const [key, folder] of list.folders) {
+        const parent = paths.get(folder.parentFolderId);
+        const label = parent ? `${parent} / ${folder.name}` : folder.name;
+        paths.set(folder.id, label);
+        items.push({key, label, icon: <FolderOutlined/>, disabled: commonFolderId === folder.id});
+    }
+    return {
+        items,
+        onClick: ({key}: {key: string}) => {
+            const folderId = key === 'root' ? null : list.folders.get(key)?.id;
+            if (folderId !== undefined && folderId !== commonFolderId) onMove({profileModIds, folderId});
+        },
+    };
+}
 
-    // 只为实际打开的菜单计算目标分组；滚动时不遍历树。
-    const [menuOpen, setMenuOpen] = useState(false);
-    const moveToChildren: MenuProps['items'] = menuOpen ? getFolders(nodeData.key).map(f => ({
-            key: `move_to_${f.key}`,
-            label: f.title,
-            icon: <FolderOutlined />,
-        })) : [];
+export function MoveToGroup({list, checkedKeys, onMoveNode}: {
+    list: ModListStore;
+    checkedKeys: string[];
+    onMoveNode: (move: ProfileTreeMove) => void;
+}) {
+    const [open, setOpen] = useState(false);
+    return (
+        <Dropdown trigger={['click']} onOpenChange={setOpen}
+                  menu={open ? moveMenu(list, list.moveSelection(checkedKeys), onMoveNode) : {items: []}}>
+            <Button type="text" size="small" icon={<DragOutlined/>}>{t('Move To')}</Button>
+        </Dropdown>
+    );
+}
+
+function modMenu({list, getMoveSelection, onMoveNode, onMenuClick, filtering}: TreeViewItemProps, nodeData: ModRow): MenuProps {
+    const selection = getMoveSelection(nodeData.key);
+    const count = selection.profileModIds.length;
+    const destinations = moveMenu(list, selection, onMoveNode);
 
     const contextMenus: MenuProps['items'] = [
         {label: t('Add New Group'), key: 'add_new_group', icon: <FolderAddOutlined />},
         {label: t('Rename'), key: 'rename', icon: <EditOutlined />},
         {label: t('Update'), key: 'update', icon: <SyncOutlined />},
-        {label: t('Pin to Top'), key: 'pin_to_top', icon: <VerticalAlignTopOutlined />},
-        ...(moveToChildren.length > 0 ? [{
-            label: t('Move To'),
+        {label: t('Pin to Top'), key: 'pin_to_top', icon: <VerticalAlignTopOutlined />, disabled: filtering},
+        {
+            label: count > 1 ? t('tree.moveSelected', {count}) : t('Move To'),
             key: 'move_to',
             icon: <DragOutlined />,
-            children: moveToChildren,
+            children: destinations.items,
+        },
+        ...(nodeData.sourceType === ModSourceType.Local ? [{
+            label: t('tree.revealLocal'), key: 'reveal_local', icon: <FolderOpenOutlined/>,
         }] : []),
         {label: t('Delete'), key: 'delete', icon: <DeleteOutlined />},
         {label: t('Copy Link'), key: 'copy_link', icon: <LinkOutlined />},
         {label: t('Export'), key: 'export', icon: <ExportOutlined />}
     ];
 
-        return (
-            <Dropdown trigger={['contextMenu']} onOpenChange={setMenuOpen}
-                      menu={{
-                          items: contextMenus,
-                          onClick: (e) => {
-                              // 处理 "移动到" 子菜单点击
-                              if (e.key.startsWith('move_to_folder-')) {
-                                  const targetFolderKey = e.key.replace('move_to_', '');
-                                  onMoveToFolder?.(nodeData.key, targetFolderKey);
-                              } else {
-                                  onMenuClick(e.key, nodeData.key);
-                              }
-                          }
-                      }}>
-                <ModTreeViewProgressBackground nodeData={nodeData}>
-  
-                <span style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        minWidth: "40px",
-                        height: "18px",
-                        borderRadius: "9px",
-                        backgroundColor: enabled ? token.colorPrimaryBg : token.colorBgTextHover,
-                        color: enabled ? token.colorPrimary : token.colorTextDisabled,
-                        fontSize: "11px",
-                        fontWeight: 600,
-                        marginRight: "6px",
-                        padding: "0 5px",
-                        lineHeight: 1,
-                        fontVariantNumeric: "tabular-nums",
-                        flexShrink: 0,
-                    }}>
-                        {itemOrder ?? 1}
-                    </span>
+    return {
+        items: contextMenus,
+        onClick: ({key}) => {
+            if (key === 'root' || key.startsWith('folder-')) {
+                destinations.onClick({key});
+            } else {
+                onMenuClick(key, nodeData.key);
+            }
+        },
+    };
+}
 
-                    <Switch checked={enabled} size="small" style={{marginRight: "8px", marginTop: "-3px"}}
-                            onChange={checked => void list.setEnabled([profileModId], checked)}/>
-                    {roomSync && (
-                        <Tooltip title={t(`roomSync.${roomSync}`)}>
-                            <span onClick={e => e.stopPropagation()} onMouseDown={e => e.stopPropagation()}
-                                  style={{whiteSpace: "nowrap", marginRight: 8}}>
-                                <Checkbox checked={nodeData.syncToRoom}
-                                          disabled={savingSync || !nodeData.profileModId || (roomSync !== 'ready' && !nodeData.syncToRoom)}
-                                          onChange={e => void list.setRoomSync(profileModId, e.target.checked)}>
-                                    {t('roomSync.label')}
-                                </Checkbox>
-                            </span>
-                        </Tooltip>
-                    )}
+const stopBubble = (e: React.SyntheticEvent) => e.stopPropagation();
 
-                    {online && <ModTreeViewVersionSelect list={list} nodeData={nodeData}/>}
-                    {online && <ModTreeViewTitle nodeData={nodeData}/>}
+function ModTreeViewLeaf(props: TreeViewItemProps) {
+    const {nodeData: {profileModId}, roomSync, list, itemOrder} = props;
+    const subscribe = React.useCallback((notify: () => void) =>
+        list.subscribe(profileModId, notify), [list, profileModId]);
+    const nodeData = React.useSyncExternalStore(subscribe, () => list.snapshot(profileModId));
+    const {enabled, savingSync, online, versions} = nodeData;
+    const progress = useDownloadProgress(nodeData.modId);
+
+    // 右键和更多按钮共用菜单；滚动时不创建触发器，也不遍历目标分组。
+    const [menu, setMenu] = useState<'actions' | {left: number; top: number}>();
+    const onContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+        e.preventDefault();
+        const row = e.currentTarget.getBoundingClientRect();
+        setMenu({left: e.clientX - row.left, top: e.clientY - row.top});
+    };
+    const actions = (
+        <button type="button" className="mod-list-actions mod-list-center" aria-haspopup="menu"
+                aria-label={`${t("Actions")}: ${nodeData.title}`} aria-expanded={menu === 'actions'}
+                onClick={menu === 'actions' ? undefined : () => setMenu('actions')}/>
+    );
+    return (
+        <>
+            <span className="mod-list-order" aria-hidden="true">{itemOrder}</span>
+            <div className="mod-list-row" style={progressBackground(progress)}
+                 onContextMenu={onContextMenu} onClick={stopBubble} onMouseDown={stopBubble} onFocus={stopBubble}>
+                <div className="mod-list-name">
+                    <ModTreeViewTitle nodeData={nodeData} downloading={progress !== 100}/>
                     <ModTreeViewWarning nodeData={nodeData}/>
-
-                    {
-                        nodeData.sourceType === ModSourceType.Local &&
-                        <ModTreeViewLocalTitle nodeData={nodeData} />
-                    }
-
-                    {/* 右侧区域：tags 靠右 */}
-                    <span style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: "4px" }}>
-                        {nodeData.tags.map(tagName => (
-                            <Tag key={tagName}>{tagName}</Tag>
-                        ))}
-
-                        {nodeData.required === true && (
-                            <Tag color="orange">RequiredByAll</Tag>)}
-
-                        {nodeData.versions.length > 0 && nodeData.versions[0] !== "1.40" && (
-                            <Tag color="red">{nodeData.versions[0]}</Tag>)}
-
-                        {nodeData.approval === "Verified" ? (
-                                <Tag color="blue" title={t("Verified")}>V</Tag>) :
-                            nodeData.approval === "Approved" ? (
-                                    <Tag color="green" title={t("Approved")}>A</Tag>) :
-                                nodeData.approval === "Sandbox" ? (
-                                        <Tag color="orange" title={t("Sandbox")}>S</Tag>) :
-                                    null}
-
-                        {online &&
-                            <ModTreeViewProgressPercent nodeData={nodeData}/>
-                        }
-                    </span>
-                </ModTreeViewProgressBackground>
-            </Dropdown>
-        );
+                    {online && progress !== 100 && <span className="mod-tag" data-color="blue">{progress.toFixed(2)}%</span>}
+                </div>
+                {online
+                    ? <ModTreeViewVersionSelect list={list} nodeData={nodeData}/>
+                    : <span className="mod-list-empty">{t("Local")}</span>}
+                <span className="mod-list-compat" title={versions.join(', ')}>
+                    {versions.length ? <>
+                        <span className="mod-tag" data-color={versions[0] === "1.40" ? undefined : "red"}>{versions[0]}</span>
+                        {versions.length > 1 && <small>+{versions.length - 1}</small>}
+                    </> : <span className="mod-list-empty">—</span>}
+                </span>
+                <ModTreeViewTags nodeData={nodeData}/>
+                <button type="button" role="switch" aria-checked={enabled} className="mod-list-center mod-enable"
+                        aria-label={`${t("Enable")}: ${nodeData.title}`}
+                        onClick={() => void list.setEnabled([profileModId], !enabled)}
+                        onKeyDown={e => {
+                            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                                e.preventDefault();
+                                void list.setEnabled([profileModId], e.key === 'ArrowRight');
+                            }
+                        }}/>
+                {roomSync && (
+                    <input type="checkbox" className="mod-list-center mod-room-sync" checked={nodeData.syncToRoom ?? false}
+                           title={t(`roomSync.${roomSync}`)}
+                           aria-label={`${t('roomSync.label')}: ${nodeData.title}`}
+                           disabled={savingSync || !profileModId || (roomSync !== 'ready' && !nodeData.syncToRoom)}
+                           onChange={e => void list.setRoomSync(profileModId, e.target.checked)}/>
+                )}
+                {menu !== 'actions' && actions}
+                {menu && (
+                    <Dropdown open trigger={['click']} menu={modMenu(props, nodeData)}
+                              onOpenChange={visible => { if (!visible) setMenu(undefined); }}>
+                        {menu === 'actions' ? actions : <i style={{position: 'absolute', ...menu}}/>}
+                    </Dropdown>
+                )}
+            </div>
+        </>
+    );
 }

@@ -1,10 +1,6 @@
 import {t} from 'i18next';
-import {
-    NEXUSMODS_DRG_DOMAIN,
-    NEXUSMODS_ROGUE_CORE_DOMAIN,
-    NexusModsApi,
-    showNexusModsApiKeyRequiredMessage,
-} from '@/apis/nexusmods';
+import {message} from 'antd';
+import {NexusModsApi, showNexusModsApiKeyRequiredMessage} from '@/apis/nexusmods';
 import {
     SearchResultItem,
     SearchParams,
@@ -77,6 +73,7 @@ export class SearchViewModel {
     private generation = 0;
     private searchTimer?: NodeJS.Timeout;
     private imageLoadingQueue: Map<string, Promise<string | undefined>> = new Map();
+    private readonly pendingTranslations = new Map<string, symbol>();
 
     constructor() {
         this.state = {...initialSearchState};
@@ -97,14 +94,11 @@ export class SearchViewModel {
     private async getGameScope(): Promise<SearchGameScope> {
         const gameDAO = await StorageAPI.getGames();
         const game = await gameDAO.getActiveGame();
-        switch (game?.name?.toLowerCase()) {
-            case 'drg':
-                return {modcatGameId: 'drg', nexusmodsGameDomain: NEXUSMODS_DRG_DOMAIN};
-            case 'rc':
-                return {modcatGameId: 'drgrc', nexusmodsGameDomain: NEXUSMODS_ROGUE_CORE_DOMAIN};
-            default:
-                return {};
-        }
+        const gameName = game?.name?.toLowerCase();
+        return {
+            modcatGameId: gameName === 'rc' ? 'drgrc' : gameName === 'drg' ? 'drg' : undefined,
+            nexusmodsGameDomain: NexusModsApi.getGameDomain(gameName),
+        };
     }
 
     /** 在首页请求所属的搜索轮次内筛选来源，避免异步初始化覆盖稍后的查询。 */
@@ -191,6 +185,7 @@ export class SearchViewModel {
 
     private invalidateSearch(): void {
         ++this.generation;
+        this.pendingTranslations.clear();
         clearTimeout(this.searchTimer);
         this.searchTimer = undefined;
     }
@@ -231,7 +226,9 @@ export class SearchViewModel {
             }
 
             const {query, pageSize, sortBy, sortOrder} = this.state;
-            const params: SearchParams = {query, page, pageSize, ...this.gameScope, sortBy, sortOrder};
+            const params: SearchParams = {
+                query, page, pageSize, ...this.gameScope, sortBy, sortOrder, offset: this.state.items.length,
+            };
             const result = await provider.search(params);
             if (generation !== this.generation) return;
 
@@ -253,6 +250,7 @@ export class SearchViewModel {
                 : nexus ? t('nexusmods.searchFailed') : t('Fetch Mod Info Error');
             this.setState({loading: false, hasMore: false, error: description});
             if (requiresKey) showNexusModsApiKeyRequiredMessage();
+            else if (nexus) message.error(description);
         }
     }
 
@@ -344,7 +342,7 @@ export class SearchViewModel {
                 }
             } catch (error) {
                 // 忽略单个图片加载错误
-                console.debug('Failed to cache image:', error);
+                if (generation === this.generation) console.debug('Failed to cache image:', error);
             }
         };
 
@@ -392,7 +390,9 @@ export class SearchViewModel {
         const itemIndex = this.state.items.findIndex((i) => i.id === itemId);
         if (itemIndex === -1) return;
         const item = this.state.items[itemIndex];
-        const generation = this.generation;
+        // 同一轮搜索中，右键恢复或重新翻译也会使上一次翻译失效。
+        const request = Symbol();
+        this.pendingTranslations.set(itemId, request);
 
         try {
             const [nameTrans, summaryTrans] = await Promise.all([
@@ -400,13 +400,15 @@ export class SearchViewModel {
                 TranslateApi.translate(item.summary),
             ]);
 
-            if (generation !== this.generation) return;
+            if (this.pendingTranslations.get(itemId) !== request) return;
             const updatedItem = {...this.state.items[itemIndex], nameTrans, summaryTrans};
             const newItems = [...this.state.items];
             newItems[itemIndex] = updatedItem;
             this.setState({items: newItems});
         } catch (error) {
-            console.error('Translation failed:', error);
+            if (this.pendingTranslations.get(itemId) === request) console.error('Translation failed:', error);
+        } finally {
+            if (this.pendingTranslations.get(itemId) === request) this.pendingTranslations.delete(itemId);
         }
     }
 
@@ -414,6 +416,7 @@ export class SearchViewModel {
      * 恢复原始文本
      */
     public restoreItem(itemId: string): void {
+        this.pendingTranslations.delete(itemId);
         const itemIndex = this.state.items.findIndex((i) => i.id === itemId);
         if (itemIndex === -1) return;
 

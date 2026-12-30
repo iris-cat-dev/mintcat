@@ -2,6 +2,8 @@ import {message} from 'antd';
 import {t} from 'i18next';
 import {save} from '@tauri-apps/plugin-dialog';
 import {copyFile, exists} from '@tauri-apps/plugin-fs';
+import {revealItemInDir} from '@tauri-apps/plugin-opener';
+import {ModSourceType} from '@/models/mod/types';
 import {ClipboardApi} from '@/apis/ClipboardApi';
 import {StorageAPI} from '@/storage';
 import {installHashes} from '@/storage/dao/InstallDAO';
@@ -72,12 +74,12 @@ export async function copyLinks(mods: CompleteModData[], mode: 'profile' | 'sele
     try {
         const urls: string[] = [];
         for (const mod of mods) {
-            if (mode === 'profile' && mod.sourceType !== 'Modio') continue;
-            const url = mod.url || (mode === 'single' ? mod.download?.cachePath : undefined);
+            if (mode === 'profile' && !ModUpdateService.isOnlineMod(mod)) continue;
+            const url = mod.url || (mode === 'single' && mod.sourceType === ModSourceType.Local ? mod.download?.cachePath : undefined);
             if (url) urls.push(url);
         }
         if (!urls.length) {
-            if (mode === 'profile') message.warning(t('modio.noModsInCurrentProfile'));
+            if (mode === 'profile') message.warning(t('tree.noOnlineMods'));
             return;
         }
         await ClipboardApi.writeText(urls.join('\n') + (mode === 'profile' ? '\n' : ''));
@@ -86,6 +88,23 @@ export async function copyLinks(mods: CompleteModData[], mode: 'profile' | 'sele
     } catch (error) {
         reportError(t('Copy Failed'), error);
     }
+}
+
+export async function revealLocalMod(mod: CompleteModData) {
+    if (mod.sourceType !== ModSourceType.Local) return;
+    let failure: unknown;
+    for (const path of new Set([mod.url, mod.download?.cachePath])) {
+        if (!path) continue;
+        try {
+            if (!await exists(path)) continue;
+            await revealItemInDir(path);
+            return;
+        } catch (error) {
+            failure = error;
+        }
+    }
+    if (failure) reportError(`${t('tree.revealFailed')}: ${mod.displayName}`, failure);
+    else message.warning(`${t('File Not Found')}: ${mod.url || mod.download?.cachePath || mod.displayName}`);
 }
 
 export async function exportMod(item: ProfileModData) {

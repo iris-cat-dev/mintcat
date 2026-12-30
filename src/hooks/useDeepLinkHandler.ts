@@ -5,13 +5,14 @@ import {message} from 'antd';
 import {t} from 'i18next';
 import {OAuthService} from '@/services/OAuthService';
 import {NexusModsApi} from '@/apis/nexusmods';
+import {acceptNexusCallback} from '@/apis/nexusmods/downloadWebview';
+import {listenForManagerDownloads} from '@/services/NexusDownload';
 import {homeService} from '@/services/HomeService';
 import {ProfileService} from '@/services/ProfileService';
 import {reportError} from '@/services/OperationReport';
 import {operationStatus} from '@/services/OperationStatus';
 import {StorageAPI} from '@/storage';
 import {IoC} from '@/core/IoC';
-import {emitVoidEvent} from '@/events';
 
 /** The OS may deliver a link before the library and main window are ready. */
 export function useDeepLinkHandler(isAppReady: boolean) {
@@ -36,6 +37,7 @@ export function useDeepLinkHandler(isAppReady: boolean) {
         const registrations = [
             onOpenUrl(receive),
             listen<string>('single-instance-deep-link', event => receive([event.payload]), {target: 'main'}),
+            listenForManagerDownloads(),
         ];
         const unlisteners: (() => void)[] = [];
         for (const registration of registrations) {
@@ -56,34 +58,30 @@ const activeDownloads = new Set<string>();
 
 async function handleDeepLink(url: string) {
     if (/^nxm:\/\//i.test(url)) {
-        const link = NexusModsApi.parseModLinks(url);
-        if (!link?.fileId) return void message.error(t('nexusmods.invalidNxmLink'));
-        if (!link.key || !link.expires) return void message.warning(t('nexusmods.nxmCredentialsRequired'));
-        if (link.expires <= Date.now() / 1000) return void message.warning(t('nexusmods.downloadLinkExpired'));
-        const id = `${link.domain}/${link.modId}/${link.fileId}`;
-        if (activeDownloads.has(id)) return;
-        activeDownloads.add(id);
+        let activeId: string | undefined;
         try {
+            // A pending native browser owns its callbacks, even after a profile switch.
+            if (await acceptNexusCallback(url)) return;
+            const link = NexusModsApi.parseModLinks(url);
+            if (!link?.fileId) return void message.error(t('nexusmods.invalidNxmLink'));
+            if (!link.key || !link.expires) return void message.warning(t('nexusmods.nxmCredentialsRequired'));
+            if (link.expires <= Date.now() / 1000) return void message.warning(t('nexusmods.downloadLinkExpired'));
+            const id = `${link.domain}/${link.modId}/${link.fileId}`;
+            if (activeDownloads.has(id)) return;
+            activeDownloads.add(id);
+            activeId = id;
             if (!await NexusModsApi.isAuthenticated()) return void message.warning(t('nexusmods.apiKeyRequired'));
             const profile = await (await IoC.get(ProfileService)).ensureActiveProfile();
             const folders = await (await StorageAPI.getProfiles()).getProfileFolders(profile.id!);
             const folder = folders.find(f => !f.parentFolderId);
             if (!folder?.id) return void message.error(t('modImport.selectGroup'));
-            message.info(t('nexusmods.receivedNxmLink'));
-            const outcome = await homeService.addNexusMod(link, {profileId: profile.id!, folderId: folder.id})
-                .finally(() => emitVoidEvent('mods-added'));
-            if (outcome.reason) {
-                message.error(t(outcome.reason));
-                await operationStatus(t(outcome.reason), 'error');
-            } else {
-                message.success(t('nexusmods.downloadComplete'));
-                await operationStatus(t('nexusmods.downloadComplete'), 'success');
-            }
+            await operationStatus(t('nexus.received'));
+            await homeService.addNexusMod(link, {profileId: profile.id!, folderId: folder.id}, true);
         } catch (error) {
-            reportError(t('nexusmods.resolveNxmFailed'), error);
-            await operationStatus(t('nexusmods.resolveNxmFailed'), 'error');
+            reportError(t('Download Failed'), error);
+            await operationStatus(t('Download Failed'), 'error');
         } finally {
-            activeDownloads.delete(id);
+            if (activeId) activeDownloads.delete(activeId);
         }
         return;
     }

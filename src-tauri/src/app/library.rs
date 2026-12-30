@@ -131,6 +131,19 @@ pub(super) async fn move_profile_node(
 }
 
 #[tauri::command]
+pub(super) async fn move_profile_mods(
+    window: tauri::WebviewWindow,
+    profile_id: i64,
+    profile_mod_ids: Vec<i64>,
+    folder_id: Option<i64>,
+) -> Result<(), String> {
+    edit_tree(window, profile_id, move |tree| {
+        tree.move_mods(&profile_mod_ids, folder_id)
+    })
+    .await
+}
+
+#[tauri::command]
 pub(super) async fn sort_profile_tree(
     window: tauri::WebviewWindow,
     profile_id: i64,

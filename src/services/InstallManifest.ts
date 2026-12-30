@@ -64,7 +64,7 @@ export async function inspectManifest(
         assetPaths?.drgZipPath || "",
         assetPaths?.rcZipPath || "",
     );
-    const stats = await invoke<ManifestStat[]>('install_manifest_stats', { paths, modCount });
+    const stats = await invoke<ManifestStat[]>('install_manifest_stats', {paths, modCount});
 
     const modEntries = enabledMods.map((mod, index) => {
         const [fileSize, mtime, isUnpacked] = stats[index];
@@ -89,7 +89,8 @@ export async function inspectManifest(
         mods: modEntries,
         roomReceiver: room.resource,
         ue4ssMode: ue4ssEnabled ? "Enabled" : "Disabled",
-        // Older manifests omitted this flag but always wrote compressed bundles.
+        // Single-PAK installers could already record compression but omit later ZIP members.
+        multiPakZip: true,
         compressModPak,
         ue4ssZip: asset(modCount),
         drgZip: asset(modCount + 1),

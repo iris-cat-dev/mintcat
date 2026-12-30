@@ -1,4 +1,5 @@
 import type { OAuthDAO } from '@/storage/dao/OAuthDAO';
+import { NEXUSMODS_PLATFORM } from '@/apis/nexusmods/types';
 import type { NetworkAuthPolicy } from './RequestTypes';
 import { IoC } from '@/core/IoC';
 
@@ -34,7 +35,7 @@ export class AuthResolver {
     }
 
     public async getNexusmodsToken(): Promise<string> {
-        const oauth = await this.getOAuthByPlatform('nexusmods');
+        const oauth = await this.getOAuthByPlatform(NEXUSMODS_PLATFORM);
         return oauth?.oauth?.trim() ?? '';
     }
 

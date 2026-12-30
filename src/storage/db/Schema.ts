@@ -78,7 +78,7 @@ export const mods = sqliteTable("mods", {
     displayName: text("display_name").notNull(), // 模组显示名称
     originalName: text("original_name").notNull().default(""), // 原始名称（来自 mod.io 或本地文件）
     url: text("url").notNull().default(""), // 模组链接地址
-    sourceType: text("source_type").notNull().default("Unknown"), // 模组来源: Local, Modio, Unknown
+    sourceType: text("source_type").notNull().default("Unknown"), // Local、Modio、modcat、nexusmods 或未知旧来源
     tags: text("tags", { mode: 'json' }).$type<string[]>().notNull().default(sql`'[]'`), // 模组标签列表
     approvalStatus: text("approval_status").notNull().default(""), // 审核状态: Verified, Approved, Sandbox
     dependModId: integer("depend_mod_id").notNull().default(0),

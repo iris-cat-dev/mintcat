@@ -122,6 +122,7 @@ fn archive_stem<'a>(
     source: &str,
     name: &'a str,
     file_id: Option<&str>,
+    domain: Option<&str>,
 ) -> Option<std::borrow::Cow<'a, str>> {
     if name.is_empty() {
         return None;
@@ -136,6 +137,15 @@ fn archive_stem<'a>(
     let id = file_id?;
     if id.is_empty() || (prefix != "modcat" && !id.bytes().all(|c| c.is_ascii_digit())) {
         return None;
+    }
+    if prefix == "nexusmods" {
+        let domain = domain?;
+        if !matches!(domain, "deeprockgalactic" | "deeprockgalacticroguecore")
+            || !name.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        return Some(format!("nexusmods-{domain}-{name}-{id}-{name}").into());
     }
     Some(format!("{prefix}-{name}-{id}").into())
 }
@@ -203,9 +213,10 @@ pub(super) fn record(
     name: &str,
     version: &str,
     file_id: Option<&str>,
+    domain: Option<&str>,
 ) -> Result<()> {
     let source = source.to_ascii_lowercase();
-    let Some(stem) = archive_stem(&source, name, file_id) else {
+    let Some(stem) = archive_stem(&source, name, file_id, domain) else {
         return Ok(());
     };
     let Some(file) = path.file_name().and_then(|s| s.to_str()) else {
@@ -232,6 +243,7 @@ pub(crate) struct CacheRequest {
     source: String,
     name_id: String,
     file_id: Option<String>,
+    domain: Option<String>,
     destination: PathBuf,
     version: String,
     file_size: u64,
@@ -256,7 +268,9 @@ impl CacheRequest {
     }
 
     fn check(&self, db: &Connection, default_root: &Path) -> Result<bool> {
-        let Some(stem) = archive_stem(&self.source, &self.name_id, self.file_id.as_deref()) else {
+        let Some(stem) = archive_stem(
+            &self.source, &self.name_id, self.file_id.as_deref(), self.domain.as_deref(),
+        ) else {
             return Ok(false);
         };
         let root = cache_root(db)?;
@@ -322,7 +336,8 @@ impl CacheRequest {
             return Ok(false);
         }
         copy.persist_noclobber(&self.destination)?;
-        record(db, &self.destination, &self.source, &self.name_id, &self.version, self.file_id.as_deref())?;
+        record(db, &self.destination, &self.source, &self.name_id, &self.version,
+               self.file_id.as_deref(), self.domain.as_deref())?;
         Ok(true)
     }
 }
@@ -534,14 +549,16 @@ mod tests {
         let root = temp.path();
         let private = root.join("private");
         let mut db = library(root)?;
-        let name = "deeprockgalactic-27";
-        let stem = "nexusmods-deeprockgalactic-27-15";
+        let name = "27";
+        let domain = Some("deeprockgalactic");
+        let stem = "nexusmods-deeprockgalactic-27-15-27";
         let legacy = root.join(format!("{stem}-12.zip"));
         zip::ZipWriter::new(fs::File::create(&legacy)?).finish()?;
         let request = CacheRequest {
             source: "nexusmods".into(),
             name_id: name.into(),
             file_id: Some("15".into()),
+            domain: domain.map(str::to_owned),
             destination: root.join(archive_name(stem, Some("15"), "1/2")),
             version: "1/2".into(),
             file_size: fs::metadata(&legacy)?.len(),
@@ -549,10 +566,10 @@ mod tests {
         };
         assert_ne!(request.destination, root.join(archive_name(stem, Some("15"), "1:2")));
         assert!(!request.check(&db, &private)?);
-        record(&db, &legacy, "nexusmods", name, "1:2", Some("15"))?;
+        record(&db, &legacy, "nexusmods", name, "1:2", Some("15"), domain)?;
         assert!(!request.check(&db, &private)?);
         assert!(!request.destination.exists());
-        record(&db, &legacy, "nexusmods", name, "1/2", Some("15"))?;
+        record(&db, &legacy, "nexusmods", name, "1/2", Some("15"), domain)?;
         assert!(request.check(&db, &private)?);
         assert_eq!(fs::read(&legacy)?, fs::read(&request.destination)?);
         assert!(request.check(&db, &private)?);
@@ -560,12 +577,13 @@ mod tests {
         // A plausible name with another file ID or a made-up fingerprint
         // cannot turn a user's ZIP into a managed cleanup candidate.
         for file in [
-            archive_name("nexusmods-deeprockgalactic-27-16", Some("16"), "1/2"),
+            archive_name("nexusmods-deeprockgalactic-27-16-27", Some("16"), "1/2"),
+            archive_name("nexusmods-deeprockgalacticroguecore-27-15-27", Some("15"), "1/2"),
             format!("{stem}-1_2-0000000000.zip"),
         ] {
             let path = root.join(file);
             fs::write(&path, b"mine")?;
-            record(&db, &path, "nexusmods", name, "1/2", Some("15"))?;
+            record(&db, &path, "nexusmods", name, "1/2", Some("15"), domain)?;
         }
         assert_eq!(run(&mut db, &private, None, true)?.online.count, 2);
         Ok(())
@@ -582,10 +600,10 @@ mod tests {
         assert_ne!(archive_name("a-b", None, "c"), archive_name("a", None, "b-c"));
         fs::write(&global, b"global")?;
         fs::write(&pinned, b"pin")?;
-        record(&db, &global, "Modio", "hud", "v1", Some("17"))?;
-        record(&db, &pinned, "Modio", "hud", "v1", None)?;
+        record(&db, &global, "Modio", "hud", "v1", Some("17"), None)?;
+        record(&db, &pinned, "Modio", "hud", "v1", None, None)?;
         assert_eq!(run(&mut db, root, None, true)?.online.count, 0);
-        record(&db, &pinned, "Modio", "hud", "v1", Some("17"))?;
+        record(&db, &pinned, "Modio", "hud", "v1", Some("17"), None)?;
         assert_eq!(run(&mut db, root, None, true)?.online.bytes, 3);
         Ok(())
     }
@@ -622,7 +640,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("mine.pak"), root.join("mintcat-avatars/avatar_4.png"))?;
         let replaced = root.join("hud-2.zip");
         fs::write(&replaced, b"cached")?;
-        record(&db, &replaced, "Modio", "hud", "2", None)?;
+        record(&db, &replaced, "Modio", "hud", "2", None, None)?;
         fs::write(&replaced, b"locally replaced")?;
         let preview = run(&mut db, &private, None, false)?;
         assert_eq!(
@@ -664,7 +682,7 @@ mod tests {
         for version in ["current", "pinned", "previous", "local", "old"] {
             let path = root.join(format!("hud-{version}.zip"));
             fs::write(&path, version)?;
-            record(&db, &path, "Modio", "hud", version, None)?;
+            record(&db, &path, "Modio", "hud", version, None, None)?;
         }
         db.execute(
             "INSERT INTO mod_downloads(mod_id,cache_path) VALUES(1,?1)",

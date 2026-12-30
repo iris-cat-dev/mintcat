@@ -274,7 +274,7 @@ impl<W: Write> Writable<W> for AssetData {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Dependencies {
     pub dependencies_size: u64,
     pub dependencies: Vec<u32>,
@@ -306,7 +306,7 @@ impl<W: Write> Writable<W> for Dependencies {
 const MAGIC_START: u32 = 0x12345679;
 const MAGIC_END: u32 = 0x87654321;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Store {
     pub pair_count: u32,
     pub texts: Vec<String>,
@@ -477,7 +477,7 @@ impl<W: Write> Writable<W> for Store {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Names(pub indexmap::IndexSet<String>);
 impl std::ops::Index<NameIndexFlagged> for Names {
     type Output = String;
@@ -516,7 +516,7 @@ fn write_string<W: Write>(writer: &mut W, string: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct AssetRegistry {
     pub version: Guid,
     pub version_int: u32,

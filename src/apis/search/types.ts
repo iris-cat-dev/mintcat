@@ -34,7 +34,6 @@ export interface SearchResultItem {
     stats: {
         downloads: number;
         subscribers: number;
-        endorsements?: number;
         rating?: number;
     };
     /** 标签 */
@@ -66,9 +65,10 @@ export interface SearchParams {
     page: number;
     /** 每页数量 */
     pageSize: number;
-    /** ModCat 平台游戏 ID（如 "drg" | "rc"），用于按当前游戏筛选 */
+    /** Already loaded results, for APIs using a live offset instead of a page number. */
+    offset?: number;
+    /** ModCat 平台游戏 ID（如 "drg" | "drgrc"） */
     modcatGameId?: string;
-    /** 当前游戏在 Nexus Mods 的域名 */
     nexusmodsGameDomain?: string;
     /** 排序字段 */
     sortBy?: 'downloads' | 'subscribers' | 'rating' | 'date' | 'name';

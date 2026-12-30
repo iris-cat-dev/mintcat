@@ -5,22 +5,18 @@ use crate::game_pak_patch::{
 use crate::installation::{DRGInstallation, DRGInstallationType};
 use crate::raw_asset::RawAsset;
 use anyhow::{Context, Result};
-use mintcat_game_core::common::audio_pak::{
-    audio_pak_filename, cleanup_audio_paks, verify_audio_only_from_bytes,
-    verify_audio_only_pak_file, zip_contains_file_name,
-};
+use mintcat_game_core::common::audio_pak::{audio_pak_filename, cleanup_audio_paks};
 use mintcat_game_core::common::managed_dll;
-use mintcat_game_core::common::mod_bundle_writer::ModBundleWriter;
+use mintcat_game_core::common::mod_bundle_writer::{new_mod_files, ModBundleWriter};
 use mintcat_game_core::common::ue4ss::{
     dir_contains_js_mod, install_ue4ss, install_ue4ss_js_mod_from_dir,
-    install_ue4ss_js_mod_from_zip_targeted, install_ue4ss_mod, uninstall_ue4ss,
-    zip_contains_js_mod,
+    install_ue4ss_mod, uninstall_ue4ss,
 };
 use mintcat_game_core::common::unpacked_mod::UnpackedMod;
-use mintcat_game_core::common::zip::read_files_from_zip_by_extension;
+use mintcat_game_core::common::zip::install_mod_archive;
 use mintcat_game_core::uasset_utils::asset_registry::{AssetRegistry, Readable as _, Writable as _};
 use mintcat_game_core::uasset_utils::paths::PakPath;
-use mintcat_game_core::{InstallEvent, InstallProgress, InstallRequest, ModInfo, ReadSeek};
+use mintcat_game_core::{InstallEvent, InstallProgress, InstallRequest, ModInfo};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek};
@@ -93,9 +89,8 @@ impl PakIntegrator {
         let (file, pending_pak) = tempfile::NamedTempFile::new_in(installation.paks_path())
             .context("Failed to create temporary DRG mod pak")?
             .into_parts();
-        let bundle =
-            ModBundleWriter::new(BufWriter::new(file), &fsd_pak.files(), compress_mod_pak)
-                .context("Failed to initialize mod bundle writer")?;
+        let bundle = ModBundleWriter::new(BufWriter::new(file), &fsd_pak.files(), compress_mod_pak)
+            .context("Failed to initialize mod bundle writer")?;
 
         Ok(Self {
             installation,
@@ -201,9 +196,6 @@ impl PakIntegrator {
         Ok(mod_pak_timestamp)
     }
 
-    /// Direct-copy an audio-only mod pak to the game Paks directory, bypassing the full
-    /// repackaging pipeline. Returns `Ok(true)` if direct copy succeeded, `Ok(false)` if
-    /// verification failed and the mod should fall back to normal processing.
     fn game_pak_stem(&self) -> &str {
         self.installation
             .pak_path
@@ -212,116 +204,34 @@ impl PakIntegrator {
             .unwrap_or("FSD-WindowsNoEditor")
     }
 
-    fn try_direct_copy_audio_mod(&self, mod_info: &ModInfo) -> Result<bool> {
-        let pak_path = Path::new(&mod_info.pak_path);
-        let target_path = self
-            .installation
-            .paks_path()
-            .join(audio_pak_filename(self.game_pak_stem(), &mod_info.name));
-
-        let mut header_buf = [0u8; 4];
-        let mut file = fs::File::open(pak_path)
-            .with_context(|| format!("Failed to open mod file: {:?}", pak_path))?;
-        file.read_exact(&mut header_buf)
-            .with_context(|| format!("Failed to read mod file header: {:?}", pak_path))?;
-        drop(file);
-
-        if header_buf == [0x50, 0x4B, 0x03, 0x04] {
-            if let Ok(dlls) = read_files_from_zip_by_extension(pak_path.to_str().unwrap(), "dll") {
-                if !dlls.is_empty() {
-                    return Ok(false);
-                }
-            }
-            if zip_contains_js_mod(pak_path) {
-                return Ok(false);
-            }
-            if zip_contains_file_name(pak_path, "AssetRegistry.bin")? {
-                return Ok(false);
-            }
-            if let Ok(paks) = read_files_from_zip_by_extension(pak_path.to_str().unwrap(), "pak") {
-                if let Some((_, pak_data)) = paks.first() {
-                    if !verify_audio_only_from_bytes(pak_data)? {
-                        return Ok(false);
-                    }
-                    fs::write(&target_path, pak_data)
-                        .with_context(|| format!("Failed to write audio pak: {:?}", target_path))?;
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        } else {
-            if !verify_audio_only_pak_file(pak_path)? {
-                return Ok(false);
-            }
-            fs::copy(pak_path, &target_path)
-                .with_context(|| format!("Failed to copy audio pak to: {:?}", target_path))?;
-            Ok(true)
-        }
-    }
-
     fn process_mod(
         &mut self,
         mod_info: &ModInfo,
         ue4ss_enabled: bool,
         staged: &[PathBuf],
     ) -> Result<()> {
-        let pak_path = Path::new(&mod_info.pak_path);
-
         if mod_info.is_unpacked {
-            self.process_directory_mod(mod_info, pak_path, ue4ss_enabled)
+            self.process_directory_mod(mod_info, Path::new(&mod_info.pak_path), ue4ss_enabled)
                 .with_context(|| format!("Failed to process directory mod: {}", mod_info.name))?;
         }
 
         // Integrate exactly the inspected bytes, including all selected PAKs in a mixed ZIP.
         for path in staged {
-            let mut reader: Box<dyn ReadSeek> = Box::new(BufReader::new(fs::File::open(path)?));
-            self.process_pak_files(&mut reader)?;
+            self.process_pak_files(&mut BufReader::new(fs::File::open(path)?))?;
         }
         if mod_info.is_unpacked {
             return Ok(());
         }
 
-        if mod_info.is_audio_only {
-            match self.try_direct_copy_audio_mod(mod_info) {
-                Ok(true) => return Ok(()),
-                Ok(false) => {
-                    log::info!(
-                        "Audio-only verification failed for '{}', falling back to normal processing",
-                        mod_info.name
-                    );
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Audio direct copy failed for '{}', falling back: {:#}",
-                        mod_info.name,
-                        e
-                    );
-                }
-            }
-        }
-
-        let (mut pak_buf, mut dll_buf) = self
-            .load_mod_files(pak_path, staged.is_empty())
-            .with_context(|| format!("Failed to load mod files: {:?}", pak_path))?;
-        if let Some(ref mut pak) = pak_buf {
-            self.process_pak_files(pak)
-                .with_context(|| format!("Failed to process pak for mod: {}", mod_info.name))?;
-        }
-        if ue4ss_enabled {
-            if let Some(ref mut dll) = dll_buf {
-                self.process_dll_files(mod_info, dll)
-                    .with_context(|| format!("Failed to process dll for mod: {}", mod_info.name))?;
-            }
-        }
-        if ue4ss_enabled && zip_contains_js_mod(pak_path) {
-            install_ue4ss_js_mod_from_zip_targeted(
-                &self.installation.binaries_directory(),
-                &mod_info.name,
-                pak_path,
-            )
-            .with_context(|| format!("Failed to install JS mod: {}", mod_info.name))?;
-        }
-        Ok(())
+        install_mod_archive(
+            mod_info,
+            staged.is_empty(),
+            mod_info.is_audio_only.then(|| {
+                self.installation.paks_path().join(audio_pak_filename(self.game_pak_stem(), &mod_info.name))
+            }),
+            ue4ss_enabled.then(|| self.installation.binaries_directory()),
+            |reader| self.process_pak_files(reader),
+        )
     }
 
     /// Process a directory-based mod that may contain multiple content types:
@@ -356,8 +266,7 @@ impl PakIntegrator {
                 {
                     let file = fs::File::open(&entry_path)
                         .with_context(|| format!("Failed to open pak: {:?}", entry_path))?;
-                    let mut reader: Box<dyn ReadSeek> = Box::new(BufReader::new(file));
-                    self.process_pak_files(&mut reader)
+                    self.process_pak_files(&mut BufReader::new(file))
                         .with_context(|| format!("Failed to process pak: {:?}", entry_path))?;
                     processed_any = true;
                 }
@@ -394,7 +303,7 @@ impl PakIntegrator {
                 {
                     let file = fs::File::open(&entry_path)
                         .with_context(|| format!("Failed to open dll: {:?}", entry_path))?;
-                    let mut reader: Box<dyn ReadSeek> = Box::new(BufReader::new(file));
+                    let mut reader = BufReader::new(file);
                     install_ue4ss_mod(
                         &self.installation.binaries_directory(),
                         &mod_info.name,
@@ -447,51 +356,12 @@ impl PakIntegrator {
         Ok(())
     }
 
-    fn load_mod_files(
-        &self,
-        path: &Path,
-        include_pak: bool,
-    ) -> Result<(Option<Box<dyn ReadSeek>>, Option<Box<dyn ReadSeek>>)> {
-        let mut buf = [0; 4];
-        let mut file =
-            fs::File::open(path).with_context(|| format!("Failed to open mod file: {:?}", path))?;
-        file.read_exact(&mut buf)
-            .with_context(|| format!("Failed to read mod file header: {:?}", path))?;
-
-        if buf == [0x50, 0x4B, 0x03, 0x04] {
-            // ZIP file
-            let mut pak: Option<Box<dyn ReadSeek>> = None;
-            let mut dll: Option<Box<dyn ReadSeek>> = None;
-
-            if include_pak {
-                if let Ok(paks) = read_files_from_zip_by_extension(path.to_str().unwrap(), "pak") {
-                    if let Some((_, data)) = paks.into_iter().next() {
-                        pak = Some(Box::new(Cursor::new(data)));
-                    }
-                }
-            }
-
-            if let Ok(dlls) = read_files_from_zip_by_extension(path.to_str().unwrap(), "dll") {
-                if let Some((_, data)) = dlls.first() {
-                    dll = Some(Box::new(Cursor::new(data.clone())));
-                }
-            }
-
-            Ok((pak, dll))
-        } else if include_pak {
-            Ok((Some(Box::new(BufReader::new(file))), None))
-        } else {
-            Ok((None, None))
-        }
-    }
-
-    fn process_pak_files(&mut self, pak_buf: &mut Box<dyn ReadSeek>) -> Result<()> {
+    fn process_pak_files(&mut self, pak_buf: &mut BufReader<fs::File>) -> Result<()> {
         let pak = repak::PakBuilder::new()
             .reader(pak_buf)
             .context("Failed to parse mod pak")?;
 
-        let mount = PakPath::new(pak.mount_point());
-        let pak_files = self.normalize_pak_paths(&pak, &mount)?;
+        let pak_files = new_mod_files(&pak, &mut self.added_paths)?;
 
         self.process_init_asset(&pak_files)?;
         self.process_asset_registry(&pak, &pak_files, pak_buf)?;
@@ -516,42 +386,11 @@ impl PakIntegrator {
         Ok(())
     }
 
-    fn process_dll_files(
-        &mut self,
-        mod_info: &ModInfo,
-        dll_buf: &mut Box<dyn ReadSeek>,
-    ) -> Result<()> {
-        install_ue4ss_mod(
-            &self.installation.binaries_directory(),
-            &mod_info.name,
-            dll_buf,
-        )?;
-        Ok(())
-    }
-
-    fn normalize_pak_paths(
-        &self,
-        pak: &repak::PakReader,
-        mount: &PakPath,
-    ) -> Result<HashMap<PathBuf, String>> {
-        pak.files()
-            .into_iter()
-            .map(|p| {
-                let full_path = mount.join(&p);
-                let normalized = full_path
-                    .strip_prefix("../../../")
-                    .with_context(|| format!("Invalid pak path: {}", p))?;
-                let std_path = PathBuf::from(normalized.as_str());
-                Ok((std_path, p))
-            })
-            .collect()
-    }
-
     fn process_asset_registry(
         &mut self,
         pak: &repak::PakReader,
         pak_files: &HashMap<PathBuf, String>,
-        pak_buf: &mut Box<dyn ReadSeek>,
+        pak_buf: &mut BufReader<fs::File>,
     ) -> Result<()> {
         for (normalized, pak_path) in pak_files {
             if let Some("uasset" | "umap") = normalized.extension().and_then(|e| e.to_str()) {
@@ -626,14 +465,9 @@ impl PakIntegrator {
         &mut self,
         pak: repak::PakReader,
         pak_files: HashMap<PathBuf, String>,
-        pak_buf: &mut Box<dyn ReadSeek>,
+        pak_buf: &mut BufReader<fs::File>,
     ) -> Result<()> {
         for (pak_file, pak_path) in pak_files {
-            let lowercase = pak_file.to_str().unwrap().to_lowercase();
-            if self.added_paths.contains(&lowercase) {
-                continue;
-            }
-
             if let Some(filename) = pak_file.file_name() {
                 if filename == "AssetRegistry.bin" {
                     continue;
@@ -650,8 +484,6 @@ impl PakIntegrator {
             self.bundle
                 .write_file(&file_data, pak_file.to_str().unwrap())
                 .with_context(|| format!("Failed to write mod file: {:?}", pak_file))?;
-
-            self.added_paths.insert(lowercase);
         }
         Ok(())
     }

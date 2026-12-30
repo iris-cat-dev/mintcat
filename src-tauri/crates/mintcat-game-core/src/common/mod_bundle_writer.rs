@@ -1,9 +1,39 @@
 use crate::uasset_utils::paths::{PakPath, PakPathBuf, PakPathComponentTrait};
 use anyhow::{Context, Result};
 use repak::PakWriter;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, Write};
+use std::path::PathBuf;
 use unreal_asset::Asset;
+
+pub(crate) fn visit_pak_paths(
+    pak: &repak::PakReader,
+    mut visit: impl FnMut(&str, String),
+) -> Result<()> {
+    let mount = PakPath::new(pak.mount_point());
+    for member in pak.files() {
+        let full_path = mount.join(&member);
+        let path = full_path
+            .strip_prefix("../../../")
+            .with_context(|| format!("Invalid pak path: {member}"))?;
+        visit(path.as_str(), member);
+    }
+    Ok(())
+}
+
+// Resolve priority before collecting Init actors and registry data, not just when writing bytes.
+pub fn new_mod_files(
+    pak: &repak::PakReader,
+    added_paths: &mut HashSet<String>,
+) -> Result<HashMap<PathBuf, String>> {
+    let mut files = HashMap::new();
+    visit_pak_paths(pak, |path, member| {
+        if added_paths.insert(path.to_lowercase()) {
+            files.insert(PathBuf::from(path), member);
+        }
+    })?;
+    Ok(files)
+}
 
 #[derive(Debug, Default)]
 struct Dir {
@@ -13,8 +43,8 @@ struct Dir {
 
 pub struct ModBundleWriter<W: Write + Seek> {
     pak_writer: PakWriter<W>,
-    directories: HashMap<String, Dir>,
     compress: bool,
+    directories: HashMap<String, Dir>,
 }
 
 impl<W: Write + Seek> ModBundleWriter<W> {

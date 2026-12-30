@@ -1,5 +1,6 @@
 import {useState, useSyncExternalStore} from 'react';
-import {Button, Modal, Pagination, Space, Typography} from 'antd';
+import {Button, Modal, Pagination, Space} from 'antd';
+import {CheckCircleFilled, CodeOutlined, DownOutlined, ExclamationCircleFilled, LoadingOutlined} from '@ant-design/icons';
 import {useTranslation} from 'react-i18next';
 import type {TFunction} from 'i18next';
 import {
@@ -42,10 +43,14 @@ function IssueList({issues}: Pick<OperationReport, 'issues'>) {
                 const detail = [raw, issue.detail].filter(Boolean).join('\n');
                 const initial = issue.initialDetail && issue.initialDetail !== detail && issue.initialDetail !== issue.reason;
                 return <li key={index}>
-                    {issue.name && <Typography.Text strong>{issue.name}</Typography.Text>}
-                    <div>{reason}</div>
+                    {issue.name && <strong>{issue.name}</strong>}
+                    <div className="operation-reason">{reason}</div>
                     {(detail || initial) && <details>
-                        <summary>{t('operation.details')}</summary>
+                        <summary>
+                            <CodeOutlined aria-hidden/>
+                            {t('operation.details')}
+                            <DownOutlined className="operation-chevron" aria-hidden/>
+                        </summary>
                         {detail && <pre>{detail}</pre>}
                         {initial && <pre>{t('operation.initialFailure')}{'\n'}{issue.initialDetail}</pre>}
                     </details>}
@@ -61,24 +66,33 @@ function ReportDialog({report}: {report: OperationReport}) {
     const {t} = useTranslation();
     const {id, issues, progress, succeeded, retryCount} = report;
     const done = issues.length === 0;
-    let summary = t('operation.failed', {failed: issues.length});
+    const Icon = progress ? LoadingOutlined : done ? CheckCircleFilled : ExclamationCircleFilled;
+    let summary: string | undefined;
     if (progress) {
         summary = t('operation.downloading', {current: progress.current, total: retryCount, name: progress.name});
     } else if (succeeded !== undefined) {
         summary = t('operation.result', {succeeded, failed: issues.length});
     }
 
-    return <Modal open centered width={560} onCancel={() => dismissReport(id)}
-                  title={done ? t('Download Finished') : report.title}
-                  footer={<Space>
-                      <Button onClick={() => dismissReport(id)}>{t(progress ? 'operation.background' : 'operation.close')}</Button>
+    return <Modal className="operation-report" open centered width={540} onCancel={() => dismissReport(id)}
+                  title={<div className="operation-heading">
+                      <span className={`operation-icon ${progress ? 'pending' : done ? 'success' : 'failure'}`}>
+                          <Icon aria-hidden/>
+                      </span>
+                      <span>{done ? t('Download Finished') : report.title}</span>
+                      {!summary && <span className="operation-count" role="status">
+                          {t('operation.failed', {failed: issues.length})}
+                      </span>}
+                  </div>}
+                  footer={<Space wrap>
+                      <Button type={retryCount ? 'default' : 'primary'} onClick={() => dismissReport(id)}>
+                          {t(progress ? 'operation.background' : 'operation.close')}
+                      </Button>
                       {retryCount > 0 && <Button type="primary" loading={!!progress} onClick={() => retryDownloads(id)}>
                           {t('operation.retry')}
                       </Button>}
                   </Space>}>
-        <div role="status" style={{overflowWrap: 'anywhere'}}>
-            <Typography.Text type={progress ? undefined : done ? 'success' : 'danger'}>{summary}</Typography.Text>
-        </div>
+        {summary && <div className="operation-summary" role="status">{summary}</div>}
         {!progress && !done && <IssueList key={issues.length} issues={issues}/>}
     </Modal>;
 }

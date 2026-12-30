@@ -275,9 +275,7 @@ export function MintCatSettings() {
                                 ]}/>
                     </Form.Item>
                     <Form.Item label={t("Compress Mod Pak")}>
-                        <Switch checked={compressModPak}
-                                onChange={onCompressModPakChange}
-                        />
+                        <Switch checked={compressModPak} onChange={onCompressModPakChange}/>
                     </Form.Item>
                     <Form.Item label={t("Dev Tools")}>
                         <Button type="dashed"

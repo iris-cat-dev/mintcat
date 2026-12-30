@@ -4,10 +4,11 @@ import { IoC } from '@/core/IoC.ts';
 import { StorageAPI } from '@/storage';
 import { TimeUtils } from '@/utils/TimeUtils';
 import { ModioApi } from '@/apis/modio';
+import {NexusModsApi} from '@/apis/nexusmods';
+import {missingNexusMod, nexusIdentity} from '@/apis/nexusmods/catalog';
+import {asyncPoolAll} from '@/utils/AsyncPool';
 import { ModcatApi, MODCAT_PLATFORM } from '@/apis/modcat';
 import type { ModcatModVersionEntity } from '@/apis/modcat/types';
-import {NEXUSMODS_PLATFORM, NexusModsApi} from '@/apis/nexusmods';
-import {nexusVersions} from '@/services/ModCatalog';
 import { ModSourceType } from '@/models/mod/types';
 import { t } from 'i18next';
 import { ensureInternalAssets } from '@/services/InternalAssetService';
@@ -98,7 +99,7 @@ export class CheckModUpdateTask implements ITask {
         // 分类 mod
         const modioMods = allMods.filter(m => m.sourceType === ModSourceType.Modio);
         const modcatMods = allMods.filter(m => m.sourceType === MODCAT_PLATFORM);
-        const nexusMods = allMods.filter(m => m.sourceType === NEXUSMODS_PLATFORM);
+        const nexusMods = allMods.filter(m => m.sourceType === ModSourceType.Nexusmods);
 
         if (!modioMods.length && !modcatMods.length && !nexusMods.length) {
             await context.setMessage(t('No mods to check'));
@@ -154,7 +155,7 @@ export class CheckModUpdateTask implements ITask {
                 if (context.checkCancelled()) {
                     throw new Error('Task cancelled');
                 }
-                await context.updateProgress(50 + Math.floor(50 * i / (modcatMods.length + nexusMods.length)));
+                await context.updateProgress(Math.floor((i / modcatMods.length) * 30) + 50);
 
                 const mod = modcatMods[i];
                 const modId = mod.nameId;
@@ -181,24 +182,30 @@ export class CheckModUpdateTask implements ITask {
             }
         }
 
-        await context.setStep(t('Check Nexus Mods updates'), 5, TOTAL_STEPS);
-        if (nexusMods.length && await NexusModsApi.isAuthenticated()) {
-            for (const [i, mod] of nexusMods.entries()) {
-                if (context.checkCancelled()) throw new Error('Task cancelled');
-                await context.updateProgress(50 + Math.floor(50 * (modcatMods.length + i) / (modcatMods.length + nexusMods.length)));
-                const [latest] = await nexusVersions(mod.url);
-                if (!latest) {
-                    await updateStatus(mod, {isOnlineAvailable: false});
-                    continue;
-                }
-                const changed = latest.url !== mod.download?.downloadUrl;
-                const previous = mod.status?.lastUpdateDate || 0;
-                // Changing the primary file can promote an older upload. Record when
-                // we observed that change, not a fabricated upload timestamp.
-                const onlineUpdateDate = changed && latest.updated <= previous
-                    ? TimeUtils.now()
-                    : latest.updated || mod.status?.onlineUpdateDate || previous;
-                await updateStatus(mod, {onlineUpdateDate, isOnlineAvailable: true});
+        // Check availability without changing the selected version or evicting an offline cache.
+        if (nexusMods.length) {
+            await context.setStep(t('nexus.checkUpdates'), 5, TOTAL_STEPS);
+            if (await NexusModsApi.isAuthenticated()) {
+                let checked = 0;
+                const {errors} = await asyncPoolAll(nexusMods, async mod => {
+                    if (context.checkCancelled()) throw new Error('Task cancelled');
+                    const {domain, modId} = nexusIdentity(mod);
+                    const [latest] = await NexusModsApi.getModFiles(domain, modId).catch(missingNexusMod) ?? [];
+                    if (context.checkCancelled()) throw new Error('Task cancelled');
+                    await context.updateProgress(80 + Math.floor(19 * ++checked / nexusMods.length));
+                    if (!latest) return updateStatus(mod, {isOnlineAvailable: false});
+                    const fileId = NexusModsApi.getFileId(latest);
+                    const previous = NexusModsApi.parseModLinks(mod.download?.downloadUrl || '');
+                    const changed = previous?.domain !== domain || previous.modId !== modId || previous.fileId !== fileId;
+                    const uploaded = TimeUtils.secondsToMs(latest.uploaded_timestamp || 0);
+                    const last = mod.status?.lastUpdateDate || 0;
+                    // Promoting an older upload changes the primary file without a newer timestamp.
+                    const onlineUpdateDate = changed && uploaded <= last ? Math.max(TimeUtils.now(), last + 1) : uploaded;
+                    await updateStatus(mod, {isOnlineAvailable: true, ...(onlineUpdateDate && {onlineUpdateDate})});
+                }, 3);
+                if (errors.length) throw errors[0].error;
+            } else {
+                await context.setMessage(t('nexusmods.apiKeyRequired'));
             }
         }
 

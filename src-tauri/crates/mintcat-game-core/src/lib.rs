@@ -1,5 +1,4 @@
 use anyhow::Result;
-use std::io::{Read, Seek};
 use std::path::PathBuf;
 
 pub mod common;
@@ -24,7 +23,3 @@ pub trait GameIntegrator {
     fn foreign_paks(&self, game_path: &str) -> Result<Vec<String>>;
     fn content_prefix(&self) -> &'static str;
 }
-
-pub trait ReadSeek: Read + Seek + Send {}
-
-impl<T: Seek + Read + Send> ReadSeek for T {}

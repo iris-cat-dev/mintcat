@@ -19,10 +19,13 @@ export enum ProfileTreeGroupType {
     ROOT = 0
 }
 
-export interface ProfileTreeMove {
+export type ProfileTreeMove = {
+    profileModIds: number[];
+    folderId: number | null;
+} | {
     source: string;
     target: string;
     position: 'inside' | 'before' | 'after';
-}
+};
 
 export type ProfileTreeEdit = ProfileTreeMove | { order: string } | { pinToTop: string };

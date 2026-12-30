@@ -1,16 +1,15 @@
 import { exists, stat } from "@tauri-apps/plugin-fs";
 import { path } from "@tauri-apps/api";
 import { invoke } from "@tauri-apps/api/core";
+import {t} from 'i18next';
+import {NexusModsApi, type NexusModsParsedUrl} from '@/apis/nexusmods';
+import {fetchNexusMod} from '@/apis/nexusmods/catalog';
+import {downloadManagerFile} from './NexusDownload';
+import {redact} from '@/utils/redact';
 import { ModioApi } from "@/apis/modio";
 import { ModcatApi, MODCAT_PLATFORM } from "@/apis/modcat";
-import {NexusModsApi, NEXUSMODS_DRG_DOMAIN, NEXUSMODS_ROGUE_CORE_DOMAIN, NEXUSMODS_PLATFORM,
-    type NexusModsParsedUrl} from "@/apis/nexusmods";
-import {activeTarget} from "@/storage/dao/InstallDAO";
-import {nexusVersions} from "./ModCatalog";
-import {downloadNexusLink} from "./ModVersions";
-import {runVersionWrite} from "./ListWrites";
-import {t} from "i18next";
 import { StorageAPI } from "@/storage";
+import {activeTarget} from '@/storage/dao/InstallDAO';
 import {ModMapper, type ImportMod} from '@/mappers/ModMapper';
 import { ProfileService } from "@/services/ProfileService.ts";
 import { IoC } from "@/core/IoC";
@@ -62,7 +61,8 @@ class HomeService {
         const results: ModImportResult[] = [];
         // 按输入顺序写入同一配置，避免并发计算出相同的排序位置。
         for (const item of input.items) {
-            const label = typeof item === "string" ? item : item.name;
+            const label = typeof item !== "string" ? item.name
+                : input.kind === "online" && /^(?:nxm:|https?:\/\/(?:www\.)?nexusmods\.com\/)/i.test(item) ? redact(item) : item;
             try {
                 let outcome: ModImportOutcome;
                 if (typeof item !== "string") {
@@ -74,7 +74,12 @@ class HomeService {
                 }
                 results.push({ input: label, ...outcome });
             } catch (error) {
-                results.push({input: label, status: "failed", reason: "Add Mod Error", detail: diagnosticDetail(error)});
+                let reason = "Add Mod Error";
+                if (input.kind === "online" && typeof item === "string" && parseModLink(item)?.source === "nexusmods") {
+                    if (NexusModsApi.isAuthenticationRequiredError(error)) reason = "nexusmods.apiKeyRequired";
+                    else if (error instanceof Error && error.message) reason = redact(error.message);
+                }
+                results.push({input: label, status: "failed", reason, detail: diagnosticDetail(error)});
             }
         }
 
@@ -103,7 +108,7 @@ class HomeService {
     private async addModFromUrl(url: string, target: ModImportTarget): Promise<ModImportOutcome> {
         const link = parseModLink(url);
         if (!link) return { status: "failed", reason: "Invalid Mod Link" };
-        if (link.source === 'nexusmods') return this.addNexusMod(link.target, target);
+        if (link.source === "nexusmods") return this.addNexusMod(link, target, /^nxm:/i.test(url));
 
         const mods = await StorageAPI.getMods();
         const source = link.source === "modcat" ? MODCAT_PLATFORM : "Modio";
@@ -127,34 +132,21 @@ class HomeService {
         return {status: await append(target, ModMapper.fromModcatResponse(info))};
     }
 
-    public async addNexusMod(link: NexusModsParsedUrl, target: ModImportTarget): Promise<ModImportOutcome> {
+    public async addNexusMod(link: NexusModsParsedUrl, target: ModImportTarget, manager: boolean): Promise<ModImportOutcome> {
+        if (manager) {
+            if (!link.fileId || !link.key || !link.expires) throw new Error(t("nexusmods.nxmCredentialsRequired"));
+            if (link.expires <= Date.now() / 1000) throw new Error(t("nexusmods.downloadLinkExpired"));
+        }
         const active = await activeTarget();
-        if (active?.profileId !== target.profileId) return {status: 'failed', reason: 'modImport.groupChanged'};
-        const {domain, modId, fileId} = link;
-        if (domain !== (active.gameName === 'rc' ? NEXUSMODS_ROGUE_CORE_DOMAIN : NEXUSMODS_DRG_DOMAIN)) {
-            return {status: 'failed', reason: 'nexusmods.wrongGame'};
-        }
-        const url = NexusModsApi.getModUrl(domain, modId);
-        const mods = await StorageAPI.getMods();
-        const cached = await mods.getModByUrl(url);
-        if (cached && !fileId && cached.sourceType === NEXUSMODS_PLATFORM) {
-            const status = await append(target, {existing: cached.modId!, source: cached.sourceType, name: cached.nameId});
-            return {status};
-        }
-        if (!await NexusModsApi.isAuthenticated()) return {status: 'failed', reason: 'nexusmods.apiKeyRequired'};
-        const [info, files] = await Promise.all([NexusModsApi.getModInfo(domain, modId), nexusVersions(url)]);
-        const selected = fileId ? files.find(file => file.value === String(fileId)) : files[0];
-        if (!selected) return {status: 'failed', reason: 'mod.noDownloadableVersion'};
-        const item = ModMapper.fromNexusmodsResponse(domain, modId, info, files, selected);
+        if (active?.profileId !== target.profileId) throw new Error(t("modImport.groupChanged"));
+        if (NexusModsApi.getGameDomain(active.gameName) !== link.domain) throw new Error(t("nexus.wrongGame"));
+        const item = await fetchNexusMod(link);
+        if ((await activeTarget())?.profileId !== target.profileId) throw new Error(t("modImport.groupChanged"));
         const status = await append(target, item);
-        // Only the main window receives nxm credentials. Pasted public links add metadata only.
-        if (link.key) {
-            const row = await mods.getModByUrl(url);
-            const member = row && await (await StorageAPI.getProfiles()).getProfileMod(target.profileId, row.modId!);
-            if (!member?.id) throw new Error(t('download.targetChanged'));
-            await runVersionWrite(target.profileId, async () => {
-                await downloadNexusLink(member.id!, member.modId, selected, selected === files[0], link);
-            });
+        if (manager && item.pin) {
+            const {version, size} = item.pin;
+            const uniqueVersion = item.versions.indexOf(version) === item.versions.lastIndexOf(version);
+            await downloadManagerFile({profileId: target.profileId, auth: link, version, size, uniqueVersion});
         }
         return {status};
     }

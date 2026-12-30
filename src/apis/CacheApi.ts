@@ -7,11 +7,13 @@ import {NetworkApi} from "@/apis/NetworkApi.ts";
 import {StorageAPI} from "@/storage";
 
 type CacheIdentity = {
-    source: 'modio' | 'modcat' | 'nexusmods';
     nameId: string;
-    fileId?: string;
     version: string;
-};
+} & (
+    | {source: 'modio'; fileId?: string}
+    | {source: 'modcat'; fileId: string}
+    | {source: 'nexusmods'; domain: string; fileId: string}
+);
 
 export class CacheApi {
 
@@ -131,7 +133,10 @@ export class CacheApi {
 
     public static async checkCacheFile(identity: CacheIdentity, fileSize: number, approximateSize = false) {
         const {source, nameId, fileId, version} = identity;
-        const stem = fileId ? `${source}-${nameId}-${fileId}` : nameId;
+        // Keep the original 0.6 Nexus stem for looking up old archives.
+        const stem = source === 'nexusmods'
+            ? `nexusmods-${identity.domain}-${nameId}-${fileId}-${nameId}`
+            : fileId ? `${source}-${nameId}-${fileId}` : nameId;
         const cachePath = await path.join(await this.getCacheDir(), this.archiveName(stem, version, fileId));
         // Native validation can publish a verified legacy copy, but never replaces
         // an existing destination or removes the file used by another profile.

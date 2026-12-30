@@ -11,5 +11,4 @@ zip.workspace = true
 repak.workspace = true
 unreal_asset.workspace = true
 steamlocate.workspace = true
-indexmap.workspace = true
 log.workspace = true

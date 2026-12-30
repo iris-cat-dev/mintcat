@@ -1,137 +1,71 @@
 use crate::{ConflictCheckModInfo, ModConflict};
+use crate::common::mod_bundle_writer::visit_pak_paths;
+use crate::common::zip::ModArchive;
 use anyhow::Context;
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufReader;
+use std::path::Path;
 use walkdir::WalkDir;
 
-fn get_pak_files(pak_path: &str) -> anyhow::Result<Vec<String>> {
-    let file = fs::File::open(pak_path)
-        .with_context(|| format!("Failed to open pak file: {}", pak_path))?;
-    let mut reader = BufReader::new(file);
-
-    let pak = repak::PakBuilder::new()
-        .reader(&mut reader)
-        .with_context(|| format!("Failed to parse pak file: {}", pak_path))?;
-
-    let mount_point = pak.mount_point();
-    let files: Vec<String> = pak
-        .files()
-        .iter()
-        .map(|p| {
-            let full_path = if mount_point.is_empty() {
-                p.to_string()
-            } else {
-                format!("{}{}", mount_point.trim_end_matches('/'), p)
-            };
-            full_path
-                .trim_start_matches("../../../")
-                .trim_start_matches("../../")
-                .trim_start_matches("../")
-                .to_lowercase()
-        })
-        .collect();
-
-    Ok(files)
+fn visit_archive(path: &Path, add: &mut impl FnMut(String)) -> anyhow::Result<()> {
+    ModArchive::open(path)?.for_each_pak(|reader| {
+        let pak = repak::PakBuilder::new().reader(reader).context("Failed to parse mod PAK")?;
+        visit_pak_paths(&pak, |path, _| add(path.to_lowercase()))
+    })
 }
 
-fn get_unpacked_mod_files(dir_path: &str, content_prefix: &str) -> anyhow::Result<Vec<String>> {
-    let path = std::path::Path::new(dir_path);
-    let content_path = path.join("Content");
-
-    if !content_path.is_dir() {
-        anyhow::bail!("Content directory not found in unpacked mod: {}", dir_path);
-    }
-
-    let mut files = Vec::new();
-
-    for entry in WalkDir::new(&content_path)
-        .follow_links(true)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        let entry_path = entry.path();
-        if entry_path.is_dir() {
-            continue;
-        }
-
-        if let Ok(relative) = entry_path.strip_prefix(&content_path) {
-            let pak_path = format!(
-                "{content_prefix}/content/{}",
-                relative.to_string_lossy().replace('\\', "/").to_lowercase()
-            );
-            files.push(pak_path);
-        }
-    }
-
-    Ok(files)
-}
-
-fn get_directory_mod_pak_files(
-    dir_path: &str,
+fn visit_mod_files(
+    item: &ConflictCheckModInfo,
     content_prefix: &str,
-) -> anyhow::Result<Vec<String>> {
-    let path = std::path::Path::new(dir_path);
-    let mut all_files = Vec::new();
+    mut add: impl FnMut(String),
+) -> anyhow::Result<()> {
+    let path = Path::new(&item.cache_path);
+    if !item.is_unpacked {
+        return visit_archive(path, &mut add);
+    }
 
     let content_path = path.join("Content");
     if content_path.is_dir() {
-        if let Ok(files) = get_unpacked_mod_files(dir_path, content_prefix) {
-            all_files.extend(files);
+        for entry in WalkDir::new(&content_path).follow_links(true) {
+            let entry = entry?;
+            if entry.file_type().is_file() {
+                let relative = entry.path().strip_prefix(&content_path)?;
+                let name = relative.to_string_lossy().replace('\\', "/").to_lowercase();
+                add(format!("{content_prefix}/content/{name}"));
+            }
         }
     }
 
     let pak_dir = path.join("pak");
     if pak_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&pak_dir) {
-            for entry in entries.flatten() {
-                let entry_path = entry.path();
-                if entry_path.is_file()
-                    && entry_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map_or(false, |e| e.eq_ignore_ascii_case("pak"))
-                {
-                    if let Some(p) = entry_path.to_str() {
-                        if let Ok(files) = get_pak_files(p) {
-                            all_files.extend(files);
-                        }
-                    }
-                }
+        for entry in fs::read_dir(pak_dir)? {
+            let member = entry?.path();
+            if member.is_file() && member.extension().is_some_and(|e| e.eq_ignore_ascii_case("pak")) {
+                visit_archive(&member, &mut add)
+                    .with_context(|| format!("Failed to scan {member:?}"))?;
             }
         }
     }
 
-    Ok(all_files)
+    Ok(())
 }
 
 pub fn check_mod_conflicts(
     mods: &[ConflictCheckModInfo],
     content_prefix: &str,
-) -> Vec<ModConflict> {
+) -> anyhow::Result<Vec<ModConflict>> {
     let content_prefix = content_prefix.to_ascii_lowercase();
     let mut file_to_mods: HashMap<String, Vec<i64>> = HashMap::new();
 
     for mod_info in mods {
-        let files = if mod_info.is_unpacked {
-            get_directory_mod_pak_files(&mod_info.cache_path, &content_prefix)
-        } else {
-            get_pak_files(&mod_info.cache_path)
-        };
-
-        match files {
-            Ok(file_list) => {
-                for file_path in file_list {
-                    file_to_mods
-                        .entry(file_path)
-                        .or_default()
-                        .push(mod_info.mod_id);
-                }
+        visit_mod_files(mod_info, &content_prefix, |file_path| {
+            let owners = file_to_mods.entry(file_path).or_default();
+            // A file repeated across members of the same ZIP is not a conflict.
+            if !owners.contains(&mod_info.mod_id) {
+                owners.push(mod_info.mod_id);
             }
-            Err(error) => {
-                eprintln!("Failed to read mod {}: {:#}", mod_info.mod_id, error);
-            }
-        }
+        })
+        .with_context(|| format!("Failed to scan mod {}: {}", mod_info.mod_id, mod_info.cache_path))?;
     }
 
     let mut mod_conflicts: HashMap<i64, (Vec<i64>, Vec<String>)> = HashMap::new();
@@ -149,14 +83,12 @@ pub fn check_mod_conflicts(
                     }
                 }
 
-                if !entry.1.contains(&file_path) {
-                    entry.1.push(file_path.clone());
-                }
+                entry.1.push(file_path.clone());
             }
         }
     }
 
-    mod_conflicts
+    Ok(mod_conflicts
         .into_iter()
         .map(
             |(mod_id, (conflicting_mods, conflicting_files))| ModConflict {
@@ -165,5 +97,5 @@ pub fn check_mod_conflicts(
                 conflicting_files,
             },
         )
-        .collect()
+        .collect())
 }

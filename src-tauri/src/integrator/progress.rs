@@ -17,11 +17,22 @@ impl TauriInstallProgress {
             Ok(timestamp) => self.app.emit("install-success", timestamp),
             Err(error) => {
                 let payload = match error.downcast_ref::<ModInstallError>() {
-                    Some(failed) => json!({
-                        "key": "backend.install.mod_failed",
-                        "name": failed.0,
-                        "reason": error.root_cause().to_string(),
-                    }),
+                    Some(failed) => {
+                        // The outer context supplies the mod name. Keep the ZIP member and cause.
+                        let mut reason = String::new();
+                        for cause in error.chain().skip(1) {
+                            use std::fmt::Write;
+                            if !reason.is_empty() {
+                                reason.push_str(": ");
+                            }
+                            write!(&mut reason, "{cause}").unwrap();
+                        }
+                        json!({
+                            "key": "backend.install.mod_failed",
+                            "name": failed.0,
+                            "reason": reason,
+                        })
+                    }
                     None => serde_json::Value::String(format!("{error:#}")),
                 };
                 self.app.emit("install-error", payload)

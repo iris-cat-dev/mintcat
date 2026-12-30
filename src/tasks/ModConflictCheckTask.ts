@@ -1,4 +1,5 @@
 import { ITask, ITaskContext, Task } from 'tauri-plugin-task-queue';
+import {IntegrateApi} from '@/apis/IntegrateApi';
 import {loadOrderedMods} from '@/services/ModDownloads';
 import {cachedProfileFile, pinsFor} from '@/services/ModVersions';
 import { StorageAPI } from '@/storage';
@@ -137,9 +138,10 @@ export class ModConflictCheckTask implements ITask {
         await context.setMessage(`${t('Analyzing')} ${modInfoList.length} ${t('mods')}...`);
 
         try {
+            await IntegrateApi.requireMultiPakRuntime();
             const conflicts = await invoke<ModConflictResponse[]>('check_mod_conflicts', {
                 modListJson: JSON.stringify(modInfoList),
-                game_name: gameName ?? null,
+                gameName: gameName ?? null,
             });
 
             await context.updateProgress(80);

@@ -3,7 +3,6 @@ import type {ModInfo} from '@/apis/modio/ModInfo';
 import { TimeUtils } from '@/utils/TimeUtils';
 import type { ModcatModEntity } from '@/apis/modcat/types';
 import { MODCAT_PLATFORM, ModcatApi } from '@/apis/modcat';
-import {NEXUSMODS_PLATFORM, NexusModsApi, type NexusModsV1Mod, type NexusModsFile} from '@/apis/nexusmods';
 
 // The native transaction resolves the game from the selected profile and allocates all database IDs.
 export interface ImportMod {
@@ -19,16 +18,7 @@ export interface ImportMod {
     downloadUrl: string;
     fileSize: number;
     updated: number;
-    selectedFile?: {fileId: number; version: string; size: number};
-}
-
-export interface NexusFileOption {
-    value: string;
-    label: string;
-    version: string;
-    url: string;
-    size: number;
-    updated: number;
+    pin?: {fileId: number; version: string; size: number};
 }
 
 export class ModMapper {
@@ -56,32 +46,6 @@ export class ModMapper {
             versions: files.map(v => v.VersionNumber || v.VersionId).filter(Boolean),
             downloadUrl: file ? ModcatApi.getDownloadUrl(file.FilesId) : '', fileSize: Number(file?.Files?.Size) || 0,
             updated: Date.parse(file?.UpdatedAt || file?.CreatedAt) || TimeUtils.now(),
-        };
-    }
-
-    static nexusFile(domain: string, modId: number, file: NexusModsFile): NexusFileOption {
-        const id = NexusModsApi.getFileId(file);
-        const version = file.version?.trim() || file.name || file.file_name || String(id);
-        return {
-            // Nexus can publish several files under one version. Portable backups keep the label only.
-            label: `${version} (#${id})`, value: String(id), version,
-            url: NexusModsApi.getModFilesUrl(domain, modId, id),
-            size: NexusModsApi.getFileSizeBytes(file),
-            updated: TimeUtils.secondsToMs(file.uploaded_timestamp || 0),
-        };
-    }
-
-    static fromNexusmodsResponse(domain: string, modId: number, info: NexusModsV1Mod,
-                                 files: NexusFileOption[], selected: NexusFileOption): ImportMod {
-        const latest = files[0];
-        return {
-            source: NEXUSMODS_PLATFORM, platformId: modId, nameId: `${domain}-${modId}`,
-            displayName: info.name || String(modId), url: NexusModsApi.getModUrl(domain, modId),
-            approval: ModApprovalStatus.Unknown, tags: [], version: latest.label, versions: files.map(f => f.label),
-            downloadUrl: latest.url, fileSize: latest.size,
-            updated: latest.updated || TimeUtils.secondsToMs(info.updated_time || 0) || TimeUtils.now(),
-            selectedFile: selected !== latest
-                ? {fileId: Number(selected.value), version: selected.label, size: selected.size} : undefined,
         };
     }
 

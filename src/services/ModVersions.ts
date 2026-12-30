@@ -1,22 +1,25 @@
 import {t} from 'i18next';
 import {exists} from '@tauri-apps/plugin-fs';
 import {ModioApi} from '@/apis/modio';
-import {MODCAT_PLATFORM, ModcatApi} from '@/apis/modcat';
-import {NEXUSMODS_PLATFORM, NexusModsApi, type NexusModsParsedUrl} from '@/apis/nexusmods';
+import type {ModFile} from '@/apis/modio/ModInfo';
 import {CacheApi} from '@/apis/CacheApi';
+import {NexusModsApi} from '@/apis/nexusmods';
+import {nexusVersions} from '@/apis/nexusmods/catalog';
+import {ModSourceType} from '@/models/mod/types';
+import {MODCAT_PLATFORM, ModcatApi} from '@/apis/modcat';
 import {IntegrateApi} from '@/apis/IntegrateApi';
 import {StorageAPI} from '@/storage';
 import {currentSelection, profilePins, type Pin} from '@/storage/dao/InstallDAO';
 import type {CompleteModData} from '@/storage/dao/ModDAO';
 import type {ProfileModData} from '@/storage/dao/ProfileDAO';
-import {modcatVersions, nexusVersions} from './ModCatalog';
+import {modcatVersions} from './ModCatalog';
 import {ModUpdateService} from './ModUpdateService';
 
-export interface VersionOption {label: string; value: string}
-interface FileOption extends VersionOption {url: string; size: number; version?: string}
+export interface VersionOption {label: string; value: string; description?: string}
+interface FileOption extends VersionOption {url: string; size: number; modioFile?: ModFile}
 
 async function files(mod: CompleteModData): Promise<FileOption[]> {
-    if (mod.sourceType === NEXUSMODS_PLATFORM) return nexusVersions(mod.url);
+    if (mod.sourceType === ModSourceType.Nexusmods) return nexusVersions(mod);
     if (mod.sourceType === MODCAT_PLATFORM) {
         const {versions} = await modcatVersions(mod.nameId);
         return versions.map(v => ({label: v.VersionNumber || v.VersionId, value: v.FilesId,
@@ -32,7 +35,7 @@ async function files(mod: CompleteModData): Promise<FileOption[]> {
     const list = await ModioApi.getModFiles(id);
     return list.sort((a, b) => b.date_added - a.date_added || b.id - a.id).map(file => ({
         label: file.version || file.filename, value: String(file.id),
-        url: file.download?.binary_url, size: file.filesize,
+        url: file.download?.binary_url, size: file.filesize, modioFile: file,
     }));
 }
 
@@ -43,46 +46,25 @@ async function requireMod(modId: number) {
 }
 
 export async function listModVersions(modId: number): Promise<VersionOption[]> {
-    return (await files(await requireMod(modId))).map(({label, value}) => ({label, value}));
+    return (await files(await requireMod(modId))).map(({label, value, description}) => ({label, value, description}));
 }
 
 async function downloadVersion(mod: CompleteModData, profileModId: number, expected: string,
-                               option: VersionOption, pinned: boolean, expectedFileId?: string) {
+                               option: VersionOption, pinned: boolean, expectedFileId?: string, cancelled?: () => boolean) {
     const choices = await files(mod);
-    let file = choices.find(v => v.label === option.label && (!option.value || v.value === option.value));
-    if (!file && pinned && mod.sourceType === NEXUSMODS_PLATFORM) {
-        // 0.6 backups only recorded a version string. Never guess between two same-version files.
-        const matches = choices.filter(v => v.version === option.label && (!option.value || v.value === option.value));
-        if (matches.length === 1) file = {...matches[0], label: option.label};
-    }
+    // Old libraries may only have a file ID as the label. For Nexus the ID is authoritative;
+    // a label-only pin must not silently pick one of several files with the same version.
+    const nexus = mod.sourceType === ModSourceType.Nexusmods;
+    const matches = choices.filter(v => option.value
+        ? v.value === option.value && (nexus || v.label === option.label) : v.label === option.label);
+    const file = matches.length === 1 ? matches[0] : undefined;
     if (!file?.url) throw new Error(t('install.versionMissing', {version: option.label}));
     if (!pinned && file !== choices[0]) throw new Error(t('download.targetChanged'));
-    return transferVersion(mod, profileModId, expected, file, pinned, expectedFileId);
-}
-
-function transferVersion(mod: CompleteModData, profileModId: number, expected: string,
-                         file: FileOption, pinned: boolean, expectedFileId?: string, credential?: NexusModsParsedUrl) {
     const modId = mod.modId!;
-    const target = {...mod, version: {...mod.version, modId, currentVersion: file.label},
+    const target = {...mod, modioFile: file.modioFile, version: {...mod.version, modId,
+        currentVersion: pinned && expectedFileId === file.value ? expected : file.label},
         download: {modId, downloadUrl: file.url, fileSize: file.size, downloadProgress: 0}};
-    return ModUpdateService.updateModFile(target, mod,
-        {profileModId, expected, expectedFileId, fileId: file.value, pinned}, credential);
-}
-
-export async function downloadNexusLink(profileModId: number, modId: number, file: FileOption,
-                                        latest: boolean, credential: NexusModsParsedUrl) {
-    const expected = await currentSelection(profileModId, modId);
-    const mod = await requireMod(modId);
-    if (!expected || mod.sourceType !== NEXUSMODS_PLATFORM ||
-        mod.url !== NexusModsApi.getModUrl(credential.domain, credential.modId)) {
-        throw new Error(t('download.targetChanged'));
-    }
-    if (expected.version && expected.version !== '-' &&
-        (expected.fileId ? expected.fileId !== file.value : expected.version !== file.label)) {
-        throw new Error(t('nexusmods.lockedFile'));
-    }
-    return transferVersion(mod, profileModId, expected.version, file, !latest || !!expected.fileId,
-        expected.fileId, credential);
+    return ModUpdateService.updateModFile(target, mod, {profileModId, expected, expectedFileId, fileId: file.value, pinned}, cancelled);
 }
 
 export async function selectModVersion(profileModId: number, modId: number, option: VersionOption, latest: boolean) {
@@ -102,19 +84,26 @@ export async function pinsFor(items: ProfileModData[]) {
 
 function matchesUnpinnedCache(mod: CompleteModData, path: string, version: string) {
     if (!path) return false;
-    let name = mod.nameId;
-    let fileId: string | undefined;
-    if (mod.sourceType === MODCAT_PLATFORM || mod.sourceType === NEXUSMODS_PLATFORM) {
-        const parameter = mod.sourceType === MODCAT_PLATFORM ? 'FileId' : 'file_id';
+    const {nameId} = mod;
+    if (mod.sourceType === MODCAT_PLATFORM) {
         try {
-            fileId = new URL(mod.download?.downloadUrl).searchParams.get(parameter);
-            if (!fileId) return false;
-            name = `${mod.sourceType}-${name}-${fileId}`;
+            const fileId = new URL(mod.download?.downloadUrl).searchParams.get('FileId');
+            return !!fileId && CacheApi.matchesModCacheFile(path, `modcat-${nameId}-${fileId}`, version, fileId);
         } catch {
             return false;
         }
     }
-    return CacheApi.matchesModCacheFile(path, name, version, fileId);
+    if (mod.sourceType === ModSourceType.Nexusmods) {
+        const versions = mod.version?.availableVersions;
+        if (!versions?.includes(version) || versions.indexOf(version) !== versions.lastIndexOf(version)) return false;
+        const page = NexusModsApi.parseModLinks(mod.url || '');
+        const file = NexusModsApi.parseModLinks(mod.download?.downloadUrl || '');
+        if (!page || !file?.fileId || page.domain !== file.domain || page.modId !== file.modId ||
+            String(file.modId) !== nameId) return false;
+        const stem = `nexusmods-${file.domain}-${nameId}-${file.fileId}-${nameId}`;
+        return CacheApi.matchesModCacheFile(path, stem, version, String(file.fileId));
+    }
+    return mod.sourceType === ModSourceType.Modio && CacheApi.matchesModCacheFile(path, nameId, version);
 }
 
 // Old/imported libraries only know the label. A global current_version does not
@@ -136,10 +125,10 @@ export async function profileFile(mod: CompleteModData, item: ProfileModData) {
     return cachedProfileFile(mod, item, await pinsFor([item]));
 }
 
-export async function ensurePinnedFile(mod: CompleteModData, item: ProfileModData, pins: Map<number, Pin>) {
+export async function ensurePinnedFile(mod: CompleteModData, item: ProfileModData, pins: Map<number, Pin>, cancelled?: () => boolean) {
     const cached = cachedProfileFile(mod, item, pins);
     const path = cached.download?.cachePath;
     if (path && await exists(path) && await IntegrateApi.validateZipFile(path)) return cached;
     const pin = pins.get(item.id!);
-    return downloadVersion(mod, item.id!, item.usedVersion, {label: item.usedVersion, value: pin?.fileId || ''}, true, pin?.fileId);
+    return downloadVersion(mod, item.id!, item.usedVersion, {label: item.usedVersion, value: pin?.fileId || ''}, true, pin?.fileId, cancelled);
 }

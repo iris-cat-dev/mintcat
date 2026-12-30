@@ -9,16 +9,7 @@ use std::{
 use tauri::Manager;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const MIGRATION: &str = "library_storage_v1";
-
-// Nexus mod IDs are scoped to a game, not globally unique.
-pub(crate) fn nexus_domain(game: &str) -> Result<&'static str> {
-    match game {
-        "drg" => Ok("deeprockgalactic"),
-        "rc" => Ok("deeprockgalacticroguecore"),
-        _ => anyhow::bail!("Unsupported Nexus Mods game"),
-    }
-}
+const MIGRATION: &str = "library_storage_v2";
 
 pub(crate) fn path(app: &tauri::AppHandle) -> Result<PathBuf> {
     Ok(app
@@ -174,6 +165,7 @@ fn prepare(path: &Path) -> Result<()> {
         if !has_pins {
             tx.execute_batch(crate::download_receipt::CREATE_PINS)?;
         }
+        crate::library_import::upgrade_sources(&tx, has_pins)?;
         tx.execute(
             "INSERT INTO settings(name,value) VALUES (?1,'done') ON CONFLICT(name) DO UPDATE SET value='done'",
             [MIGRATION],
@@ -293,6 +285,59 @@ mod tests {
         assert!(backup
             .prepare("SELECT 1 FROM profile_mods WHERE used_version='locked'")?
             .exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn source_upgrade_recovers_legacy_nxm_and_keeps_profiles_and_collisions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mintcat.sqlite");
+        let cache = dir.path().join("nexusmods-deeprockgalacticroguecore-41-88-41-1.2.zip");
+        fs::write(&cache, b"old")?;
+        let db = Connection::open(&path)?;
+        db.execute_batch(&schema())?;
+        db.execute_batch(
+            "INSERT INTO games(id,name,display_name) VALUES(1,'drg','DRG'),(2,'rc','RC');
+             INSERT INTO users(username) VALUES('player');
+             INSERT INTO settings(name,value) VALUES('preference','unchanged'),('library_storage_v1','done');
+             INSERT INTO profiles(id,game_id,user_id,name,display_name) VALUES(1,2,1,'p','P');
+             INSERT INTO profile_folders(id,profile_id,name,is_expanded) VALUES(1,1,'Closed',0);
+             INSERT INTO mods(mod_id,game_id,source_type,display_name,name_id,url,platform_id) VALUES
+               (1,1,' NEXUS Mods ','A','old-slug','https://nexusmods.com/games/deeprockgalacticroguecore/mods/41',0),
+               (2,2,'nexus','B','41','https://www.nexusmods.com/deeprockgalacticroguecore/mods/41',41),
+               (3,1,'mod.IO','C','123','https://mod.io/g/drg/m/slug?old=1',123),
+               (4,1,'MintCat','D','','https://modcat.top/#/modDetail?ModId=ABC-4',0),
+               (5,1,'FutureProvider','E','keep','future://item',45);
+             INSERT INTO mod_status(mod_id,is_local_not_found) VALUES(1,1);
+             INSERT INTO mod_versions(mod_id,current_version) VALUES(1,'1.2');
+             INSERT INTO profile_mods(id,profile_id,mod_id,parent_folder_id,used_version) VALUES
+               (7,1,1,1,''),(8,1,2,1,'file:99');",
+        )?;
+        db.execute("INSERT INTO mod_downloads(mod_id,download_url,cache_path,file_size)
+                    VALUES(1,'nxm://deeprockgalacticroguecore/mods/41/files/88?key=secret&expires=1',?1,3)",
+            [cache.to_str().unwrap()])?;
+        prepare(&path)?;
+        prepare(&path)?;
+        assert_eq!(snapshots(dir.path())?.len(), 1);
+        assert!(db.prepare(
+            "SELECT 1 FROM mods m JOIN profile_mods p USING(mod_id)
+             JOIN profile_folders g ON g.id=p.parent_folder_id JOIN profile_mod_files f ON f.profile_mod_id=p.id
+             JOIN mod_status USING(mod_id) JOIN mod_downloads d USING(mod_id)
+             WHERE p.id=7 AND m.game_id=2 AND m.source_type='nexusmods' AND m.name_id='41' AND m.platform_id=41
+               AND m.url LIKE 'https://www.nexusmods.com/deeprockgalacticroguecore/mods/41#mintcat-%'
+               AND d.download_url='https://www.nexusmods.com/deeprockgalacticroguecore/mods/41?tab=files&file_id=88'
+               AND p.used_version='1.2' AND f.version=p.used_version AND f.file_id='88'
+               AND f.cache_path=d.cache_path AND f.file_size=3 AND NOT g.is_expanded AND NOT is_local_not_found",
+        )?.exists([])?);
+        for sql in [
+            "SELECT 1 FROM profile_mod_files WHERE profile_mod_id=8 AND file_id='99' AND cache_path=''",
+            "SELECT 1 FROM mods WHERE mod_id=3 AND source_type='Modio' AND name_id='slug'",
+            "SELECT 1 FROM mods WHERE mod_id=4 AND source_type='modcat' AND name_id='ABC-4'",
+            "SELECT 1 FROM mods WHERE mod_id=5 AND source_type='FutureProvider' AND url='future://item'",
+            "SELECT 1 FROM settings WHERE name='preference' AND value='unchanged'",
+        ] {
+            assert!(db.prepare(sql)?.exists([])?, "{sql}");
+        }
         Ok(())
     }
 

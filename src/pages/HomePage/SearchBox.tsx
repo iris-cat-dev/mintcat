@@ -136,7 +136,7 @@ export const SearchBox = ({ onFilter }: SearchBoxProps) => {
                 options={searchOptions}
                 onChange={onSearchSelectChange}
                 onBlur={onBlur}
-                className="w-300"
+                className="home-search"
                 suffixIcon={<SearchOutlined/>}
                 notFoundContent={null}
                 defaultActiveFirstOption={false}

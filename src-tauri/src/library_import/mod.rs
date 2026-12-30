@@ -1,11 +1,20 @@
+mod identity;
 mod source;
+mod upgrade;
+
+#[cfg(test)]
+mod tests;
 
 use anyhow::{bail, ensure, Context, Result};
+pub(crate) use identity::nexus_url;
+pub(crate) use upgrade::upgrade_sources;
+use identity::{decimal, unique_url, version_file, Identity};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use source::{Library, Version};
+use source::{Library, Member, Pin, Version};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::Path,
 };
@@ -37,16 +46,6 @@ fn game(id: &str) -> Result<&'static str> {
     }
 }
 
-fn provider(source: &str) -> &'static str {
-    match source {
-        "modio" | "Modio" | "mod.io" => "Modio",
-        "modcat" | "ModCat" => "modcat",
-        "nexusmods" => "nexusmods",
-        "local" | "Local" => "Local",
-        _ => "Unknown",
-    }
-}
-
 fn label<'a>(display: &'a str, name: &'a str) -> &'a str {
     if display.trim().is_empty() {
         name
@@ -56,7 +55,7 @@ fn label<'a>(display: &'a str, name: &'a str) -> &'a str {
 }
 
 impl Library {
-    fn summaries(&self) -> Result<Vec<ProfileCounts>> {
+    fn summaries(&self, files: &FileIndex<'_>) -> Result<Vec<ProfileCounts>> {
         ensure!(
             !self.profiles.is_empty() || !self.mods.is_empty(),
             "Empty library"
@@ -78,7 +77,7 @@ impl Library {
         }
         for m in &self.mods {
             ensure!(
-                mods.insert(&m.mod_id, game(&m.game_id)?).is_none(),
+                mods.insert(&m.mod_id, files.origins[m.mod_id.as_str()].game).is_none(),
                 "Duplicate mod"
             );
         }
@@ -118,13 +117,10 @@ impl Library {
         Ok(profiles)
     }
 
-    fn files(&self) -> FileIndex<'_> {
+    fn files(&self) -> Result<FileIndex<'_>> {
         let mut index = FileIndex::default();
         for v in &self.versions {
-            index.names.insert(
-                (v.mod_id.as_str(), v.version_id.as_str()),
-                label(&v.display_version, &v.version_id),
-            );
+            index.versions.insert((v.mod_id.as_str(), v.version_id.as_str()), v);
             if v.current {
                 index.current.insert(&v.mod_id, v);
                 if let Some(path) = &v.legacy_location {
@@ -132,24 +128,103 @@ impl Library {
                 }
             }
         }
+        for m in &self.mods {
+            let download = index.current.get(m.mod_id.as_str()).and_then(|v| v.source_url.as_deref());
+            let identity = Identity::resolve(game(&m.game_id)?, &m.source_id, &m.remote_mod_id,
+                &m.name_id, &m.url, download.unwrap_or_default());
+            index.origins.insert(m.mod_id.as_str(), identity);
+        }
         for member in &self.profile_mods {
             if let Some(path) = &member.local_path {
                 index.paths.insert(&member.mod_id, path);
             }
         }
-        index
+        Ok(index)
     }
 }
 
 #[derive(Default)]
 struct FileIndex<'a> {
     current: HashMap<&'a str, &'a Version>,
-    names: HashMap<(&'a str, &'a str), &'a str>,
+    origins: HashMap<&'a str, Identity<'a>>,
+    versions: HashMap<(&'a str, &'a str), &'a Version>,
     paths: HashMap<&'a str, &'a str>,
 }
 
+impl Version {
+    fn file_id(&self) -> Option<i64> {
+        self.remote_file_id.as_deref().and_then(|id| decimal(id).or_else(|| version_file(id)))
+            .or_else(|| version_file(&self.version_id))
+    }
+}
+
+impl Pin {
+    fn save(&self, db: &Connection, membership: i64, version: &str) -> Result<()> {
+        let path = if Path::new(&self.cache_path).is_file() { &self.cache_path } else { "" };
+        db.execute(
+            "INSERT INTO profile_mod_files(profile_mod_id,version,file_id,cache_path,file_size)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![membership, version, self.file_id, path, if path.is_empty() { 0 } else { self.file_size }],
+        )?;
+        Ok(())
+    }
+}
+
+impl<'a> FileIndex<'a> {
+    fn selection(&self, row: &'a Member) -> (Cow<'a, str>, Option<Pin>) {
+        let id = row.mod_id.as_str();
+        let origin = &self.origins[id];
+        let kind = row.version_selection_kind.as_deref();
+        // In 1.0 an auto-updating membership can also carry the last resolved
+        // selected_version_id. It is not a user's request to lock that file.
+        if origin.source == "nexusmods" && kind == Some("auto") {
+            return ("".into(), None);
+        }
+        let selected = row.selected_version_id.as_deref().filter(|s| !s.is_empty())
+            .or(row.used_version.as_deref()).filter(|id| *id != "-").unwrap_or_default();
+        let record = self.versions.get(&(id, selected)).copied();
+        let version = record.map_or(selected, |v| label(&v.display_version, &v.version_id));
+        if let Some(pin) = &row.pin {
+            let file_id = if origin.source == "nexusmods" {
+                decimal(&pin.file_id).or_else(|| version_file(&pin.file_id)).map(|n| n.to_string())
+            } else {
+                Some(pin.file_id.clone())
+            };
+            return (version.into(), file_id.map(|file_id| Pin {
+                file_id, cache_path: pin.cache_path.clone(), file_size: pin.file_size,
+            }));
+        }
+        if origin.source != "nexusmods" {
+            return (version.into(), None);
+        }
+        let current = self.current.get(id).copied();
+        let cached = record.or(current);
+        let path = cached.and_then(|v| v.legacy_location.as_deref()).unwrap_or_default();
+        let current_id = current.map_or("", |v| v.version_id.as_str());
+        let cached_id = origin.cached_file(path, label(version, current_id));
+        let (version, legacy_file) = origin.legacy_selection(version, current_id, kind == Some("legacy"), cached_id);
+        let explicit = record.and_then(|v| v.file_id().or_else(|| origin.file_from_link(v.source_url.as_deref()?)))
+            .or_else(|| version_file(selected))
+            .or_else(|| row.selected_version_id.as_deref().and_then(decimal));
+        let file = explicit.or(legacy_file);
+        let pin = file.map(|file| {
+            Pin {
+                file_id: file.to_string(),
+                cache_path: if record.is_some_and(|v| v.file_id() == Some(file)) || cached_id == Some(file) {
+                    path.to_owned()
+                } else {
+                    String::new()
+                },
+                file_size: cached.map_or(0, |v| v.file_size),
+            }
+        });
+        (version, pin)
+    }
+}
+
 pub(crate) fn validate_source(path: &Path) -> Result<()> {
-    source::read(path)?.summaries()?;
+    let library = source::read(path)?;
+    library.summaries(&library.files()?)?;
     Ok(())
 }
 
@@ -165,13 +240,13 @@ pub(crate) fn import(
         "Current library"
     );
     let library = source::read(path)?;
-    let profiles = library.summaries()?;
-    let files = library.files();
+    let files = library.files()?;
+    let profiles = library.summaries(&files)?;
     let missing = library
         .mods
         .iter()
         .filter(|m| {
-            matches!(provider(&m.source_id), "Local" | "Unknown")
+            !files.origins[m.mod_id.as_str()].online()
                 && !files
                     .paths
                     .get(m.mod_id.as_str())
@@ -255,50 +330,28 @@ fn save(db: &Connection, library: &Library, files: FileIndex<'_>) -> Result<()> 
         [],
     )?;
     for m in &library.mods {
-        let key = game(&m.game_id)?;
-        let source = provider(&m.source_id);
+        let identity = &files.origins[m.mod_id.as_str()];
+        let key = identity.game;
+        let source = identity.source;
         let path = files
             .paths
             .get(m.mod_id.as_str())
             .copied()
             .unwrap_or_default();
-        let platform_id = m.remote_mod_id.parse::<i64>().unwrap_or(0);
-        let nexus_name;
-        let name = if source == "nexusmods" {
-            let domain = crate::library_db::nexus_domain(key)?;
-            ensure!(platform_id > 0, "Invalid Nexus Mods ID");
-            nexus_name = format!("{domain}-{platform_id}");
-            &nexus_name
-        } else if source == "modcat"
-            && !m.remote_mod_id.starts_with("legacy-local:")
-            && m.remote_mod_id != "0"
-        {
-            m.remote_mod_id.as_str()
-        } else if source == "Modio" && m.name_id == m.remote_mod_id {
-            // 1.0 uses the remote numeric ID; the 0.5.5 resolver expects the URL slug.
-            m.url
-                .split_once("/m/")
-                .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-                .filter(|slug| !slug.is_empty())
-                .unwrap_or(&m.name_id)
+        let name = identity.name.as_ref();
+        let fallback;
+        let url: &str = if source == "Local" && !path.is_empty() {
+            path
+        } else if !identity.url.is_empty() {
+            identity.url.as_ref()
         } else {
-            &m.name_id
+            fallback = format!("{source}://{key}/{}", m.mod_id);
+            &fallback
         };
-        let url = if source == "Local" && !path.is_empty() {
-            path.to_owned()
-        } else if source == "nexusmods" {
-            let domain = crate::library_db::nexus_domain(key)?;
-            format!("https://www.nexusmods.com/{domain}/mods/{platform_id}")
-        } else if !m.url.is_empty() {
-            m.url.clone()
-        } else if source == "modcat" {
-            format!("https://modcat.top/#/modDetail?ModId={name}")
-        } else {
-            format!("{source}://{key}/{}", m.mod_id)
-        };
+        let url = unique_url(db, url, 0)?;
         let display = label(&m.display_name, label(&m.original_name, label(name, &url)));
         db.execute("INSERT INTO mods(game_id,platform_id,name_id,display_name,original_name,url,source_type,tags,approval_status)
-                    VALUES(?,?,?,?,?,?,?,?,?)", params![games[key],platform_id,name,display,
+                    VALUES(?,?,?,?,?,?,?,?,?)", params![games[key],identity.platform,name,display,
                     m.original_name,url,source,serde_json::to_string(&m.tags)?,m.approval_status])?;
         let id = db.last_insert_rowid();
         mods.insert(&m.mod_id, id);
@@ -310,10 +363,18 @@ fn save(db: &Connection, library: &Library, files: FileIndex<'_>) -> Result<()> 
             params![id, current, available],
         )?;
         let missing = path.is_empty() || !Path::new(path).exists();
-        db.execute("INSERT INTO mod_downloads(mod_id,cache_path,file_size,download_status,download_progress) VALUES(?,?,?,?,?)",
-            params![id,path,version.map_or(0, |v| v.file_size),if missing {"pending"} else {"completed"},if missing {0} else {100}])?;
+        let path = if missing && source == "nexusmods" { "" } else { path };
+        let download = if source == "nexusmods" {
+            let file_id = version.and_then(|v| v.file_id()).or(identity.file)
+                .or_else(|| identity.cached_file(path, current));
+            identity.download(file_id).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        db.execute("INSERT INTO mod_downloads(mod_id,cache_path,file_size,download_status,download_progress,download_url) VALUES(?,?,?,?,?,?)",
+            params![id,path,version.map_or(0, |v| v.file_size),if missing {"pending"} else {"completed"},if missing {0} else {100},download])?;
         db.execute("INSERT INTO mod_status(mod_id,last_update_date,online_update_date,is_online_available,is_local_not_found) VALUES(?,?,?,?,?)",
-            params![id,m.last_update_at_ms,m.online_update_at_ms,m.online_available,missing && matches!(source,"Local"|"Unknown")])?;
+            params![id,m.last_update_at_ms,m.online_update_at_ms,m.online_available,missing && !identity.online()])?;
     }
     for m in &library.mods {
         if let Some(parent) = m.dependency_mod_id.as_ref().and_then(|key| mods.get(key)) {
@@ -324,19 +385,12 @@ fn save(db: &Connection, library: &Library, files: FileIndex<'_>) -> Result<()> 
         }
     }
     for row in &library.profile_mods {
-        let selected = row
-            .selected_version_id
-            .as_deref()
-            .or(row.used_version.as_deref())
-            .filter(|id| *id != "-")
-            .unwrap_or_default();
-        let version = files
-            .names
-            .get(&(row.mod_id.as_str(), selected))
-            .copied()
-            .unwrap_or(selected);
+        let (version, pin) = files.selection(row);
         db.execute("INSERT INTO profile_mods(profile_id,mod_id,parent_folder_id,sort_order,is_enabled,used_version,sync_to_room) VALUES(?,?,?,?,?,?,?)",
             params![profiles[&row.profile_id],mods[&row.mod_id],row.group_id.as_ref().map(|id|groups[id]),row.sort_order,row.enabled,version,row.sync_to_room])?;
+        if let Some(pin) = pin.filter(|_| !version.is_empty()) {
+            pin.save(db, db.last_insert_rowid(), &version)?;
+        }
     }
     Ok(())
 }

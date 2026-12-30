@@ -119,7 +119,7 @@ export const SearchResultCard = memo<SearchResultCardProps>(({
                                     <DownloadOutlined /> {formatNumber(item.stats.downloads)}
                                 </span>
                                 <span className="search-result-card-stat">
-                                    <LikeOutlined /> {formatNumber(item.stats.endorsements ?? item.stats.subscribers)}
+                                    <LikeOutlined /> {formatNumber(item.stats.subscribers)}
                                 </span>
                                 {item.stats.rating != null && item.stats.rating > 0 && (
                                     <span className="search-result-card-stat search-result-card-rating">
