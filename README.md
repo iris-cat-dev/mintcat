@@ -62,6 +62,18 @@ pnpm tauri dev
 
 ## Windows x64 packages
 
+On Windows, run `pnpm install` and put the x64 MinGW-w64 `bin` directory (`gcc`, `ar`, `windres`) on `PATH`. Use a **GNU-hosted** Rust toolchain: adding the GNU target to an MSVC host can produce a `resource.lib` that the GNU linker cannot read. The WinGDK hook uses Rust 2024 and requires Rust 1.88 or newer.
+
+Tested setup from the repository root (the override applies only to `src-tauri`):
+
+```powershell
+rustup toolchain install nightly-2026-10-06-x86_64-pc-windows-gnu --profile minimal
+rustup override set --path src-tauri nightly-2026-10-06-x86_64-pc-windows-gnu
+pnpm package:portable
+```
+
+The portable ZIP is written to `target/portable/`.
+
 On macOS, install MinGW-w64 and NSIS (`brew install mingw-w64 nsis`). The toolchain in `src-tauri/rust-toolchain.toml` includes `x86_64-pc-windows-gnu`. This target uses Cargo directly, not `cargo-xwin`. Keep the Tauri CLI, JS API and Rust crate on the same minor release; match the JS and Rust deep-link plugin versions separately.
 
 Cargo links both game implementations into MintCat. The DRG crate builds and embeds the WinGDK hook on Windows x64. There is no separate installer DLL to build or update.
