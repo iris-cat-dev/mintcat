@@ -7,12 +7,13 @@ import type { UpdateCheckItem, UpdateCheckManifestItem, UpdateCheckResult } from
 import { invoke } from '@tauri-apps/api/core';
 import i18n from '@/locales/i18n';
 import { DEFAULT_RELEASE_CHANNEL } from './releaseChannel';
+import gameAssets from './gameAssets.json';
 
 /** 杭州 OSS 上的 update.json（中文界面默认） */
-export const MINTCAT_UPDATE_MANIFEST_URL = 'https://yuri-oss-hz.oss-cn-hangzhou.aliyuncs.com/update.json';
+export const MINTCAT_UPDATE_MANIFEST_URL = gameAssets.manifestUrl;
 
 /** 新加坡 OSS 上的 update.json（非中文界面默认，含英文） */
-export const MINTCAT_UPDATE_MANIFEST_URL_SG = 'https://yuri-oss-sg.oss-ap-southeast-1.aliyuncs.com/update.json';
+export const MINTCAT_UPDATE_MANIFEST_URL_SG = gameAssets.manifestUrlSg;
 
 /** 按当前界面语言选择更新清单：中文 → 杭州，否则 → 新加坡 */
 export function getMintcatUpdateManifestUrl(): string {
@@ -30,12 +31,8 @@ export const RELEASE_CHECK_NETWORK_ERROR_KEY = 'error.release_check_network';
 
 /** 组件类型/别名 → 清单中对应的静态文件名（用于拼 OSS 直链） */
 const UPDATE_ASSET_FILE_NAMES: Record<string, string> = {
-    ue4ssl: 'UE4SSL.zip',
-    ue4ss: 'UE4SSL.zip',
-    drg: 'DRG.zip',
-    rc: 'RC.zip',
-    'mintcat-integrator': 'mintcat_integrator.dll',
-    integrator: 'mintcat_integrator.dll',
+    ...gameAssets.files,
+    ue4ss: gameAssets.files.ue4ssl,
     'mintcat-frontend': 'mintcat-frontend.zip',
     frontend: 'mintcat-frontend.zip',
 };
@@ -99,7 +96,7 @@ function resolveManifestUrl(baseUrl?: string): string {
  * 语义化版本比较：按 `.`、`-` 分段解析为数字逐段比较；非法段视为 0。
  * 返回值 > 0 表示 left 新于 right。
  */
-function compareVersion(left: string, right: string): number {
+export function compareVersion(left: string, right: string): number {
     const parse = (value: string) => value
         .split(/[.-]/)
         .map((part) => Number.parseInt(part, 10))
@@ -132,6 +129,8 @@ function matchesRequestedItem(manifestItem: UpdateCheckManifestItem, requestItem
     const requestChannel = normalizeAssetKey(requestItem.channel || DEFAULT_RELEASE_CHANNEL);
 
     if (manifestChannel !== requestChannel) return false;
+    if (requestItem.platform && manifestItem.platform &&
+        normalizeAssetKey(requestItem.platform) !== normalizeAssetKey(manifestItem.platform)) return false;
     if (!requestAppType) return false;
     return requestAppType === manifestName || requestAppType === manifestType;
 }

@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "node scripts/bundle-game-assets.mjs && pnpm build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -33,6 +33,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "target/game-assets/": "game-assets/"
+    },
     "icon": [
       "icons/icon.ico"
     ],

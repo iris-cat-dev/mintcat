@@ -3,11 +3,8 @@ import { ITask, ITaskContext, Task } from 'tauri-plugin-task-queue';
 import { invoke } from '@tauri-apps/api/core';
 import packageJson from '../../package.json';
 import { getDownloadUrl, prefetchUpdateManifest, type UpdateCheckManifestItem } from '@/apis/mintcat';
+import { compareVersion } from '@/apis/mintcat/release';
 import { StorageAPI } from '@/storage';
-
-type IntegratorRuntimeStatus = {
-    activeVersion?: string | null;
-};
 
 type FrontendUpdateStatus = {
     activeVersion?: string | null;
@@ -15,21 +12,6 @@ type FrontendUpdateStatus = {
 
 function normalize(value: string | undefined | null): string {
     return (value ?? '').trim().toLowerCase();
-}
-
-function compareVersion(left: string, right: string): number {
-    const parse = (value: string) => value
-        .split(/[.-]/)
-        .map((part) => Number.parseInt(part, 10))
-        .map((part) => (Number.isFinite(part) ? part : 0));
-    const a = parse(left);
-    const b = parse(right);
-    const len = Math.max(a.length, b.length, 3);
-    for (let i = 0; i < len; i++) {
-        const diff = (a[i] ?? 0) - (b[i] ?? 0);
-        if (diff !== 0) return diff;
-    }
-    return 0;
 }
 
 function findFrontendUpdate(manifest: UpdateCheckManifestItem[], channel: string): UpdateCheckManifestItem | undefined {
@@ -55,7 +37,14 @@ export class StartupUpdateCheckTask implements ITask {
         await context.setMessage(t('Checking updates...'));
         await context.updateProgress(10);
 
-        const manifest = await prefetchUpdateManifest();
+        let manifest: UpdateCheckManifestItem[];
+        try {
+            manifest = await prefetchUpdateManifest();
+        } catch {
+            await context.setMessage(t('error.release_check_network'), 'warning');
+            await context.updateProgress(100);
+            return;
+        }
         await context.updateProgress(30);
 
         try {
@@ -93,38 +82,6 @@ export class StartupUpdateCheckTask implements ITask {
             }
         } catch (error) {
             console.warn('[StartupUpdateCheckTask] Frontend update failed:', error);
-        }
-
-        await context.updateProgress(60);
-
-        const integrator = manifest.find((item) => {
-            const name = item.name?.toLowerCase();
-            const type = item.type?.toLowerCase();
-            return name === 'mintcat-integrator' || (name === 'integrator' && type === 'runtime');
-        });
-
-        if (integrator?.latestVersion) {
-            try {
-                const status = await invoke<IntegratorRuntimeStatus>('get_integrator_runtime_status');
-                if (status.activeVersion !== integrator.latestVersion) {
-                    const url = integrator.downloadUrl ?? integrator.url ?? integrator.path;
-                    const md5 = integrator.md5;
-                    if (url && md5) {
-                        await invoke('install_integrator_runtime_from_manifest', {
-                            manifest: {
-                                version: integrator.latestVersion,
-                                url: getDownloadUrl(url),
-                                md5,
-                                signature: integrator.signature,
-                                minAppVersion: integrator.minAppVersion,
-                                maxAppVersion: integrator.maxAppVersion,
-                            },
-                        });
-                    }
-                }
-            } catch (error) {
-                console.warn('[StartupUpdateCheckTask] Integrator runtime update failed:', error);
-            }
         }
 
         await context.setMessage(t('Check Updates Finished'));

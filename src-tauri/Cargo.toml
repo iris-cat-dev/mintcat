@@ -8,10 +8,25 @@ edition = "2021"
 [workspace]
 members = [
     ".",
-    "crates/mintcat-integrator-api",
-    "crates/mintcat-integrator-core",
-    "crates/mintcat-integrator-ffi",
+    "crates/mintcat-game-core",
+    "crates/mintcat-game-drg",
+    "crates/mintcat-game-drgrc",
 ]
+
+[workspace.dependencies]
+mintcat-game-core = { path = "crates/mintcat-game-core" }
+anyhow = "1"
+log = "0.4.27"
+tracing = { version = "0.1.41", features = ["attributes"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+zip = { version = "2.2.0", default-features = false, features = ["aes-crypto", "deflate", "time"] }
+repak = { git = "https://github.com/trumank/repak", features = ["oodle"] }
+unreal_asset = { git = "https://github.com/trumank/unrealmodding", branch = "patches" }
+steamlocate = "2.0.1"
+indexmap = "2"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -48,30 +63,31 @@ tauri-plugin-task-queue = { git = "https://github.com/iriscats/tauri-plugin-task
 tauri-plugin-deep-link = "~2.6.3"
 tauri-plugin-single-instance = "2"
 
-anyhow = "1"
-log = "0.4.27"
-tracing = { version = "0.1.41", features = ["attributes"] }
+anyhow.workspace = true
+log.workspace = true
+tracing.workspace = true
 
 # http
 bytes = "1"
 reqwest = { version = "0.12.28", features = ["stream", "native-tls"] }
 tokio = { version = "1", features = ["full"] }
 md5 = "0.7"
-sha2 = "0.10"
+sha2.workspace = true
 rand = "0.8"
 futures = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 # json
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-mintcat-integrator-api = { path = "crates/mintcat-integrator-api" }
-libloading = "0.8"
+serde.workspace = true
+serde_json.workspace = true
 rusqlite = { version = "0.40", features = ["backup", "bundled"] }
-tempfile = "3"
+tempfile.workspace = true
+zip.workspace = true
 
 # integrate
-zip = { version = "2.2.0", default-features = false, features = ["aes-crypto", "deflate", "time"] }
+mintcat-game-core.workspace = true
+mintcat-game-drg = { path = "crates/mintcat-game-drg" }
+mintcat-game-drgrc = { path = "crates/mintcat-game-drgrc" }
 
 # 系统代理检测（未手动设置代理时使用），通过注册表读取兼容所有 Win10 版本
 [target.'cfg(windows)'.dependencies]

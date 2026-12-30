@@ -1,5 +1,5 @@
+use crate::{ConflictCheckModInfo, ModConflict};
 use anyhow::Context;
-use mintcat_integrator_api::{ConflictCheckModInfo, ModConflict};
 use std::collections::HashMap;
 use std::fs;
 use std::io::BufReader;
@@ -35,13 +35,6 @@ fn get_pak_files(pak_path: &str) -> anyhow::Result<Vec<String>> {
     Ok(files)
 }
 
-fn content_prefix_for_game(game_name: Option<&str>) -> &'static str {
-    match game_name {
-        Some(name) if name.eq_ignore_ascii_case("rc") => "roguecore",
-        _ => "fsd",
-    }
-}
-
 fn get_unpacked_mod_files(dir_path: &str, content_prefix: &str) -> anyhow::Result<Vec<String>> {
     let path = std::path::Path::new(dir_path);
     let content_path = path.join("Content");
@@ -64,8 +57,7 @@ fn get_unpacked_mod_files(dir_path: &str, content_prefix: &str) -> anyhow::Resul
 
         if let Ok(relative) = entry_path.strip_prefix(&content_path) {
             let pak_path = format!(
-                "{}/content/{}",
-                content_prefix.to_lowercase(),
+                "{content_prefix}/content/{}",
                 relative.to_string_lossy().replace('\\', "/").to_lowercase()
             );
             files.push(pak_path);
@@ -113,26 +105,16 @@ fn get_directory_mod_pak_files(
     Ok(all_files)
 }
 
-pub fn check_mod_conflicts_from_json(
-    mod_list_json: &str,
-    game_name: Option<&str>,
-) -> Result<Vec<ModConflict>, String> {
-    let mods: Vec<ConflictCheckModInfo> = serde_json::from_str(mod_list_json)
-        .map_err(|_| "backend.error.parse_mod_list".to_string())?;
-
-    Ok(check_mod_conflicts(&mods, game_name))
-}
-
 pub fn check_mod_conflicts(
     mods: &[ConflictCheckModInfo],
-    game_name: Option<&str>,
+    content_prefix: &str,
 ) -> Vec<ModConflict> {
-    let content_prefix = content_prefix_for_game(game_name);
+    let content_prefix = content_prefix.to_ascii_lowercase();
     let mut file_to_mods: HashMap<String, Vec<i64>> = HashMap::new();
 
     for mod_info in mods {
         let files = if mod_info.is_unpacked {
-            get_directory_mod_pak_files(&mod_info.cache_path, content_prefix)
+            get_directory_mod_pak_files(&mod_info.cache_path, &content_prefix)
         } else {
             get_pak_files(&mod_info.cache_path)
         };

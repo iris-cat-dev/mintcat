@@ -50,8 +50,9 @@ export class CheckModUpdateTask implements ITask {
         // Step 1: Check internal assets required by the current UE4SS setting.
         await context.setStep(t('Check internal assets'), 1, TOTAL_STEPS);
         const settings = await StorageAPI.getSettings();
+        const activeGame = await (await StorageAPI.getGames()).getActiveGame();
         await ensureInternalAssets({
-            setStep: context.setStep.bind(context),
+            game: activeGame?.name?.toLowerCase() === 'rc' ? 'rc' : 'drg',
             setMessage: context.setMessage.bind(context),
             updateProgress: context.updateProgress.bind(context),
             checkCancelled: context.checkCancelled.bind(context),

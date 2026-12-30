@@ -1,0 +1,19 @@
+[package]
+name = "mintcat-game-drg"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+mintcat-game-core.workspace = true
+repak.workspace = true
+sha2.workspace = true
+steamlocate.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+unreal_asset.workspace = true
+zip.workspace = true
+
+[build-dependencies]
+sha2.workspace = true

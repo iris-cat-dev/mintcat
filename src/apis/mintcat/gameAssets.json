@@ -1,0 +1,9 @@
+{
+  "manifestUrl": "https://yuri-oss-hz.oss-cn-hangzhou.aliyuncs.com/update.json",
+  "manifestUrlSg": "https://yuri-oss-sg.oss-ap-southeast-1.aliyuncs.com/update.json",
+  "files": {
+    "drg": "DRG.zip",
+    "rc": "RC.zip",
+    "ue4ssl": "UE4SSL.zip"
+  }
+}

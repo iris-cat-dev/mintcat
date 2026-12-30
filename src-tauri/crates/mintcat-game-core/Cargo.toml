@@ -1,0 +1,23 @@
+[package]
+name = "mintcat-game-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+sha2.workspace = true
+walkdir = "2"
+zip.workspace = true
+repak.workspace = true
+typed-path = "0.8"
+unicase = "2.7"
+unreal_asset.workspace = true
+byteorder = "1.5"
+cityhasher = "0.1"
+indexmap.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

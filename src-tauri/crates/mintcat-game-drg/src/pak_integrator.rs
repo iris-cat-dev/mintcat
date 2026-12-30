@@ -1,29 +1,26 @@
-use crate::common::audio_pak::{
+use crate::game_pak_patch::{
+    self, get_deferred_paths, ESCAPE_MENU_PATH, MODDING_TAB_PATH, PATCH_PATHS, PCB_PATH,
+    SERVER_LIST_ENTRY_PATH,
+};
+use crate::installation::{DRGInstallation, DRGInstallationType};
+use crate::raw_asset::RawAsset;
+use anyhow::{Context, Result};
+use mintcat_game_core::common::audio_pak::{
     audio_pak_filename, cleanup_audio_paks, verify_audio_only_from_bytes,
     verify_audio_only_pak_file, zip_contains_file_name,
 };
-use crate::common::managed_dll;
-use crate::common::mod_bundle_writer::ModBundleWriter;
-use crate::common::ue4ss::{
+use mintcat_game_core::common::managed_dll;
+use mintcat_game_core::common::mod_bundle_writer::ModBundleWriter;
+use mintcat_game_core::common::ue4ss::{
     dir_contains_js_mod, install_ue4ss, install_ue4ss_js_mod_from_dir,
     install_ue4ss_js_mod_from_zip_targeted, install_ue4ss_mod, uninstall_ue4ss,
     zip_contains_js_mod,
 };
-use crate::common::unpacked_mod::UnpackedMod;
-use crate::common::zip::read_files_from_zip_by_extension;
-use crate::drg::game_pak_patch;
-use crate::drg::game_pak_patch::{
-    get_deferred_paths, ESCAPE_MENU_PATH, MODDING_TAB_PATH, PATCH_PATHS, PCB_PATH,
-    SERVER_LIST_ENTRY_PATH,
-};
-use crate::drg::installation::{DRGInstallation, DRGInstallationType};
-use crate::drg::raw_asset::RawAsset;
-use crate::progress::{json_value, text, InstallEvent, InstallProgress};
-use crate::uasset_utils::asset_registry::{AssetRegistry, Readable as _, Writable as _};
-use crate::uasset_utils::paths::PakPath;
-use crate::{ModInfo, ReadSeek};
-use anyhow::{Context, Result};
-use serde_json::json;
+use mintcat_game_core::common::unpacked_mod::UnpackedMod;
+use mintcat_game_core::common::zip::read_files_from_zip_by_extension;
+use mintcat_game_core::uasset_utils::asset_registry::{AssetRegistry, Readable as _, Writable as _};
+use mintcat_game_core::uasset_utils::paths::PakPath;
+use mintcat_game_core::{InstallEvent, InstallProgress, InstallRequest, ModInfo, ReadSeek};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek};
@@ -142,49 +139,28 @@ impl PakIntegrator {
 
     pub(crate) fn install(
         mut self,
+        request: &InstallRequest,
         progress: &dyn InstallProgress,
-        mods: &mut Vec<ModInfo>,
-        skip_ue4ss: bool,
-        ue4ss_zip_path: Option<&Path>,
-        drg_zip_path: Option<&Path>,
         room_sync: Option<crate::room_sync::RoomSync>,
-    ) -> Result<()> {
-        let total_percent = 70.0;
-        let mods_size = mods.len();
-        let ue4ss_enabled = !skip_ue4ss;
+    ) -> Result<u64> {
+        let ue4ss_enabled = !request.skip_ue4ss;
 
         // Install UE4SS once before processing mods (unless skipped)
         if ue4ss_enabled {
-            progress.emit(InstallEvent::StatusLog(text("backend.install.ue4ss")))?;
-            install_ue4ss(&self.installation.binaries_directory(), ue4ss_zip_path)?;
+            progress.emit(InstallEvent::StatusLog("backend.install.ue4ss"))?;
+            install_ue4ss(
+                &self.installation.binaries_directory(),
+                request.ue4ss_zip_path.as_deref(),
+            )?;
         }
 
-        for (current_index, mod_info) in mods.iter_mut().enumerate() {
-            progress.emit(InstallEvent::StatusLog(json_value(
-                json!({ "key": "backend.install.process_mod_start", "name": mod_info.name }),
-            )))?;
+        request.process_mods(progress, |index, item| {
+            let staged = room_sync.as_ref().map_or(&[][..], |sync| sync.paks(index));
+            self.process_mod(item, ue4ss_enabled, staged)
+        })?;
 
-            let current_percent = (current_index as f32 / mods_size as f32) * total_percent + 10.0;
-            progress.emit(InstallEvent::Percent(current_percent))?;
-
-            let staged = room_sync.as_ref().map_or(&[][..], |sync| sync.paks(current_index));
-            let result = self.process_mod(mod_info, ue4ss_enabled, staged);
-            match result {
-                Ok(_) => {
-                    progress.emit(InstallEvent::StatusLog(json_value(json!({ "key": "backend.install.process_mod_success", "name": mod_info.name }))))?;
-                }
-                Err(error) => {
-                    progress.emit(InstallEvent::Error(json_value(
-                        json!({ "key": "backend.install.mod_failed", "name": mod_info.name,
-                                "reason": error.root_cause().to_string() }),
-                    )))?;
-                    return Err(error.context(format!("Mod install failed: {}", mod_info.name)));
-                }
-            }
-        }
-
-        if let Some(drg_zip) = drg_zip_path {
-            progress.emit(InstallEvent::StatusLog(text("backend.install.patch_pak")))?;
+        if let Some(drg_zip) = request.game_zip_path.as_deref() {
+            progress.emit(InstallEvent::StatusLog("backend.install.patch_pak"))?;
             progress.emit(InstallEvent::Percent(80.0))?;
 
             let mut mint_files = HashMap::new();
@@ -195,12 +171,12 @@ impl PakIntegrator {
             self.apply_pcb_patch()?;
             self.apply_sandbox_patch()?;
 
-            progress.emit(InstallEvent::StatusLog(text("backend.install.write_mod")))?;
+            progress.emit(InstallEvent::StatusLog("backend.install.write_mod"))?;
             progress.emit(InstallEvent::Percent(90.0))?;
 
             self.write_mint_files(&mut mint_files)?;
         } else {
-            progress.emit(InstallEvent::StatusLog(text("backend.install.write_mod")))?;
+            progress.emit(InstallEvent::StatusLog("backend.install.write_mod"))?;
             progress.emit(InstallEvent::Percent(90.0))?;
         }
 
@@ -212,9 +188,6 @@ impl PakIntegrator {
         let mod_pak_path = self.installation.mod_pak_path();
         self.pending_pak.persist(&mod_pak_path).context("Failed to publish DRG mod pak")?;
 
-        progress.emit(InstallEvent::StatusLog(text("backend.install.success")))?;
-        progress.emit(InstallEvent::Percent(100.0))?;
-
         let metadata =
             fs::metadata(&mod_pak_path).context("Failed to get mod pak metadata after install")?;
         let mod_pak_timestamp = metadata
@@ -224,9 +197,7 @@ impl PakIntegrator {
             .context("Failed to calculate timestamp")?
             .as_secs();
 
-        progress.emit(InstallEvent::Success(mod_pak_timestamp))?;
-
-        Ok(())
+        Ok(mod_pak_timestamp)
     }
 
     /// Direct-copy an audio-only mod pak to the game Paks directory, bypassing the full
@@ -289,12 +260,11 @@ impl PakIntegrator {
 
     fn process_mod(
         &mut self,
-        mod_info: &mut ModInfo,
+        mod_info: &ModInfo,
         ue4ss_enabled: bool,
         staged: &[PathBuf],
     ) -> Result<()> {
-        let pak_path_str = mod_info.pak_path.clone();
-        let pak_path = Path::new(&pak_path_str);
+        let pak_path = Path::new(&mod_info.pak_path);
 
         if mod_info.is_unpacked {
             self.process_directory_mod(mod_info, pak_path, ue4ss_enabled)
@@ -357,7 +327,7 @@ impl PakIntegrator {
     /// Content/ (unpacked UE assets), pak/ (.pak files), js/ (UE4SS scripts), dll/ (UE4SS native mods)
     fn process_directory_mod(
         &mut self,
-        mod_info: &mut ModInfo,
+        mod_info: &ModInfo,
         path: &Path,
         ue4ss_enabled: bool,
     ) -> Result<()> {
@@ -448,7 +418,7 @@ impl PakIntegrator {
             .with_context(|| format!("Failed to create unpacked mod: {:?}", mod_path))?;
 
         unpacked_mod
-            .load_files(self.installation.content_prefix())
+            .load_files(crate::CONTENT_PREFIX)
             .with_context(|| format!("Failed to load unpacked mod files: {:?}", mod_path))?;
 
         let files = unpacked_mod.files();
@@ -547,7 +517,7 @@ impl PakIntegrator {
 
     fn process_dll_files(
         &mut self,
-        mod_info: &mut ModInfo,
+        mod_info: &ModInfo,
         dll_buf: &mut Box<dyn ReadSeek>,
     ) -> Result<()> {
         install_ue4ss_mod(
@@ -715,39 +685,6 @@ impl PakIntegrator {
         Ok(())
     }
 
-    fn ue4ss_mod_entries(assets: &HashSet<String>) -> Vec<serde_json::Value> {
-        let mut class_paths = assets.iter().cloned().collect::<Vec<_>>();
-        class_paths.sort();
-        class_paths
-            .into_iter()
-            .map(|class_path| json!({ "classPath": class_path }))
-            .collect()
-    }
-
-    fn write_ue4ss_mods_config(&self) -> Result<()> {
-        let config_dir = self
-            .installation
-            .binaries_directory()
-            .join("ue4ss")
-            .join("config");
-        fs::create_dir_all(&config_dir).with_context(|| {
-            format!("Failed to create ue4ss config directory: {:?}", config_dir)
-        })?;
-
-        let mods_config = json!({
-            "space_rig": Self::ue4ss_mod_entries(&self.init_space_rig_assets),
-            "cave": Self::ue4ss_mod_entries(&self.init_cave_assets),
-        });
-        let mut content = serde_json::to_string_pretty(&mods_config)
-            .context("Failed to serialize ue4ss mods config")?;
-        content.push('\n');
-
-        let mods_json_path = config_dir.join("mods.json");
-        fs::write(&mods_json_path, content)
-            .with_context(|| format!("Failed to write ue4ss mods config: {:?}", mods_json_path))?;
-        Ok(())
-    }
-
     fn apply_pcb_patch(&mut self) -> Result<()> {
         let mut asset = self.deferred_assets[PCB_PATH]
             .parse()
@@ -881,8 +818,8 @@ impl PakIntegrator {
         Ok(())
     }
 
-    pub fn check_installed(fsd_path_pak: String, _timestamp: u64) -> Result<String> {
-        let installation = DRGInstallation::from_pak_path(&fsd_path_pak)
+    pub fn check_installed(fsd_path_pak: &str, _timestamp: u64) -> Result<String> {
+        let installation = DRGInstallation::from_pak_path(fsd_path_pak)
             .context("Failed to determine DRG installation")?;
 
         let old_mod_pak_path = installation.paks_path().join("mods_P.pak");
@@ -903,8 +840,8 @@ impl PakIntegrator {
         Ok("no_installed".to_string())
     }
 
-    pub fn uninstall(fsd_path_pak: String, is_delete_ue4ss: bool) -> Result<()> {
-        let installation = DRGInstallation::from_pak_path(&fsd_path_pak)
+    pub fn uninstall(fsd_path_pak: &str, is_delete_ue4ss: bool) -> Result<()> {
+        let installation = DRGInstallation::from_pak_path(fsd_path_pak)
             .context("Failed to determine DRG installation")?;
         crate::room_sync::cleanup(&installation)?;
 
@@ -921,7 +858,7 @@ impl PakIntegrator {
                 .with_context(|| format!("Failed to remove mod pak: {:?}", mod_pak_path))?;
         }
 
-        cleanup_audio_paks(&installation.paks_path())?;
+        cleanup_audio_paks(installation.paks_path())?;
 
         managed_dll::uninstall(&installation.hook_path())?;
 
@@ -962,11 +899,12 @@ mod store_tests {
             ("FSD-WindowsNoEditor", "Win64", "x3daudio1_7.dll", "d3d9.dll"),
             ("FSD-WinGDK", "WinGDK", "d3d9.dll", "x3daudio1_7.dll"),
         ] {
-            let game_path = paks.join(format!("{stem}.pak")).to_string_lossy().into_owned();
-            let game = DRGInstallation::from_pak_path(&game_path)?;
+            let pak = paks.join(format!("{stem}.pak"));
+            let game_path = pak.to_str().unwrap();
+            let game = DRGInstallation::from_pak_path(game_path)?;
             let binaries = root.join("Binaries").join(dir);
             fs::create_dir_all(&binaries)?;
-            fs::write(&game_path, b"game")?;
+            fs::write(game_path, b"game")?;
             fs::write(binaries.join(other), b"foreign")?;
             fs::write(binaries.join("dwmapi.dll"), b"external proxy")?;
             let mut files = HashMap::new();
@@ -983,8 +921,8 @@ mod store_tests {
             }
             let mod_pak = paks.join(format!("{stem}_Mods.pak"));
             fs::write(&mod_pak, b"mods")?;
-            assert_eq!(PakIntegrator::check_installed(game_path.clone(), 0)?, "mintcat_installed");
-            PakIntegrator::uninstall(game_path.clone(), true)?;
+            assert_eq!(PakIntegrator::check_installed(game_path, 0)?, "mintcat_installed");
+            PakIntegrator::uninstall(game_path, true)?;
             assert!(!mod_pak.exists());
             assert!(!binaries.join(name).exists());
             assert_eq!(fs::read(binaries.join(other))?, b"foreign");
@@ -1004,12 +942,12 @@ mod store_tests {
         fs::create_dir_all(game.binaries_directory())?;
         fs::create_dir_all(game.paks_path())?;
         fs::write(game.mod_pak_path(), b"mods")?;
-        let path = pak.to_string_lossy().into_owned();
-        assert_eq!(PakIntegrator::check_installed(path.clone(), 0)?, "no_installed");
+        let path = pak.to_str().unwrap();
+        assert_eq!(PakIntegrator::check_installed(path, 0)?, "no_installed");
         let hook = game.hook_path();
         managed_dll::install(&hook, b"original")?;
         fs::write(&hook, b"other tool")?;
-        assert_eq!(PakIntegrator::check_installed(path.clone(), 0)?, "no_installed");
+        assert_eq!(PakIntegrator::check_installed(path, 0)?, "no_installed");
         assert!(managed_dll::install(&hook, b"update").is_err());
         PakIntegrator::uninstall(path, true)?;
         assert_eq!(fs::read(hook)?, b"other tool");

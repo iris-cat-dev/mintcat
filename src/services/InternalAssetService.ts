@@ -1,22 +1,14 @@
-import { exists, readTextFile, writeFile, remove } from '@tauri-apps/plugin-fs';
+import { resolveResource } from '@tauri-apps/api/path';
+import { exists, readTextFile, writeTextFile, remove, rename } from '@tauri-apps/plugin-fs';
 import { t } from 'i18next';
-import {
-    checkUpdatesBatch,
-    DEFAULT_RELEASE_CHANNEL,
-    getDownloadUrl,
-    getReleaseDownloadUrl,
-    normalizeReleaseChannel,
-    type ReleaseChannel,
-} from '@/apis/mintcat';
-import { DownloadApi } from '@/apis/DownloadApi';
+import { checkUpdatesBatch, type ReleaseChannel, type UpdateCheckResult } from '@/apis/mintcat';
+import { compareVersion } from '@/apis/mintcat/release';
+import { files } from '@/apis/mintcat/gameAssets.json';
+import { DownloadApi, DownloadError } from '@/apis/DownloadApi';
 import { CacheApi } from '@/apis/CacheApi';
 import { IntegrateApi } from '@/apis/IntegrateApi';
 import { StorageAPI } from '@/storage';
 
-const ASSET_UE4SSL = 'UE4SSL.zip';
-const ASSET_DRG = 'DRG.zip';
-const ASSET_RC = 'RC.zip';
-const PLATFORM = 'windows';
 const MANIFEST_FILENAME = 'assets_manifest.json';
 
 function joinPath(cacheDir: string, name: string): string {
@@ -26,11 +18,10 @@ function joinPath(cacheDir: string, name: string): string {
 }
 
 export interface EnsureInternalAssetsOptions {
-    setStep?: (name: string, current: number, total: number) => Promise<void>;
     setMessage?: (msg: string, level?: 'info' | 'warning' | 'error') => Promise<void>;
     updateProgress?: (p: number) => void;
     checkCancelled?: () => boolean;
-    /** 'drg' 下载 DRG.zip，'rc' 下载 RC.zip；includeUe4ss=true 时额外下载 UE4SSL.zip */
+    /** 仅准备目标游戏的蓝图和启用的 UE4SSL。 */
     game?: InternalAssetGame;
     includeUe4ss?: boolean;
     receiverOnly?: boolean;
@@ -44,96 +35,67 @@ export interface InternalAssetPaths {
 
 export type InternalAssetGame = 'drg' | 'rc';
 
-interface AssetManifest {
-    ue4ssl: string;
-    drg: string;
-    rc: string;
-    /** 与设置中发布渠道一致；旧 manifest 无此字段时视为 stable */
-    channel: ReleaseChannel;
-}
-
-const DEFAULT_MANIFEST: AssetManifest = {
-    ue4ssl: '0',
-    drg: '0',
-    rc: '0',
-    channel: DEFAULT_RELEASE_CHANNEL,
-};
+type AssetKey = keyof typeof files;
+type AssetManifest = { channel: ReleaseChannel } & Partial<Record<AssetKey, string>>;
+type Asset = { key: AssetKey; version: string; path?: string };
+const pathKeys = { ue4ssl: 'ue4ssZipPath', drg: 'drgZipPath', rc: 'rcZipPath' } as const;
 const PROGRESS_MESSAGE_INTERVAL_MS = 1000;
 
-async function removeInternalAssetZips(cacheDir: string): Promise<void> {
-    for (const name of [ASSET_UE4SSL, ASSET_DRG, ASSET_RC]) {
-        const zipPath = joinPath(cacheDir, name);
-        try {
-            if (await exists(zipPath)) {
-                await remove(zipPath);
-            }
-        } catch (_) {
-            /* best effort */
-        }
-    }
-}
-
-/** 读取 manifest；若文件缺失或解析错误则返回默认值并标记 invalid */
-async function readManifest(cacheDir: string): Promise<{ manifest: AssetManifest; valid: boolean }> {
-    const path = joinPath(cacheDir, MANIFEST_FILENAME);
+async function readManifest(dir: string): Promise<AssetManifest | null> {
+    const path = joinPath(dir, MANIFEST_FILENAME);
     try {
-        if (await exists(path)) {
-            const content = await readTextFile(path);
-            const data = JSON.parse(content) as {
-                ue4ssl?: string;
-                drg?: string;
-                rc?: string;
-                channel?: string;
-            };
-            const channelRaw = data.channel;
-            const channel =
-                channelRaw != null && String(channelRaw).trim() !== ''
-                    ? normalizeReleaseChannel(String(channelRaw))
-                    : DEFAULT_RELEASE_CHANNEL;
-            return {
-                manifest: {
-                    ue4ssl: data.ue4ssl ?? '0',
-                    drg: data.drg ?? '0',
-                    rc: data.rc ?? '0',
-                    channel,
-                },
-                valid: true,
-            };
-        }
-    } catch (_) {
-        // 文件缺失或 JSON 解析错误
+        if (!await exists(path)) return null;
+        const data = JSON.parse(await readTextFile(path));
+        return { ...data, channel: data.channel ?? 'stable' };
+    } catch {
+        return null;
     }
-    return { manifest: { ...DEFAULT_MANIFEST }, valid: false };
 }
 
-async function writeManifest(cacheDir: string, updates: Partial<AssetManifest>): Promise<void> {
-    const path = joinPath(cacheDir, MANIFEST_FILENAME);
-    const { manifest: current } = await readManifest(cacheDir);
-    const merged = { ...current, ...updates };
-    const content = JSON.stringify(merged);
-    const bytes = new TextEncoder().encode(content);
-    await writeFile(path, bytes);
+/** 安装和首页的清单哈希必须使用同一份 ZIP。随包资源只读，不写入用户缓存清单。 */
+async function localAssets({ game = 'drg', includeUe4ss = true, receiverOnly }: EnsureInternalAssetsOptions) {
+    const keys: AssetKey[] = [];
+    if (includeUe4ss) keys.push('ue4ssl');
+    if (!receiverOnly) keys.push(game);
+
+    const settings = await StorageAPI.getSettings();
+    const [channel, cacheDir, bundleDir] = await Promise.all([
+        settings.getReleaseChannel(), CacheApi.getCacheDir(), resolveResource('game-assets'),
+    ]);
+    const [cached, bundled] = await Promise.all([readManifest(cacheDir), readManifest(bundleDir)]);
+    const cache: AssetManifest = cached?.channel === channel ? cached : { channel };
+    const assets = await Promise.all(keys.map(async (key): Promise<Asset> => {
+        const cachedVersion = cache[key];
+        const bundledVersion = bundled?.[key];
+        const sameChannel = bundled?.channel === channel;
+        const cachePath = joinPath(cacheDir, files[key]);
+        const bundlePath = joinPath(bundleDir, files[key]);
+        const hasCache = typeof cachedVersion === 'string' && !!cachedVersion && cachedVersion !== '0';
+        const hasBundle = typeof bundledVersion === 'string' && !!bundledVersion && bundledVersion !== '0';
+        const preferCache = hasCache && (!hasBundle || !sameChannel || compareVersion(cachedVersion, bundledVersion) >= 0);
+
+        if (preferCache && await IntegrateApi.validateZipFile(cachePath)) {
+            return { key, version: cachedVersion, path: cachePath };
+        }
+        if (hasBundle && await IntegrateApi.validateZipFile(bundlePath)) {
+            // 跨渠道时只能兜底，不能用随包版本阻止下载所选渠道的资源。
+            return { key, version: sameChannel ? bundledVersion : '0', path: bundlePath };
+        }
+        if (hasCache && !preferCache && await IntegrateApi.validateZipFile(cachePath)) {
+            return { key, version: cachedVersion, path: cachePath };
+        }
+        return { key, version: '0' };
+    }));
+    return { assets, cacheDir, cache };
 }
 
-/** Validate a cached ZIP and remove it if corrupted; returns true if valid */
-async function validateAndCleanZip(
-    zipPath: string,
-    cacheDir: string,
-    manifestKey: 'ue4ssl' | 'drg' | 'rc',
-    manifest: AssetManifest,
-): Promise<boolean> {
-    if (!(await exists(zipPath))) return false;
-    const valid = await IntegrateApi.validateZipFile(zipPath);
-    if (!valid) {
-        console.warn(`[InternalAssets] Corrupted ZIP detected, removing: ${zipPath}`);
-        try { await remove(zipPath); } catch (_) { /* best effort */ }
-        if (manifest[manifestKey] !== '0') {
-            await writeManifest(cacheDir, { [manifestKey]: '0' });
-            manifest[manifestKey] = '0';
-        }
-        return false;
+function assetPaths(assets: Asset[]): InternalAssetPaths | null {
+    const paths: InternalAssetPaths = {};
+    for (const asset of assets) {
+        if (!asset.path) return null;
+        paths[pathKeys[asset.key]] = asset.path;
     }
-    return true;
+    return paths;
 }
 
 function formatBytes(bytes: number): string {
@@ -157,210 +119,102 @@ function formatEta(seconds: number): string {
     return `${mm}:${ss}`;
 }
 
-/**
- * Ensure internal asset zips exist in cache, downloading with MD5 check if missing or outdated.
- * Validates cached ZIP integrity; corrupted files are removed and re-downloaded automatically.
- * - game 'drg': DRG.zip
- * - game 'rc': RC.zip
- * - includeUe4ss: additionally requires UE4SSL.zip
- * Used by CheckModUpdateTask and ModInstallTask.
- */
-export async function ensureInternalAssets(
-    options?: EnsureInternalAssetsOptions
-): Promise<InternalAssetPaths> {
-    const opts = options ?? {};
-    const setStep = opts.setStep ?? (async () => {});
-    const setMessage = opts.setMessage ?? (async () => {});
-    const updateProgress = opts.updateProgress ?? (() => {});
-    const checkCancelled = opts.checkCancelled ?? (() => false);
-    const game: InternalAssetGame = opts.game ?? 'drg';
-    const includeUe4ss = opts.includeUe4ss ?? true;
-    const receiverOnly = opts.receiverOnly === true;
-
-    const settings = await StorageAPI.getSettings();
-    const channel = await settings.getReleaseChannel();
-
-    const cacheDir = await CacheApi.getCacheDir();
-    const ue4ssZipPath = joinPath(cacheDir, ASSET_UE4SSL);
-    const drgZipPath = joinPath(cacheDir, ASSET_DRG);
-    const rcZipPath = joinPath(cacheDir, ASSET_RC);
-
-    let { manifest, valid: manifestValid } = await readManifest(cacheDir);
-
-    // manifest 缺失或解析错误时强制重新下载并生成 manifest
-    let forceRedownload = !manifestValid;
-
-    if (manifestValid && manifest.channel !== channel) {
-        await removeInternalAssetZips(cacheDir);
-        manifest = {
-            ue4ssl: '0',
-            drg: '0',
-            rc: '0',
-            channel,
-        };
-        await writeManifest(cacheDir, {
-            ue4ssl: '0',
-            drg: '0',
-            rc: '0',
-            channel,
-        });
-        forceRedownload = true;
-    }
-
-    // 校验已缓存的 ZIP 文件完整性，损坏的文件会被删除并重置 manifest
-    const ue4ssValid = includeUe4ss
-        ? (forceRedownload ? false : await validateAndCleanZip(ue4ssZipPath, cacheDir, 'ue4ssl', manifest))
-        : true;
-    const secondZipPath = game === 'rc' ? rcZipPath : drgZipPath;
-    const secondManifestKey: keyof AssetManifest = game === 'rc' ? 'rc' : 'drg';
-    const secondValid = receiverOnly || (!forceRedownload && await validateAndCleanZip(secondZipPath, cacheDir, secondManifestKey, manifest));
-
-    // 缓存文件缺失时与 manifest 同步
-    if (includeUe4ss && !forceRedownload && !ue4ssValid && manifest.ue4ssl !== '0') {
-        await writeManifest(cacheDir, { ue4ssl: '0' });
-        manifest.ue4ssl = '0';
-    }
-    if (!forceRedownload && !secondValid && manifest[secondManifestKey] !== '0') {
-        await writeManifest(cacheDir, { [secondManifestKey]: '0' });
-        manifest[secondManifestKey] = '0';
-    }
-
-    const ue4sslVersionForCheck = forceRedownload || !ue4ssValid ? '0' : manifest.ue4ssl;
-    const secondVersionForCheck = forceRedownload || !secondValid ? '0' : manifest[secondManifestKey];
-
+export async function ensureInternalAssets(options: EnsureInternalAssetsOptions = {}): Promise<InternalAssetPaths> {
+    const { setMessage = async () => {}, updateProgress = () => {}, checkCancelled = () => false } = options;
+    const { assets, cacheDir, cache } = await localAssets(options);
+    if (!assets.length) return {};
+    const checkCancellation = () => {
+        if (checkCancelled()) throw new Error(t('Task Cancelled'));
+    };
+    checkCancellation();
     await setMessage(t('status.checkingInternalAssetsForUpdates'));
-    const secondAppType = game === 'rc' ? 'rc' : 'drg';
-    let results;
+    let results: UpdateCheckResult[];
     try {
-        const updateChecks = [
-            ...(includeUe4ss
-                ? [{ currentVersion: ue4sslVersionForCheck, appType: 'ue4ssl', platform: PLATFORM, channel }]
-                : []),
-            ...(receiverOnly ? [] : [{ currentVersion: secondVersionForCheck, appType: secondAppType, platform: PLATFORM, channel }]),
-        ];
-        results = await checkUpdatesBatch(updateChecks);
+        results = await checkUpdatesBatch(assets.map(({ key, version }) => ({
+            appType: key, currentVersion: version, platform: 'windows', channel: cache.channel,
+        })));
     } catch {
-        throw new Error(t('error.checkInternalAssetsUpdates'));
+        checkCancellation();
+        if (assets.some(asset => !asset.path)) throw new Error(t('error.checkInternalAssetsUpdates'));
+        results = [];
     }
-    const ue4sslResult = includeUe4ss ? results[0] : null;
-    const secondResult = includeUe4ss ? results[1] : results[0];
 
-    const needUe4ssl =
-        includeUe4ss &&
-        (forceRedownload ||
-            !ue4ssValid ||
-            (ue4sslResult?.hasUpdate && ue4sslResult.latestVersion != null && ue4sslResult.md5 != null));
-    const needSecond = !receiverOnly && (
-        forceRedownload ||
-        !secondValid ||
-        (secondResult.hasUpdate && secondResult.latestVersion != null && secondResult.md5 != null));
-
-    const downloadQueue: Array<{
-        result: { latestVersion?: string; md5?: string; downloadUrl?: string };
-        appType: string;
-        destPath: string;
-        manifestKey: 'ue4ssl' | 'drg' | 'rc';
-    }> = [];
-
-    if (needUe4ssl) {
-        const r = ue4sslResult!;
-        if (!r.latestVersion || !r.md5) {
-            throw new Error(t('mod.missingVersionOrMd5', { name: 'UE4SSL' }));
+    const fallback: string[] = [];
+    const downloads: { asset: Asset; url: string; version: string; md5: string }[] = [];
+    for (const [index, asset] of assets.entries()) {
+        const result = results[index];
+        if (result?.latestVersion && !result.hasUpdate && asset.path && asset.version !== '0') continue;
+        if (!result?.latestVersion || !result.md5 || !result.downloadUrl) {
+            if (!asset.path) throw new Error(t('mod.missingVersionOrMd5', { name: files[asset.key] }));
+            fallback.push(files[asset.key]);
+            continue;
         }
-        downloadQueue.push({ result: r, appType: 'ue4ssl', destPath: ue4ssZipPath, manifestKey: 'ue4ssl' });
+        downloads.push({ asset, url: result.downloadUrl, version: result.latestVersion, md5: result.md5 });
     }
 
-    if (needSecond) {
-        const r = secondResult;
-        const label = game === 'rc' ? 'RC' : 'DRG';
-        if (!r.latestVersion || !r.md5) {
-            throw new Error(t('mod.missingVersionOrMd5', { name: label }));
+    const total = downloads.length;
+    for (const [index, { asset, url, version, md5 }] of downloads.entries()) {
+        checkCancellation();
+        const current = index + 1;
+        const name = files[asset.key];
+        const destination = joinPath(cacheDir, name);
+        const staged = `${destination}.${crypto.randomUUID()}.tmp`;
+        await setMessage(t('download.preparingWithIndex', { current, total, name }));
+        try {
+            await downloadAndValidateZip(url, md5, name, staged, setMessage, (percent) => {
+                updateProgress(Math.min(99, Math.floor((index * 100 + percent) / total)));
+            }, current, total);
+            checkCancellation();
+            await rename(staged, destination);
+        } catch (error) {
+            try { await remove(staged); } catch { /* 下载未完成时没有临时文件 */ }
+            checkCancellation();
+            if (!asset.path || !(error instanceof DownloadError) || error.errorCode === 'cancelled') throw error;
+            fallback.push(name);
+            continue;
         }
-        downloadQueue.push({
-            result: r,
-            appType: secondAppType,
-            destPath: secondZipPath,
-            manifestKey: secondManifestKey,
-        });
+        cache[asset.key] = version;
+        await writeTextFile(joinPath(cacheDir, MANIFEST_FILENAME), JSON.stringify(cache));
+        asset.path = destination;
+        await setMessage(t('download.successWithName', { name }));
     }
 
-    if (downloadQueue.length === 0) {
-        await setMessage(t('internalAssets.upToDate'));
-    } else {
-        for (let i = 0; i < downloadQueue.length; i++) {
-            if (checkCancelled()) throw new Error(t('Task Cancelled'));
-            const item = downloadQueue[i];
-            const label = `${item.appType.toUpperCase()}.zip`;
-            const current = i + 1;
-            const total = downloadQueue.length;
-
-            await setMessage(t('download.preparingWithIndex', { current, total, name: label }));
-            await downloadAndValidateZip(
-                item.result,
-                item.appType,
-                item.destPath,
-                cacheDir,
-                item.manifestKey,
-                channel,
-                setMessage,
-                checkCancelled,
-                (percent) => {
-                    const overall = Math.floor((((current - 1) * 100) + percent) / total);
-                    updateProgress(Math.min(99, overall));
-                },
-                current,
-                total,
-            );
-            updateProgress(Math.floor((current * 100) / total));
-        }
-        await setMessage(t('internalAssets.downloadCompleted'));
+    checkCancellation();
+    const paths = assetPaths(assets);
+    const missing = [];
+    for (const { path, key } of assets) {
+        if (!path || !await exists(path)) missing.push(files[key]);
     }
-
-    updateProgress(100);
-
-    // 最终校验：确认文件存在且为有效 ZIP
-    const ue4ssOk = !includeUe4ss || (await exists(ue4ssZipPath) && await IntegrateApi.validateZipFile(ue4ssZipPath));
-    const secondOk = receiverOnly || (await exists(secondZipPath) && await IntegrateApi.validateZipFile(secondZipPath));
-    if (!ue4ssOk || !secondOk) {
-        const missing = [(!ue4ssOk && ASSET_UE4SSL), (!secondOk && (game === 'rc' ? ASSET_RC : ASSET_DRG))].filter(Boolean);
+    if (!paths || missing.length) {
         throw new Error(t('internalAssets.missingAfterCheck', { files: missing.join(', ') }));
     }
-
-    if (receiverOnly) return { ue4ssZipPath };
-    if (game === 'rc') {
-        return { ue4ssZipPath: includeUe4ss ? ue4ssZipPath : undefined, rcZipPath };
+    if (fallback.length) {
+        await setMessage(t('internalAssets.usingLocal', { files: fallback.join(', ') }), 'warning');
+    } else {
+        await setMessage(t(total ? 'internalAssets.downloadCompleted' : 'internalAssets.upToDate'));
     }
-    return { ue4ssZipPath: includeUe4ss ? ue4ssZipPath : undefined, drgZipPath };
+    updateProgress(100);
+    return paths;
 }
 
-/** Publish the manifest version only after both the native MD5 and ZIP checks pass. */
 async function downloadAndValidateZip(
-    result: { latestVersion?: string; md5?: string; downloadUrl?: string },
-    appType: string,
-    destPath: string,
-    cacheDir: string,
-    manifestKey: 'ue4ssl' | 'drg' | 'rc',
-    channel: ReleaseChannel,
+    url: string,
+    md5: string,
+    fileName: string,
+    staged: string,
     setMessage: (msg: string, level?: 'info' | 'warning' | 'error') => Promise<void>,
-    checkCancelled: () => boolean,
     onProgress: (percent: number) => void,
     current: number,
     total: number,
 ): Promise<void> {
-    const fileName = `${appType.toUpperCase()}.zip`;
     await setMessage(t('download.progressWithIndex', { name: fileName, current, total }));
-    if (checkCancelled()) throw new Error(t('Task Cancelled'));
-
-    const downloadUrl = result.downloadUrl
-        ? getDownloadUrl(result.downloadUrl)
-        : getReleaseDownloadUrl(result.latestVersion!, appType, PLATFORM, channel);
 
     let lastReportedPercent = -1;
     let lastReportedAt = 0;
     await DownloadApi.downloadFile(
-        downloadUrl,
-        destPath,
-        { checksum: result.md5!, checksumType: 'md5' },
+        url,
+        staged,
+        { checksum: md5, checksumType: 'md5' },
         (downloaded, totalBytes, speedBytesPerSec, etaSecs) => {
             const percent = totalBytes > 0
                 ? Math.min(100, Math.floor((downloaded / totalBytes) * 100))
@@ -398,47 +252,16 @@ async function downloadAndValidateZip(
         },
     );
     onProgress(100);
-    if (!await IntegrateApi.validateZipFile(destPath)) {
-        try { await remove(destPath); } catch { /* best effort */ }
-        throw new Error(`${t('Downloaded file is corrupted')}: ${fileName}`);
+    if (!await IntegrateApi.validateZipFile(staged)) {
+        throw new DownloadError(`${t('Downloaded file is corrupted')}: ${fileName}`);
     }
-    if (checkCancelled()) throw new Error(t('Task Cancelled'));
-
-    await writeManifest(cacheDir, { [manifestKey]: result.latestVersion!, channel });
-    await setMessage(t('download.successWithName', { name: fileName }));
 }
 
-/**
- * Get paths to internal asset zips. Returns null if any required file is missing.
- * - game 'drg': requires DRG.zip
- * - game 'rc': requires RC.zip
- * - includeUe4ss: additionally requires UE4SSL.zip
- */
+/** 只读：不触发更新，也不修改缓存。 */
 export async function getInternalAssetPaths(
     game: InternalAssetGame = 'drg',
     includeUe4ss = true,
     receiverOnly = false,
 ): Promise<InternalAssetPaths | null> {
-    const settings = await StorageAPI.getSettings();
-    const channel = await settings.getReleaseChannel();
-    const cacheDir = await CacheApi.getCacheDir();
-    const { manifest } = await readManifest(cacheDir);
-    if (manifest.channel !== channel) {
-        return null;
-    }
-    const ue4ssZipPath = joinPath(cacheDir, ASSET_UE4SSL);
-    const drgZipPath = joinPath(cacheDir, ASSET_DRG);
-    const rcZipPath = joinPath(cacheDir, ASSET_RC);
-    const hasUe4ss = !includeUe4ss || (await exists(ue4ssZipPath));
-    if (receiverOnly) return hasUe4ss ? { ue4ssZipPath } : null;
-    if (game === 'rc') {
-        if (hasUe4ss && (await exists(rcZipPath))) {
-            return { ue4ssZipPath: includeUe4ss ? ue4ssZipPath : undefined, rcZipPath };
-        }
-    } else {
-        if (hasUe4ss && (await exists(drgZipPath))) {
-            return { ue4ssZipPath: includeUe4ss ? ue4ssZipPath : undefined, drgZipPath };
-        }
-    }
-    return null;
+    return assetPaths((await localAssets({ game, includeUe4ss, receiverOnly })).assets);
 }

@@ -91,11 +91,6 @@ impl DRGInstallation {
         "FSD/AssetRegistry.bin"
     }
 
-    /// Content 前缀，用于 unpacked mod 路径：FSD/Content/...
-    pub fn content_prefix(&self) -> &'static str {
-        "FSD"
-    }
-
     /// 用于 strip_prefix 的 content 路径
     pub fn content_prefix_for_path(&self) -> &'static str {
         "FSD/Content"
@@ -108,8 +103,8 @@ impl DRGInstallation {
         })
     }
 
-    pub fn paks_path(&self) -> PathBuf {
-        self.pak_path.parent().unwrap().to_owned()
+    pub fn paks_path(&self) -> &Path {
+        self.pak_path.parent().unwrap()
     }
 
     #[allow(dead_code)]

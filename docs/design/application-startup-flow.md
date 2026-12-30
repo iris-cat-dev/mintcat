@@ -8,6 +8,8 @@
 4. `src/tasks/index.ts` 发现 `*Task.ts`，等待装饰器登记，核对注册数量并绑定任务处理与开始事件。主窗口进入就绪界面后，`startMainWindow` 只执行一次：启动剪贴板监听、确认当前热更新版本，然后才提交下一次启动更新检查。
 5. 添加窗口初始化成功后绑定关闭和 `add-mod-dialog-init-data` 监听，发送 `add-mod-dialog-ready` 给父窗口。父窗口收到后发送目标分组和输入内容。子窗口不确认前端热更新，也不启动主窗口任务队列。
 
+启动更新任务预取资源清单，按渠道检查前端更新。清单不可用时记录警告，跳过本次前端检查，不影响启动。游戏实现随桌面程序构建，不下载或加载清单中的旧版集成器。`DRG.zip`、`RC.zip` 和 `UE4SSL.zip` 随桌面包提供，安装时由 `InternalAssetService` [按需检查更新](./mod-installation-order.md#安装流程)。
+
 ## 数据库与版本边界
 
 `src-tauri/src/library_db.rs` 的 `prepare_library` 在原生端协调多个窗口。新库创建基础表和本机缓存表；旧库先检查，必要时在事务修改前生成 `mintcat.pre-migration-*.sqlite` 快照。快照含本机数据，不应直接用于分享。损坏库不会被自动重建。

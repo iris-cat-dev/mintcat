@@ -10,9 +10,8 @@ target/
 Cargo.lock
 
 # Packaged assets
-/release/frontend/
-/release/integrator/
-/src-tauri/assets/plugins/mintcat_integrator.dll
+/release/
+/src-tauri/assets/plugins/
 /src-tauri/Microsoft.WebView2.FixedVersionRuntime.x64/
 /result
 

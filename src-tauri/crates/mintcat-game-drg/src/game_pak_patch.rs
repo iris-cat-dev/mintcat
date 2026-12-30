@@ -1,4 +1,4 @@
-use crate::uasset_utils::splice::{
+use mintcat_game_core::uasset_utils::splice::{
     extract_tracked_statements, inject_tracked_statements, walk, AssetVersion, TrackedStatement,
 };
 use anyhow::{Context, Result};

@@ -1,8 +1,8 @@
 use anyhow::Result;
-use mintcat_integrator_api::{InstallEvent, InstallProgress};
+use mintcat_game_core::{InstallEvent, InstallProgress, ModInstallError};
+use serde_json::json;
 use tauri::{AppHandle, Emitter};
 
-#[derive(Clone)]
 pub struct TauriInstallProgress {
     app: AppHandle,
 }
@@ -11,15 +11,38 @@ impl TauriInstallProgress {
     pub fn new(app: AppHandle) -> Self {
         Self { app }
     }
+
+    pub(super) fn finish(self, result: Result<u64>) -> tauri::Result<()> {
+        match result {
+            Ok(timestamp) => self.app.emit("install-success", timestamp),
+            Err(error) => {
+                let payload = match error.downcast_ref::<ModInstallError>() {
+                    Some(failed) => json!({
+                        "key": "backend.install.mod_failed",
+                        "name": failed.0,
+                        "reason": error.root_cause().to_string(),
+                    }),
+                    None => serde_json::Value::String(format!("{error:#}")),
+                };
+                self.app.emit("install-error", payload)
+            }
+        }
+    }
 }
 
 impl InstallProgress for TauriInstallProgress {
-    fn emit(&self, event: InstallEvent) -> Result<()> {
+    fn emit(&self, event: InstallEvent<'_>) -> Result<()> {
         match event {
             InstallEvent::StatusLog(payload) => self.app.emit("status-bar-log", payload)?,
+            InstallEvent::ModLog { key, name } => {
+                #[derive(Clone, serde::Serialize)]
+                struct ModLog<'a> {
+                    key: &'static str,
+                    name: &'a str,
+                }
+                self.app.emit("status-bar-log", ModLog { key, name })?;
+            }
             InstallEvent::Percent(payload) => self.app.emit("status-bar-percent", payload)?,
-            InstallEvent::Success(payload) => self.app.emit("install-success", payload)?,
-            InstallEvent::Error(payload) => self.app.emit("install-error", payload)?,
         }
         Ok(())
     }

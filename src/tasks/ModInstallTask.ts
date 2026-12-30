@@ -55,7 +55,7 @@ export class ModInstallTask implements ITask {
 
         await step(6, 'Check internal assets');
         const assets = await ensureInternalAssets({
-            setStep: context.setStep.bind(context), setMessage: context.setMessage.bind(context),
+            setMessage: context.setMessage.bind(context),
             updateProgress: context.updateProgress.bind(context), checkCancelled: context.checkCancelled.bind(context),
             game: isRc ? 'rc' : 'drg', includeUe4ss: ue4ss, receiverOnly: room.receiverOnly,
         });

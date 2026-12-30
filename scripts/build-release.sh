@@ -2,7 +2,6 @@
 set -eu
 
 target=x86_64-pc-windows-gnu
-INTEGRATOR_TARGET="$target" pnpm package:integrator-runtime
 
 if [ "${1:-}" = "--local" ]; then
   # Keep test installers separate from releases and their updater signatures.

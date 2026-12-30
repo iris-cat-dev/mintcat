@@ -35,11 +35,11 @@ In configuration management, select a 0.5/0.6 `mintcat.sqlite`, a 1.0 `library.s
 | [`src/`](src/) | React entry point (`main.tsx`), pages, components, services, tasks and local storage |
 | [`public/`](public/) | Static assets and themes served by Vite |
 | [`src-tauri/src/`](src-tauri/src/) | Desktop commands, library transactions, downloads and native integrations |
-| [`src-tauri/crates/`](src-tauri/crates/) | Mod integrator API, core and runtime DLL |
+| [`src-tauri/crates/`](src-tauri/crates/) | Shared game integration code (`mintcat-game-core`) and the DRG and Rogue Core implementations (`mintcat-game-drg`, `mintcat-game-drgrc`) |
 | [`scripts/`](scripts/) | Build and packaging commands invoked through `package.json` |
 | [`docs/design/`](docs/design/) | Architecture, workflows and packaging notes |
 
-Run `pnpm` from the repository root and desktop `cargo` commands from `src-tauri/`. The root is not a Cargo workspace. Generated files live in `dist/` (frontend), `release/` (frontend and runtime packages), `target/portable/` (portable ZIP) and `src-tauri/target/` (desktop builds and installers).
+Run `pnpm` from the repository root and desktop `cargo` commands from `src-tauri/`. The root is not a Cargo workspace. Generated files live in `dist/` (frontend), `release/frontend/` (frontend updates), `target/portable/` (portable ZIP) and `src-tauri/target/` (desktop builds and installers).
 
 ## Tauri 2.0
 https://v2.tauri.app/start/
@@ -64,9 +64,13 @@ pnpm tauri dev
 
 On macOS, install MinGW-w64 and NSIS (`brew install mingw-w64 nsis`). The toolchain in `src-tauri/rust-toolchain.toml` includes `x86_64-pc-windows-gnu`. This target uses Cargo directly, not `cargo-xwin`. Keep the Tauri CLI, JS API and Rust crate on the same minor release; match the JS and Rust deep-link plugin versions separately.
 
-`pnpm package` builds the ABI 2 integrator with the WinGDK hook before bundling the app. If the integrator fails, packaging stops rather than bundling an older DLL. An ABI 1 runtime cannot handle the store layout or room selections.
+Cargo links both game implementations into MintCat. The DRG crate builds and embeds the WinGDK hook on Windows x64. There is no separate installer DLL to build or update.
 
-For Steam room sync, set `MINTCAT_PAKSYNC_DLL` and `MINTCAT_PAKSYNC_HELPER` to absolute paths to the reviewed PakSync `main.dll` and `paksync-room.exe`, and set `MINTCAT_PAKSYNC_SHA256` and `MINTCAT_PAKSYNC_HELPER_SHA256` to their respective SHA-256 digests **before building the integrator**. Leave all four unset for a build without room sync. A partial configuration or mismatched digest fails the build.
+Every desktop build (NSIS, portable, or fixed WebView2) needs network access. `scripts/bundle-game-assets.mjs` reads the [online manifest](https://yuri-oss-hz.oss-cn-hangzhou.aliyuncs.com/update.json) for the Windows channel in `package.json`, downloads `DRG.zip`, `RC.zip` and `UE4SSL.zip`, and checks their MD5 and declared sizes. A missing or invalid download stops packaging. The ZIPs and `assets_manifest.json` ship together in `game-assets/`. For an offline development run, run `node scripts/bundle-game-assets.mjs` once while online before `pnpm tauri dev`.
+
+MintCat still checks for newer assets. If that check or download fails, installation uses a valid local copy without changing the recorded download version. This does not supply missing user mods.
+
+For Steam room sync, set `MINTCAT_PAKSYNC_DLL` and `MINTCAT_PAKSYNC_HELPER` to absolute paths to the reviewed PakSync `main.dll` and `paksync-room.exe`, and set `MINTCAT_PAKSYNC_SHA256` and `MINTCAT_PAKSYNC_HELPER_SHA256` to their respective SHA-256 digests **before building the desktop app**. Leave all four unset for a build without room sync. A partial configuration or mismatched digest fails the build.
 
 ```sh
 pnpm package --local   # mintcat-local installer, no updater signature

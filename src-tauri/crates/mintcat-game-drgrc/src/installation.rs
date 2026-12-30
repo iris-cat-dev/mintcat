@@ -1,5 +1,6 @@
 //! Rogue Core (UE 5.6) 安装路径与 pak 路径常量
 
+use crate::MAIN_PAK;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -30,7 +31,8 @@ impl RcInstallation {
                             .map(|(app, library)| {
                                 library
                                     .resolve_app_dir(&app)
-                                    .join("RogueCore/Content/Paks/RogueCore-Windows.pak")
+                                    .join("RogueCore/Content/Paks")
+                                    .join(MAIN_PAK)
                             })
                     })
             })
@@ -44,11 +46,8 @@ impl RcInstallation {
             .file_name()
             .and_then(|n| n.to_str())
             .with_context(|| format!("Invalid pak path: {:?}", pak))?;
-        if name != "RogueCore-Windows.pak" {
-            anyhow::bail!(
-                "Not a Rogue Core pak path (expected RogueCore-Windows.pak): {:?}",
-                pak
-            );
+        if name != MAIN_PAK {
+            anyhow::bail!("Not a Rogue Core pak path (expected {MAIN_PAK}): {:?}", pak);
         }
         let root = pak
             .parent()
@@ -62,21 +61,8 @@ impl RcInstallation {
         })
     }
 
-    pub fn mod_pak_name(&self) -> PathBuf {
-        PathBuf::from("RogueCore-Windows_Mods.pak")
-    }
-
     pub fn asset_registry_pak_path(&self) -> &'static str {
         "RogueCore/AssetRegistry.bin"
-    }
-
-    /// Content 前缀，用于 unpacked mod 路径：{prefix}/Content/...
-    pub fn content_prefix(&self) -> &'static str {
-        "RogueCore"
-    }
-
-    pub fn content_prefix_for_path(&self) -> &'static str {
-        "RogueCore/Content"
     }
 
     pub fn binaries_directory(&self) -> PathBuf {

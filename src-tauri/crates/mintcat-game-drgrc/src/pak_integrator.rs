@@ -1,25 +1,26 @@
 //! Rogue Core (UE 5.6) mod 整合：仅合并 mod pak / unpacked，不做 FSD 专用 patch
 
-use crate::common::audio_pak::{
+use crate::installation::RcInstallation;
+use crate::ue4ss::ensure_rogue_core_ue4ss_settings_file;
+use crate::{CONTENT_PREFIX, MOD_PAK};
+use anyhow::{Context, Result};
+use mintcat_game_core::common::audio_pak::{
     audio_pak_filename, cleanup_audio_paks, verify_audio_only_from_bytes,
     verify_audio_only_pak_file, zip_contains_file_name,
 };
-use crate::common::mod_bundle_writer::ModBundleWriter;
-use crate::common::ue4ss::{
-    dir_contains_js_mod, ensure_rogue_core_ue4ss_settings_file, ensure_ue4ss_config_directory,
-    install_ue4ss, install_ue4ss_js_mod_from_dir, install_ue4ss_js_mod_from_zip_targeted,
-    install_ue4ss_mod, uninstall_ue4ss, zip_contains_js_mod,
+use mintcat_game_core::common::mod_bundle_writer::ModBundleWriter;
+use mintcat_game_core::common::ue4ss::{
+    dir_contains_js_mod, ensure_ue4ss_config_directory, install_ue4ss,
+    install_ue4ss_js_mod_from_dir, install_ue4ss_js_mod_from_zip_targeted, install_ue4ss_mod,
+    uninstall_ue4ss, zip_contains_js_mod,
 };
-use crate::common::unpacked_mod::UnpackedMod;
-use crate::common::zip::read_files_from_zip_by_extension;
-use crate::progress::{json_value, text, InstallEvent, InstallProgress};
-use crate::uasset_utils::asset_registry::{
+use mintcat_game_core::common::unpacked_mod::UnpackedMod;
+use mintcat_game_core::common::zip::read_files_from_zip_by_extension;
+use mintcat_game_core::uasset_utils::asset_registry::{
     AssetRegistry, Dependencies, Names, Readable as _, Store,
 };
-use crate::uasset_utils::paths::PakPath;
-use crate::{ModInfo, ReadSeek};
-use anyhow::{Context, Result};
-use serde_json::json;
+use mintcat_game_core::uasset_utils::paths::PakPath;
+use mintcat_game_core::{InstallEvent, InstallProgress, InstallRequest, ModInfo, ReadSeek};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Cursor, Read};
@@ -27,8 +28,6 @@ use std::path::{Path, PathBuf};
 use unreal_asset::engine_version::EngineVersion;
 use unreal_asset::AssetBuilder;
 use zip::read::ZipArchive;
-
-use super::installation::RcInstallation;
 
 /// 当游戏主 pak 使用 Oodle 压缩且运行时无法加载 Oodle（如网络超时）时，使用空 AssetRegistry 继续，
 /// 仅合并 mod 内的资源到 registry。
@@ -82,8 +81,6 @@ pub struct RcPakIntegrator {
     bundle: ModBundleWriter<BufWriter<fs::File>>,
     pending_pak: tempfile::TempPath,
     added_paths: HashSet<String>,
-    init_space_rig_assets: HashSet<String>,
-    init_cave_assets: HashSet<String>,
 }
 
 impl RcPakIntegrator {
@@ -101,11 +98,7 @@ impl RcPakIntegrator {
             .reader(&mut reader)
             .context("Failed to parse RC game pak")?;
 
-        let file_list: Vec<String> = rc_pak
-            .files()
-            .iter()
-            .map(|p| p.as_str().to_string())
-            .collect();
+        let file_list = rc_pak.files();
 
         let asset_registry = match rc_pak.get(ar_path, &mut reader) {
             Ok(ar_bytes) => match AssetRegistry::read(&mut Cursor::new(ar_bytes)) {
@@ -150,22 +143,7 @@ impl RcPakIntegrator {
             bundle,
             pending_pak,
             added_paths: HashSet::new(),
-            init_space_rig_assets: HashSet::new(),
-            init_cave_assets: HashSet::new(),
         })
-    }
-
-    fn format_soft_class(&self, path: &Path) -> String {
-        let prefix = self.installation.content_prefix_for_path();
-        let name = path.file_stem().unwrap().to_string_lossy();
-        let relative = path
-            .strip_prefix(prefix)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .strip_suffix("uasset")
-            .unwrap_or(&*path.to_string_lossy())
-            .to_string();
-        format!("/Game/{}{}_C", relative, name)
     }
 
     /// 从 RC.zip 读取 Paks/ 目录下全部文件，映射为 RogueCore/Content/ 下的 pak 路径。
@@ -202,49 +180,27 @@ impl RcPakIntegrator {
 
     pub fn install(
         mut self,
+        request: &InstallRequest,
         progress: &dyn InstallProgress,
-        mods: &mut Vec<ModInfo>,
-        skip_ue4ss: bool,
-        ue4ss_zip_path: Option<&Path>,
-        rc_zip_path: Option<&Path>,
-    ) -> Result<()> {
-        let total_percent = 70.0f32;
-        let mods_size = mods.len();
-        let ue4ss_enabled = !skip_ue4ss;
+    ) -> Result<u64> {
+        let ue4ss_enabled = !request.skip_ue4ss;
 
         // 有传入 ue4ssl.zip 且未勾选跳过时安装 UE4SS
         if ue4ss_enabled {
-            if let Some(zip_path) = ue4ss_zip_path {
-                progress.emit(InstallEvent::StatusLog(text("backend.install.ue4ss")))?;
+            if let Some(zip_path) = request.ue4ss_zip_path.as_deref() {
+                progress.emit(InstallEvent::StatusLog("backend.install.ue4ss"))?;
                 install_ue4ss(&self.installation.binaries_directory(), Some(zip_path))?;
             }
         }
 
-        for (current_index, mod_info) in mods.iter_mut().enumerate() {
-            progress.emit(InstallEvent::StatusLog(json_value(
-                json!({ "key": "backend.install.process_mod_start", "name": mod_info.name }),
-            )))?;
-            let current_percent = (current_index as f32 / mods_size as f32) * total_percent + 10.0;
-            progress.emit(InstallEvent::Percent(current_percent))?;
+        request.process_mods(progress, |_, item| self.process_mod(item, ue4ss_enabled))?;
 
-            if let Err(e) = self.process_mod(mod_info, ue4ss_enabled) {
-                progress.emit(InstallEvent::Error(json_value(
-                    json!({ "key": "backend.install.mod_failed", "name": mod_info.name,
-                            "reason": e.root_cause().to_string() }),
-                )))?;
-                return Err(e.context(format!("Mod install failed: {}", mod_info.name)));
-            }
-            progress.emit(InstallEvent::StatusLog(json_value(
-                json!({ "key": "backend.install.process_mod_success", "name": mod_info.name }),
-            )))?;
-        }
-
-        progress.emit(InstallEvent::StatusLog(text("backend.install.write_mod")))?;
+        progress.emit(InstallEvent::StatusLog("backend.install.write_mod"))?;
         progress.emit(InstallEvent::Percent(90.0))?;
 
         // RC.zip：将 Paks/ 目录下全部文件写入 mod pak（RogueCore/Content/...）
-        if let Some(zip_path) = rc_zip_path {
-            progress.emit(InstallEvent::StatusLog(text("backend.install.rc_zip")))?;
+        if let Some(zip_path) = request.game_zip_path.as_deref() {
+            progress.emit(InstallEvent::StatusLog("backend.install.rc_zip"))?;
             let mut rc_files = HashMap::new();
             Self::collect_files_from_rc_zip(zip_path, &mut rc_files)?;
             for (pak_path, data) in rc_files {
@@ -254,19 +210,15 @@ impl RcPakIntegrator {
             }
         }
 
-        let binaries_dir = self.installation.binaries_directory();
-        self.serialize_asset_registry()?;
+        // RC 暂不写入 AssetRegistry.bin（UE 5.6 格式兼容未就绪）。
         if ue4ss_enabled {
+            let binaries_dir = self.installation.binaries_directory();
             ensure_rogue_core_ue4ss_settings_file(&binaries_dir)?;
             ensure_ue4ss_config_directory(&binaries_dir)?;
-            //self.write_ue4ss_mods_config()?;
         }
         self.bundle.finish().context("Failed to finalize mod pak")?;
-        let mod_pak_path = self.installation.paks_path().join(self.installation.mod_pak_name());
+        let mod_pak_path = self.installation.paks_path().join(MOD_PAK);
         self.pending_pak.persist(&mod_pak_path).context("Failed to publish Rogue Core mod pak")?;
-
-        progress.emit(InstallEvent::StatusLog(text("backend.install.success")))?;
-        progress.emit(InstallEvent::Percent(100.0))?;
 
         let metadata =
             fs::metadata(&mod_pak_path).context("Failed to get mod pak metadata after install")?;
@@ -276,8 +228,7 @@ impl RcPakIntegrator {
             .duration_since(std::time::UNIX_EPOCH)
             .context("Failed to calculate timestamp")?
             .as_secs();
-        progress.emit(InstallEvent::Success(mod_pak_timestamp))?;
-        Ok(())
+        Ok(mod_pak_timestamp)
     }
 
     /// Direct-copy an audio-only mod pak to the game Paks directory, bypassing the full
@@ -338,9 +289,8 @@ impl RcPakIntegrator {
         }
     }
 
-    fn process_mod(&mut self, mod_info: &mut ModInfo, ue4ss_enabled: bool) -> Result<()> {
-        let pak_path_str = mod_info.pak_path.clone();
-        let path = Path::new(&pak_path_str);
+    fn process_mod(&mut self, mod_info: &ModInfo, ue4ss_enabled: bool) -> Result<()> {
+        let path = Path::new(&mod_info.pak_path);
 
         if mod_info.is_unpacked {
             return self
@@ -394,7 +344,7 @@ impl RcPakIntegrator {
     /// Content/ (unpacked UE assets), pak/ (.pak files), js/ (UE4SS scripts), dll/ (UE4SS native mods)
     fn process_directory_mod(
         &mut self,
-        mod_info: &mut ModInfo,
+        mod_info: &ModInfo,
         path: &Path,
         ue4ss_enabled: bool,
     ) -> Result<()> {
@@ -483,15 +433,8 @@ impl RcPakIntegrator {
         let mut unpacked_mod = UnpackedMod::new(mod_path)
             .with_context(|| format!("Failed to create unpacked mod: {:?}", mod_path))?;
         unpacked_mod
-            .load_files(self.installation.content_prefix())
+            .load_files(CONTENT_PREFIX)
             .with_context(|| format!("Failed to load unpacked mod files: {:?}", mod_path))?;
-
-        let files = unpacked_mod.files();
-        let pak_files: HashMap<PathBuf, String> = files
-            .keys()
-            .map(|p| (PathBuf::from(p), p.clone()))
-            .collect();
-        self.process_init_asset(&pak_files)?;
 
         for asset_base in unpacked_mod.get_asset_names() {
             if let Some((uasset_data, uexp_data)) = unpacked_mod.get_asset_pair(&asset_base) {
@@ -564,26 +507,8 @@ impl RcPakIntegrator {
             .context("Failed to parse mod pak")?;
         let mount = PakPath::new(pak.mount_point());
         let pak_files = self.normalize_pak_paths(&pak, &mount)?;
-        self.process_init_asset(&pak_files)?;
         self.process_asset_registry(&pak, &pak_files, pak_buf)?;
         self.write_mod_assets(pak, pak_files, pak_buf)?;
-        Ok(())
-    }
-
-    fn process_init_asset(&mut self, pak_files: &HashMap<PathBuf, String>) -> Result<()> {
-        for pak_file in pak_files {
-            if let Some(filename) = pak_file.0.file_name() {
-                let lower = filename.to_string_lossy().to_lowercase();
-                if lower == "initspacerig.uasset" {
-                    self.init_space_rig_assets
-                        .insert(self.format_soft_class(&*pak_file.0));
-                }
-                if lower == "initcave.uasset" {
-                    self.init_cave_assets
-                        .insert(self.format_soft_class(&*pak_file.0));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -694,56 +619,11 @@ impl RcPakIntegrator {
         Ok(())
     }
 
-    fn serialize_asset_registry(&mut self) -> Result<()> {
-        // RC 生成 AssetRegistry.bin 的逻辑暂时屏蔽（UE 5.6 格式兼容未就绪）
-        // let mut buf = Vec::new();
-        // self.asset_registry
-        //     .write(&mut buf)
-        //     .context("Failed to serialize asset registry")?;
-        // self.bundle
-        //     .write_file(&buf, self.installation.asset_registry_pak_path())
-        //     .context("Failed to write asset registry to mod pak")?;
-        Ok(())
-    }
-
-    fn ue4ss_mod_entries(assets: &HashSet<String>) -> Vec<serde_json::Value> {
-        let mut class_paths = assets.iter().cloned().collect::<Vec<_>>();
-        class_paths.sort();
-        class_paths
-            .into_iter()
-            .map(|class_path| json!({ "classPath": class_path }))
-            .collect()
-    }
-
-    fn write_ue4ss_mods_config(&self) -> Result<()> {
-        let config_dir = self
-            .installation
-            .binaries_directory()
-            .join("ue4ss")
-            .join("config");
-        fs::create_dir_all(&config_dir).with_context(|| {
-            format!("Failed to create ue4ss config directory: {:?}", config_dir)
-        })?;
-
-        let mods_config = json!({
-            "space_rig": Self::ue4ss_mod_entries(&self.init_space_rig_assets),
-            "cave": Self::ue4ss_mod_entries(&self.init_cave_assets),
-        });
-        let mut content = serde_json::to_string_pretty(&mods_config)
-            .context("Failed to serialize ue4ss mods config")?;
-        content.push('\n');
-
-        let mods_json_path = config_dir.join("mods.json");
-        fs::write(&mods_json_path, content)
-            .with_context(|| format!("Failed to write ue4ss mods config: {:?}", mods_json_path))?;
-        Ok(())
-    }
-
-    pub fn check_installed(game_pak_path: String, _timestamp: u64) -> Result<String> {
-        let installation = RcInstallation::from_pak_path(&game_pak_path)
+    pub fn check_installed(game_pak_path: &str, _timestamp: u64) -> Result<String> {
+        let installation = RcInstallation::from_pak_path(game_pak_path)
             .context("Failed to determine RC installation")?;
 
-        let mod_pak_path = installation.paks_path().join(installation.mod_pak_name());
+        let mod_pak_path = installation.paks_path().join(MOD_PAK);
         if mod_pak_path.exists() {
             return Ok("mintcat_installed".to_string());
         }
@@ -751,10 +631,10 @@ impl RcPakIntegrator {
         Ok("no_installed".to_string())
     }
 
-    pub fn uninstall(game_pak_path: String, is_delete_ue4ss: bool) -> Result<()> {
-        let installation = RcInstallation::from_pak_path(&game_pak_path)
+    pub fn uninstall(game_pak_path: &str, is_delete_ue4ss: bool) -> Result<()> {
+        let installation = RcInstallation::from_pak_path(game_pak_path)
             .context("Failed to determine RC installation")?;
-        let mod_pak_path = installation.paks_path().join(installation.mod_pak_name());
+        let mod_pak_path = installation.paks_path().join(MOD_PAK);
         if mod_pak_path.exists() {
             fs::remove_file(&mod_pak_path)
                 .with_context(|| format!("Failed to remove mod pak: {:?}", mod_pak_path))?;

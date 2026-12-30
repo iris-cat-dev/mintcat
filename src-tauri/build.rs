@@ -1,4 +1,8 @@
 fn main() {
+    // Only desktop packaging downloads the ZIPs. Tauri also walks this directory in dev.
+    if tauri_build::is_dev() {
+        std::fs::create_dir_all("target/game-assets").expect("create game asset directory");
+    }
     tauri_build::build()
 }
 

@@ -86,9 +86,9 @@ Tauri command 里尽量返回**错误 key**，而不是整句英文：
 
 | 位置 | 当前字符串示例 | 建议 key |
 |------|----------------|----------|
-| drg/mod.rs | "Start Install...", "Load Mods ..." | backend.install.start, backend.install.load_mods |
-| drg/pak_integrator.rs | "Installing UE4SS...", "Start Process Mod: {} ...", "Process Mod: {} Success", "Patch Game Pak...", "Write Mod...", "Install Mod Success" | backend.install.ue4ss, backend.install.process_mod_start, backend.install.process_mod_success, backend.install.patch_pak, backend.install.write_mod, backend.install.success |
-| drgrc/pak_integrator.rs | 同上 + "Installing UE4SS..." 等 | 同上 |
+| `src/integrator/commands.rs` | 安装开始、加载列表、安装完成 | backend.install.start, backend.install.load_mods, backend.install.success |
+| `mintcat-game-core/src/types.rs`、`src/integrator/progress.rs` | 处理单个 Mod，带名称；失败时附根因 | backend.install.process_mod_start, backend.install.process_mod_success, backend.install.mod_failed |
+| `mintcat-game-drg/src/pak_integrator.rs`、`mintcat-game-drgrc/src/pak_integrator.rs` | 安装 UE4SS、修改 PAK、写入资源 | backend.install.ue4ss, backend.install.patch_pak, backend.install.write_mod, backend.install.rc_zip |
 | lib.rs / command | "Invalid path", "Invalid game path: ..." | backend.error.invalid_path, backend.error.invalid_game_path |
 | capability/download | DownloadError 的 Display 文案 | 可在前端把常见错误映射成 key，见下 |
 

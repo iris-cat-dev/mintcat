@@ -12,6 +12,7 @@
 
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -28,7 +29,6 @@ const SRC_TAURI = join(ROOT, 'src-tauri');
 const TARGET_TRIPLE = 'x86_64-pc-windows-gnu';
 const RELEASE_DIR = join(SRC_TAURI, 'target', TARGET_TRIPLE, 'release');
 const OO2_SRC = join(SRC_TAURI, 'assets', 'oo2core_9_win64.dll');
-const INTEGRATOR_RUNTIME_SRC = join(SRC_TAURI, 'assets', 'plugins', 'mintcat_integrator.dll');
 const PORTABLE_CONFIG = join(SRC_TAURI, 'tauri.portable.windows.conf.json');
 
 function loadSigningKey() {
@@ -52,15 +52,6 @@ function ensureResources(releaseDir) {
   const dest = join(resDir, 'oo2core_9_win64.dll');
   copyFileSync(OO2_SRC, dest);
   console.log('[portable] 已复制:', dest);
-
-  if (!existsSync(INTEGRATOR_RUNTIME_SRC)) {
-    throw new Error(`未找到集成器运行时 DLL: ${INTEGRATOR_RUNTIME_SRC}`);
-  }
-  const integratorDir = join(resDir, 'plugins');
-  mkdirSync(integratorDir, { recursive: true });
-  const integratorDest = join(integratorDir, 'mintcat_integrator.dll');
-  copyFileSync(INTEGRATOR_RUNTIME_SRC, integratorDest);
-  console.log('[portable] 已复制:', integratorDest);
 }
 
 function zipPortable(releaseDir, outZip, rootDirName) {
@@ -78,6 +69,7 @@ function zipPortable(releaseDir, outZip, rootDirName) {
   mkdirSync(rootDir, { recursive: true });
 
   copyFileSync(exe, join(rootDir, 'mintcat.exe'));
+  cpSync(join(SRC_TAURI, 'target', 'game-assets'), join(rootDir, 'game-assets'), { recursive: true });
 
   const webview2Loader = join(releaseDir, 'WebView2Loader.dll');
   if (existsSync(webview2Loader)) {
@@ -87,13 +79,6 @@ function zipPortable(releaseDir, outZip, rootDirName) {
   const oodleDll = join(releaseDir, 'resources', 'oo2core_9_win64.dll');
   if (existsSync(oodleDll)) {
     copyFileSync(oodleDll, join(rootDir, 'oo2core_9_win64.dll'));
-  }
-
-  const integratorRuntime = join(releaseDir, 'resources', 'plugins', 'mintcat_integrator.dll');
-  if (existsSync(integratorRuntime)) {
-    const integratorDir = join(rootDir, 'plugins');
-    mkdirSync(integratorDir, { recursive: true });
-    copyFileSync(integratorRuntime, join(integratorDir, 'mintcat_integrator.dll'));
   }
 
   if (process.platform === 'win32') {
@@ -121,11 +106,6 @@ function main() {
   }
 
   const buildCmd = `pnpm exec tauri build --target ${TARGET_TRIPLE} --config ${JSON.stringify(PORTABLE_CONFIG)}`;
-  execSync(`pnpm package:integrator-runtime`, {
-    cwd: ROOT,
-    stdio: 'inherit',
-    env: { ...process.env, INTEGRATOR_TARGET: TARGET_TRIPLE },
-  });
   console.log('[portable] 构建:', buildCmd);
   execSync(buildCmd, { cwd: ROOT, stdio: 'inherit' });
 

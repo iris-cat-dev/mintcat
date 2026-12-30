@@ -48,12 +48,6 @@ pub fn run() {
             if let Err(error) = frontend::rollback_unconfirmed_pending(app.handle()) {
                 log::warn!("[FrontendUpdate] rollback check failed: {}", error);
             }
-            if let Err(error) = integrator::runtime::ensure_bundled_runtime(app.handle()) {
-                log::warn!(
-                    "[IntegratorRuntime] bundled runtime init failed: {:#}",
-                    error
-                );
-            }
 
             app.manage(network::NetworkService::default());
             app.manage(download::init_download_manager());
@@ -125,7 +119,7 @@ pub fn run() {
             library::clean_cache,
             library::import_library,
             integrator::commands::install_mods,
-            integrator::runtime::room_sync_resource,
+            integrator::commands::room_sync_resource,
             integrator::commands::uninstall_mods,
             integrator::commands::check_installed,
             integrator::commands::find_game_pak,
@@ -154,8 +148,6 @@ pub fn run() {
             frontend::update::mark_frontend_update_ok,
             frontend::update::rollback_frontend_update,
             frontend::update::get_frontend_update_status,
-            integrator::runtime::install_integrator_runtime_from_manifest,
-            integrator::runtime::get_integrator_runtime_status,
             devtools::open_devtools
         ])
         .run(tauri::generate_context!())

@@ -130,12 +130,7 @@ function main() {
     }
 
     try {
-      // 4. 与安装版一样，先用 MinGW 构建集成器，再打包主程序。
-      execSync('pnpm package:integrator-runtime', {
-        cwd: ROOT,
-        stdio: 'inherit',
-        env: { ...process.env, INTEGRATOR_TARGET: 'x86_64-pc-windows-gnu' },
-      });
+      // 4. 与安装版一样，使用 MinGW 构建桌面端。
       const buildCmd = 'pnpm tauri build --target x86_64-pc-windows-gnu';
       execSync(buildCmd, { cwd: ROOT, stdio: 'inherit' });
 

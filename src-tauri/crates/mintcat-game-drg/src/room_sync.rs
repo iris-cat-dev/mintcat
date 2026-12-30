@@ -8,11 +8,9 @@ use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 use zip::ZipArchive;
 
-use crate::common::ue4ss::install_ue4ss;
-use crate::{
-    text, DRGInstallation, DRGInstallationType, InstallEvent, InstallProgress, InstallRequest,
-    ModInfo,
-};
+use crate::installation::{DRGInstallation, DRGInstallationType};
+use mintcat_game_core::common::ue4ss::install_ue4ss;
+use mintcat_game_core::{InstallEvent, InstallProgress, InstallRequest, ModInfo};
 
 const PLUGIN: &str = "ue4ss/mods/UE4SSL.PakSync";
 const INVENTORY: &str = "paks/mintcat-paks.txt";
@@ -199,16 +197,12 @@ impl RoomSync {
         &self,
         progress: &dyn InstallProgress,
         archive: Option<&Path>,
-    ) -> Result<()> {
-        progress.emit(InstallEvent::StatusLog(text("backend.install.ue4ss")))?;
+    ) -> Result<u64> {
+        progress.emit(InstallEvent::StatusLog("backend.install.ue4ss"))?;
         install_ue4ss(&self.binaries, archive)?;
         self.deploy()?;
         let modified = fs::metadata(self.binaries.join(PLUGIN).join(INVENTORY))?.modified()?;
-        progress.emit(InstallEvent::StatusLog(text("backend.install.success")))?;
-        progress.emit(InstallEvent::Percent(100.0))?;
-        progress.emit(InstallEvent::Success(
-            modified.duration_since(UNIX_EPOCH)?.as_secs(),
-        ))
+        Ok(modified.duration_since(UNIX_EPOCH)?.as_secs())
     }
 }
 
@@ -547,10 +541,7 @@ mod tests {
         fs::write(&extra, b"not in the inventory")?;
         assert!(installed(&game));
         assert!(!game.mod_pak_path().exists());
-        crate::drg::pak_integrator::PakIntegrator::uninstall(
-            game.pak_path.to_str().unwrap().into(),
-            true,
-        )?;
+        crate::pak_integrator::PakIntegrator::uninstall(game.pak_path.to_str().unwrap(), true)?;
         assert!(!installed(&game));
         assert_eq!(fs::read(local)?, b"local");
         assert_eq!(fs::read(extra)?, b"not in the inventory");
