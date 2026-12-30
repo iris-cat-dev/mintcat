@@ -7,7 +7,9 @@ MintCat is a Deep Rock Galactic mod loader and integration tool. It is built wit
 # Features
 
 - Drop `.pak` files, `.zip` archives or unpacked Mod directories directly onto the 0.5.5-style list. A group or Mod row targets that group; blank space targets the first group. Keep the original files in place. Repeated drops skip existing members.
-- Paste links, import subscriptions, or search mod.io. [Update multiple mods](docs/design/mod-update-download-flow.md) with up to three simultaneous file transfers in the main window.
+- Search or paste links from mod.io, ModCat, and Nexus Mods. For Nexus Mods, enter your API key in **User settings → Nexus Mods**. Pasting a page link adds the mod; a valid **Mod Manager Download** (`nxm://`) link also requests the specified file. [Update multiple mods](docs/design/mod-update-download-flow.md) with up to three simultaneous transfers in the main window.
+- **Compress Mod Pak** is off by default. Enable it to use Zlib for the merged mod PAK. Changing this setting triggers a rebuild on the next installation.
+- Under **Network settings**, select automatic, Hangzhou, or Singapore for update manifests and their relative resource links. Testing the connection shows both nodes without changing your selection.
 - Select a historical version to pin its file to this profile. Select the latest version to unlock it. If the exact file cannot be found, installation stops instead of silently using a different release. Expand **Technical details** for the underlying error. Retrying failed downloads does not automatically install or launch the game.
 - [Move a mod](docs/design/tree-drag-and-drop.md) without recreating it or saving a filtered list over the full profile. [Installation order](docs/design/mod-installation-order.md) follows the full profile.
 - In **Select Game**, find DRG on Steam or **Xbox / PC Game Pass** (Microsoft Store on Windows). If discovery fails, browse to `FSD/Content/Paks/FSD-WinGDK.pak` for Xbox or `FSD/Content/Paks/FSD-WindowsNoEditor.pak` for Steam. Confirm to switch installations. Room sync is Steam-only; Xbox consoles are not supported.
@@ -16,7 +18,7 @@ MintCat is a Deep Rock Galactic mod loader and integration tool. It is built wit
 
 ## Moving an existing library
 
-Install the **full desktop update** for this migration. The frontend uses a new native import command and a local `profile_mod_files` table. Portable backups preserve the version selection, not a machine-specific cache path.
+Install the **full desktop update** for this migration. File-specific imports, cache migration and the Nexus download window require native support. Portable backups preserve the version selection, not a machine-specific cache path. MintCat copies verified legacy ZIPs to fingerprinted names on demand, leaving the old paths available to other profiles.
 
 Close MintCat before copying a library. Keep the original SQLite database and any adjacent `-wal` and `-shm` files together. When upgrading an existing 0.5.5 database, MintCat checks it first and saves a `mintcat.pre-migration-*.sqlite` snapshot beside it before changing the schema. **Keep that file private:** unlike a portable backup, it can include account credentials. An empty or damaged existing database is not reset automatically.
 

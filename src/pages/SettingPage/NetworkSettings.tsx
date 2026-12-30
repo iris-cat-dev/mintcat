@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { t } from 'i18next';
 import React from 'react';
-import { Button, Card, Flex, Form, Input, List, Radio, Space, Typography, message } from 'antd';
+import { Button, Card, Flex, Form, Input, List, Radio, Space, Typography, message, type RadioChangeEvent } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 
 import { StorageAPI } from '@/storage';
@@ -9,39 +9,19 @@ import { ButtonLayout, SettingLayout } from '@/pages/SettingPage/Layout.ts';
 import { useEventListener } from '@/events';
 import type { MintcatProxyMode } from '@/services/network';
 import {
-    getMintcatOriginLabelKey,
-    isMintcatApiOriginId,
-    MINTCAT_API_ORIGINS,
-} from '@/apis/mintcat/urls';
-import {
-    applyMintcatApiRouting,
-    NETWORK_SERVER_MODE_KEY,
+    getReleaseServerMode,
+    MINTCAT_RELEASE_ORIGINS,
+    probeAllUpdateManifests,
+    setReleaseServerMode,
     type MintcatServerMode,
     type ProbeResult,
-    probeAllOrigins,
 } from '@/apis/mintcat/routing';
 
 const { Text } = Typography;
 
-/** 设置界面仅保留 auto / 内置节点；历史 custom 迁移为 auto */
-type ServerModeUi = Exclude<MintcatServerMode, 'custom'>;
-
-function probeResultLabel(key: ProbeResult['key']): string {
-    return key === 'unknown' ? key : t(getMintcatOriginLabelKey(key));
-}
-
-function formatProbeError(err?: string): string {
-    if (!err) {
-        return t('Unreachable');
-    }
-    if (err === 'timeout') {
-        return t('Timeout');
-    }
-    return err;
-}
-
 export function NetworkSettings() {
-    const [serverMode, setServerMode] = React.useState<ServerModeUi>('auto');
+    const [serverMode, setServerMode] = React.useState(getReleaseServerMode);
+    const [savingMode, setSavingMode] = React.useState(false);
     const [networkProxy, setNetworkProxy] = React.useState('');
     const [mintcatProxyMode, setMintcatProxyMode] = React.useState<MintcatProxyMode>('auto');
     const [probeResults, setProbeResults] = React.useState<ProbeResult[]>([]);
@@ -49,14 +29,6 @@ export function NetworkSettings() {
 
     const fetchSettings = React.useCallback(async () => {
         const settings = await StorageAPI.getSettings();
-        let modeRaw = await settings.getValue(NETWORK_SERVER_MODE_KEY);
-        let mode: MintcatServerMode = (modeRaw?.trim() as MintcatServerMode) || 'auto';
-        if (mode === 'custom') {
-            await settings.setValue(NETWORK_SERVER_MODE_KEY, 'auto');
-            mode = 'auto';
-        }
-        const uiMode: ServerModeUi = mode === 'auto' ? 'auto' : isMintcatApiOriginId(mode) ? mode : 'auto';
-        setServerMode(uiMode);
         setNetworkProxy(await settings.getNetworkProxy());
         setMintcatProxyMode(await settings.getMintcatProxyMode());
     }, []);
@@ -69,17 +41,18 @@ export function NetworkSettings() {
         void fetchSettings();
     });
 
-    const onServerModeChange = async (e: any) => {
-        const mode = e.target.value as ServerModeUi;
-        setServerMode(mode);
-        const settings = await StorageAPI.getSettings();
-        await settings.setValue(NETWORK_SERVER_MODE_KEY, mode);
+    const onServerModeChange = async (e: RadioChangeEvent) => {
+        const mode = e.target.value as MintcatServerMode;
+        setSavingMode(true);
         try {
-            await applyMintcatApiRouting();
+            await setReleaseServerMode(mode);
+            setServerMode(mode);
             message.success(t('Server changed'));
         } catch (err) {
             console.error('[NetworkSettings] network.applyServerModeFailed', err);
             message.error(t('network.applyServerModeFailed'));
+        } finally {
+            setSavingMode(false);
         }
     };
 
@@ -103,7 +76,7 @@ export function NetworkSettings() {
         setProbing(true);
         setProbeResults([]);
         try {
-            const results = await probeAllOrigins();
+            const results = await probeAllUpdateManifests();
             setProbeResults(results);
         } catch (e) {
             console.error('[NetworkSettings] Probe failed', e);
@@ -116,11 +89,11 @@ export function NetworkSettings() {
     return (
         <Card title={t('Network Settings')} style={{ marginBottom: '10px' }}>
             <Form {...SettingLayout}>
-                <Form.Item label={t('API Server')}>
-                    <Radio.Group onChange={onServerModeChange} value={serverMode}>
+                <Form.Item label={t('Release Resource Server')}>
+                    <Radio.Group onChange={onServerModeChange} value={serverMode} disabled={savingMode}>
                         <Space orientation="vertical">
                             <Radio value="auto">{t('Auto Select')}</Radio>
-                            {MINTCAT_API_ORIGINS.map((origin) => (
+                            {MINTCAT_RELEASE_ORIGINS.map((origin) => (
                                 <Radio key={origin.id} value={origin.id}>
                                     {t(origin.labelKey)}
                                 </Radio>
@@ -147,14 +120,14 @@ export function NetworkSettings() {
                                 renderItem={(item) => (
                                     <List.Item>
                                         <Space orientation="vertical" style={{ width: '100%' }}>
-                                            <Text strong>{probeResultLabel(item.key)}</Text>
-                                            {item.ok ? (
+                                            <Text strong>{t(item.origin.labelKey)}</Text>
+                                            {item.error ? (
+                                                <Text type="danger">{t(item.error)}</Text>
+                                            ) : (
                                                 <Text type="success">
                                                     {t('Connected')}
                                                     {item.latencyMs != null ? ` ${item.latencyMs} ms` : ''}
                                                 </Text>
-                                            ) : (
-                                                <Text type="danger">{formatProbeError(item.error)}</Text>
                                             )}
                                         </Space>
                                     </List.Item>

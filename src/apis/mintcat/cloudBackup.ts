@@ -3,22 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { NetworkApi } from "@/apis/NetworkApi";
 import { AuthResolver } from "@/services/network";
 import i18n from "@/locales/i18n";
-import type { CloudBackupConfig, CloudBackupMetadata, CloudBackupRecord } from "./types";
-import { getMintcatApiOrigin, MINTCAT_API_ORIGINS, MintCatApiUrls } from "./urls";
+import type { CloudBackupMetadata, CloudBackupRecord } from "./types";
+import { MintCatApiUrls } from "./urls";
 
-const authResolver = new AuthResolver();
 const urls = MintCatApiUrls.cloudBackup;
 
 function failure(reason: string) {
     return new Error(i18n.t(`cloudBackup.error.${reason}`));
-}
-
-async function config(): Promise<CloudBackupConfig> {
-    const baseUrl = getMintcatApiOrigin();
-    if (!MINTCAT_API_ORIGINS.some(({ origin }) => origin === baseUrl)) {
-        throw failure("invalid_endpoint");
-    }
-    return { baseUrl, accessToken: await authResolver.getMintcatToken() };
 }
 
 function requireId(id: string) {
@@ -52,7 +43,7 @@ function checked(response: Response): Response {
 }
 
 async function request(
-    { accessToken }: CloudBackupConfig,
+    accessToken: string,
     url: string,
     method = "GET",
     body?: BodyInit,
@@ -84,8 +75,8 @@ function verifyMetadata(item: CloudBackupRecord, size: number, checksum: string)
 
 async function download(item: CloudBackupRecord): Promise<ArrayBuffer> {
     record(item);
-    const account = await config();
-    const response = await request(account, urls.download(item.id, account.baseUrl), "GET", undefined, {
+    const accessToken = await (await AuthResolver.get()).getMintcatToken();
+    const response = await request(accessToken, urls.download(item.id), "GET", undefined, {
         Accept: "application/octet-stream",
     });
     let bytes = await response.arrayBuffer();
@@ -117,8 +108,8 @@ async function snapshot<T>(command: string, input?: ArrayBuffer | { url: string;
 
 async function mutate(id: string, method: "PATCH" | "DELETE", note?: string) {
     requireId(id);
-    const account = await config();
-    const response = await request(account, urls.byId(id, account.baseUrl), method,
+    const accessToken = await (await AuthResolver.get()).getMintcatToken();
+    const response = await request(accessToken, urls.byId(id), method,
         note ? JSON.stringify({ note }) : undefined,
         note ? { "Content-Type": "application/json" } : undefined,
     );
@@ -129,9 +120,9 @@ async function mutate(id: string, method: "PATCH" | "DELETE", note?: string) {
 
 export class CloudBackupApi {
     public static async listBackups(): Promise<CloudBackupRecord[]> {
-        const account = await config();
-        if (!account.accessToken) return [];
-        const response = await request(account, urls.list(account.baseUrl));
+        const accessToken = await (await AuthResolver.get()).getMintcatToken();
+        if (!accessToken) return [];
+        const response = await request(accessToken, urls.list());
         const data = await json(response);
         const items = Array.isArray(data) ? data : data?.items;
         if (!Array.isArray(items)) throw failure("invalid_response");
@@ -139,8 +130,8 @@ export class CloudBackupApi {
     }
 
     public static async createBackup(note?: string): Promise<CloudBackupRecord> {
-        const account = await config();
-        if (!account.accessToken) throw failure("auth_required");
+        const accessToken = await (await AuthResolver.get()).getMintcatToken();
+        if (!accessToken) throw failure("auth_required");
         const bytes = await snapshot<ArrayBuffer>("export_cloud_snapshot");
         const checksum = await sha256Hex(bytes);
         const metadata: CloudBackupMetadata = {
@@ -153,7 +144,7 @@ export class CloudBackupApi {
         const form = new FormData();
         form.append("metadata", JSON.stringify(metadata));
         form.append("file", new Blob([bytes], { type: "application/octet-stream" }), "mintcat.sqlite");
-        const data = await json(await request(account, urls.list(account.baseUrl), "POST", form));
+        const data = await json(await request(accessToken, urls.list(), "POST", form));
         const created = record(data?.backup ?? data?.data ?? data);
         verifyMetadata(created, bytes.byteLength, checksum);
         return created;

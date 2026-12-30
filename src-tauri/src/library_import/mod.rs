@@ -41,6 +41,7 @@ fn provider(source: &str) -> &'static str {
     match source {
         "modio" | "Modio" | "mod.io" => "Modio",
         "modcat" | "ModCat" => "modcat",
+        "nexusmods" => "nexusmods",
         "local" | "Local" => "Local",
         _ => "Unknown",
     }
@@ -261,7 +262,14 @@ fn save(db: &Connection, library: &Library, files: FileIndex<'_>) -> Result<()> 
             .get(m.mod_id.as_str())
             .copied()
             .unwrap_or_default();
-        let name = if source == "modcat"
+        let platform_id = m.remote_mod_id.parse::<i64>().unwrap_or(0);
+        let nexus_name;
+        let name = if source == "nexusmods" {
+            let domain = crate::library_db::nexus_domain(key)?;
+            ensure!(platform_id > 0, "Invalid Nexus Mods ID");
+            nexus_name = format!("{domain}-{platform_id}");
+            &nexus_name
+        } else if source == "modcat"
             && !m.remote_mod_id.starts_with("legacy-local:")
             && m.remote_mod_id != "0"
         {
@@ -278,6 +286,9 @@ fn save(db: &Connection, library: &Library, files: FileIndex<'_>) -> Result<()> 
         };
         let url = if source == "Local" && !path.is_empty() {
             path.to_owned()
+        } else if source == "nexusmods" {
+            let domain = crate::library_db::nexus_domain(key)?;
+            format!("https://www.nexusmods.com/{domain}/mods/{platform_id}")
         } else if !m.url.is_empty() {
             m.url.clone()
         } else if source == "modcat" {
@@ -287,7 +298,7 @@ fn save(db: &Connection, library: &Library, files: FileIndex<'_>) -> Result<()> 
         };
         let display = label(&m.display_name, label(&m.original_name, label(name, &url)));
         db.execute("INSERT INTO mods(game_id,platform_id,name_id,display_name,original_name,url,source_type,tags,approval_status)
-                    VALUES(?,?,?,?,?,?,?,?,?)", params![games[key],m.remote_mod_id.parse::<i64>().unwrap_or(0),name,display,
+                    VALUES(?,?,?,?,?,?,?,?,?)", params![games[key],platform_id,name,display,
                     m.original_name,url,source,serde_json::to_string(&m.tags)?,m.approval_status])?;
         let id = db.last_insert_rowid();
         mods.insert(&m.mod_id, id);

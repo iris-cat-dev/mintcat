@@ -1,3 +1,10 @@
+import {t} from 'i18next';
+import {
+    NEXUSMODS_DRG_DOMAIN,
+    NEXUSMODS_ROGUE_CORE_DOMAIN,
+    NexusModsApi,
+    showNexusModsApiKeyRequiredMessage,
+} from '@/apis/nexusmods';
 import {
     SearchResultItem,
     SearchParams,
@@ -14,6 +21,7 @@ import {StorageAPI} from '@/storage';
  */
 export type SearchSortBy = 'downloads' | 'subscribers' | 'rating' | 'date' | 'name';
 export type SearchSortOrder = 'asc' | 'desc';
+type SearchGameScope = Pick<SearchParams, 'modcatGameId' | 'nexusmodsGameDomain'>;
 
 export interface SearchState {
     /** 搜索结果列表 */
@@ -64,8 +72,10 @@ export const initialSearchState: SearchState = {
 export class SearchViewModel {
     private state: SearchState;
     private listeners: Set<(state: SearchState) => void> = new Set();
+    private gameScope: SearchGameScope = {};
     // 搜索源不一定支持取消；每次重新搜索都使旧分页、图片和翻译结果失效。
     private generation = 0;
+    private searchTimer?: NodeJS.Timeout;
     private imageLoadingQueue: Map<string, Promise<string | undefined>> = new Map();
 
     constructor() {
@@ -84,26 +94,27 @@ export class SearchViewModel {
         }
     }
 
-    /**
-     * 根据当前游戏解析 ModCat 游戏 ID：drg -> "drg", rc -> "drgrc"
-     */
-    private async getModcatGameIdForCurrentGame(): Promise<string | undefined> {
+    private async getGameScope(): Promise<SearchGameScope> {
         const gameDAO = await StorageAPI.getGames();
-        const activeGame = await gameDAO.getActiveGame();
-        const name = activeGame?.name?.toLowerCase();
-        if (name === 'drg') return 'drg';
-        if (name === 'rc') return 'drgrc';
-        return undefined;
+        const game = await gameDAO.getActiveGame();
+        switch (game?.name?.toLowerCase()) {
+            case 'drg':
+                return {modcatGameId: 'drg', nexusmodsGameDomain: NEXUSMODS_DRG_DOMAIN};
+            case 'rc':
+                return {modcatGameId: 'drgrc', nexusmodsGameDomain: NEXUSMODS_ROGUE_CORE_DOMAIN};
+            default:
+                return {};
+        }
     }
 
     /** 在首页请求所属的搜索轮次内筛选来源，避免异步初始化覆盖稍后的查询。 */
-    private refreshAvailableSources(modcatGameId: string | undefined): void {
-        const sources = SearchProviderRegistry.getInstance().getSources();
-        const newSources = modcatGameId === 'drgrc'
-            ? sources.filter(source => source === SearchSource.MODCAT)
-            : modcatGameId === 'drg'
-                ? sources.filter(source => source === SearchSource.MODIO || source === SearchSource.MODCAT)
-                : sources;
+    private refreshAvailableSources(): void {
+        const {modcatGameId, nexusmodsGameDomain} = this.gameScope;
+        const newSources = SearchProviderRegistry.getInstance().getSources().filter(source => {
+            if (source === SearchSource.NEXUSMODS) return !!nexusmodsGameDomain;
+            if (modcatGameId === 'drgrc') return source === SearchSource.MODCAT;
+            return source === SearchSource.MODIO || source === SearchSource.MODCAT;
+        });
         if (newSources.length === 0) return;
 
         const prev = this.state.availableSources;
@@ -136,6 +147,7 @@ export class SearchViewModel {
         listener(this.state);
         return () => {
             this.listeners.delete(listener);
+            if (this.listeners.size === 0) this.invalidateSearch();
         };
     }
 
@@ -167,33 +179,59 @@ export class SearchViewModel {
     public async switchSource(source: SearchSource): Promise<void> {
         if (source === this.state.currentSource) return;
 
-        await this.fetchPage(0, {currentSource: source});
+        await this.fetchFirstPage({currentSource: source});
     }
 
     /**
      * 执行搜索
      */
     public async search(query: string): Promise<void> {
-        await this.fetchPage(0, {query});
+        await this.fetchFirstPage({query});
     }
 
-    private async fetchPage(page: number, changes?: Partial<SearchState>): Promise<void> {
-        const generation = page === 0 ? ++this.generation : this.generation;
-        this.setState(page === 0
-            ? {...changes, page, items: [], hasMore: false, loading: true, error: null}
-            : {loading: true, error: null});
+    private invalidateSearch(): void {
+        ++this.generation;
+        clearTimeout(this.searchTimer);
+        this.searchTimer = undefined;
+    }
+
+    /** 输入时立即使上一轮失效，只延迟网络请求；切源和排序使用最新输入。 */
+    public scheduleSearch(query: string, delay = 300): void {
+        this.beginSearch({query});
+        this.searchTimer = setTimeout(() => {
+            this.searchTimer = undefined;
+            void this.fetchPage(0);
+        }, delay);
+    }
+
+    private beginSearch(changes: Partial<SearchState>): void {
+        this.invalidateSearch();
+        this.setState({...changes, page: 0, items: [], hasMore: false, loading: true, error: null});
+    }
+
+    private fetchFirstPage(changes: Partial<SearchState>): Promise<void> {
+        this.beginSearch(changes);
+        return this.fetchPage(0);
+    }
+
+    private async fetchPage(page: number): Promise<void> {
+        const generation = this.generation;
 
         try {
-            const modcatGameId = await this.getModcatGameIdForCurrentGame();
-            if (generation !== this.generation) return;
-            if (page === 0) this.refreshAvailableSources(modcatGameId);
+            // 同一轮分页始终使用首页的游戏，切换游戏会重新加载首页。
+            if (page === 0) {
+                const gameScope = await this.getGameScope();
+                if (generation !== this.generation) return;
+                this.gameScope = gameScope;
+                this.refreshAvailableSources();
+            }
             const provider = this.getCurrentProvider();
             if (!provider) {
                 throw new Error('No search provider available');
             }
 
             const {query, pageSize, sortBy, sortOrder} = this.state;
-            const params: SearchParams = {query, page, pageSize, modcatGameId, sortBy, sortOrder};
+            const params: SearchParams = {query, page, pageSize, ...this.gameScope, sortBy, sortOrder};
             const result = await provider.search(params);
             if (generation !== this.generation) return;
 
@@ -209,10 +247,12 @@ export class SearchViewModel {
         } catch (error) {
             if (generation !== this.generation) return;
 
-            this.setState({
-                loading: false,
-                error: String(error),
-            });
+            const nexus = this.state.currentSource === SearchSource.NEXUSMODS;
+            const requiresKey = nexus && NexusModsApi.isAuthenticationRequiredError(error);
+            const description = requiresKey ? t('nexusmods.apiKeyRequired')
+                : nexus ? t('nexusmods.searchFailed') : t('Fetch Mod Info Error');
+            this.setState({loading: false, hasMore: false, error: description});
+            if (requiresKey) showNexusModsApiKeyRequiredMessage();
         }
     }
 
@@ -228,6 +268,7 @@ export class SearchViewModel {
      */
     public async loadMore(): Promise<void> {
         if (this.state.loading || !this.state.hasMore) return;
+        this.setState({loading: true, error: null});
         await this.fetchPage(this.state.page + 1);
     }
 
@@ -244,14 +285,14 @@ export class SearchViewModel {
     public async setSort(sortBy: SearchSortBy, sortOrder: SearchSortOrder): Promise<void> {
         if (this.state.sortBy === sortBy && this.state.sortOrder === sortOrder) return;
 
-        await this.fetchPage(0, {sortBy, sortOrder});
+        await this.fetchFirstPage({sortBy, sortOrder});
     }
 
     /**
      * 重置搜索
      */
     public async reset(): Promise<void> {
-        await this.fetchPage(0, {
+        await this.fetchFirstPage({
             ...initialSearchState,
             currentSource: this.state.currentSource,
             availableSources: this.state.availableSources,
@@ -384,18 +425,10 @@ export class SearchViewModel {
     }
 
     /**
-     * 获取搜索占位符
-     */
-    public getSearchPlaceholder(): string {
-        const provider = this.getCurrentProvider();
-        return provider?.getSearchPlaceholder() || 'Search...';
-    }
-
-    /**
      * 清理资源
      */
     public dispose(): void {
-        ++this.generation;
+        this.invalidateSearch();
         this.listeners.clear();
         this.imageLoadingQueue.clear();
     }

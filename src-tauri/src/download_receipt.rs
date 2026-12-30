@@ -76,8 +76,23 @@ impl Receipt {
             }
         }
         if self.downloaded {
+            // The global mod.io cache uses the slug. File-specific caches use the
+            // selection, or the canonical file ID already present in the catalog.
+            let param = match self.source.as_str() {
+                "modcat" => Some("FileId"),
+                "nexusmods" => Some("file_id"),
+                _ => None,
+            };
+            let catalog_id = param.and_then(|key| {
+                tauri::Url::parse(&self.url).ok()?.query_pairs()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.into_owned())
+            });
+            let file_id = self.selection.as_ref().filter(|s| s.pinned)
+                .map(|s| s.file_id.as_str()).or(catalog_id.as_deref());
             crate::cache_cleanup::record(
                 &tx, self.cache_path.as_ref(), &self.source, &self.name_id, &self.version,
+                file_id,
             )?;
         }
         if self.selection.is_some_and(|s| s.pinned) {

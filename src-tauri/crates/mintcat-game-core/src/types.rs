@@ -22,6 +22,7 @@ pub struct InstallRequest {
     pub game_path: String,
     pub mods: Vec<ModInfo>,
     pub skip_ue4ss: bool,
+    pub compress_mod_pak: bool,
     pub ue4ss_zip_path: Option<PathBuf>,
     pub game_zip_path: Option<PathBuf>,
 }

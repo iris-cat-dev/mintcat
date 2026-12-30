@@ -14,10 +14,11 @@ struct Dir {
 pub struct ModBundleWriter<W: Write + Seek> {
     pak_writer: PakWriter<W>,
     directories: HashMap<String, Dir>,
+    compress: bool,
 }
 
 impl<W: Write + Seek> ModBundleWriter<W> {
-    pub fn new(writer: W, fsd_paths: &[String]) -> Result<Self> {
+    pub fn new(writer: W, fsd_paths: &[String], compress: bool) -> Result<Self> {
         let mut directories: HashMap<String, Dir> = HashMap::new();
         for f in fsd_paths {
             let mut dir = &mut directories;
@@ -32,10 +33,14 @@ impl<W: Write + Seek> ModBundleWriter<W> {
             }
         }
 
+        let builder = if compress {
+            repak::PakBuilder::new().compression([repak::Compression::Zlib])
+        } else {
+            repak::PakBuilder::new()
+        };
         Ok(Self {
-            pak_writer: repak::PakBuilder::new()
-                .compression([repak::Compression::Zlib])
-                .writer(writer, repak::Version::V11, "../../../".to_string(), None),
+            pak_writer: builder.writer(writer, repak::Version::V11, "../../../".to_string(), None),
+            compress,
             directories,
         })
     }
@@ -58,7 +63,7 @@ impl<W: Write + Seek> ModBundleWriter<W> {
     pub fn write_file(&mut self, data: &[u8], path: &str) -> Result<()> {
         let normalized_path = self.normalize_path(path);
         self.pak_writer
-            .write_file(normalized_path.as_str(), true, data)
+            .write_file(normalized_path.as_str(), self.compress, data)
             .with_context(|| format!("Failed to write file to pak: {}", path))?;
         Ok(())
     }
@@ -90,6 +95,29 @@ impl<W: Write + Seek> ModBundleWriter<W> {
             .context("Failed to write pak index")?
             .flush()
             .context("Failed to flush mod pak")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compression_is_optional_and_preserves_file_contents() -> Result<()> {
+        let path = "FSD/Content/Example.uasset";
+        let data = [42u8; 16 * 1024];
+        for compress in [false, true] {
+            let mut bytes = Cursor::new(Vec::new());
+            let mut bundle = ModBundleWriter::new(&mut bytes, &[], compress)?;
+            bundle.write_file(&data, path)?;
+            bundle.finish()?;
+
+            assert_eq!(bytes.get_ref().len() < data.len(), compress);
+            bytes.rewind()?;
+            let pak = repak::PakBuilder::new().reader(&mut bytes)?;
+            assert_eq!(pak.get(path, &mut bytes)?.as_slice(), data.as_slice());
+        }
         Ok(())
     }
 }

@@ -135,6 +135,9 @@ pub async fn network_request(
     if let Some(value) = headers.get_mut(header::AUTHORIZATION) {
         value.set_sensitive(true);
     }
+    if let Some(value) = headers.get_mut("apikey") {
+        value.set_sensitive(true);
+    }
     let reject_redirect = matches!(meta.redirect, Redirect::Error);
     let transfer = network.request(
         method,

@@ -35,7 +35,7 @@ impl GameIntegrator for Drg {
         {
             anyhow::bail!("DRG.zip is required for a WinGDK installation");
         }
-        let integrator = PakIntegrator::new(&request.game_path)
+        let integrator = PakIntegrator::new(&request.game_path, request.compress_mod_pak)
             .context("Failed to initialize integrator")?;
         integrator.install(request, progress, room_sync)
     }

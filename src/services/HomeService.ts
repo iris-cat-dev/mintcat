@@ -3,6 +3,13 @@ import { path } from "@tauri-apps/api";
 import { invoke } from "@tauri-apps/api/core";
 import { ModioApi } from "@/apis/modio";
 import { ModcatApi, MODCAT_PLATFORM } from "@/apis/modcat";
+import {NexusModsApi, NEXUSMODS_DRG_DOMAIN, NEXUSMODS_ROGUE_CORE_DOMAIN, NEXUSMODS_PLATFORM,
+    type NexusModsParsedUrl} from "@/apis/nexusmods";
+import {activeTarget} from "@/storage/dao/InstallDAO";
+import {nexusVersions} from "./ModCatalog";
+import {downloadNexusLink} from "./ModVersions";
+import {runVersionWrite} from "./ListWrites";
+import {t} from "i18next";
 import { StorageAPI } from "@/storage";
 import {ModMapper, type ImportMod} from '@/mappers/ModMapper';
 import { ProfileService } from "@/services/ProfileService.ts";
@@ -96,6 +103,7 @@ class HomeService {
     private async addModFromUrl(url: string, target: ModImportTarget): Promise<ModImportOutcome> {
         const link = parseModLink(url);
         if (!link) return { status: "failed", reason: "Invalid Mod Link" };
+        if (link.source === 'nexusmods') return this.addNexusMod(link.target, target);
 
         const mods = await StorageAPI.getMods();
         const source = link.source === "modcat" ? MODCAT_PLATFORM : "Modio";
@@ -117,6 +125,38 @@ class HomeService {
         const info = await ModcatApi.getModDetail(link.id);
         if (!info) return { status: "failed", reason: "mod.unavailableOrDeletedByAuthor" };
         return {status: await append(target, ModMapper.fromModcatResponse(info))};
+    }
+
+    public async addNexusMod(link: NexusModsParsedUrl, target: ModImportTarget): Promise<ModImportOutcome> {
+        const active = await activeTarget();
+        if (active?.profileId !== target.profileId) return {status: 'failed', reason: 'modImport.groupChanged'};
+        const {domain, modId, fileId} = link;
+        if (domain !== (active.gameName === 'rc' ? NEXUSMODS_ROGUE_CORE_DOMAIN : NEXUSMODS_DRG_DOMAIN)) {
+            return {status: 'failed', reason: 'nexusmods.wrongGame'};
+        }
+        const url = NexusModsApi.getModUrl(domain, modId);
+        const mods = await StorageAPI.getMods();
+        const cached = await mods.getModByUrl(url);
+        if (cached && !fileId && cached.sourceType === NEXUSMODS_PLATFORM) {
+            const status = await append(target, {existing: cached.modId!, source: cached.sourceType, name: cached.nameId});
+            return {status};
+        }
+        if (!await NexusModsApi.isAuthenticated()) return {status: 'failed', reason: 'nexusmods.apiKeyRequired'};
+        const [info, files] = await Promise.all([NexusModsApi.getModInfo(domain, modId), nexusVersions(url)]);
+        const selected = fileId ? files.find(file => file.value === String(fileId)) : files[0];
+        if (!selected) return {status: 'failed', reason: 'mod.noDownloadableVersion'};
+        const item = ModMapper.fromNexusmodsResponse(domain, modId, info, files, selected);
+        const status = await append(target, item);
+        // Only the main window receives nxm credentials. Pasted public links add metadata only.
+        if (link.key) {
+            const row = await mods.getModByUrl(url);
+            const member = row && await (await StorageAPI.getProfiles()).getProfileMod(target.profileId, row.modId!);
+            if (!member?.id) throw new Error(t('download.targetChanged'));
+            await runVersionWrite(target.profileId, async () => {
+                await downloadNexusLink(member.id!, member.modId, selected, selected === files[0], link);
+            });
+        }
+        return {status};
     }
 
     private async addModioMod(info: ModInfo, target: ModImportTarget): Promise<ModImportOutcome> {

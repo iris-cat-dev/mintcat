@@ -20,7 +20,7 @@ impl GameIntegrator for RogueCore {
             !request.mods.iter().any(|item| item.sync_to_room),
             "Room Pak Sync requires DRG Steam"
         );
-        let integrator = RcPakIntegrator::new(&request.game_path)
+        let integrator = RcPakIntegrator::new(&request.game_path, request.compress_mod_pak)
             .context("Failed to initialize RC integrator")?;
         integrator.install(request, progress)
     }

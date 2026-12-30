@@ -28,7 +28,7 @@ class MenuBar extends React.Component<MenuBarProps, any> {
             label: t("Home"),
             className: 'tour-step-home',
         },
-        {key: MenuPage.Modio, icon: <ModioOutlined/>, label: 'mod.io', className: 'tour-step-modio'},
+        {key: MenuPage.Modio, icon: <ModioOutlined/>, label: t('Search'), className: 'tour-step-modio'},
         {key: MenuPage.Setting, icon: <SettingOutlined/>, label: t("Settings"), className: 'tour-step-setting'},
     ];
 

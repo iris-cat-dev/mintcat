@@ -20,9 +20,13 @@ function leftRotate(x, c) {
     return (x << c) | (x >>> (32 - c));
 }
 
-export function md5(input: string) {
+// Existing preview and installation hashes use the original sparse-word encoding.
+// New archive names must agree byte-for-byte with Rust's md5::compute.
+export function md5(input: string, encoding: 'legacy' | 'standard' = 'legacy') {
     const utf8Array = new TextEncoder().encode(input);
-    const m = [];
+    const m: number[] = encoding === 'standard'
+        ? new Array(((utf8Array.length + 8) >>> 6) * 16 + 16).fill(0)
+        : [];
 
     for (let i = 0; i < utf8Array.length; i++) {
         m[i >> 2] |= utf8Array[i] << ((i % 4) * 8);
@@ -66,6 +70,11 @@ export function md5(input: string) {
         d = (d + dd) | 0;
     }
 
+    if (encoding === 'standard') {
+        const digest = new DataView(new ArrayBuffer(16));
+        [a, b, c, d].forEach((word, i) => digest.setInt32(i * 4, word, true));
+        return Array.from(new Uint8Array(digest.buffer), byte => byte.toString(16).padStart(2, '0')).join('');
+    }
     return [a, b, c, d].map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
 }
 

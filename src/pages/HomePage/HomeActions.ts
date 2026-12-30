@@ -22,7 +22,9 @@ export async function readInstallState(list: ModListStore, stale: () => boolean)
     const [settings, games, {savedHash, installedHash}] = await Promise.all([
         StorageAPI.getSettings(), StorageAPI.getGames(), installHashes(id!, gameId),
     ]);
-    const [activeGame, ue4ss] = await Promise.all([games.getActiveGame(), settings.getValue('ue4ss')]);
+    const [activeGame, ue4ss, compressModPak] = await Promise.all([
+        games.getActiveGame(), settings.getValue('ue4ss'), settings.getIntegratorCompressModPak(),
+    ]);
     if (stale() || activeGame?.id !== gameId) return;
     const ue4ssEnabled = isUe4ssEnabled(ue4ss);
     const enabledProfileMods: ProfileModData[] = [];
@@ -45,7 +47,9 @@ export async function readInstallState(list: ModListStore, stale: () => boolean)
             enabledMods[i] = cachedProfileFile(enabledMods[i], enabledProfileMods[i], pins);
         }
         if (stale()) return;
-        const hash = await computeInstallManifestHash(enabledMods, ue4ssEnabled, assetPaths, room, activeGame.installPath ?? '');
+        const hash = await computeInstallManifestHash(
+            enabledMods, ue4ssEnabled, compressModPak, assetPaths, room, activeGame.installPath ?? '',
+        );
         hasUnsavedChanges = hash !== savedHash;
     }
     return {hasUnsavedChanges, roomSync: room.status};

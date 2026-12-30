@@ -1,120 +1,99 @@
-import { useEffect, useRef } from 'react';
-import { onOpenUrl, getCurrent } from '@tauri-apps/plugin-deep-link';
-import { listen } from '@tauri-apps/api/event';
-import { OAuthService } from '@/services/OAuthService';
-import { AppInitializer } from '@/core/AppInitializer';
+import {useEffect, useRef} from 'react';
+import {onOpenUrl, getCurrent} from '@tauri-apps/plugin-deep-link';
+import {listen} from '@tauri-apps/api/event';
+import {message} from 'antd';
+import {t} from 'i18next';
+import {OAuthService} from '@/services/OAuthService';
+import {NexusModsApi} from '@/apis/nexusmods';
+import {homeService} from '@/services/HomeService';
+import {ProfileService} from '@/services/ProfileService';
+import {reportError} from '@/services/OperationReport';
+import {operationStatus} from '@/services/OperationStatus';
+import {StorageAPI} from '@/storage';
+import {IoC} from '@/core/IoC';
+import {emitVoidEvent} from '@/events';
 
-/**
- * Hook for handling deep link events
- * Processes OAuth callbacks from mintcat:// URLs
- * 
- * @param isAppReady - Whether the app core is initialized and ready
- */
-export function useDeepLinkHandler(isAppReady: boolean = false) {
-    const pendingUrlsRef = useRef<string[]>([]);
-    const initialUrlsFetchedRef = useRef(false);
-    const listenerRegisteredRef = useRef(false);
-
-    // Process pending URLs when app becomes ready
+/** The OS may deliver a link before the library and main window are ready. */
+export function useDeepLinkHandler(isAppReady: boolean) {
+    const pending = useRef(new Set<string>());
+    const ready = useRef(false);
     useEffect(() => {
-        if (isAppReady && pendingUrlsRef.current.length > 0) {
-            const urls = [...pendingUrlsRef.current];
-            pendingUrlsRef.current = [];
-            urls.forEach(handleDeepLink);
-        }
+        ready.current = isAppReady;
+        if (!isAppReady) return;
+        pending.current.forEach(handleDeepLink);
+        pending.current.clear();
     }, [isAppReady]);
 
     useEffect(() => {
-        // Handle deep links that opened the app (startup) - only fetch once
-        if (!initialUrlsFetchedRef.current) {
-            initialUrlsFetchedRef.current = true;
-            getCurrent()
-                .then((urls) => {
-                    if (urls && urls.length > 0) {
-                        if (AppInitializer.isCoreReady()) {
-                            // App is ready, process immediately
-                            urls.forEach(handleDeepLink);
-                        } else {
-                            // App not ready, queue for later
-                            pendingUrlsRef.current.push(...urls);
-                        }
-                    }
-                })
-                .catch((error) => {
-                    console.error('[DeepLink] Failed to get current URLs:', error);
-                });
+        let disposed = false;
+        const receive = (urls: string[] | null) => {
+            if (disposed) return;
+            for (const url of urls ?? []) {
+                if (ready.current) void handleDeepLink(url);
+                else pending.current.add(url);
+            }
+        };
+        const registrations = [
+            onOpenUrl(receive),
+            listen<string>('single-instance-deep-link', event => receive([event.payload]), {target: 'main'}),
+        ];
+        const unlisteners: (() => void)[] = [];
+        for (const registration of registrations) {
+            registration.then(stop => {
+                if (disposed) stop();
+                else unlisteners.push(stop);
+            }).catch(() => console.error('[DeepLink] Failed to register URL listener'));
         }
-
-        // Listen for deep links while app is running (only register once)
-        let cleanupDeepLink: (() => void) | null = null;
-        let cleanupSingleInstance: (() => void) | null = null;
-
-        if (!listenerRegisteredRef.current) {
-            listenerRegisteredRef.current = true;
-            
-            // Listen for deep links via deep-link plugin
-            onOpenUrl((urls) => {
-                // Check if app is ready at the time of receiving the URL
-                if (AppInitializer.isCoreReady()) {
-                    urls.forEach(handleDeepLink);
-                } else {
-                    pendingUrlsRef.current.push(...urls);
-                }
-            })
-                .then((unlisten) => {
-                    cleanupDeepLink = unlisten;
-                })
-                .catch((error) => {
-                    console.error('[DeepLink] Failed to register URL listener:', error);
-                });
-            
-            // Listen for deep links from single-instance plugin
-            // When app is already running, the second instance's URL is passed via this event
-            listen<string>('single-instance-deep-link', (event) => {
-                const url = event.payload;
-                if (AppInitializer.isCoreReady()) {
-                    handleDeepLink(url);
-                } else {
-                    pendingUrlsRef.current.push(url);
-                }
-            })
-                .then((unlisten) => {
-                    cleanupSingleInstance = unlisten;
-                })
-                .catch((error) => {
-                    console.error('[DeepLink] Failed to register single-instance listener:', error);
-                });
-        }
-
+        getCurrent().then(receive).catch(() => console.error('[DeepLink] Failed to get startup URLs'));
         return () => {
-            if (cleanupDeepLink) {
-                cleanupDeepLink();
-            }
-            if (cleanupSingleInstance) {
-                cleanupSingleInstance();
-            }
-            listenerRegisteredRef.current = false;
+            disposed = true;
+            unlisteners.forEach(stop => stop());
         };
     }, []);
 }
 
-/**
- * Handle a deep link URL
- * @param url The deep link URL to process
- */
+const activeDownloads = new Set<string>();
+
 async function handleDeepLink(url: string) {
-    // Check if this is an OAuth callback
-    if (url.includes('oauth/callback')) {
-        const params = OAuthService.parseOAuthUrl(url);
-        if (params) {
-            try {
-                await OAuthService.processOAuthCallback(params);
-                console.log('[DeepLink] OAuth callback processed successfully');
-            } catch (error) {
-                console.error('[DeepLink] OAuth callback processing failed:', error);
+    if (/^nxm:\/\//i.test(url)) {
+        const link = NexusModsApi.parseModLinks(url);
+        if (!link?.fileId) return void message.error(t('nexusmods.invalidNxmLink'));
+        if (!link.key || !link.expires) return void message.warning(t('nexusmods.nxmCredentialsRequired'));
+        if (link.expires <= Date.now() / 1000) return void message.warning(t('nexusmods.downloadLinkExpired'));
+        const id = `${link.domain}/${link.modId}/${link.fileId}`;
+        if (activeDownloads.has(id)) return;
+        activeDownloads.add(id);
+        try {
+            if (!await NexusModsApi.isAuthenticated()) return void message.warning(t('nexusmods.apiKeyRequired'));
+            const profile = await (await IoC.get(ProfileService)).ensureActiveProfile();
+            const folders = await (await StorageAPI.getProfiles()).getProfileFolders(profile.id!);
+            const folder = folders.find(f => !f.parentFolderId);
+            if (!folder?.id) return void message.error(t('modImport.selectGroup'));
+            message.info(t('nexusmods.receivedNxmLink'));
+            const outcome = await homeService.addNexusMod(link, {profileId: profile.id!, folderId: folder.id})
+                .finally(() => emitVoidEvent('mods-added'));
+            if (outcome.reason) {
+                message.error(t(outcome.reason));
+                await operationStatus(t(outcome.reason), 'error');
+            } else {
+                message.success(t('nexusmods.downloadComplete'));
+                await operationStatus(t('nexusmods.downloadComplete'), 'success');
             }
-        } else {
-            console.warn('[DeepLink] Failed to parse OAuth URL');
+        } catch (error) {
+            reportError(t('nexusmods.resolveNxmFailed'), error);
+            await operationStatus(t('nexusmods.resolveNxmFailed'), 'error');
+        } finally {
+            activeDownloads.delete(id);
+        }
+        return;
+    }
+    if (url.startsWith('mintcat://') && url.includes('oauth/callback')) {
+        const params = OAuthService.parseOAuthUrl(url);
+        if (!params) return;
+        try {
+            await OAuthService.processOAuthCallback(params);
+        } catch {
+            console.error('[DeepLink] OAuth callback processing failed');
         }
     }
 }

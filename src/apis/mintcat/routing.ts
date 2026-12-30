@@ -1,147 +1,143 @@
+import { invoke } from '@tauri-apps/api/core';
+import i18n from '@/locales/i18n';
 import { StorageAPI } from '@/storage';
-import { NetworkApi } from '@/apis/NetworkApi';
-import { NetworkRequestError } from '@/services/network';
-import {
-    getMintcatApiOriginLanguageFallback,
-    getMintcatOriginByPresetId,
-    isMintcatApiOriginId,
-    MintCatApiUrls,
-    MINTCAT_API_ORIGINS,
-    type MintcatApiOriginId,
-    normalizeMintcatApiOrigin,
-    setMintcatApiResolvedOrigin,
-} from './urls';
+import gameAssets from './gameAssets.json';
+import type { UpdateCheckManifestItem, UpdateManifest } from './types';
 
-export type MintcatServerMode = 'auto' | MintcatApiOriginId | 'custom';
+const SERVER_MODE_KEY = 'network.server_mode';
+const AUTO_ORIGIN_KEY = 'network.auto_best_origin';
 
-export const NETWORK_SERVER_MODE_KEY = 'network.server_mode';
-/** 自动模式下上次探测选中的最优 origin */
-export const NETWORK_SERVER_AUTO_ORIGIN_KEY = 'network.auto_best_origin';
+export const MINTCAT_RELEASE_ORIGINS = [
+    { id: 'mainland', manifestUrl: gameAssets.manifestUrl, labelKey: 'China Mainland Node Hangzhou' },
+    { id: 'global', manifestUrl: gameAssets.manifestUrlSg, labelKey: 'International Node Singapore' },
+] as const;
+
+type ReleaseOrigin = (typeof MINTCAT_RELEASE_ORIGINS)[number];
+export type MintcatServerMode = 'auto' | ReleaseOrigin['id'];
 
 export interface ProbeResult {
-    /** 用于展示：内置节点 id；单点探测时初始化为 unknown */
-    key: MintcatApiOriginId | 'unknown';
-    origin: string;
-    ok: boolean;
+    origin: ReleaseOrigin;
     latencyMs?: number;
     error?: string;
 }
 
-/**
- * 使用 release check 做真实探测，避免只 ping 成功但业务接口已异常的节点被误判为可用。
- */
-export async function probeOrigin(origin: string, timeoutMs = 4000): Promise<ProbeResult> {
-    const normalized = normalizeMintcatApiOrigin(origin);
-    const url = buildReleaseProbeUrl(normalized);
+interface ReleaseRoute {
+    mode: MintcatServerMode;
+    origin: ReleaseOrigin;
+    probing?: Promise<UpdateCheckManifestItem[] | undefined>;
+    manifest?: Promise<UpdateManifest>;
+    redirect?: (next: Promise<UpdateManifest>) => void;
+}
+
+function languageFallback(): ReleaseOrigin {
+    return MINTCAT_RELEASE_ORIGINS[i18n.language?.startsWith('zh') ? 0 : 1];
+}
+
+let current: ReleaseRoute = { mode: 'auto', origin: languageFallback() };
+
+export function getReleaseServerMode(): MintcatServerMode {
+    return current.mode;
+}
+
+/** 探测与实际更新共用 Rust 的直连策略、系统/手动代理和重试预算。 */
+async function requestManifest(origin: ReleaseOrigin, timeoutMs?: number): Promise<UpdateCheckManifestItem[]> {
+    const rows = await invoke<UpdateCheckManifestItem[]>('fetch_update_manifest', { url: origin.manifestUrl, timeoutMs });
+    if (!Array.isArray(rows) || !rows.length || !rows.every(row =>
+        typeof row?.latestVersion === 'string' && row.latestVersion.trim() &&
+        (typeof row.name === 'string' || typeof row.type === 'string')
+    )) {
+        throw new Error('Invalid update manifest');
+    }
+    return rows;
+}
+
+async function probe(origin: ReleaseOrigin): Promise<ProbeResult & { manifest?: UpdateCheckManifestItem[] }> {
     const started = performance.now();
     try {
-        const result = await NetworkApi.request<unknown>({
-            url,
-            method: 'GET',
-            timeoutMs,
-            maxTry: 1,
-            proxyPolicy: 'direct',
-            parseAs: 'json',
-        });
-        const response = result.response;
-        const latencyMs = Math.round(performance.now() - started);
-        if (!response.ok) {
-            return { key: 'unknown', origin: normalized, ok: false, error: `HTTP ${response.status}` };
-        }
-        if (!isReleaseProbeResponse(result.data)) {
-            return { key: 'unknown', origin: normalized, ok: false, error: 'Invalid release response' };
-        }
-        return { key: 'unknown', origin: normalized, ok: true, latencyMs };
-    } catch (e) {
-        return {
-            key: 'unknown',
-            origin: normalized,
-            ok: false,
-            error: e instanceof NetworkRequestError ? e.code : 'network',
-        };
+        const manifest = await requestManifest(origin, 4000);
+        return { origin, manifest, latencyMs: Math.round(performance.now() - started) };
+    } catch (error) {
+        const { code, status } = (error ?? {}) as { code?: string; status?: number };
+        const message = typeof status === 'number' ? `HTTP ${status}` : 'Unreachable';
+        return { origin, error: code === 'timeout' ? 'Timeout' : message };
     }
 }
 
-function buildReleaseProbeUrl(origin: string): string {
-    const params = new URLSearchParams({
-        currentVersion: '0',
-        appType: 'mintcat',
-        platform: 'windows',
-        channel: 'stable',
-    });
-    return `${MintCatApiUrls.releases.checkUpdate(origin)}?${params.toString()}`;
+/** 手动测试只报告连通性，不改变正在使用的节点或清单。 */
+export async function probeAllUpdateManifests(): Promise<ProbeResult[]> {
+    const results = await Promise.all(MINTCAT_RELEASE_ORIGINS.map(probe));
+    return results.map(({ origin, latencyMs, error }) => ({ origin, latencyMs, error }));
 }
 
-function isReleaseProbeResponse(value: unknown): value is { hasUpdate: boolean } {
-    if (typeof value !== 'object' || value == null) {
-        return false;
-    }
-    return typeof (value as { hasUpdate?: unknown }).hasUpdate === 'boolean';
-}
-
-/** 并行探测全部内置 API 节点 */
-export async function probeAllOrigins(options?: { timeoutMs?: number }): Promise<ProbeResult[]> {
-    const timeoutMs = options?.timeoutMs ?? 4000;
-
-    const tasks: Promise<ProbeResult>[] = MINTCAT_API_ORIGINS.map(async (row) => {
-        const r = await probeOrigin(row.origin, timeoutMs);
-        return { ...r, key: row.id };
-    });
-
-    const settled = await Promise.allSettled(tasks);
-    const out: ProbeResult[] = [];
-    for (const s of settled) {
-        if (s.status === 'fulfilled') {
-            out.push(s.value);
-        }
-    }
-    return out;
-}
-
-/** 在探测结果中选延迟最小的可达 origin；全部失败返回 null */
-export function pickFastestReachableOrigin(results: ProbeResult[]): string | null {
-    const ok = results.filter((r) => r.ok && r.latencyMs != null);
-    if (ok.length === 0) {
-        return null;
-    }
-    ok.sort((a, b) => (a.latencyMs ?? 0) - (b.latencyMs ?? 0));
-    return ok[0].origin;
-}
-
-/** Startup and Settings must pick the same trusted relay as the API origin. */
-export async function applyMintcatApiRouting(): Promise<void> {
+async function selectAutomatically(route: ReleaseRoute): Promise<UpdateCheckManifestItem[] | undefined> {
     const settings = await StorageAPI.getSettings();
-    const mode = (await settings.getValue(NETWORK_SERVER_MODE_KEY))?.trim();
-    if (isMintcatApiOriginId(mode)) {
-        await setMintcatApiResolvedOrigin(getMintcatOriginByPresetId(mode));
-        return;
-    }
+    const cached = (await settings.getValue(AUTO_ORIGIN_KEY))?.trim();
+    const preferred = MINTCAT_RELEASE_ORIGINS.find(node => node.manifestUrl === cached) ?? route.origin;
+    if (route !== current) return;
+    const results = await Promise.all(MINTCAT_RELEASE_ORIGINS.map(probe));
+    if (route !== current) return;
 
-    const cached = (await settings.getValue(NETWORK_SERVER_AUTO_ORIGIN_KEY))?.trim();
-    const known = MINTCAT_API_ORIGINS.find(row => row.origin === cached);
-    const origin = known && (await probeOrigin(known.origin, 1500)).ok
-        ? known.origin : getMintcatApiOriginLanguageFallback();
-    if (isMintcatApiOriginId((await settings.getValue(NETWORK_SERVER_MODE_KEY))?.trim())) return;
-    await setMintcatApiResolvedOrigin(origin);
-    void refreshAutoMintcatApiRoutingInBackground();
+    // 只信任内置清单，缓存只在延迟相同且本次探测成功时优先。全失败时保留语言默认节点。
+    const best = results.filter(result => result.manifest).sort((a, b) =>
+        a.latencyMs - b.latencyMs || Number(b.origin === preferred) - Number(a.origin === preferred)
+    )[0];
+    if (!best) return;
+    route.origin = best.origin;
+    if (cached !== best.origin.manifestUrl) {
+        await settings.setValue(AUTO_ORIGIN_KEY, best.origin.manifestUrl).catch(() => {
+            console.warn('[mintcat routing] Unable to cache the selected resource server');
+        });
+    }
+    return best.manifest;
 }
 
-/** 自动模式下后台重新探测并更新缓存（供启动与设置页复用） */
-export async function refreshAutoMintcatApiRoutingInBackground(): Promise<void> {
-    try {
-        const settings = await StorageAPI.getSettings();
-        const isAuto = async () => ((await settings.getValue(NETWORK_SERVER_MODE_KEY))?.trim() || 'auto') === 'auto';
-        if (!await isAuto()) {
-            return;
-        }
-        const results = await probeAllOrigins();
-        const best = pickFastestReachableOrigin(results);
-        // A manual selection made while probes were running must take precedence.
-        if (best && await isAuto()) {
-            await setMintcatApiResolvedOrigin(best);
-            await settings.setValue(NETWORK_SERVER_AUTO_ORIGIN_KEY, best);
-        }
-    } catch {
-        console.warn('[mintcat routing] Background API re-probe failed');
+function activate(mode: MintcatServerMode): void {
+    // 每次切换都创建独立缓存，切回同一个 URL 也不能接收上一次请求的结果。
+    const origin = MINTCAT_RELEASE_ORIGINS.find(node => node.id === mode) ?? languageFallback();
+    const previous = current;
+    current = { mode, origin };
+    if (mode === 'auto') {
+        current.probing = selectAutomatically(current).catch(() => {
+            console.warn('[mintcat routing] Automatic resource selection failed');
+            return undefined;
+        });
     }
+    // 请求尚未完成时，让所有等待者直接跟随新线路，不必等旧节点超时。
+    previous.redirect?.(getUpdateManifest());
+}
+
+export async function initializeReleaseRouting(): Promise<void> {
+    const settings = await StorageAPI.getSettings();
+    const saved = (await settings.getValue(SERVER_MODE_KEY))?.trim();
+    const mode = saved === 'zh' || saved === 'mainland' ? 'mainland' : saved === 'global' ? 'global' : 'auto';
+    if (saved && saved !== mode) await settings.setValue(SERVER_MODE_KEY, mode);
+    activate(mode);
+}
+
+export async function setReleaseServerMode(mode: MintcatServerMode): Promise<void> {
+    const settings = await StorageAPI.getSettings();
+    await settings.setValue(SERVER_MODE_KEY, mode);
+    activate(mode);
+}
+
+async function loadManifest(route: ReleaseRoute, resolve: (manifest: UpdateManifest) => void): Promise<void> {
+    const probed = await route.probing;
+    if (route !== current) return;
+    const items = probed ?? await requestManifest(route.origin);
+    if (route === current) resolve({ items, manifestUrl: route.origin.manifestUrl });
+}
+
+/** 同一路线共享一次请求；失败后允许下次按需拉取。清单与相对路径基址始终成对返回。 */
+export function getUpdateManifest(): Promise<UpdateManifest> {
+    const route = current;
+    // ES2020 WebView 没有 Promise.withResolvers，保存当前请求的 resolve 供 activate 切换。
+    return route.manifest ??= new Promise<UpdateManifest>((resolve, reject) => {
+        route.redirect = resolve;
+        loadManifest(route, resolve).catch(reject);
+    }).catch(() => {
+        route.manifest = undefined;
+        throw new Error('error.release_check_network');
+    }).finally(() => {
+        route.redirect = undefined;
+    });
 }

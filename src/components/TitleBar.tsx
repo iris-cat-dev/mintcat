@@ -138,8 +138,8 @@ class TitleBar extends React.Component<any, any> {
         this.unlistenConfigImported = await listenEvent('config-imported', () => {
             this.loadActiveGame();
         });
-        this.unlistenUserSettingOpen = await listenEvent('user-setting-dialog-open', () => {
-            this.userSettingDialogRef.current?.show();
+        this.unlistenUserSettingOpen = await listenEvent('user-setting-dialog-open', platform => {
+            this.userSettingDialogRef.current?.show(platform);
         });
         this.unlistenModioUnauthorized = await listenEvent('modio-unauthorized', (errorMessage: string) => {
             const key = 'modio-unauthorized';
@@ -151,7 +151,7 @@ class TitleBar extends React.Component<any, any> {
                         {' '}
                         <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={() => {
                             message.destroy(key);
-                            this.userSettingDialogRef.current?.show();
+                            this.userSettingDialogRef.current?.show('mod.io');
                         }}>
                             {t("Open User Management")}
                         </Button>

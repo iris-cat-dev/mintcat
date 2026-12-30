@@ -47,7 +47,7 @@ pub enum RelayMode {
     Disabled,
 }
 
-const ORIGINS: [&str; 2] = ["https://api.v1st.net", "https://api.mintcat.work"];
+const RELAY_ORIGIN: &str = "https://api.mintcat.work";
 
 #[derive(Clone, Copy)]
 struct Routing {
@@ -59,7 +59,7 @@ impl Default for Routing {
     fn default() -> Self {
         Self {
             mode: RelayMode::Auto,
-            origin: ORIGINS[1],
+            origin: RELAY_ORIGIN,
         }
     }
 }
@@ -67,9 +67,8 @@ impl Default for Routing {
 impl Routing {
     fn use_relay(self, url: &Url, policy: RoutePolicy, attempt: u32) -> bool {
         if matches!(policy, RoutePolicy::Direct)
-            || ORIGINS
-                .iter()
-                .any(|origin| origin.strip_prefix("https://") == url.host_str())
+            || url.host_str() == RELAY_ORIGIN.strip_prefix("https://")
+            || url.host_str() == Some("api.v1st.net")
         {
             return false;
         }
@@ -113,6 +112,16 @@ impl NetworkService {
         {
             return Err(NetworkError::InvalidRequest);
         }
+        // Nexus CDN links carry a per-user download signature. Never send that
+        // URL to the relay (including on retries) or follow it off the CDN.
+        let (policy, redirect) = if url
+            .domain()
+            .is_some_and(|host| host == "nexus-cdn.com" || host.ends_with(".nexus-cdn.com"))
+        {
+            (RoutePolicy::Direct, Redirect::Error)
+        } else {
+            (policy, redirect)
+        };
         let attempts = if matches!(method, Method::GET | Method::HEAD) {
             max_try.unwrap_or(2).max(1)
         } else {
@@ -187,22 +196,8 @@ pub fn set_network_proxy(state: State<'_, NetworkService>, proxy: Option<String>
 }
 
 #[tauri::command]
-pub fn set_network_route(
-    state: State<'_, NetworkService>,
-    mode: Option<RelayMode>,
-    origin: Option<String>,
-) -> Result<(), &'static str> {
-    let mut state = state.state();
-    if let Some(origin) = origin {
-        state.routing.origin = ORIGINS
-            .into_iter()
-            .find(|&value| value == origin)
-            .ok_or("Invalid API origin")?;
-    }
-    if let Some(mode) = mode {
-        state.routing.mode = mode;
-    }
-    Ok(())
+pub fn set_network_route(state: State<'_, NetworkService>, mode: RelayMode) {
+    state.state().routing.mode = mode;
 }
 
 #[derive(Serialize)]
@@ -227,19 +222,18 @@ pub fn updater_options(state: State<'_, NetworkService>) -> UpdaterOptions {
 pub async fn fetch_update_manifest(
     state: State<'_, NetworkService>,
     url: String,
-) -> Result<Vec<serde_json::Value>, String> {
+    timeout_ms: Option<u64>,
+) -> Result<Vec<serde_json::Value>, request::RequestError> {
     // This manifest supplies the expected hashes. Do not let the same relay
     // provide both the trust metadata and the binary it authenticates.
-    let transfer = state
-        .request(
-            Method::GET,
-            &url,
-            RoutePolicy::Direct,
-            Redirect::Follow,
-            Some(MANIFEST_MS),
-            None,
-        )
-        .map_err(|e| e.to_string())?;
+    let transfer = state.request(
+        Method::GET,
+        &url,
+        RoutePolicy::Direct,
+        Redirect::Follow,
+        Some(timeout_ms.unwrap_or(MANIFEST_MS).min(MANIFEST_MS)),
+        None,
+    )?;
     let bytes = transfer
         .run(|request, _| async move {
             let response = successful(
@@ -250,7 +244,6 @@ pub async fn fetch_update_manifest(
             )?;
             Ok(response.bytes().await?)
         })
-        .await
-        .map_err(|e| e.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|_| "Invalid update manifest".to_string())
+        .await?;
+    serde_json::from_slice(&bytes).map_err(|_| NetworkError::Integrity.into())
 }

@@ -53,29 +53,16 @@ export class ModcatSearchProvider implements ISearchProvider {
     public async search(params: SearchParams): Promise<SearchResult> {
         const { query, page, pageSize, modcatGameId } = params;
 
-        try {
-            const modList = await ModcatApi.getModList(page, pageSize, query || undefined, modcatGameId);
-            const items = modList.map((mod) => this.mapModToSearchResult(mod));
-
-            return {
-                items,
-                total: items.length,
-                page,
-                pageSize,
-                hasMore: items.length === pageSize,
-                source: SearchSource.MODCAT,
-            };
-        } catch (error) {
-            console.error('ModcatSearchProvider search error:', error);
-            return {
-                items: [],
-                total: 0,
-                page,
-                pageSize,
-                hasMore: false,
-                source: SearchSource.MODCAT,
-            };
-        }
+        const modList = await ModcatApi.getModList(page, pageSize, query || undefined, modcatGameId);
+        const items = modList.map((mod) => this.mapModToSearchResult(mod));
+        return {
+            items,
+            total: items.length,
+            page,
+            pageSize,
+            hasMore: items.length === pageSize,
+            source: SearchSource.MODCAT,
+        };
     }
 
     /**

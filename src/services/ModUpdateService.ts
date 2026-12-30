@@ -3,6 +3,7 @@ import { t } from "i18next";
 import { exists } from "@tauri-apps/plugin-fs";
 import { ModioApi } from "@/apis/modio";
 import { ModcatApi, MODCAT_PLATFORM } from "@/apis/modcat";
+import {NEXUSMODS_PLATFORM, NexusModsApi, type NexusModsParsedUrl} from "@/apis/nexusmods";
 import { ModSourceType } from "@/models/mod/types";
 import { TimeUtils } from "@/utils/TimeUtils.ts";
 import { StorageAPI } from "@/storage";
@@ -51,7 +52,8 @@ export class ModUpdateService {
     }
 
     public static isOnlineMod(mod: CompleteModData): boolean {
-        return mod.sourceType === ModSourceType.Modio || mod.sourceType === MODCAT_PLATFORM;
+        return mod.sourceType === ModSourceType.Modio || mod.sourceType === MODCAT_PLATFORM ||
+            mod.sourceType === NEXUSMODS_PLATFORM;
     }
 
     public static async needsOnlineModDownload(mod: CompleteModData): Promise<boolean> {
@@ -94,7 +96,8 @@ export class ModUpdateService {
     }
 
     /** 同一窗口的单项更新、批量更新和安装补下载共用三个名额。 */
-    public static async updateModFile(mod: CompleteModData, original = mod, selection?: VersionSelection): Promise<CompleteModData> {
+    public static async updateModFile(mod: CompleteModData, original = mod, selection?: VersionSelection,
+                                      nexusCredential?: NexusModsParsedUrl): Promise<CompleteModData> {
         const id = mod.modId!;
         const target = JSON.stringify([mod.gameId, mod.sourceType, mod.nameId, mod.version?.currentVersion,
             mod.download?.downloadUrl, mod.download?.fileSize, mod.status?.onlineUpdateDate, selection]);
@@ -104,7 +107,7 @@ export class ModUpdateService {
             return existing.task;
         }
 
-        const task = this.transfer(mod, original, selection);
+        const task = this.transfer(mod, original, selection, nexusCredential);
         this.transfers.set(id, {target, task});
         try {
             return await task;
@@ -113,7 +116,8 @@ export class ModUpdateService {
         }
     }
 
-    private static async transfer(mod: CompleteModData, original: CompleteModData, selection?: VersionSelection): Promise<CompleteModData> {
+    private static async transfer(mod: CompleteModData, original: CompleteModData, selection?: VersionSelection,
+                                  nexusCredential?: NexusModsParsedUrl): Promise<CompleteModData> {
         if (this.active < DOWNLOAD_LIMIT) this.active++;
         else await new Promise<void>(resolve => this.waiting.push(resolve));
 
@@ -126,9 +130,11 @@ export class ModUpdateService {
                 // 100% 要等文件校验和结果提交完成。
                 if (size > 0) this.setProgress(modId, Math.min(99, Math.floor(loaded * 100 / size)));
             };
-            const {cachePath, downloaded} = mod.sourceType === MODCAT_PLATFORM
-                ? await ModcatApi.downloadModFile(mod, progress)
-                : await ModioApi.downloadModFile(mod, progress, selection?.pinned ? selection.fileId : undefined);
+            const {cachePath, downloaded} = await (mod.sourceType === NEXUSMODS_PLATFORM
+                ? NexusModsApi.downloadModFile(mod, progress, nexusCredential)
+                : mod.sourceType === MODCAT_PLATFORM
+                    ? ModcatApi.downloadModFile(mod, progress)
+                    : ModioApi.downloadModFile(mod, progress, selection?.pinned ? selection.fileId : undefined));
             if (!cachePath || !await exists(cachePath)) throw new Error(`${t("File Not Found")}: ${mod.displayName}`);
 
             const committed = await invoke<boolean>("commit_mod_download", {receipt: {

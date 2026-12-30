@@ -45,29 +45,16 @@ export class ModioSearchProvider implements ISearchProvider {
     public async search(params: SearchParams): Promise<SearchResult> {
         const {query, page, pageSize, sortBy, sortOrder} = params;
 
-        try {
-            const modList = await ModioApi.getModList(page, pageSize, query || undefined, sortBy, sortOrder);
-            const items = modList.map((mod) => this.mapModInfoToSearchResult(mod));
-
-            return {
-                items,
-                total: items.length, // mod.io API 不返回总数，这里用当前数量
-                page,
-                pageSize,
-                hasMore: items.length === pageSize,
-                source: SearchSource.MODIO,
-            };
-        } catch (error) {
-            console.error('ModioSearchProvider search error:', error);
-            return {
-                items: [],
-                total: 0,
-                page,
-                pageSize,
-                hasMore: false,
-                source: SearchSource.MODIO,
-            };
-        }
+        const modList = await ModioApi.getModList(page, pageSize, query || undefined, sortBy, sortOrder);
+        const items = modList.map((mod) => this.mapModInfoToSearchResult(mod));
+        return {
+            items,
+            total: items.length, // mod.io API 不返回总数，这里用当前数量
+            page,
+            pageSize,
+            hasMore: items.length === pageSize,
+            source: SearchSource.MODIO,
+        };
     }
 
     /**

@@ -29,7 +29,7 @@ fn failed_import_leaves_no_library_item_and_repeating_an_import_keeps_the_origin
         source: "Local".into(), name_id: "tools.pak".into(), platform_id: 0,
         url: "/tools.pak".into(), display_name: "tools".into(), tags: vec![],
         approval: String::new(), version: "-".into(), versions: vec![],
-        download_url: String::new(), file_size: 200, updated: 99,
+        download_url: String::new(), file_size: 200, updated: 99, selected_file: None,
     });
     db.execute_batch("CREATE TRIGGER deny BEFORE INSERT ON profile_mods BEGIN SELECT RAISE(ABORT,'full'); END;")?;
     assert!(change(&mut db, 1, |tree| tree.append(1, local())).is_err());
@@ -41,6 +41,28 @@ fn failed_import_leaves_no_library_item_and_repeating_an_import_keeps_the_origin
         "SELECT 1 FROM profile_mods p JOIN mod_downloads d USING(mod_id) JOIN mod_status s USING(mod_id)
          WHERE p.profile_id=1 AND p.parent_folder_id=1 AND p.sort_order=2 AND d.cache_path='/tools.pak'
          AND d.download_progress=100 AND s.last_update_date=99"
+    )?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn nexus_file_links_pin_only_the_new_member_and_reject_other_games() -> Result<()> {
+    let mut db = fixture(":memory:".as_ref())?;
+    let link = |domain: &str, file_id: u64| ImportItem::New(ImportMod {
+        source: "nexusmods".into(), name_id: format!("{domain}-42"), platform_id: 42,
+        url: format!("https://www.nexusmods.com/{domain}/mods/42"), display_name: "HUD".into(),
+        tags: vec![], approval: String::new(), version: "2".into(), versions: vec![],
+        download_url: format!("https://www.nexusmods.com/{domain}/mods/42?tab=files&file_id=210"),
+        file_size: 230, updated: 99,
+        selected_file: Some(SelectedFile { file_id, version: "1".into(), size: 150 }),
+    });
+    assert!(change(&mut db, 1, |t| t.append(1, link("deeprockgalacticroguecore", 11))).is_err());
+    assert!(change(&mut db, 1, |t| t.append(1, link("deeprockgalactic", 11)))?);
+    assert!(!change(&mut db, 1, |t| t.append(2, link("deeprockgalactic", 12)))?);
+    assert!(db.prepare(
+        "SELECT 1 FROM profile_mods p JOIN profile_mod_files f ON f.profile_mod_id=p.id
+         JOIN mod_versions v ON p.mod_id=v.mod_id WHERE p.parent_folder_id=1 AND p.used_version='1'
+         AND f.file_id='11' AND f.cache_path='' AND v.current_version='2'"
     )?.exists([])?);
     Ok(())
 }

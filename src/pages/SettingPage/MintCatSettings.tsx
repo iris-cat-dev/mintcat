@@ -43,6 +43,7 @@ export function MintCatSettings() {
     const [configDirectory, setConfigDirectory] = React.useState<string>("");
     const [cacheDirectory, setCacheDirectory] = React.useState<string>("");
     const [ue4ss, setUe4ss] = React.useState<Ue4ssSetting>(UE4SS_SETTING_ENABLED);
+    const [compressModPak, setCompressModPak] = React.useState(false);
     const [releaseChannel, setReleaseChannel] = React.useState<ReleaseChannel>(DEFAULT_RELEASE_CHANNEL);
     const [clipboardMonitor, setClipboardMonitor] = React.useState<boolean>(true);
 
@@ -133,6 +134,12 @@ export function MintCatSettings() {
         await settings.setValue('ue4ss', value);
     }
 
+    const onCompressModPakChange = async (checked: boolean) => {
+        const settings = await StorageAPI.getSettings();
+        await settings.setIntegratorCompressModPak(checked);
+        setCompressModPak(checked);
+    }
+
     const onClipboardMonitorChange = async (checked: boolean) => {
         setClipboardMonitor(checked);
         const settings = await StorageAPI.getSettings();
@@ -165,6 +172,7 @@ export function MintCatSettings() {
         setCacheDirectory(await settings.getCachePath());
         const ue4ssValue = await settings.getValue('ue4ss');
         setUe4ss(normalizeUe4ssSetting(ue4ssValue));
+        setCompressModPak(await settings.getIntegratorCompressModPak());
         setReleaseChannel(await settings.getReleaseChannel());
         setClipboardMonitor(await settings.getClipboardMonitorEnabled());
     }, []);
@@ -265,6 +273,11 @@ export function MintCatSettings() {
                                         label: t("Disable"),
                                     },
                                 ]}/>
+                    </Form.Item>
+                    <Form.Item label={t("Compress Mod Pak")}>
+                        <Switch checked={compressModPak}
+                                onChange={onCompressModPakChange}
+                        />
                     </Form.Item>
                     <Form.Item label={t("Dev Tools")}>
                         <Button type="dashed"

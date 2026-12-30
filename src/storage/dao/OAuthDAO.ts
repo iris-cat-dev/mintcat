@@ -106,9 +106,9 @@ export class OAuthDAO {
             }).returning();
 
             return result.length > 0 ? this.mapToOAuthData(result[0]) : null;
-        } catch (error) {
-            console.error('创建OAuth记录失败:', error);
-            throw error;
+        } catch {
+            // Database errors may echo bound credentials.
+            throw new Error('Could not create credential record');
         }
     }
 
@@ -131,8 +131,7 @@ export class OAuthDAO {
                 .where(eq(oauths.id, id));
 
             return true;
-        } catch (error) {
-            console.error(`更新OAuth记录失败 [ID: ${id}]:`, error);
+        } catch {
             return false;
         }
     }
@@ -156,8 +155,7 @@ export class OAuthDAO {
             // 注意：不再查找相同 uid 或相同 platform 的其他记录进行覆盖
             // 每个 (uid, platform) 组合应该是独立的
             return await this.createOAuth({uid, platform, oauth});
-        } catch (error) {
-            console.error(`更新或创建OAuth记录失败 [UID: ${uid}, 平台: ${platform}]:`, error);
+        } catch {
             return null;
         }
     }

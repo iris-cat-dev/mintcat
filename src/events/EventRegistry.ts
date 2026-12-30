@@ -65,8 +65,8 @@ export interface EventPayloads {
   /** 选择游戏对话框打开 */
   'select-game-dialog-open': void;
 
-  /** 用户设置对话框打开 */
-  'user-setting-dialog-open': void;
+  /** 从认证提示进入对应平台的设置页签 */
+  'user-setting-dialog-open': 'mintcat' | 'mod.io' | 'modcat' | 'nexusmods';
 
   /** mod.io 未授权/授权错误，payload 为错误信息，用于展示带「前往用户管理」的提示 */
   'modio-unauthorized': string;

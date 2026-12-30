@@ -2,7 +2,7 @@ import { t } from 'i18next';
 import { ITask, ITaskContext, Task } from 'tauri-plugin-task-queue';
 import { invoke } from '@tauri-apps/api/core';
 import packageJson from '../../package.json';
-import { getDownloadUrl, prefetchUpdateManifest, type UpdateCheckManifestItem } from '@/apis/mintcat';
+import { getDownloadUrl, getUpdateManifest, type UpdateManifest, type UpdateCheckManifestItem } from '@/apis/mintcat';
 import { compareVersion } from '@/apis/mintcat/release';
 import { StorageAPI } from '@/storage';
 
@@ -37,9 +37,9 @@ export class StartupUpdateCheckTask implements ITask {
         await context.setMessage(t('Checking updates...'));
         await context.updateProgress(10);
 
-        let manifest: UpdateCheckManifestItem[];
+        let manifest: UpdateManifest;
         try {
-            manifest = await prefetchUpdateManifest();
+            manifest = await getUpdateManifest();
         } catch {
             await context.setMessage(t('error.release_check_network'), 'warning');
             await context.updateProgress(100);
@@ -50,7 +50,7 @@ export class StartupUpdateCheckTask implements ITask {
         try {
             const settings = await StorageAPI.getSettings();
             const channel = await settings.getReleaseChannel();
-            const frontend = findFrontendUpdate(manifest, channel);
+            const frontend = findFrontendUpdate(manifest.items, channel);
 
             if (frontend?.latestVersion) {
                 const status = await invoke<FrontendUpdateStatus>('get_frontend_update_status');
@@ -64,7 +64,7 @@ export class StartupUpdateCheckTask implements ITask {
                         await invoke('install_frontend_update_from_manifest', {
                             manifest: {
                                 version: frontend.latestVersion,
-                                url: getDownloadUrl(url),
+                                url: getDownloadUrl(url, manifest.manifestUrl),
                                 sha256: frontend.sha256,
                                 md5: frontend.md5,
                                 checksum: frontend.checksum,

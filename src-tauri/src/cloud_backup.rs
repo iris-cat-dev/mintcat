@@ -49,6 +49,8 @@ fn export_library(source: &Path, destination: &Path) -> Result<()> {
                        THEN substr(url, 1, min(instr(url || '?', '?'), instr(url || '#', '#')) - 1)
                      WHEN lower(source_type) IN ('modio', 'mod.io') THEN 'modio://' || mod_id || '/' || name_id
                      WHEN lower(source_type) = 'modcat' THEN 'https://modcat.top/#/modDetail?ModId=' || name_id
+                     WHEN lower(source_type) = 'nexusmods' AND url LIKE 'https://www.nexusmods.com/%/mods/%'
+                       THEN substr(url, 1, min(instr(url || '?', '?'), instr(url || '#', '#')) - 1)
                      ELSE 'local://' || mod_id || '/' || original_name
                    END AS url,
                    source_type, tags, approval_status, depend_mod_id, created_at, updated_at

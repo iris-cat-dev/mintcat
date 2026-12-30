@@ -27,7 +27,7 @@ export function registerIoC(): void {
 
     IoC.register(
         AuthResolver,
-        async () => new AuthResolver()
+        async () => new AuthResolver(await StorageAPI.getOAuths())
     );
 
     IoC.register(

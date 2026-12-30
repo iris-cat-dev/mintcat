@@ -40,7 +40,8 @@ export class IntegrateApi  {
         skipUe4ss: boolean = false,
         ue4ssZipPath?: string,
         drgZipPath?: string,
-        rcZipPath?: string
+        rcZipPath?: string,
+        compressModPak: boolean = false
     ) {
         // Receiver-only installs and failed preflights can finish before invoke returns.
         let finish!: (error: EventPayload<'install-error'> | null) => void;
@@ -56,6 +57,7 @@ export class IntegrateApi  {
                 ue4ssZipPath: ue4ssZipPath ?? null,
                 drgZipPath: drgZipPath ?? null,
                 rcZipPath: rcZipPath ?? null,
+                compressModPak,
             });
             const payload = await result;
             if (payload === null) return true;

@@ -12,6 +12,7 @@ import {
     type MintcatProxyMode,
 } from '@/services/network';
 
+const INTEGRATOR_COMPRESS_MOD_PAK_KEY = 'integrator.compressModPak';
 
 export interface SettingData {
     id?: number;
@@ -73,6 +74,14 @@ export class SettingDAO {
 
     public async setClipboardMonitorEnabled(enabled: boolean): Promise<void> {
         await this.setValue('clipboardMonitor', enabled ? 'true' : 'false');
+    }
+
+    public async getIntegratorCompressModPak(): Promise<boolean> {
+        return await this.getValue(INTEGRATOR_COMPRESS_MOD_PAK_KEY) === 'true';
+    }
+
+    public async setIntegratorCompressModPak(enabled: boolean): Promise<void> {
+        await this.setValue(INTEGRATOR_COMPRESS_MOD_PAK_KEY, enabled ? 'true' : 'false');
     }
 
     public async getReleaseChannel(): Promise<ReleaseChannel> {

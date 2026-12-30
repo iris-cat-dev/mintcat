@@ -16,14 +16,13 @@ import {parseModLink} from "@/utils/ModLinks";
 //const MODIO_API_URL = "https://api.mod.io/v1";
 const MODIO_GAME_ID = 2475;
 const MODIO_UID = "13595141";
-const authResolver = new AuthResolver();
 
 export class ModioApi {
     private static platformIdByNameIdCache = new Map<string, number>();
     private static platformIdByNameIdInFlight = new Map<string, Promise<number>>();
 
     private static async getHost() {
-        const modioUid = await authResolver.getModioUid(MODIO_UID);
+        const modioUid = await (await AuthResolver.get()).getModioUid(MODIO_UID);
         return `https://u-${modioUid}.modapi.io/v1`;
     }
 
@@ -75,7 +74,7 @@ export class ModioApi {
 
     public static async getUserInfo() {
         try {
-            if (!(await authResolver.getModioToken())) {
+            if (!(await (await AuthResolver.get()).getModioToken())) {
                 return undefined;
             }
             const path = "/me";
@@ -225,24 +224,19 @@ export class ModioApi {
         sortBy?: 'downloads' | 'subscribers' | 'rating' | 'date' | 'name',
         sortOrder?: 'asc' | 'desc'
     ): Promise<ModInfo[]> {
-        try {
-            const params = new URLSearchParams();
-            params.set('_limit', String(pageSize));
-            params.set('_offset', String(pageSize * pageNo));
-            if (name) {
-                params.set('name-lk', `*${name}*`);
-            }
-            const sortParam = ModioApi.getModListSortParam(sortBy, sortOrder);
-            if (sortParam) {
-                params.set('_sort', sortParam);
-            }
-            const path = `/games/${MODIO_GAME_ID}/mods?${params.toString()}`;
-            const data = await ModioApi.getRequest(path);
-            return data.data as ModInfo[];
-        } catch (e) {
-            message.error(`${t("Fetch Mod Info Error")}: ${e}`);
-            return [];
+        const params = new URLSearchParams();
+        params.set('_limit', String(pageSize));
+        params.set('_offset', String(pageSize * pageNo));
+        if (name) {
+            params.set('name-lk', `*${name}*`);
         }
+        const sortParam = ModioApi.getModListSortParam(sortBy, sortOrder);
+        if (sortParam) {
+            params.set('_sort', sortParam);
+        }
+        const path = `/games/${MODIO_GAME_ID}/mods?${params.toString()}`;
+        const data = await ModioApi.getRequest(path);
+        return data.data as ModInfo[];
     }
 
     /** 获取当前用户订阅的 mod 列表（需已登录 mod.io） */
@@ -299,7 +293,6 @@ export class ModioApi {
     public static async downloadModFile(modInfo: CompleteModData,
                                         onProgress?: (loaded: number, total: number) => void,
                                         pinnedFileId?: string) {
-        const fileName = pinnedFileId ? `modio-${modInfo.nameId}-${pinnedFileId}` : modInfo.nameId;
         const version = modInfo.version?.currentVersion || "-";
         let fileSize = modInfo.download?.fileSize || 0;
         const storedUrl = modInfo.download?.downloadUrl;
@@ -320,13 +313,14 @@ export class ModioApi {
             }
         }
 
-        if (await CacheApi.checkCacheFile(fileName, version, fileSize)) {
-            const cachePath = await CacheApi.getModCachePath(fileName, version);
+        const {cachePath, hit} = await CacheApi.checkCacheFile({
+            source: 'modio', nameId: modInfo.nameId, fileId: pinnedFileId, version,
+        }, fileSize);
+        if (hit) {
             onProgress?.(fileSize, fileSize);
             return {cachePath, downloaded: false};
         }
 
-        const cachePath = await CacheApi.getModCachePath(fileName, version);
         // mod 文件可能较大或网络较慢，使用 15 分钟超时，减少 Download timeout
         const doDownload = (url: string) =>
             DownloadApi.downloadFile(

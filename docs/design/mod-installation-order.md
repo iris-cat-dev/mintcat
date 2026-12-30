@@ -24,13 +24,15 @@
 
 `computeInstallManifestHash` 把已启用的 Mod 路径按顺序排列，末尾附 UE4SS、DRG 和 RC 资源路径。`src-tauri/src/integrator/commands.rs` 的 `install_manifest_stats` 在阻塞工作线程批量扫描，沿用当前 WebView 的文件权限，返回对应位置的大小、毫秒修改时间及解包目录标记。目录检查只用于 Mod 路径。缺失路径保留占位，不能让后续文件与成员错位。
 
-清单包含目标游戏主 PAK 路径、顺序、Mod 标识、文件状态、UE4SS 模式、内部资源和适用的房间同步信息。它用于判断变化，不是内容完整性证明。切换 Steam 与 Xbox / PC Game Pass 或移动游戏目录后，即使列表相同，也不能沿用另一处安装记录。旧清单没有目标路径，升级后首次保存会重新安装。
+清单包含目标游戏主 PAK 路径、顺序、Mod 标识、文件状态、UE4SS 模式、`compressModPak`、内部资源和适用的房间同步信息。它用于判断变化，不是内容完整性证明。切换 Steam 与 Xbox / PC Game Pass 或移动游戏目录后，即使列表相同，也不能沿用另一处安装记录。
+
+「框架设置 → 压缩 Mod Pak」默认关闭。安装提交时固定开关，开启后 DRG 和 Rogue Core 都使用 Zlib 写入合并包。修改开关在下次安装时生效；缺少此字段的旧清单也会触发重装。
 
 主页发现配置没有成功安装记录或与当前游戏安装记录不一致时，无需再逐个检查文件。只有已安装 MintCat、没有解包目录且当前清单与配置、游戏两份记录都一致时，安装任务才会跳过重装。解包目录中的文件修改不一定改变目录时间，因此不能只依赖目录时间跳过安装。
 
 ## 写入边界
 
-`IntegrateApi.install` 先监听 `install-success` 和 `install-error`，再调用 `install_mods`。宿主根据主 PAK 路径选择 `Drg` 或 `RogueCore`，把有序列表、UE4SS 选项和当前游戏的资源路径组成 `InstallRequest`。两款游戏通过 `mintcat-game-core` 的 `InstallRequest::process_mods` 按原序处理，房间同步使用同一成员下标对应暂存文件。
+`IntegrateApi.install` 先监听 `install-success` 和 `install-error`，再调用 `install_mods`。宿主根据主 PAK 路径选择 `Drg` 或 `RogueCore`，把有序列表、UE4SS 选项、压缩开关和当前游戏的资源路径组成 `InstallRequest`。两款游戏通过 `mintcat-game-core` 的 `InstallRequest::process_mods` 按原序处理，房间同步使用同一成员下标对应暂存文件。
 
 `mintcat-game-drg/src/pak_integrator.rs` 和 `mintcat-game-drgrc/src/pak_integrator.rs` 先生成临时 PAK，完成后再发布到目标路径。`GameIntegrator::install` 返回时间戳（Unix 秒）或错误，`InstallProgress` 只传递日志和进度。宿主统一发送一次安装终态，单个 Mod 失败时保留名称和根因。安装成功后任务才保存配置和游戏的安装清单标识。
 

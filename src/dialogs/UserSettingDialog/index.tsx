@@ -1,11 +1,12 @@
 import React from "react";
 import {t} from "i18next";
-import {Avatar, Button, Divider, Flex, Input, message, Modal, Typography} from "antd";
+import {Avatar, Button, Divider, Flex, Input, message, Modal, Tabs, Typography} from "antd";
 import {UserOutlined, LinkOutlined, KeyOutlined, CrownOutlined} from "@ant-design/icons";
 import {open as openShell} from "@tauri-apps/plugin-shell";
 
 import {ModioApi} from "@/apis/modio";
 import {MODCAT_PLATFORM} from "@/apis/modcat";
+import {NEXUSMODS_PLATFORM} from "@/apis/nexusmods";
 import {CacheApi} from "@/apis/CacheApi";
 import {validateVipStatus} from "@/apis/mintcat";
 import {AppViewModel} from "@/AppViewModel";
@@ -16,15 +17,35 @@ import { emitVoidEvent } from "@/events";
 
 const {Text, Title} = Typography;
 
+const accessKeys = [
+    {
+        platform: 'mintcat', label: 'MintCat', url: 'https://vip.mintcat.work',
+        title: 'userSetting.mintcatConfig', placeholder: 'userSetting.placeholderMintcatOAuth', description: 'userSetting.descMintcatOAuth',
+    },
+    {
+        platform: 'mod.io', label: 'mod.io', url: 'https://mod.io/me/access',
+        title: 'userSetting.modioConfig', placeholder: 'userSetting.placeholderModioOAuth', description: 'userSetting.descModioOAuth',
+    },
+    {
+        platform: NEXUSMODS_PLATFORM, label: 'Nexus Mods', url: 'https://www.nexusmods.com/users/myaccount?tab=api%20access',
+        title: 'userSetting.nexusmodsConfig', placeholder: 'userSetting.placeholderNexusmodsOAuth', description: 'userSetting.descNexusmodsOAuth',
+    },
+    {
+        platform: MODCAT_PLATFORM, label: 'ModCat', url: 'https://modcat.top',
+        title: 'userSetting.modcatConfig', placeholder: 'userSetting.placeholderModcatOAuth', description: 'userSetting.descModcatOAuth',
+    },
+] as const;
+
+type Platform = typeof accessKeys[number]['platform'];
+
 interface UserSettingDialogStates {
     isModalOpen?: boolean;
+    initialPlatform?: Platform;
     profileUrl?: string;
     username?: string;
     modioId?: number;
     userEmail?: string;
-    modioOAuth?: string;
-    mintcatOAuth?: string;
-    modcatOAuth?: string;
+    oauths?: Partial<Record<Platform, string>>;
     vipStatus?: 'Active' | 'Expired' | 'None';
     vipType?: string | null;
     vipExpirationTime?: string | null;
@@ -32,6 +53,8 @@ interface UserSettingDialogStates {
 
 class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
     private appService = new AppService();
+    private loadSequence = 0;
+    private pendingSave: Promise<void> = Promise.resolve();
 
     public constructor(props: any) {
         super(props);
@@ -41,9 +64,6 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
             username: "",
             modioId: 0,
             userEmail: "",
-            modioOAuth: "",
-            mintcatOAuth: "",
-            modcatOAuth: "",
             vipStatus: "None",
             vipType: null,
             vipExpirationTime: null,
@@ -52,69 +72,49 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
     }
 
     @autoBind
-    public async show() {
-        this.setState({
-            isModalOpen: true
-        });
-        await this.loadUserInfo();
+    public async show(initialPlatform: Platform = 'mintcat') {
+        this.setState({isModalOpen: true, initialPlatform, oauths: undefined});
+        await this.loadUserInfo(++this.loadSequence);
     }
 
     @autoBind
-    private async loadUserInfo() {
+    private async loadUserInfo(sequence: number) {
         try {
+            // 先显示本地密钥，避免慢速的账号查询覆盖用户刚粘贴的内容。
+            const entries = await Promise.all(accessKeys.map(async ({platform}) => {
+                const auth = await this.appService.getOAuthByPlatform(platform);
+                return [platform, auth?.oauth || ""] as const;
+            }));
+            if (sequence !== this.loadSequence) return;
+            this.setState({oauths: Object.fromEntries(entries)});
+
             const vm = await IoC.get(AppViewModel);
             // 检查OAuth是否有效
             await vm.checkOauth();
 
-            // 加载各平台 OAuth（始终从 DB 拉取并展示，即使用户信息接口失败如 token 过期）
-            const mintcatOAuth = await this.appService.getOAuthByPlatform('mintcat');
-            const modcatOAuth = await this.appService.getOAuthByPlatform(MODCAT_PLATFORM);
-            const modioOAuth = await this.appService.getOAuthByPlatform('mod.io');
-
-            // 通过后端接口验证真实 VIP 状态
-            const vipInfo = await validateVipStatus();
-
+            await this.refreshVipStatus();
             const userInfo = await ModioApi.getUserInfo();
             if (userInfo) {
                 const url = await CacheApi.cacheAvatar(userInfo.id, userInfo.avatar.thumb_100x100);
+                if (sequence !== this.loadSequence) return;
                 this.setState({
                     profileUrl: url,
                     username: userInfo.username,
                     modioId: userInfo.id,
                     userEmail: "",
-                    modioOAuth: modioOAuth?.oauth || "",
-                    mintcatOAuth: mintcatOAuth?.oauth || "",
-                    modcatOAuth: modcatOAuth?.oauth || "",
-                    vipStatus: vipInfo?.vipStatus ?? "None",
-                    vipType: vipInfo?.vipType ?? null,
-                    vipExpirationTime: vipInfo?.vipExpirationTime ?? null,
-                })
-            } else {
-                this.setState({
-                    modioOAuth: modioOAuth?.oauth || "",
-                    mintcatOAuth: mintcatOAuth?.oauth || "",
-                    modcatOAuth: modcatOAuth?.oauth || "",
-                    vipStatus: vipInfo?.vipStatus ?? "None",
-                    vipType: vipInfo?.vipType ?? null,
-                    vipExpirationTime: vipInfo?.vipExpirationTime ?? null,
                 })
             }
-        } catch (error) {
-            message.error(t("userSetting.loadUserInfoFailed") + error);
+        } catch {
+            if (sequence === this.loadSequence) message.error(t("userSetting.loadUserInfoFailed"));
         }
     }
 
     @autoBind
-    private handleCancel() {
-        this.setState({
-            isModalOpen: false
-        });
+    private async handleCancel() {
+        await this.pendingSave;
+        ++this.loadSequence;
+        this.setState({isModalOpen: false, oauths: undefined});
         emitVoidEvent("user-setting-dialog-closed");
-    }
-
-    @autoBind
-    private async onOpenModioClick() {
-        await openShell("https://mod.io/me/access");
     }
 
     @autoBind
@@ -122,113 +122,38 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
         await openShell("https://vip.mintcat.work");
     }
 
-    @autoBind
-    private async onOAuthChange(e: any) {
-        const value = e.target.value;
+    private async refreshVipStatus() {
+        const key = this.state.oauths?.mintcat;
+        const vipInfo = await validateVipStatus();
+        if (key !== this.state.oauths?.mintcat) return;
         this.setState({
-            modioOAuth: value
+            vipStatus: vipInfo?.vipStatus ?? "None",
+            vipType: vipInfo?.vipType ?? null,
+            vipExpirationTime: vipInfo?.vipExpirationTime ?? null,
         });
+    }
 
+    private onOAuthChange(platform: Platform, value: string) {
+        this.setState(state => ({oauths: {...state.oauths, [platform]: value}}));
+        if (platform === 'mintcat' && value.length < 20) {
+            this.setState({vipStatus: "None", vipType: null, vipExpirationTime: null});
+        }
         if (value.length !== 0 && value.length < 20) {
-            message.error({
-                content: t("userSetting.invalidOAuth"),
-                key: "oauth-invalid"
-            });
+            message.error({content: t("userSetting.invalidOAuth"), key: `${platform}-oauth-invalid`});
             return;
         }
 
-        try {
+        // 连续输入或清空时按操作顺序写入，避免较早的写入覆盖新密钥。
+        this.pendingSave = this.pendingSave.then(async () => {
             const activeUser = await this.appService.getActiveUser();
-            if (activeUser) {
-                await this.appService.setOAuth(activeUser.id, 'mod.io', value);
+            if (!activeUser) throw new Error(t("userSetting.saveOAuthFailed"));
+            await this.appService.setOAuth(activeUser.id, platform, value);
+            if (platform === 'mintcat' && value && this.state.oauths?.mintcat === value) {
+                void this.refreshVipStatus().catch(() => message.error(t("userSetting.loadUserInfoFailed")));
             }
-        } catch (error) {
-            console.error('Failed to save OAuth:', error);
+        }).catch(() => {
             message.error(t("userSetting.saveOAuthFailed"));
-        }
-    }
-
-    @autoBind
-    private async onMintcatOAuthChange(e: any) {
-        const value = e.target.value;
-        this.setState({
-            mintcatOAuth: value
         });
-
-        if (value.length !== 0 && value.length < 20) {
-            message.error({
-                content: t("userSetting.invalidOAuth"),
-                key: "mintcat-oauth-invalid"
-            });
-            this.setState({
-                vipStatus: "None",
-                vipType: null,
-                vipExpirationTime: null,
-            });
-            return;
-        }
-
-        try {
-            const activeUser = await this.appService.getActiveUser();
-            if (activeUser) {
-                await this.appService.setOAuth(activeUser.id, 'mintcat', value);
-            }
-
-            if (!value.trim()) {
-                this.setState({
-                    vipStatus: "None",
-                    vipType: null,
-                    vipExpirationTime: null,
-                });
-                return;
-            }
-
-            const vipInfo = await validateVipStatus();
-            this.setState({
-                vipStatus: vipInfo?.vipStatus ?? "None",
-                vipType: vipInfo?.vipType ?? null,
-                vipExpirationTime: vipInfo?.vipExpirationTime ?? null,
-            });
-        } catch (error) {
-            console.error('Failed to save MintCat OAuth:', error);
-            message.error(t("userSetting.saveOAuthFailed"));
-        }
-    }
-
-    @autoBind
-    private async onOpenMintcatClick() {
-        await openShell("https://vip.mintcat.work");
-    }
-
-    @autoBind
-    private async onModcatOAuthChange(e: any) {
-        const value = e.target.value;
-        this.setState({
-            modcatOAuth: value
-        });
-
-        if (value.length !== 0 && value.length < 20) {
-            message.error({
-                content: t("userSetting.invalidOAuth"),
-                key: "modcat-oauth-invalid"
-            });
-            return;
-        }
-
-        try {
-            const activeUser = await this.appService.getActiveUser();
-            if (activeUser) {
-                await this.appService.setOAuth(activeUser.id, MODCAT_PLATFORM, value);
-            }
-        } catch (error) {
-            console.error('Failed to save ModCat OAuth:', error);
-            message.error(t("userSetting.saveOAuthFailed"));
-        }
-    }
-
-    @autoBind
-    private async onOpenModcatClick() {
-        await openShell("https://modcat.top");
     }
 
     render() {
@@ -297,93 +222,42 @@ class UserSettingDialog extends React.Component<any, UserSettingDialogStates> {
 
                     <Divider className="user-settings-divider" />
 
-                    {/* MintCat Configuration Section */}
-                    <Flex vertical gap={8}>
-                        <Flex justify="space-between" align="center">
-                            <Text strong className="user-settings-config-title">{t("userSetting.mintcatConfig")}</Text>
-                            <Button 
-                                color="primary"
-                                variant="link" 
-                                size="small" 
-                                onClick={this.onOpenMintcatClick}
-                                icon={<LinkOutlined/>}
-                                className="user-settings-link"
-                            >
-                                {t("userSetting.getAccessKey")}
-                            </Button>
-                        </Flex>
-                        
-                        <Input 
-                            prefix={<KeyOutlined className="user-settings-input-icon" />}
-                            onChange={this.onMintcatOAuthChange}
-                            allowClear
-                            value={this.state.mintcatOAuth}
-                            placeholder={t("userSetting.placeholderMintcatOAuth")}
-                        />
-                        <Text type="secondary" className="user-settings-desc">
-                            {t("userSetting.descMintcatOAuth")}
-                        </Text>
-                    </Flex>
-
-                    <Divider className="user-settings-divider" />
-
-                    {/* Mod.io Configuration Section */}
-                    <Flex vertical gap={8}>
-                        <Flex justify="space-between" align="center">
-                            <Text strong className="user-settings-config-title">{t("userSetting.modioConfig")}</Text>
-                            <Button 
-                                color="primary"
-                                variant="link" 
-                                size="small" 
-                                onClick={this.onOpenModioClick}
-                                icon={<LinkOutlined/>}
-                                className="user-settings-link"
-                            >
-                                {t("userSetting.getAccessKey")}
-                            </Button>
-                        </Flex>
-                        
-                        <Input 
-                            prefix={<KeyOutlined className="user-settings-input-icon" />}
-                            onChange={this.onOAuthChange}
-                            allowClear
-                            value={this.state.modioOAuth}
-                            placeholder={t("userSetting.placeholderModioOAuth")}
-                        />
-                        <Text type="secondary" className="user-settings-desc">
-                            {t("userSetting.descModioOAuth")}
-                        </Text>
-                    </Flex>
-
-
-                    {/* ModCat Configuration Section */}
-                    <Flex vertical gap={8}>
-                        <Flex justify="space-between" align="center">
-                            <Text strong className="user-settings-config-title">{t("userSetting.modcatConfig")}</Text>
-                            <Button 
-                                color="primary"
-                                variant="link" 
-                                size="small" 
-                                onClick={this.onOpenModcatClick}
-                                icon={<LinkOutlined/>}
-                                className="user-settings-link"
-                            >
-                                {t("userSetting.getAccessKey")}
-                            </Button>
-                        </Flex>
-                        
-                        <Input 
-                            prefix={<KeyOutlined className="user-settings-input-icon" />}
-                            onChange={this.onModcatOAuthChange}
-                            allowClear
-                            value={this.state.modcatOAuth}
-                            placeholder={t("userSetting.placeholderModcatOAuth")}
-                        />
-                        <Text type="secondary" className="user-settings-desc">
-                            {t("userSetting.descModcatOAuth")}
-                        </Text>
-                    </Flex>
-
+                    {this.state.isModalOpen && (
+                        <Tabs size="small" defaultActiveKey={this.state.initialPlatform}
+                              items={accessKeys.map(({platform, label, url, title, placeholder, description}) => ({
+                            key: platform,
+                            label,
+                            children: (
+                                <Flex vertical gap={8}>
+                                    <Flex justify="space-between" align="center">
+                                        <Text strong className="user-settings-config-title">{t(title)}</Text>
+                                        <Button
+                                            color="primary"
+                                            variant="link"
+                                            size="small"
+                                            onClick={() => openShell(url)}
+                                            icon={<LinkOutlined/>}
+                                            className="user-settings-link"
+                                        >
+                                            {t("userSetting.getAccessKey")}
+                                        </Button>
+                                    </Flex>
+                                    <Input.Password
+                                        prefix={<KeyOutlined className="user-settings-input-icon" />}
+                                        onChange={e => this.onOAuthChange(platform, e.target.value.trim())}
+                                        autoComplete="off"
+                                        allowClear
+                                        disabled={!this.state.oauths}
+                                        value={this.state.oauths?.[platform] || ""}
+                                        placeholder={t(placeholder)}
+                                    />
+                                    <Text type="secondary" className="user-settings-desc">
+                                        {t(description)}
+                                    </Text>
+                                </Flex>
+                            ),
+                        }))} />
+                    )}
 
                     {/* Footer Actions */}
                     <Button type="primary"

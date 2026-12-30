@@ -16,9 +16,10 @@ import {getCurrentWindow} from '@tauri-apps/api/window';
 import {SearchResultCard} from './SearchResultCard';
 import {useSearchViewModel} from './useSearchViewModel';
 import type {SearchSortBy, SearchSortOrder} from './SearchViewModel';
-import {SearchSource, initializeSearchProviders} from '@/apis/search';
+import {SearchProviderRegistry, SearchSource, initializeSearchProviders} from '@/apis/search';
 import {AddModType} from '@/dialogs/AddModDialog';
 import {openWindow} from '@/dialogs/AddModDialog/open';
+import {useEventListener} from '@/events';
 import './styles.css';
 
 // mod.io 排序选项：value 为 sortBy_sortOrder，便于与 state 同步
@@ -47,6 +48,7 @@ export function SearchPage() {
     const {
         state,
         isInitialized,
+        search,
         searchImmediate,
         loadInitial,
         loadMore,
@@ -56,10 +58,8 @@ export function SearchPage() {
         setSort,
         translateItem,
         restoreItem,
-        getSearchPlaceholder,
     } = useSearchViewModel();
 
-    const [searchValue, setSearchValue] = useState('');
     const [containerHeight, setContainerHeight] = useState(window.innerHeight - 81);
     const containerRef = useRef<HTMLDivElement>(null);
 
@@ -68,6 +68,9 @@ export function SearchPage() {
         initializeSearchProviders();
         void loadInitial();
     }, [loadInitial]);
+
+    useEventListener('active-game-change', refresh);
+    useEventListener('config-imported', refresh);
 
     // 监听窗口大小变化
     useEffect(() => {
@@ -97,7 +100,6 @@ export function SearchPage() {
     // 处理搜索
     const handleSearch = useCallback(
         (value: string) => {
-            setSearchValue(value);
             searchImmediate(value);
         },
         [searchImmediate]
@@ -106,14 +108,14 @@ export function SearchPage() {
     // 处理输入变化
     const handleSearchInputChange = useCallback(
         (e: React.ChangeEvent<HTMLInputElement>) => {
-            setSearchValue(e.target.value);
+            // Ant Design 的清空按钮先触发 onSearch，再触发同一 click 的 onChange。
+            if (e.type !== 'click') search(e.target.value);
         },
-        []
+        [search]
     );
 
     // 处理重置（点击首页按钮）
     const handleReset = useCallback(async () => {
-        setSearchValue('');
         await reset();
     }, [reset]);
 
@@ -173,10 +175,9 @@ export function SearchPage() {
         }));
     }, [state?.availableSources]);
 
-    // 搜索占位符
-    const placeholder = useMemo(() => {
-        return getSearchPlaceholder();
-    }, [getSearchPlaceholder, state?.currentSource]);
+    const placeholder = state
+        ? SearchProviderRegistry.getInstance().get(state.currentSource)?.getSearchPlaceholder()
+        : t('Search');
 
     // 加载状态
     const isLoading = state?.loading ?? true;
@@ -197,7 +198,7 @@ export function SearchPage() {
     // 渲染空状态
     const renderEmpty = () => (
         <Empty
-            description={t('No results found')}
+            description={state?.error || t('No results found')}
             style={{marginTop: 60}}
         />
     );
@@ -215,7 +216,6 @@ export function SearchPage() {
                     <Button
                         type="text"
                         icon={<HomeOutlined />}
-                        disabled={isLoading}
                         onClick={handleReset}
                         title={t('Home')}
                     />
@@ -226,8 +226,7 @@ export function SearchPage() {
                             value={state?.currentSource}
                             options={sourceOptions}
                             onChange={handleSourceChange}
-                            disabled={isLoading}
-                            style={{width: 110}}
+                            style={{width: 146}}
                         />
                     )}
 
@@ -250,17 +249,15 @@ export function SearchPage() {
                                 ),
                             }))}
                             onChange={handleSortChange}
-                            disabled={isLoading}
                             style={{width: 120}}
                         />
                     )}
 
                     <Search
                         placeholder={placeholder}
-                        value={searchValue}
+                        value={state?.query ?? ''}
                         onChange={handleSearchInputChange}
                         onSearch={handleSearch}
-                        disabled={isLoading}
                         allowClear
                         style={{flex: 1}}
                     />
@@ -298,7 +295,7 @@ export function SearchPage() {
                                         color: '#999',
                                     }}
                                 >
-                                    {t('No more results')}
+                                    {state?.error || t('No more results')}
                                 </div>
                             ) : null
                         }

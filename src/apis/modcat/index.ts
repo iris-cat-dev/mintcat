@@ -36,7 +36,6 @@ const MODCAT_ORIGIN_HEADERS = {
 
 /** OAuth 平台标识 */
 export const MODCAT_PLATFORM = "modcat";
-const authResolver = new AuthResolver();
 
 /**
  * ModCat API 客户端类
@@ -60,7 +59,7 @@ export class ModcatApi {
      * 获取当前 Token
      */
     public static async getToken(): Promise<string | null> {
-        return (await authResolver.getModcatToken()) || null;
+        return (await (await AuthResolver.get()).getModcatToken()) || null;
     }
 
     /**
@@ -212,35 +211,28 @@ export class ModcatApi {
         types?: string[],
         gameId?: string
     ): Promise<ModcatModListViewEntity[]> {
-        try {
-            const gid = gameId || await ModcatApi.getDrgGameId();
-            const request: ModcatModListRequest = {
-                Skip: String(skip),
-                Take: String(take),
-                GameId: gid || undefined,
-            };
-            
-            if (search) {
-                request.Search = search;
-            }
-            if (types && types.length > 0) {
-                request.Types = types;
-            }
-            
-            const result = await ModcatApi.postRequest<ModcatModListViewEntity[]>(
-                "/api/Mod/ModListPage",
-                request
-            );
-            
-            if (!ModcatApi.isSuccess(result)) {
-                return [];
-            }
-            
-            return result.ResultData || [];
-        } catch {
-            console.error("[ModcatApi] Get mod list failed");
-            return [];
+        const gid = gameId || await ModcatApi.getDrgGameId();
+        const request: ModcatModListRequest = {
+            Skip: String(skip),
+            Take: String(take),
+            GameId: gid || undefined,
+        };
+
+        if (search) {
+            request.Search = search;
         }
+        if (types && types.length > 0) {
+            request.Types = types;
+        }
+
+        const result = await ModcatApi.postRequest<ModcatModListViewEntity[]>(
+            "/api/Mod/ModListPage",
+            request
+        );
+        if (!ModcatApi.isSuccess(result)) {
+            throw new Error(t("Fetch Mod Info Error"));
+        }
+        return result.ResultData || [];
     }
 
     /**
@@ -367,20 +359,20 @@ export class ModcatApi {
             fileId = null;
         }
         if (!fileId) throw new Error(t("mod.noDownloadableVersion"));
-        const fileName = `modcat-${mod.nameId}-${fileId}`;
         const version = mod.version?.currentVersion || "-";
         const fileSize = mod.download?.fileSize || 0;
         
         // 检查缓存
-        if (await CacheApi.checkCacheFile(fileName, version, fileSize)) {
-            const cachePath = await CacheApi.getModCachePath(fileName, version);
+        const {cachePath, hit} = await CacheApi.checkCacheFile({
+            source: 'modcat', nameId: mod.nameId, fileId, version,
+        }, fileSize);
+        if (hit) {
             onProgress?.(fileSize, fileSize);
             return {cachePath, downloaded: false};
         }
         
         // 下载文件
         const downloadUrl = ModcatApi.getDownloadUrl(fileId);
-        const cachePath = await CacheApi.getModCachePath(fileName, version);
         
         // 下载与普通请求共用来源头，认证信息仅添加到本次下载。
         const token = await ModcatApi.getToken();

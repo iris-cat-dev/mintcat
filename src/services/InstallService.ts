@@ -22,6 +22,7 @@ export interface InstallPlan {
     entries: ModEntry[];
     pins: Map<number, Pin>;
     ue4ss: boolean;
+    compressModPak: boolean;
 }
 
 export interface InstallRequest {
@@ -79,12 +80,15 @@ export async function submitInstall(prompts: InstallPrompts, launch: boolean): P
         if (!launch || items.length) {
             if (!target.profileId) throw new Error(t('No active profile'));
             const enabled = items.filter(item => item.isEnabled);
-            const [entries, pins, ue4ssSetting] = await Promise.all([
-                loadOrderedMods(enabled), pinsFor(enabled), StorageAPI.getSettings().then(settings => settings.getValue('ue4ss')),
+            const settings = await StorageAPI.getSettings();
+            const [entries, pins, ue4ssSetting, compressModPak] = await Promise.all([
+                loadOrderedMods(enabled), pinsFor(enabled), settings.getValue('ue4ss'), settings.getIntegratorCompressModPak(),
             ]);
             const ue4ss = isUe4ssEnabled(ue4ssSetting);
             await assertTarget(target);
-            const request: InstallRequest = {id: crypto.randomUUID(), plan: {target, entries, pins, ue4ss}, prompts};
+            const request: InstallRequest = {
+                id: crypto.randomUUID(), plan: {target, entries, pins, ue4ss, compressModPak}, prompts,
+            };
             current = request;
             const result = await runTask({taskType: 'mod_install', priority: TaskPriority.High,
                 params: {requestId: request.id, gameId: target.gameId, profileId: target.profileId}});

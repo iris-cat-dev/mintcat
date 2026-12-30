@@ -12,6 +12,7 @@ const defaultFilterOptionDefinitions = [
             {value: "source:Local", labelKey: "Local"},
             {value: "source:Modio", labelKey: "Modio"},
             {value: "source:modcat", labelKey: "ModCat"},
+            {value: "source:nexusmods", labelKey: "Nexus Mods"},
         ],
     },
     {

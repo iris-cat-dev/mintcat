@@ -1,9 +1,16 @@
 pub mod devtools;
 mod library;
 
-use crate::{download, frontend, integrator, network, steam};
-use tauri::{Emitter, Manager, WebviewWindowBuilder, WindowEvent};
+use crate::{download, frontend, integrator, network, nexus_webview, steam};
+use tauri::{ipc::Invoke, Emitter, Manager, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_sentry::{minidump, sentry};
+
+// Only the two application webviews may invoke native commands, never an external download window.
+fn local_commands(handler: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
+    move |invoke| {
+        matches!(invoke.message.webview_ref().label(), "main" | "add-mod-dialog") && handler(invoke)
+    }
+}
 
 pub fn run() {
     let client = sentry::init((
@@ -38,9 +45,8 @@ pub fn run() {
             // 当应用已运行时，通过 deep link 启动的第二个实例会被阻止，
             // 其 URL 参数会传递到这里
             for arg in args {
-                if arg.starts_with("mintcat://") {
-                    // 发送事件给前端处理
-                    let _ = app.emit("single-instance-deep-link", &arg);
+                if arg.starts_with("mintcat://") || arg.starts_with("nxm://") {
+                    let _ = app.emit_to("main", "single-instance-deep-link", arg);
                 }
             }
         }))
@@ -108,7 +114,7 @@ pub fn run() {
         //                 .start_socket_server(true)
         //                 .tcp("127.0.0.1".parse().unwrap(), 9999),
         //         ))
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(local_commands(tauri::generate_handler![
             crate::library_db::prepare_library,
             library::append_profile_mod,
             library::move_profile_node,
@@ -117,6 +123,7 @@ pub fn run() {
             library::copy_profile,
             library::commit_mod_download,
             library::clean_cache,
+            crate::cache_cleanup::migrate_mod_cache,
             library::import_library,
             integrator::commands::install_mods,
             integrator::commands::room_sync_resource,
@@ -138,6 +145,7 @@ pub fn run() {
             network::updater_options,
             network::request::network_request,
             network::fetch_update_manifest,
+            nexus_webview::open_nexus_download_webview,
             crate::cloud_backup::export_cloud_snapshot,
             crate::cloud_backup::fetch_signed_cloud_snapshot,
             crate::cloud_backup::stage_cloud_snapshot,
@@ -149,7 +157,7 @@ pub fn run() {
             frontend::update::rollback_frontend_update,
             frontend::update::get_frontend_update_status,
             devtools::open_devtools
-        ])
+        ]))
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

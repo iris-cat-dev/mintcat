@@ -17,7 +17,7 @@ export class ModInstallTask implements ITask {
     async run(context: ITaskContext): Promise<void> {
         const request = installRequest(this.params.requestId);
         const {plan, prompts} = request;
-        const {target, entries, ue4ss} = plan;
+        const {target, entries, ue4ss, compressModPak} = plan;
         const {gamePath, gameName, profileId, gameId} = target;
         const isRc = gameName.toLowerCase() === 'rc';
         const step = (n: number, text: string) => context.setStep(t(text), n, 9);
@@ -60,7 +60,7 @@ export class ModInstallTask implements ITask {
             game: isRc ? 'rc' : 'drg', includeUe4ss: ue4ss, receiverOnly: room.receiverOnly,
         });
         await step(7, 'Check installation status');
-        const {hash, files} = await inspectManifest(mods, ue4ss, assets, room, gamePath);
+        const {hash, files} = await inspectManifest(mods, ue4ss, compressModPak, assets, room, gamePath);
         const {savedHash, installedHash} = await installHashes(profileId, gameId);
         const modList = mods.map((item, index) => {
             const file = files[index];
@@ -95,7 +95,7 @@ export class ModInstallTask implements ITask {
         await step(9, 'Install mods');
         await context.setMessage(t('Writing mod files...'));
         await IntegrateApi.install(gamePath, JSON.stringify(modList), !ue4ss, ue4ss ? assets.ue4ssZipPath : undefined,
-            isRc ? undefined : assets.drgZipPath, isRc ? assets.rcZipPath : undefined);
+            isRc ? undefined : assets.drgZipPath, isRc ? assets.rcZipPath : undefined, compressModPak);
         await saveInstallHashes(target, hash);
         await context.setMessage(t('Installation Finish'));
         await context.updateProgress(100);

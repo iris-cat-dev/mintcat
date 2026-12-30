@@ -41,16 +41,18 @@ export async function getRoomSyncOptions(
 export async function computeInstallManifestHash(
     enabledMods: CompleteModData[],
     ue4ssEnabled: boolean,
+    compressModPak: boolean,
     assetPaths: { ue4ssZipPath?: string; drgZipPath?: string; rcZipPath?: string } | null,
     room: RoomSyncOptions,
     gamePath: string,
 ): Promise<string> {
-    return (await inspectManifest(enabledMods, ue4ssEnabled, assetPaths, room, gamePath)).hash;
+    return (await inspectManifest(enabledMods, ue4ssEnabled, compressModPak, assetPaths, room, gamePath)).hash;
 }
 
 export async function inspectManifest(
     enabledMods: CompleteModData[],
     ue4ssEnabled: boolean,
+    compressModPak: boolean,
     assetPaths: {ue4ssZipPath?: string; drgZipPath?: string; rcZipPath?: string} | null,
     room: RoomSyncOptions,
     gamePath: string,
@@ -87,6 +89,8 @@ export async function inspectManifest(
         mods: modEntries,
         roomReceiver: room.resource,
         ue4ssMode: ue4ssEnabled ? "Enabled" : "Disabled",
+        // Older manifests omitted this flag but always wrote compressed bundles.
+        compressModPak,
         ue4ssZip: asset(modCount),
         drgZip: asset(modCount + 1),
         rcZip: asset(modCount + 2),

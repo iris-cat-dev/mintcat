@@ -84,7 +84,7 @@ pub struct RcPakIntegrator {
 }
 
 impl RcPakIntegrator {
-    pub fn new<P: AsRef<Path>>(game_pak_path: P) -> Result<Self> {
+    pub fn new<P: AsRef<Path>>(game_pak_path: P, compress_mod_pak: bool) -> Result<Self> {
         let pak_path = game_pak_path.as_ref();
         let installation = RcInstallation::from_pak_path(pak_path)
             .context("Failed to determine RC installation")?;
@@ -134,7 +134,7 @@ impl RcPakIntegrator {
         let (file, pending_pak) = tempfile::NamedTempFile::new_in(installation.paks_path())
             .context("Failed to create temporary Rogue Core mod pak")?
             .into_parts();
-        let bundle = ModBundleWriter::new(BufWriter::new(file), &file_list)
+        let bundle = ModBundleWriter::new(BufWriter::new(file), &file_list, compress_mod_pak)
             .context("Failed to initialize mod bundle writer")?;
 
         Ok(Self {

@@ -17,6 +17,7 @@ pub fn install_mods(
     ue4ss_zip_path: Option<PathBuf>,
     drg_zip_path: Option<PathBuf>,
     rc_zip_path: Option<PathBuf>,
+    compress_mod_pak: Option<bool>,
 ) {
     std::thread::spawn(move || {
         let progress = TauriInstallProgress::new(app);
@@ -27,6 +28,7 @@ pub fn install_mods(
                 game_path,
                 mods: serde_json::from_str(&mod_list_json).context("Failed to parse mod list")?,
                 skip_ue4ss,
+                compress_mod_pak: compress_mod_pak.unwrap_or(false),
                 ue4ss_zip_path,
                 game_zip_path: match game {
                     Game::Drg => drg_zip_path,

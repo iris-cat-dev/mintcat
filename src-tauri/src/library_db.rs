@@ -11,6 +11,15 @@ use tauri::Manager;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATION: &str = "library_storage_v1";
 
+// Nexus mod IDs are scoped to a game, not globally unique.
+pub(crate) fn nexus_domain(game: &str) -> Result<&'static str> {
+    match game {
+        "drg" => Ok("deeprockgalactic"),
+        "rc" => Ok("deeprockgalacticroguecore"),
+        _ => anyhow::bail!("Unsupported Nexus Mods game"),
+    }
+}
+
 pub(crate) fn path(app: &tauri::AppHandle) -> Result<PathBuf> {
     Ok(app
         .path()

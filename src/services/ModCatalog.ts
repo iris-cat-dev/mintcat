@@ -1,7 +1,9 @@
 import {t} from 'i18next';
 import {ModioApi} from '@/apis/modio';
 import {ModcatApi, MODCAT_PLATFORM} from '@/apis/modcat';
+import {NEXUSMODS_PLATFORM, NexusModsApi} from '@/apis/nexusmods';
 import {ModUpdateService} from './ModUpdateService';
+import {NetworkRequestError} from './network';
 import {ModMapper} from '@/mappers/ModMapper';
 import {ModSourceType} from '@/models/mod/types';
 import {StorageAPI} from '@/storage';
@@ -33,6 +35,29 @@ export async function modcatVersions(nameId: string) {
     const approved = versions.findIndex(v => v.Status === 'Approved');
     if (approved > 0) versions.unshift(...versions.splice(approved, 1));
     return {detail, versions};
+}
+
+export async function nexusVersions(url: string) {
+    const target = NexusModsApi.parseModLinks(url);
+    if (!target) throw new Error(t('Invalid Mod Link'));
+    const {domain, modId} = target;
+    try {
+        const files = await NexusModsApi.getModFiles(domain, modId);
+        return files.map(file => ModMapper.nexusFile(domain, modId, file));
+    } catch (error) {
+        if (error instanceof NetworkRequestError && error.status === 404) return [];
+        throw error;
+    }
+}
+
+async function nexusRelease(mod: CompleteModData): Promise<Release | undefined> {
+    const files = await nexusVersions(mod.url);
+    const latest = files[0];
+    if (!latest) return;
+    return {
+        changes: {}, version: latest.label, versions: files.map(file => file.label),
+        url: latest.url, size: latest.size, updated: latest.updated || mod.status?.onlineUpdateDate || TimeUtils.now(),
+    };
 }
 
 function tagChanges(tags: string[]) {
@@ -90,7 +115,7 @@ async function modioLookup(mods: CompleteModData[], fetchTags: boolean) {
 // library again after each refresh, or adopts a different profile's selected file.
 export async function refreshOnlineMetadata(mods: CompleteModData[], concurrency = 3,
     options: {fetchTags?: boolean; showStatus?: boolean} = {}) {
-    const online = mods.filter(m => m.sourceType === ModSourceType.Modio || m.sourceType === MODCAT_PLATFORM);
+    const online = mods.filter(ModUpdateService.isOnlineMod);
     const updated = new Map<number, CompleteModData>();
     const errors: Array<{mod: CompleteModData; error: Error}> = [];
     if (!online.length) return {successCount: 0, errors, updated};
@@ -100,7 +125,8 @@ export async function refreshOnlineMetadata(mods: CompleteModData[], concurrency
     const lookup = await modioLookup(online.filter(m => m.sourceType === ModSourceType.Modio), options.fetchTags);
     const batch = await asyncPoolAll(online, async mod => {
         const modId = mod.modId!;
-        const release = await (mod.sourceType === MODCAT_PLATFORM ? modcatRelease(mod) : lookup(mod));
+        const release = await (mod.sourceType === NEXUSMODS_PLATFORM ? nexusRelease(mod)
+            : mod.sourceType === MODCAT_PLATFORM ? modcatRelease(mod) : lookup(mod));
         if (!release) {
             const status = {modId, isOnlineAvailable: false};
             if (!await dao.upsertModStatus(status)) throw new MetadataWriteError();
@@ -111,6 +137,7 @@ export async function refreshOnlineMetadata(mods: CompleteModData[], concurrency
         const status = {modId, onlineUpdateDate: release.updated, isOnlineAvailable: true};
         // Metadata alone is not a download receipt. Invalidate before publishing the new version.
         const changed = release.version !== mod.version?.currentVersion ||
+            (mod.sourceType === NEXUSMODS_PLATFORM && release.url !== mod.download?.downloadUrl) ||
             (release.size > 0 && mod.download?.fileSize !== release.size);
         const download = {modId, downloadUrl: release.url, fileSize: release.size,
             ...(changed ? {cachePath: '', downloadProgress: 0, downloadStatus: 'pending'} : {})};

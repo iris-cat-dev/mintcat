@@ -11,6 +11,11 @@ export interface UpdateCheckItem {
     channel?: string;
 }
 
+export interface UpdateManifest {
+    manifestUrl: string;
+    items: UpdateCheckManifestItem[];
+}
+
 export interface UpdateCheckManifestItem {
     name: string;
     type: string;
@@ -54,12 +59,6 @@ export interface UpdateCheckResult {
 /**
  * Types for MintCat Cloud Backup API.
  */
-
-export interface CloudBackupConfig {
-    baseUrl: string;
-    /** accessToken 来自 oauths 表中的 mintcat 记录，只读 */
-    accessToken: string;
-}
 
 export interface CloudBackupMetadata {
     createdAt: string;

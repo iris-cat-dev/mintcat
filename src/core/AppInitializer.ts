@@ -3,7 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { IoC } from '@/core/IoC.ts';
 import { StorageAPI } from '@/storage';
 import { AppViewModel } from '@/AppViewModel';
-import { applyMintcatApiRouting } from '@/apis/mintcat/routing';
+import { initializeReleaseRouting } from '@/apis/mintcat/routing';
 import { resetDb } from '@/storage/db/Client';
 import { initializeTaskSystem } from '@/tasks';
 
@@ -54,7 +54,6 @@ export class AppInitializer {
             const proxy = (await settings.getNetworkProxy())?.trim() || null;
             await invoke('set_network_proxy', { proxy });
             await invoke('set_network_route', { mode: await settings.getMintcatProxyMode() });
-            await applyMintcatApiRouting();
 
             // Phase 2: Core ViewModel
             this.currentPhase = InitPhase.CoreViewModel;
@@ -62,6 +61,8 @@ export class AppInitializer {
             await IoC.get(AppViewModel);
 
             if (getCurrentWindow().label === 'main') {
+                // 主窗口负责更新和安装；语言偏好已由 AppViewModel 加载。
+                await initializeReleaseRouting();
                 this.currentPhase = InitPhase.TaskSystem;
                 await initializeTaskSystem();
             }

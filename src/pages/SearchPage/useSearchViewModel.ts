@@ -24,32 +24,17 @@ export function useSearchViewModel() {
 
         return () => {
             unsubscribe();
+            viewModelRef.current = null;
         };
     }, []);
 
-    // 搜索方法（带防抖）
-    const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    
-    const search = useCallback((query: string, debounceMs = 300) => {
-        if (searchTimeoutRef.current) {
-            clearTimeout(searchTimeoutRef.current);
-        }
-
-        if (debounceMs > 0) {
-            searchTimeoutRef.current = setTimeout(() => {
-                viewModelRef.current?.search(query);
-            }, debounceMs);
-        } else {
-            viewModelRef.current?.search(query);
-        }
+    const search = useCallback((query: string) => {
+        viewModelRef.current?.scheduleSearch(query);
     }, []);
 
     // 立即搜索（不防抖）
     const searchImmediate = useCallback((query: string) => {
-        if (searchTimeoutRef.current) {
-            clearTimeout(searchTimeoutRef.current);
-        }
-        viewModelRef.current?.search(query);
+        return viewModelRef.current?.search(query);
     }, []);
 
     // 加载初始数据
@@ -87,23 +72,9 @@ export function useSearchViewModel() {
         viewModelRef.current?.restoreItem(itemId);
     }, []);
 
-    // 获取搜索占位符
-    const getSearchPlaceholder = useCallback(() => {
-        return viewModelRef.current?.getSearchPlaceholder() || 'Search...';
-    }, []);
-
     // 设置排序
     const setSort = useCallback((sortBy: SearchSortBy, sortOrder: SearchSortOrder) => {
         return viewModelRef.current?.setSort(sortBy, sortOrder);
-    }, []);
-
-    // 清理
-    useEffect(() => {
-        return () => {
-            if (searchTimeoutRef.current) {
-                clearTimeout(searchTimeoutRef.current);
-            }
-        };
     }, []);
 
     return {
@@ -119,25 +90,5 @@ export function useSearchViewModel() {
         setSort,
         translateItem,
         restoreItem,
-        getSearchPlaceholder,
     };
-}
-
-/**
- * 自定义 Hook：防抖输入
- */
-export function useDebouncedValue<T>(value: T, delay: number): T {
-    const [debouncedValue, setDebouncedValue] = useState(value);
-
-    useEffect(() => {
-        const timer = setTimeout(() => {
-            setDebouncedValue(value);
-        }, delay);
-
-        return () => {
-            clearTimeout(timer);
-        };
-    }, [value, delay]);
-
-    return debouncedValue;
 }

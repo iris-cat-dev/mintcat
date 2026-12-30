@@ -53,7 +53,7 @@ impl PakIntegrator {
             .to_string();
         format!("/Game/{}{}_C", relative, name)
     }
-    pub fn new<P: AsRef<Path>>(fsd_path_pak: P) -> Result<Self> {
+    pub fn new<P: AsRef<Path>>(fsd_path_pak: P, compress_mod_pak: bool) -> Result<Self> {
         let pak_path = fsd_path_pak.as_ref();
         let installation = DRGInstallation::from_pak_path(pak_path)
             .context("Failed to determine game installation")?;
@@ -93,8 +93,9 @@ impl PakIntegrator {
         let (file, pending_pak) = tempfile::NamedTempFile::new_in(installation.paks_path())
             .context("Failed to create temporary DRG mod pak")?
             .into_parts();
-        let bundle = ModBundleWriter::new(BufWriter::new(file), &fsd_pak.files())
-            .context("Failed to initialize mod bundle writer")?;
+        let bundle =
+            ModBundleWriter::new(BufWriter::new(file), &fsd_pak.files(), compress_mod_pak)
+                .context("Failed to initialize mod bundle writer")?;
 
         Ok(Self {
             installation,

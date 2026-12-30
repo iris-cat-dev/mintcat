@@ -1,15 +1,16 @@
-import { StorageAPI } from '@/storage';
+import type { OAuthDAO } from '@/storage/dao/OAuthDAO';
 import type { NetworkAuthPolicy } from './RequestTypes';
-
-type OAuthLike = {
-    oauth?: string | null;
-    uid?: string | number | null;
-};
+import { IoC } from '@/core/IoC';
 
 export class AuthResolver {
-    private async getOAuthByPlatform(platform: string): Promise<OAuthLike | null> {
-        const oauthDAO = await StorageAPI.getOAuths();
-        return await oauthDAO.getActiveUserOAuthByPlatform(platform);
+    constructor(private readonly oauths: OAuthDAO) {}
+
+    static get() {
+        return IoC.get(AuthResolver);
+    }
+
+    private getOAuthByPlatform(platform: string) {
+        return this.oauths.getActiveUserOAuthByPlatform(platform);
     }
 
     public async getMintcatToken(): Promise<string> {
@@ -24,14 +25,16 @@ export class AuthResolver {
 
     public async getModioUid(fallbackUid: string): Promise<string> {
         const oauth = await this.getOAuthByPlatform('mod.io');
-        if (oauth?.uid === undefined || oauth?.uid === null || oauth.uid === '') {
-            return fallbackUid;
-        }
-        return String(oauth.uid).trim() || fallbackUid;
+        return oauth?.uid?.toString().trim() || fallbackUid;
     }
 
     public async getModcatToken(): Promise<string> {
         const oauth = await this.getOAuthByPlatform('modcat');
+        return oauth?.oauth?.trim() ?? '';
+    }
+
+    public async getNexusmodsToken(): Promise<string> {
+        const oauth = await this.getOAuthByPlatform('nexusmods');
         return oauth?.oauth?.trim() ?? '';
     }
 

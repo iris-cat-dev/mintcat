@@ -1,11 +1,17 @@
-import {writeFile, size, exists, mkdir, remove} from "@tauri-apps/plugin-fs";
+import {writeFile, exists, mkdir} from "@tauri-apps/plugin-fs";
 import {appCacheDir} from '@tauri-apps/api/path';
 import {path} from "@tauri-apps/api";
-import {convertFileSrc} from "@tauri-apps/api/core";
+import {convertFileSrc, invoke} from "@tauri-apps/api/core";
 import {md5} from "@/utils/CryptApi.ts";
 import {NetworkApi} from "@/apis/NetworkApi.ts";
-import {IntegrateApi} from "@/apis/IntegrateApi.ts";
 import {StorageAPI} from "@/storage";
+
+type CacheIdentity = {
+    source: 'modio' | 'modcat' | 'nexusmods';
+    nameId: string;
+    fileId?: string;
+    version: string;
+};
 
 export class CacheApi {
 
@@ -33,15 +39,34 @@ export class CacheApi {
         this.cachedPath = null;
     }
 
-    private static sanitizeFileName(name: string): string {
-        const illegalChars = /[\\/:*?"<>|]/g;
-        return name.replace(illegalChars, '');
+    // Keep this in sync with archive_name in cache_cleanup.rs. Only the readable
+    // prefix is shortened; the fingerprint includes the complete, unsanitized ID.
+    private static archiveName(modName: string, version: string, fileId?: string): string {
+        const raw = `${modName}-${version}`;
+        let readable = raw.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+            .replace(/\s+/g, ' ').replace(/[. ]+$/g, '').trim() || 'mod';
+        if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(readable)) readable = '_' + readable;
+        // Leave 15 bytes for the suffix and never split a surrogate pair.
+        let prefix = '';
+        let bytes = 0;
+        for (const c of readable) {
+            const code = c.codePointAt(0)!;
+            bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+            if (prefix.length + c.length > 120 || bytes > 240) break;
+            prefix += c;
+        }
+        const fingerprint = md5(JSON.stringify([modName, fileId, version]), 'standard').slice(0, 10);
+        return `${prefix}-${fingerprint}.zip`;
     }
 
-    public static async getModCachePath(modName: string, version: string) {
-        const appCachePath = await this.getCacheDir();
-        const newNodName = CacheApi.sanitizeFileName(`${modName}-${version}.zip`);
-        return await path.join(appCachePath, newNodName);
+    public static matchesModCacheFile(filePath: string, modName: string, version: string, fileId?: string): boolean {
+        const file = filePath.split(/[\\/]/).pop();
+        if (!file || !modName || !version) return false;
+        if (file === this.archiveName(modName, version, fileId)) return true;
+        // A label-only pin cannot prove which illegal characters were removed
+        // from a legacy filename, or whether a trailing hash is a version.
+        return !/[\\/:*?"<>|\u0000-\u001f]/.test(modName + version)
+            && !/-[0-9a-f]{10}\.zip$/i.test(file) && file === `${modName}-${version}.zip`;
     }
 
     // A custom directory may already have unrelated images/ and avatars/ folders.
@@ -104,35 +129,16 @@ export class CacheApi {
         return null;
     }
 
-    public static async saveCacheFile(modName: string, version: string, data: Uint8Array): Promise<any> {
-        try {
-            const fileName = await CacheApi.getModCachePath(modName, version);
-
-            await writeFile(fileName, data);
-            return fileName;
-        } catch (error) {
-            console.error(`Failed to write file ${modName}: ${error}`);
-        }
-    }
-
-    public static async checkCacheFile(modName: string, version: string, fileSize: number): Promise<boolean> {
-        try {
-            const fileName = await CacheApi.getModCachePath(modName, version);
-            const _fileSize = await size(fileName);
-            if (_fileSize !== fileSize) {
-                return false;
-            }
-            // Size matches — validate ZIP integrity to catch corrupt files
-            if (!await IntegrateApi.validateZipFile(fileName)) {
-                console.warn(`[CacheApi] Cached file has correct size but is not a valid ZIP: ${fileName}`);
-                try { await remove(fileName); } catch (_) { /* best effort */ }
-                return false;
-            }
-            return true;
-        } catch (_) {
-            // File doesn't exist or can't be read
-        }
-        return false;
+    public static async checkCacheFile(identity: CacheIdentity, fileSize: number, approximateSize = false) {
+        const {source, nameId, fileId, version} = identity;
+        const stem = fileId ? `${source}-${nameId}-${fileId}` : nameId;
+        const cachePath = await path.join(await this.getCacheDir(), this.archiveName(stem, version, fileId));
+        // Native validation can publish a verified legacy copy, but never replaces
+        // an existing destination or removes the file used by another profile.
+        const hit = await invoke<boolean>('migrate_mod_cache', {
+            request: {...identity, destination: cachePath, fileSize, approximateSize},
+        });
+        return {cachePath, hit};
     }
 }
 

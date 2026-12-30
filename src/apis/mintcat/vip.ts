@@ -3,10 +3,8 @@ import { AuthResolver } from "@/services/network";
 import type { VipInfo } from "./types";
 import { MintCatApiUrls } from "./urls";
 
-const authResolver = new AuthResolver();
-
 export async function validateVipStatus(): Promise<VipInfo | null> {
-    const accessToken = await authResolver.getMintcatToken();
+    const accessToken = await (await AuthResolver.get()).getMintcatToken();
 
     if (!accessToken) {
         return null;

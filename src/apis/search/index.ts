@@ -15,11 +15,13 @@ export {SearchProviderRegistry} from './ISearchProvider';
 // 提供者实现导出
 export {ModioSearchProvider, getModioSearchProvider} from './ModioSearchProvider';
 export {ModcatSearchProvider, getModcatSearchProvider} from './ModcatSearchProvider';
+export {NexusModsSearchProvider, getNexusModsSearchProvider} from './NexusModsSearchProvider';
 
 // 初始化搜索提供者注册
 import {SearchProviderRegistry} from './ISearchProvider';
 import {getModioSearchProvider} from './ModioSearchProvider';
 import {getModcatSearchProvider} from './ModcatSearchProvider';
+import {getNexusModsSearchProvider} from './NexusModsSearchProvider';
 
 /**
  * 初始化并注册所有搜索提供者
@@ -32,8 +34,5 @@ export function initializeSearchProviders(): void {
     
     // 注册 ModCat 搜索提供者
     registry.register(getModcatSearchProvider());
-    
-    // 未来可以在这里添加更多搜索提供者
-    // registry.register(getNexusModsSearchProvider());
-    // registry.register(getThunderstoreSearchProvider());
+    registry.register(getNexusModsSearchProvider());
 }

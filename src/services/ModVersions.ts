@@ -2,18 +2,21 @@ import {t} from 'i18next';
 import {exists} from '@tauri-apps/plugin-fs';
 import {ModioApi} from '@/apis/modio';
 import {MODCAT_PLATFORM, ModcatApi} from '@/apis/modcat';
+import {NEXUSMODS_PLATFORM, NexusModsApi, type NexusModsParsedUrl} from '@/apis/nexusmods';
+import {CacheApi} from '@/apis/CacheApi';
 import {IntegrateApi} from '@/apis/IntegrateApi';
 import {StorageAPI} from '@/storage';
 import {currentSelection, profilePins, type Pin} from '@/storage/dao/InstallDAO';
 import type {CompleteModData} from '@/storage/dao/ModDAO';
 import type {ProfileModData} from '@/storage/dao/ProfileDAO';
-import {modcatVersions} from './ModCatalog';
+import {modcatVersions, nexusVersions} from './ModCatalog';
 import {ModUpdateService} from './ModUpdateService';
 
 export interface VersionOption {label: string; value: string}
-interface FileOption extends VersionOption {url: string; size: number}
+interface FileOption extends VersionOption {url: string; size: number; version?: string}
 
 async function files(mod: CompleteModData): Promise<FileOption[]> {
+    if (mod.sourceType === NEXUSMODS_PLATFORM) return nexusVersions(mod.url);
     if (mod.sourceType === MODCAT_PLATFORM) {
         const {versions} = await modcatVersions(mod.nameId);
         return versions.map(v => ({label: v.VersionNumber || v.VersionId, value: v.FilesId,
@@ -46,13 +49,40 @@ export async function listModVersions(modId: number): Promise<VersionOption[]> {
 async function downloadVersion(mod: CompleteModData, profileModId: number, expected: string,
                                option: VersionOption, pinned: boolean, expectedFileId?: string) {
     const choices = await files(mod);
-    const file = choices.find(v => v.label === option.label && (!option.value || v.value === option.value));
+    let file = choices.find(v => v.label === option.label && (!option.value || v.value === option.value));
+    if (!file && pinned && mod.sourceType === NEXUSMODS_PLATFORM) {
+        // 0.6 backups only recorded a version string. Never guess between two same-version files.
+        const matches = choices.filter(v => v.version === option.label && (!option.value || v.value === option.value));
+        if (matches.length === 1) file = {...matches[0], label: option.label};
+    }
     if (!file?.url) throw new Error(t('install.versionMissing', {version: option.label}));
     if (!pinned && file !== choices[0]) throw new Error(t('download.targetChanged'));
+    return transferVersion(mod, profileModId, expected, file, pinned, expectedFileId);
+}
+
+function transferVersion(mod: CompleteModData, profileModId: number, expected: string,
+                         file: FileOption, pinned: boolean, expectedFileId?: string, credential?: NexusModsParsedUrl) {
     const modId = mod.modId!;
     const target = {...mod, version: {...mod.version, modId, currentVersion: file.label},
         download: {modId, downloadUrl: file.url, fileSize: file.size, downloadProgress: 0}};
-    return ModUpdateService.updateModFile(target, mod, {profileModId, expected, expectedFileId, fileId: file.value, pinned});
+    return ModUpdateService.updateModFile(target, mod,
+        {profileModId, expected, expectedFileId, fileId: file.value, pinned}, credential);
+}
+
+export async function downloadNexusLink(profileModId: number, modId: number, file: FileOption,
+                                        latest: boolean, credential: NexusModsParsedUrl) {
+    const expected = await currentSelection(profileModId, modId);
+    const mod = await requireMod(modId);
+    if (!expected || mod.sourceType !== NEXUSMODS_PLATFORM ||
+        mod.url !== NexusModsApi.getModUrl(credential.domain, credential.modId)) {
+        throw new Error(t('download.targetChanged'));
+    }
+    if (expected.version && expected.version !== '-' &&
+        (expected.fileId ? expected.fileId !== file.value : expected.version !== file.label)) {
+        throw new Error(t('nexusmods.lockedFile'));
+    }
+    return transferVersion(mod, profileModId, expected.version, file, !latest || !!expected.fileId,
+        expected.fileId, credential);
 }
 
 export async function selectModVersion(profileModId: number, modId: number, option: VersionOption, latest: boolean) {
@@ -70,6 +100,23 @@ export async function pinsFor(items: ProfileModData[]) {
     return pinned ? profilePins(pinned.profileId) : new Map<number, Pin>();
 }
 
+function matchesUnpinnedCache(mod: CompleteModData, path: string, version: string) {
+    if (!path) return false;
+    let name = mod.nameId;
+    let fileId: string | undefined;
+    if (mod.sourceType === MODCAT_PLATFORM || mod.sourceType === NEXUSMODS_PLATFORM) {
+        const parameter = mod.sourceType === MODCAT_PLATFORM ? 'FileId' : 'file_id';
+        try {
+            fileId = new URL(mod.download?.downloadUrl).searchParams.get(parameter);
+            if (!fileId) return false;
+            name = `${mod.sourceType}-${name}-${fileId}`;
+        } catch {
+            return false;
+        }
+    }
+    return CacheApi.matchesModCacheFile(path, name, version, fileId);
+}
+
 // Old/imported libraries only know the label. A global current_version does not
 // prove the cache matches it: a metadata-only refresh can leave an older ZIP.
 export function cachedProfileFile(mod: CompleteModData, item: ProfileModData, pins: Map<number, Pin>): CompleteModData {
@@ -78,11 +125,7 @@ export function cachedProfileFile(mod: CompleteModData, item: ProfileModData, pi
     const pin = pins.get(item.id!);
     const modId = item.modId;
     const path = mod.download?.cachePath || '';
-    const filename = path.split(/[\\/]/).pop();
-    const suffix = `-${version}.zip`.replace(/[\\/:*?"<>|]/g, '');
-    const legacy = mod.sourceType === MODCAT_PLATFORM
-        ? filename.startsWith(`modcat-${mod.nameId}-`) && filename.endsWith(suffix)
-        : filename === `${mod.nameId}${suffix}`;
+    const legacy = !pin && matchesUnpinnedCache(mod, path, version);
     const cachePath = pin?.version === version ? pin.cachePath : legacy ? path : '';
     return {...mod, version: {...mod.version, modId, currentVersion: version},
         download: {modId, cachePath, fileSize: pin?.fileSize ?? (legacy ? mod.download.fileSize : 0),

@@ -91,6 +91,15 @@ pub(crate) struct ImportMod {
     download_url: String,
     file_size: i64,
     updated: i64,
+    selected_file: Option<SelectedFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectedFile {
+    file_id: u64,
+    version: String,
+    size: i64,
 }
 
 impl Tree<'_> {
@@ -100,20 +109,40 @@ impl Tree<'_> {
         let item = match input {
             ImportItem::Cached { existing, source, name } => {
                 ensure!(self.tx.prepare(
-                    "SELECT 1 FROM mods WHERE mod_id=?1 AND source_type=?2 AND name_id=?3"
-                )?.exists(params![existing, source, name])?, "Mod changed");
+                    "SELECT 1 FROM mods WHERE mod_id=?1 AND source_type=?2 AND name_id=?3
+                     AND (?2<>'nexusmods' OR game_id=(SELECT game_id FROM profiles WHERE id=?4))"
+                )?.exists(params![existing, source, name, self.profile])?, "Mod changed");
                 return self.associate(folder, existing, source == "Local");
             }
             ImportItem::New(item) => item,
         };
         let local = item.source == "Local";
-        ensure!(local || matches!(item.source.as_str(), "Modio" | "modcat"), "Unknown source");
+        ensure!(local || matches!(item.source.as_str(), "Modio" | "modcat" | "nexusmods"), "Unknown source");
+        if item.source == "nexusmods" {
+            let game: String = self.tx.query_row(
+                "SELECT g.name FROM profiles p JOIN games g ON g.id=p.game_id WHERE p.id=?",
+                [self.profile],
+                |row| row.get(0),
+            )?;
+            let domain = crate::library_db::nexus_domain(&game)?;
+            ensure!(
+                item.platform_id > 0
+                    && item.name_id == format!("{domain}-{}", item.platform_id)
+                    && item.url == format!("https://www.nexusmods.com/{domain}/mods/{}", item.platform_id),
+                "Nexus Mods game or mod identity changed"
+            );
+            ensure!(item.download_url.strip_prefix(&item.url)
+                .and_then(|s| s.strip_prefix("?tab=files&file_id="))
+                .and_then(|id| id.parse::<u64>().ok()).is_some_and(|id| id > 0),
+                "Invalid Nexus Mods file URL");
+        }
         ensure!(!item.url.is_empty(), "Missing mod URL or path");
         // The URL is globally unique; only online items have a platform-specific identity.
         let existing: Option<i64> = self.tx.query_row(
-            "SELECT mod_id FROM mods WHERE source_type=?1 AND (url=?2 OR
-             (?1='Modio' AND ?3>0 AND platform_id=?3) OR (?1='modcat' AND name_id=?4)) LIMIT 1",
-            params![item.source, item.url, item.platform_id, item.name_id], |row| row.get(0),
+            "SELECT mod_id FROM mods WHERE source_type=?1
+             AND (?1<>'nexusmods' OR game_id=(SELECT game_id FROM profiles WHERE id=?5)) AND (url=?2 OR
+             (?1='Modio' AND ?3>0 AND platform_id=?3) OR (?1 IN ('modcat','nexusmods') AND name_id=?4)) LIMIT 1",
+            params![item.source, item.url, item.platform_id, item.name_id, self.profile], |row| row.get(0),
         ).optional()?;
         let id = if let Some(id) = existing {
             id
@@ -140,7 +169,23 @@ impl Tree<'_> {
             )?;
             id
         };
-        self.associate(folder, id, local)
+        let added = self.associate(folder, id, local)?;
+        // A public file page can select an older file before its first download.
+        // Do not overwrite an existing membership when the same link is added again.
+        if let Some(file) = item.selected_file.filter(|_| added) {
+            ensure!(item.source == "nexusmods" && file.file_id > 0 && !file.version.is_empty()
+                && file.version != "-" && file.size >= 0, "Invalid Nexus Mods file selection");
+            let member: i64 = self.tx.query_row(
+                "UPDATE profile_mods SET used_version=? WHERE profile_id=? AND mod_id=? RETURNING id",
+                params![file.version, self.profile, id], |row| row.get(0),
+            )?;
+            self.tx.execute(
+                "INSERT INTO profile_mod_files(profile_mod_id,version,file_id,cache_path,file_size)
+                 VALUES(?,?,?,'',?)",
+                params![member, file.version, file.file_id.to_string(), file.size],
+            )?;
+        }
+        Ok(added)
     }
 
     fn associate(&self, folder: i64, id: i64, local: bool) -> Result<bool> {

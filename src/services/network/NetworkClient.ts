@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { AuthResolver } from './AuthResolver';
+import type { AuthResolver } from './AuthResolver';
 import {
     type NetworkParseAs,
     NetworkRequestError,
@@ -69,7 +69,7 @@ async function parseResponse<T>(response: Response, parseAs?: NetworkParseAs): P
 }
 
 export class NetworkClient {
-    public constructor(private readonly authResolver = new AuthResolver()) {}
+    public constructor(private readonly authResolver: AuthResolver) {}
 
     public async request<T = Response>(config: NetworkRequestConfig): Promise<NetworkResponse<T>> {
         let response: Response;
