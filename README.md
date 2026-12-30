@@ -65,9 +65,13 @@ pnpm install
 pnpm tauri dev
 ```
 
+On Windows x64, use a **GNU-hosted** Rust toolchain and x64 MinGW-w64 (`gcc`, `ar`, `windres`, `dlltool`). Adding the GNU target to an MSVC host can produce a `resource.lib` that the GNU linker cannot read. The WinGDK hook requires Rust 1.88 or newer.
+
+`pnpm tauri dev` (or `npm run tauri -- dev`) uses tools on `PATH` first. If you unpack WinLibs under `target/winlibs/`, the launcher also searches `target/winlibs/mingw64/bin/` for Tauri and its child builds. This does not change your system `PATH`. For direct `cargo` commands or `pnpm exec tauri`, put the MinGW-w64 `bin` directory on `PATH` yourself.
+
 ## Windows x64 packages
 
-On Windows, run `pnpm install` and put the x64 MinGW-w64 `bin` directory (`gcc`, `ar`, `windres`) on `PATH`. Use a **GNU-hosted** Rust toolchain: adding the GNU target to an MSVC host can produce a `resource.lib` that the GNU linker cannot read. The WinGDK hook uses Rust 2024 and requires Rust 1.88 or newer.
+`pnpm package:portable` invokes `pnpm exec tauri` directly and requires MinGW-w64 on `PATH`.
 
 Tested setup from the repository root (the override applies only to `src-tauri`):
 

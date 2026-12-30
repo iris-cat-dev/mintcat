@@ -9,7 +9,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri",
+    "tauri": "node scripts/tauri.mjs",
     "gen-sql": "drizzle-kit generate --out migrations-sql --schema ./src/storage/db/Schema.ts --dialect sqlite",
     "package": "./scripts/build-release.sh",
     "package:frontend": "pnpm build && node scripts/package-frontend-zip.mjs",

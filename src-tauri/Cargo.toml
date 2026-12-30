@@ -37,10 +37,6 @@ indexmap = "2"
 name = "mintcat_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
-[build]
-targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
-target_arch = "x86_64"
-
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
